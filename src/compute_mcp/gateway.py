@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import binascii
 import contextlib
 import contextvars
 import dataclasses
@@ -26,6 +27,7 @@ import signal
 import sys
 import threading
 import time
+import unicodedata
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -231,6 +233,46 @@ DRAFT_RESPONSE_MAX_BYTES = 1048576
 # Upper bound for a single job-wait request.  Unbounded/non-finite wait values
 # would pin a gateway connection indefinitely (request DoS).
 JOB_WAIT_MAX_TIMEOUT = 86400.0
+# Headless job artifact retrieval and log paging bounds (issue #175).
+_ARTIFACT_MOUNT_RE = re.compile(r"^(workspace|data_[A-Za-z0-9_-]{16,64})$")
+_ARTIFACT_PATH_MAX_BYTES = 1024
+_ARTIFACT_PATH_COMPONENT_MAX_BYTES = 255
+_ARTIFACT_CURSOR_MAX_CHARS = 4096
+_ARTIFACT_BASE64URL_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_ARTIFACT_LIST_DEFAULT_LIMIT = 50
+_ARTIFACT_LIST_MIN_LIMIT = 1
+_ARTIFACT_LIST_MAX_LIMIT = 100
+_ARTIFACT_READ_DEFAULT_LIMIT = 65536
+_ARTIFACT_READ_MIN_LIMIT = 1
+_ARTIFACT_READ_MAX_LIMIT = 65536
+_JOB_LOG_PAGING_DEFAULT_LIMIT = 32768
+_JOB_LOG_PAGING_MIN_LIMIT = 4
+_JOB_LOG_PAGING_MAX_LIMIT = 32768
+_LOG_ANSI_CSI_MAX_BYTES = 1024
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_DATA_PLAN_DIGEST_RE = re.compile(r"^sha256:([0-9a-f]{64})$")
+_ARTIFACT_LIST_PARSER = "computemcp-slurm-artifact-list-v1"
+_ARTIFACT_READ_PARSER = "computemcp-slurm-artifact-read-v1"
+_LOGS_PARSER = "computemcp-slurm-logs-v1"
+_MAX_QUERY_OFFSET = (1 << 63) - 1
+_DATA_RETRIEVAL_REASON_CODES = {
+    "data_grant_revoked": "data_grant_revoked",
+    "data_not_found": "data_not_found",
+    "data_access_denied": "data_access_denied",
+    "data_source_changed": "data_source_changed",
+    "shared_data_access_conflict": "shared_data_access_conflict",
+}
+_ARTIFACT_ERROR_MESSAGES = {
+    "unsupported_capability": "target helper does not support job artifacts",
+    "job_expired": "job state is no longer available",
+    "mount_not_selected": "recorded mount is not selected",
+    "artifact_not_found": "artifact not found",
+    "artifact_changed": "artifact changed during retrieval",
+    "invalid_cursor": "cursor is invalid",
+    "symlink_rejected": "path contains a symbolic link",
+    "invalid_request": "artifact path is invalid",
+    "job_unavailable": "job artifacts are unavailable",
+}
 _CORRELATION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
 _AUDITED_SUFFIXES = (
     "/slurm-capabilities",
@@ -422,7 +464,679 @@ POLICY_STATUS_CODES = {
     "route_required": 409,
     "invalid_regex": 400,
     "invalid_cursor": 400,
+    "job_not_started": 409,
+    "job_expired": 409,
+    "job_unavailable": 503,
+    "mount_not_selected": 409,
+    "artifact_not_found": 404,
+    "artifact_changed": 409,
+    "incomplete_binding": 409,
+    "target_mismatch": 409,
+    "unsupported_capability": 409,
 }
+
+
+class _RetrievalMalformed(Exception):
+    """A helper retrieval record violated the bounded wire contract."""
+
+
+class _ArtifactChanged(Exception):
+    """The artifact version returned by the helper no longer matches."""
+
+
+def _normalize_artifact_relative_path(
+    value: object, *, allow_empty: bool
+) -> str | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        encoded = value.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    if len(encoded) > _ARTIFACT_PATH_MAX_BYTES:
+        return None
+    for ch in value:
+        code = ord(ch)
+        if code == 0x5C or code < 0x20 or code == 0x7F:
+            return None
+        if unicodedata.category(ch) in ("Cs", "Cc", "Cf"):
+            return None
+    if value == "":
+        return value if allow_empty else None
+    if value.startswith("/") or value.endswith("/") or "//" in value:
+        return None
+    for part in value.split("/"):
+        if part in ("", ".", ".."):
+            return None
+        if len(part.encode("utf-8")) > _ARTIFACT_PATH_COMPONENT_MAX_BYTES:
+            return None
+    return value
+
+
+def _decode_artifact_cursor(value: object) -> str | None:
+    """Return the validated ``after`` path for a canonical cursor, or None."""
+    if (
+        not isinstance(value, str)
+        or not value
+        or len(value) > _ARTIFACT_CURSOR_MAX_CHARS
+        or _ARTIFACT_BASE64URL_RE.fullmatch(value) is None
+    ):
+        return None
+    padded = value + "=" * ((4 - len(value) % 4) % 4)
+    try:
+        raw = base64.urlsafe_b64decode(padded.encode("ascii"))
+        doc = json.loads(raw.decode("utf-8"))
+    except (ValueError, binascii.Error, UnicodeError):
+        return None
+    if not isinstance(doc, dict) or set(doc) != {"v", "after"}:
+        return None
+    if type(doc.get("v")) is not int or doc.get("v") != 1:
+        return None
+    after = _normalize_artifact_relative_path(
+        doc.get("after"), allow_empty=False
+    )
+    if after is None:
+        return None
+    try:
+        canonical = json.dumps(
+            doc,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode("utf-8")
+        reencoded = (
+            base64.urlsafe_b64encode(canonical).decode("ascii").rstrip("=")
+        )
+    except (TypeError, ValueError, UnicodeError):
+        return None
+    if reencoded != value:
+        return None
+    return after
+
+
+def _query_value_single(
+    request: web.Request, name: str, *, allow_empty: bool = False
+) -> str | None:
+    query = request.query
+    getall = getattr(query, "getall", None)
+    if callable(getall):
+        values = list(getall(name, []))
+    elif name in query:
+        values = [query.get(name)]
+    else:
+        values = []
+    if not values:
+        return None
+    if len(values) != 1:
+        raise PolicyError(
+            "invalid_request", f"'{name}' query parameter must occur once"
+        )
+    value = values[0]
+    if not isinstance(value, str) or (value == "" and not allow_empty):
+        raise PolicyError(
+            "invalid_request", f"'{name}' query parameter is invalid"
+        )
+    return value
+
+
+def _query_decimal_int(
+    request: web.Request,
+    name: str,
+    *,
+    default: int | None,
+    minimum: int,
+    maximum: int,
+) -> int | None:
+    raw = _query_value_single(request, name)
+    if raw is None:
+        return default
+    if re.fullmatch(r"[0-9]{1,19}", raw) is None:
+        raise PolicyError(
+            "invalid_request", f"'{name}' must be a non-negative integer"
+        )
+    value = int(raw)
+    if value < minimum or value > maximum:
+        raise PolicyError(
+            "invalid_request", f"'{name}' is out of range"
+        )
+    return value
+
+
+def _query_strict_bool(
+    request: web.Request, name: str, *, default: bool
+) -> bool:
+    raw = _query_value_single(request, name)
+    if raw is None:
+        return default
+    if raw == "true":
+        return True
+    if raw == "false":
+        return False
+    raise PolicyError("invalid_request", f"'{name}' must be 'true' or 'false'")
+
+
+def _reject_unknown_query_keys(
+    request: web.Request, allowed: frozenset[str]
+) -> None:
+    unknown = set(request.query.keys()) - allowed
+    if unknown:
+        raise PolicyError("invalid_request", "request has unknown query fields")
+    getall = getattr(request.query, "getall", None)
+    if callable(getall):
+        for key in allowed:
+            if len(list(getall(key, []))) > 1:
+                raise PolicyError(
+                    "invalid_request",
+                    "query parameters must be supplied once",
+                )
+
+
+def _parse_job_artifacts_query(request: web.Request) -> dict[str, Any]:
+    _reject_unknown_query_keys(
+        request,
+        frozenset({"mount", "path", "recursive", "cursor", "limit"}),
+    )
+    mount = _query_value_single(request, "mount")
+    if mount is None or _ARTIFACT_MOUNT_RE.fullmatch(mount) is None:
+        raise PolicyError("invalid_request", "mount is invalid")
+    raw_path = request.query.get("path", "")
+    if not isinstance(raw_path, str):
+        raise PolicyError("invalid_request", "path is invalid")
+    path = _normalize_artifact_relative_path(raw_path, allow_empty=True)
+    if path is None:
+        raise PolicyError("invalid_request", "path is invalid")
+    recursive = _query_strict_bool(request, "recursive", default=False)
+    cursor = _query_value_single(request, "cursor", allow_empty=True)
+    if cursor is not None and _decode_artifact_cursor(cursor) is None:
+        raise PolicyError("invalid_cursor", "cursor is invalid")
+    limit = _query_decimal_int(
+        request,
+        "limit",
+        default=_ARTIFACT_LIST_DEFAULT_LIMIT,
+        minimum=_ARTIFACT_LIST_MIN_LIMIT,
+        maximum=_ARTIFACT_LIST_MAX_LIMIT,
+    )
+    assert limit is not None
+    return {
+        "mount": mount,
+        "path": path,
+        "recursive": recursive,
+        "cursor": cursor,
+        "limit": limit,
+    }
+
+
+def _parse_job_artifact_read_query(request: web.Request) -> dict[str, Any]:
+    _reject_unknown_query_keys(
+        request,
+        frozenset({"mount", "path", "offset", "limit", "version"}),
+    )
+    mount = _query_value_single(request, "mount")
+    if mount is None or _ARTIFACT_MOUNT_RE.fullmatch(mount) is None:
+        raise PolicyError("invalid_request", "mount is invalid")
+    raw_path = _query_value_single(request, "path")
+    if raw_path is None:
+        raise PolicyError("invalid_request", "path is required")
+    path = _normalize_artifact_relative_path(raw_path, allow_empty=False)
+    if path is None:
+        raise PolicyError("invalid_request", "path is invalid")
+    offset = _query_decimal_int(
+        request,
+        "offset",
+        default=0,
+        minimum=0,
+        maximum=_MAX_QUERY_OFFSET,
+    )
+    limit = _query_decimal_int(
+        request,
+        "limit",
+        default=_ARTIFACT_READ_DEFAULT_LIMIT,
+        minimum=_ARTIFACT_READ_MIN_LIMIT,
+        maximum=_ARTIFACT_READ_MAX_LIMIT,
+    )
+    version = _query_value_single(request, "version")
+    if version is not None and _HEX64_RE.fullmatch(version) is None:
+        raise PolicyError("invalid_request", "version is invalid")
+    assert offset is not None and limit is not None
+    return {
+        "mount": mount,
+        "path": path,
+        "offset": offset,
+        "limit": limit,
+        "version": version,
+    }
+
+
+def _parse_job_logs_paging_query(
+    request: web.Request,
+) -> tuple[int | None, int | None]:
+    offset = _query_decimal_int(
+        request,
+        "offset",
+        default=None,
+        minimum=0,
+        maximum=_MAX_QUERY_OFFSET,
+    )
+    limit = _query_decimal_int(
+        request,
+        "limit",
+        default=None,
+        minimum=_JOB_LOG_PAGING_MIN_LIMIT,
+        maximum=_JOB_LOG_PAGING_MAX_LIMIT,
+    )
+    if limit is not None and offset is None:
+        raise PolicyError("invalid_request", "'limit' requires 'offset'")
+    return offset, limit
+
+
+def _clean_retrieval_result(
+    raw_result: object, record: "jobcore.JobRecord"
+) -> dict[str, Any] | None:
+    if not isinstance(raw_result, Mapping):
+        return None
+    if raw_result.get("job_id") != record.job_id:
+        return None
+    expected_scheduler = record.slurm_job_id
+    raw_scheduler = raw_result.get("slurm_job_id")
+    if expected_scheduler is None:
+        if raw_scheduler is not None:
+            return None
+    elif raw_scheduler != expected_scheduler:
+        return None
+    clean: dict[str, Any] = {}
+    for key in (
+        "version",
+        "job_id",
+        "slurm_job_id",
+        "exit_code",
+        "state",
+        "finished_at",
+    ):
+        if key not in raw_result:
+            continue
+        value = raw_result.get(key)
+        if key in ("version", "exit_code"):
+            if type(value) is not int:
+                return None
+            clean[key] = value
+        elif key == "finished_at":
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                return None
+            if isinstance(value, float) and not math.isfinite(value):
+                return None
+            clean[key] = value
+        else:
+            if not isinstance(value, str):
+                return None
+            if len(value) > 256:
+                continue
+            try:
+                value.encode("utf-8")
+            except UnicodeEncodeError:
+                return None
+            clean[key] = value
+    return clean or None
+
+
+def _map_artifact_helper_failure(status: str, code: str) -> str:
+    if status == "unsupported" or code in (
+        "unknown_field",
+        "unsupported_operation",
+        "unsupported_capability",
+    ):
+        return "unsupported_capability"
+    if code in ("job_state_missing", "settings_missing", "data_plan_missing"):
+        return "job_expired"
+    if code == "mount_not_selected":
+        return "mount_not_selected"
+    if code == "artifact_not_found":
+        return "artifact_not_found"
+    if code == "artifact_changed":
+        return "artifact_changed"
+    if code == "invalid_cursor":
+        return "invalid_cursor"
+    if code == "symlink_rejected":
+        return "symlink_rejected"
+    if code in ("path_invalid", "invalid_request"):
+        return "invalid_request"
+    return "job_unavailable"
+
+
+def _map_paging_log_helper_failure(
+    record: "jobcore.JobRecord", status: str, code: str
+) -> str:
+    if status == "unsupported" or code in (
+        "unknown_field",
+        "unsupported_operation",
+        "unsupported_capability",
+    ):
+        return "unsupported_capability"
+    if code in ("job_state_missing", "settings_missing", "data_plan_missing"):
+        return "job_expired" if record.state == jobcore.TERMINAL else "logs_unavailable"
+    return "job_unavailable"
+
+
+def _validate_artifact_list_record(
+    record: "jobcore.JobRecord",
+    raw: Mapping[str, object],
+    *,
+    mount: str,
+    path: str,
+    recursive: bool,
+    limit: int,
+) -> dict[str, Any]:
+    if (
+        raw.get("managed_job_id") != record.job_id
+        or raw.get("artifact_op") != "list"
+        or raw.get("mount") != mount
+        or raw.get("path") != path
+        or raw.get("recursive") is not recursive
+    ):
+        raise _RetrievalMalformed()
+    entries_raw = raw.get("entries")
+    if not isinstance(entries_raw, list) or len(entries_raw) > limit:
+        raise _RetrievalMalformed()
+    entries: list[dict[str, Any]] = []
+    for item in entries_raw:
+        if not isinstance(item, Mapping):
+            raise _RetrievalMalformed()
+        entry_path = _normalize_artifact_relative_path(
+            item.get("path"), allow_empty=False
+        )
+        entry_type = item.get("type")
+        if entry_path is None or not isinstance(entry_type, str) or entry_type not in (
+            "file",
+            "directory",
+        ):
+            raise _RetrievalMalformed()
+        size = item.get("size")
+        if entry_type == "file":
+            if type(size) is not int or size < 0:
+                raise _RetrievalMalformed()
+        elif size is not None:
+            raise _RetrievalMalformed()
+        entries.append(
+            {"path": entry_path, "type": entry_type, "size": size}
+        )
+    next_cursor = raw.get("next_cursor")
+    if next_cursor is not None:
+        if _decode_artifact_cursor(next_cursor) is None:
+            raise _RetrievalMalformed()
+    truncated = raw.get("truncated")
+    complete = raw.get("complete")
+    if type(truncated) is not bool or type(complete) is not bool:
+        raise _RetrievalMalformed()
+    if truncated and next_cursor is not None:
+        raise _RetrievalMalformed()
+    if complete is not (next_cursor is None and not truncated):
+        raise _RetrievalMalformed()
+    result = _clean_retrieval_result(raw.get("result"), record)
+    return {
+        "job_id": record.job_id,
+        "target": record.target,
+        "run_mode": "headless",
+        "mount": mount,
+        "path": path,
+        "recursive": recursive,
+        "entries": entries,
+        "next_cursor": next_cursor,
+        "truncated": truncated,
+        "complete": complete,
+        "result": result,
+    }
+
+
+def _validate_artifact_read_record(
+    record: "jobcore.JobRecord",
+    raw: Mapping[str, object],
+    *,
+    mount: str,
+    path: str,
+    offset: int,
+    limit: int,
+    version: str | None,
+) -> dict[str, Any]:
+    if (
+        raw.get("managed_job_id") != record.job_id
+        or raw.get("artifact_op") != "read"
+        or raw.get("mount") != mount
+        or raw.get("path") != path
+    ):
+        raise _RetrievalMalformed()
+    size = raw.get("size")
+    rec_offset = raw.get("offset")
+    next_offset = raw.get("next_offset")
+    bytes_read = raw.get("bytes_read")
+    if (
+        type(size) is not int
+        or size < 0
+        or type(rec_offset) is not int
+        or rec_offset != offset
+        or type(next_offset) is not int
+        or next_offset < 0
+        or type(bytes_read) is not int
+        or bytes_read < 0
+        or bytes_read > limit
+    ):
+        raise _RetrievalMalformed()
+    eof = raw.get("eof")
+    complete = raw.get("complete")
+    truncated = raw.get("truncated")
+    if (
+        type(eof) is not bool
+        or type(complete) is not bool
+        or type(truncated) is not bool
+    ):
+        raise _RetrievalMalformed()
+    if offset <= size:
+        if next_offset != offset + bytes_read:
+            raise _RetrievalMalformed()
+        if offset < size and bytes_read == 0:
+            raise _RetrievalMalformed()
+    if next_offset > size:
+        raise _RetrievalMalformed()
+    if offset >= size:
+        if bytes_read != 0 or next_offset != size:
+            raise _RetrievalMalformed()
+    if eof is not (next_offset >= size):
+        raise _RetrievalMalformed()
+    if complete is not eof:
+        raise _RetrievalMalformed()
+    if truncated is not (next_offset < size):
+        raise _RetrievalMalformed()
+    sha256 = raw.get("sha256")
+    artifact_version = raw.get("artifact_version")
+    if (
+        not isinstance(sha256, str)
+        or _HEX64_RE.fullmatch(sha256) is None
+        or not isinstance(artifact_version, str)
+        or _HEX64_RE.fullmatch(artifact_version) is None
+    ):
+        raise _RetrievalMalformed()
+    data_b64 = raw.get("data_b64")
+    if not isinstance(data_b64, str):
+        raise _RetrievalMalformed()
+    try:
+        decoded = base64.b64decode(data_b64.encode("ascii"), validate=True)
+    except (ValueError, UnicodeEncodeError, binascii.Error):
+        raise _RetrievalMalformed() from None
+    if base64.b64encode(decoded).decode("ascii") != data_b64:
+        raise _RetrievalMalformed()
+    if len(decoded) != bytes_read:
+        raise _RetrievalMalformed()
+    if hashlib.sha256(decoded).hexdigest() != sha256:
+        raise _RetrievalMalformed()
+    if version is not None and artifact_version != version:
+        raise _ArtifactChanged()
+    result = _clean_retrieval_result(raw.get("result"), record)
+    return {
+        "job_id": record.job_id,
+        "target": record.target,
+        "run_mode": "headless",
+        "mount": mount,
+        "path": path,
+        "size": size,
+        "offset": offset,
+        "next_offset": next_offset,
+        "eof": eof,
+        "complete": complete,
+        "truncated": truncated,
+        "bytes_read": bytes_read,
+        "sha256": sha256,
+        "data_base64": data_b64,
+        "artifact_version": artifact_version,
+        "result": result,
+    }
+
+
+def _job_logs_paging_base(
+    record: "jobcore.JobRecord",
+    stream: str,
+    offset: int,
+    limit: int,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "job_id": record.job_id,
+        "target": record.target,
+        "run_mode": "headless",
+        "state": record.state,
+        "scheduler_state": record.scheduler_state,
+        "terminal_reason": record.terminal_reason,
+        "slurm_job_id": record.slurm_job_id,
+        "available": False,
+        "code": "",
+        "result": None,
+        "paging": True,
+        "offset": offset,
+        "limit": limit,
+    }
+    streams = ("stdout", "stderr") if stream == "both" else (stream,)
+    for name in streams:
+        payload[name] = ""
+        payload[f"{name}_present"] = False
+        payload[f"{name}_offset"] = offset
+        payload[f"{name}_next_offset"] = offset
+        payload[f"{name}_size"] = None
+        payload[f"{name}_eof"] = True
+        payload[f"{name}_complete"] = True
+        payload[f"{name}_truncated"] = False
+    return payload
+
+
+def _validate_logs_page_record(
+    record: "jobcore.JobRecord",
+    raw: Mapping[str, object],
+    *,
+    stream: str,
+    offset: int,
+    limit: int,
+) -> dict[str, Any]:
+    log_offset = raw.get("log_offset")
+    log_limit = raw.get("log_limit")
+    if (
+        raw.get("paging") is not True
+        or type(log_offset) is not int
+        or log_offset != offset
+        or type(log_limit) is not int
+        or log_limit != limit
+    ):
+        raise _RetrievalMalformed()
+    managed_job_id = raw.get("managed_job_id")
+    if managed_job_id is not None and managed_job_id != record.job_id:
+        raise _RetrievalMalformed()
+    scheduler_id = raw.get("scheduler_id")
+    if (
+        scheduler_id is not None
+        and record.slurm_job_id is not None
+        and scheduler_id != record.slurm_job_id
+    ):
+        raise _RetrievalMalformed()
+    result = _clean_retrieval_result(raw.get("result"), record)
+    payload = _job_logs_paging_base(record, stream, offset, limit)
+    payload["result"] = result
+    streams = ("stdout", "stderr") if stream == "both" else (stream,)
+    for name in streams:
+        text = raw.get(name)
+        if not isinstance(text, str) or len(text) > 65536:
+            raise _RetrievalMalformed()
+        present = raw.get(f"{name}_present")
+        if type(present) is not bool:
+            raise _RetrievalMalformed()
+        stream_offset = raw.get(f"{name}_offset")
+        if type(stream_offset) is not int or stream_offset != offset:
+            raise _RetrievalMalformed()
+        next_offset = raw.get(f"{name}_next_offset")
+        if type(next_offset) is not int or next_offset < 0:
+            raise _RetrievalMalformed()
+        size = raw.get(f"{name}_size")
+        if size is not None and (type(size) is not int or size < 0):
+            raise _RetrievalMalformed()
+        eof = raw.get(f"{name}_eof")
+        complete = raw.get(f"{name}_complete")
+        truncated = raw.get(f"{name}_truncated")
+        if (
+            type(eof) is not bool
+            or type(complete) is not bool
+            or type(truncated) is not bool
+        ):
+            raise _RetrievalMalformed()
+        if not present:
+            if (
+                size is not None
+                or next_offset != offset
+                or eof is not True
+                or complete is not True
+                or truncated is not False
+                or text != ""
+            ):
+                raise _RetrievalMalformed()
+        else:
+            if size is None:
+                raise _RetrievalMalformed()
+            if offset >= size:
+                if (
+                    next_offset != size
+                    or eof is not True
+                    or complete is not True
+                    or truncated is not False
+                    or text != ""
+                ):
+                    raise _RetrievalMalformed()
+            else:
+                if next_offset <= offset:
+                    raise _RetrievalMalformed()
+                if next_offset - offset > limit + _LOG_ANSI_CSI_MAX_BYTES:
+                    raise _RetrievalMalformed()
+                if next_offset > size:
+                    raise _RetrievalMalformed()
+                if eof is not (next_offset >= size):
+                    raise _RetrievalMalformed()
+                if complete is not eof:
+                    raise _RetrievalMalformed()
+                if truncated is not (next_offset < size):
+                    raise _RetrievalMalformed()
+        payload[name] = text
+        payload[f"{name}_present"] = present
+        payload[f"{name}_offset"] = stream_offset
+        payload[f"{name}_next_offset"] = next_offset
+        payload[f"{name}_size"] = size
+        payload[f"{name}_eof"] = eof
+        payload[f"{name}_complete"] = complete
+        payload[f"{name}_truncated"] = truncated
+    stdout_present = raw.get("stdout_present") is True
+    stderr_present = raw.get("stderr_present") is True
+    if stream == "stdout":
+        available = stdout_present
+    elif stream == "stderr":
+        available = stderr_present
+    else:
+        available = bool(
+            stdout_present or stderr_present or result is not None
+        )
+    payload["available"] = available
+    if not available:
+        payload["code"] = "logs_not_created"
+    return payload
 
 
 def _correlation_for(request: web.Request) -> str:
@@ -446,6 +1160,18 @@ def _operation_from_path(path: str) -> str | None:
                     if action in ("cancel", "approve", "deny", "revoke"):
                         return f"data-{action}"
                 return f"data-{suffix}"
+    if path.startswith("/v1/jobs/"):
+        parts = path.strip("/").split("/")
+        if len(parts) == 4 and parts[3] == "artifacts":
+            return "job_artifacts"
+        if len(parts) == 4 and parts[3] == "logs":
+            return "job_logs"
+        if (
+            len(parts) == 5
+            and parts[3] == "artifacts"
+            and parts[4] == "read"
+        ):
+            return "job_artifact_read"
     if path == "/v1/exec":
         return "exec"
     if path == "/v1/reload":
@@ -6148,6 +6874,73 @@ class Gateway:
         if not client.is_admin and record.owner_client_id != client.client_id:
             raise web.HTTPNotFound(text=JOB_NOT_FOUND_TEXT)
         return record
+
+    def _authorized_owned_headless_job(
+        self,
+        client: Client,
+        job_id: str,
+        *,
+        require_terminal: bool,
+    ) -> "jobcore.JobRecord":
+        """Resolve an owner-private headless job with no admin bypass.
+
+        Unknown, foreign, admin non-owner, hidden-target and hidden-preset
+        requests all collapse to the same 404 so job existence is not leaked.
+        """
+        self._ensure_jobs()
+        record = self.job_store.try_load_record(str(job_id))  # type: ignore[union-attr]
+        if record is None:
+            raise web.HTTPNotFound(text=JOB_NOT_FOUND_TEXT)
+        if record.owner_client_id != client.client_id:
+            raise web.HTTPNotFound(text=JOB_NOT_FOUND_TEXT)
+        if self._active_target(record.target) is None:
+            raise web.HTTPNotFound(text=JOB_NOT_FOUND_TEXT)
+        if not self._client_may_access_target(client, record.target):
+            raise web.HTTPNotFound(text=JOB_NOT_FOUND_TEXT)
+        if (
+            record.kind != "private"
+            or getattr(record, "run_mode", None) != "headless"
+        ):
+            raise PolicyError(
+                "invalid_request",
+                "job artifacts are available for managed private headless jobs only",
+            )
+        if not self._record_is_managed(record) or not self._managed_record_complete(
+            record
+        ):
+            raise PolicyError(
+                "incomplete_binding", "managed job binding is incomplete"
+            )
+        if not self._job_record_visible(client, record):
+            raise web.HTTPNotFound(text=JOB_NOT_FOUND_TEXT)
+        if require_terminal and record.state != jobcore.TERMINAL:
+            raise PolicyError(
+                "job_not_started", "job has not reached terminal state"
+            )
+        return record
+
+    def _authorized_log_job(
+        self, client: Client, job_id: str
+    ) -> "jobcore.JobRecord":
+        """Resolve a logs job: headless is owner-only; non-headless is legacy."""
+        self._ensure_jobs()
+        record = self.job_store.try_load_record(str(job_id))  # type: ignore[union-attr]
+        if record is None:
+            raise web.HTTPNotFound(text=JOB_NOT_FOUND_TEXT)
+        if getattr(record, "run_mode", None) == "headless":
+            if record.owner_client_id != client.client_id:
+                raise web.HTTPNotFound(text=JOB_NOT_FOUND_TEXT)
+            if not self._client_may_access_target(client, record.target):
+                raise web.HTTPNotFound(text=JOB_NOT_FOUND_TEXT)
+            if record.kind != "private":
+                raise PolicyError(
+                    "invalid_request",
+                    "job logs are available for headless jobs only",
+                )
+            if not self._job_record_visible(client, record):
+                raise web.HTTPNotFound(text=JOB_NOT_FOUND_TEXT)
+            return record
+        return self._authorized_job(client, job_id)
 
     def _authorized_admin_control_record(
         self, client: Client, job_id: str
@@ -11924,25 +12717,10 @@ class Gateway:
             await asyncio.sleep(min(self.job_poll_interval, remaining))
         return record
 
-    async def job_logs(
-        self, client: Client, job_id: str, *, stream: str = "both"
+    async def _job_logs_legacy(
+        self, record: "jobcore.JobRecord", stream: str
     ) -> dict[str, Any]:
-        """Return a bounded, sanitized tail of a headless job's Slurm logs.
-
-        The helper reads only the fixed per-job state directory and returns at
-        most 32 KiB per stream plus a small result summary.  Missing logs are
-        reported as unavailable instead of protocol errors so an agent can
-        distinguish a pending job from a failed one.
-        """
-        if stream not in ("both", "stdout", "stderr"):
-            raise PolicyError(
-                "invalid_request", "stream must be 'both', 'stdout' or 'stderr'"
-            )
-        record = self._authorized_job(client, job_id)
-        if getattr(record, "run_mode", None) != "headless":
-            raise PolicyError(
-                "invalid_request", "job logs are available for headless jobs only"
-            )
+        """Legacy bounded tail log read (byte-for-byte unchanged contract)."""
         result: dict[str, Any] = {
             "job_id": record.job_id,
             "target": record.target,
@@ -12101,6 +12879,439 @@ class Gateway:
             result.pop("stdout_truncated", None)
         if not result["available"]:
             result["code"] = "logs_not_created"
+        return result
+
+    async def job_logs(
+        self,
+        client: Client,
+        job_id: str,
+        *,
+        stream: str = "both",
+        offset: int | None = None,
+        limit: int | None = None,
+    ) -> dict[str, Any]:
+        """Return a bounded tail or offset page of a headless job's Slurm logs.
+
+        Legacy mode (offset and limit omitted) keeps the exact bounded 32 KiB
+        tail contract.  Paging mode (offset supplied) returns one sanitized
+        page per selected stream with raw offset/size/eof metadata.  Headless
+        log reads are owner-only with no administrator bypass.
+        """
+        if stream not in ("both", "stdout", "stderr"):
+            raise PolicyError(
+                "invalid_request", "stream must be 'both', 'stdout' or 'stderr'"
+            )
+        if offset is None and limit is not None:
+            raise PolicyError("invalid_request", "limit requires offset")
+        if offset is not None and (
+            type(offset) is not int
+            or offset < 0
+            or offset > _MAX_QUERY_OFFSET
+        ):
+            raise PolicyError(
+                "invalid_request", "offset must be a non-negative integer"
+            )
+        if limit is not None and (
+            type(limit) is not int
+            or not _JOB_LOG_PAGING_MIN_LIMIT
+            <= limit
+            <= _JOB_LOG_PAGING_MAX_LIMIT
+        ):
+            raise PolicyError(
+                "invalid_request", "limit must be between 4 and 32768"
+            )
+        if offset is None and limit is None:
+            record = self._authorized_log_job(client, job_id)
+            if getattr(record, "run_mode", None) != "headless":
+                raise PolicyError(
+                    "invalid_request",
+                    "job logs are available for headless jobs only",
+                )
+            return await self._job_logs_legacy(record, stream)
+        with self._ended_by_revocation(client):
+            return await self._job_logs_paged(
+                client, job_id, stream, offset, limit
+            )
+
+    async def _job_logs_paged(
+        self,
+        client: Client,
+        job_id: str,
+        stream: str,
+        offset: int | None,
+        limit: int | None,
+    ) -> dict[str, Any]:
+        record = self._authorized_log_job(client, job_id)
+        if getattr(record, "run_mode", None) != "headless":
+            raise PolicyError(
+                "invalid_request", "job logs are available for headless jobs only"
+            )
+        limit_value = (
+            _JOB_LOG_PAGING_DEFAULT_LIMIT if limit is None else limit
+        )
+        offset_value = int(offset) if offset is not None else 0
+        base = _job_logs_paging_base(
+            record, stream, offset_value, limit_value
+        )
+        if not isinstance(record.slurm_job_id, str) or not record.slurm_job_id:
+            base["code"] = "job_not_started"
+            return base
+        if not self._record_is_managed(record) or not self._managed_record_complete(
+            record
+        ):
+            base["code"] = "incomplete_binding"
+            return base
+        target_cfg = self._active_target(record.target)
+        if target_cfg is None:
+            base["code"] = "target_mismatch"
+            return base
+        post_check, expected_digest = self._authorize_paged_log_retrieval(
+            record, target_cfg
+        )
+        await self._require_job_retrieval_capability(
+            target_cfg,
+            requires_data_mount=bool(
+                getattr(record, "data_handles", ()) or ()
+            ),
+            mode="logs_paging",
+        )
+        transport = self._slurm_transport()
+        lifecycle = getattr(transport, "lifecycle", None)
+        if not callable(lifecycle):
+            raise PolicyError(
+                "job_unavailable", "job log paging is unavailable"
+            )
+        from .bundle import LifecycleRequest
+
+        request_id = "logs-" + uuid.uuid4().hex
+        try:
+            outcome = lifecycle(
+                target_cfg,
+                LifecycleRequest(
+                    request_id=request_id,
+                    op="OBSERVE",
+                    plan_digest=record.plan_digest,
+                    managed_job_id=record.job_id,
+                    scheduler_id=record.slurm_job_id,
+                    partition=record.partition,
+                    cluster=record.cluster,
+                    site_user=(
+                        target_cfg.user
+                        if isinstance(target_cfg.user, str)
+                        else None
+                    ),
+                    settings_path=record.settings_path,
+                    include_logs=True,
+                    log_offset=offset_value,
+                    log_limit=limit_value,
+                    expected_data_plan_digest=expected_digest,
+                ),
+                timeout=30.0,
+            )
+            if inspect.isawaitable(outcome):
+                outcome = await outcome
+        except Exception as exc:  # noqa: BLE001 - fail closed, no raw output
+            log.warning(
+                "job %s: paged log read failed: %s",
+                record.job_id,
+                type(exc).__name__,
+            )
+            self._recheck_active_target(record.target)
+            post_check()
+            base["code"] = "job_unavailable"
+            return base
+        self._recheck_active_target(record.target)
+        post_check()
+        status = str(getattr(outcome, "status", "") or "")
+        code = str(getattr(outcome, "code", "") or "")
+        if status != "ok":
+            base["code"] = _map_paging_log_helper_failure(
+                record, status, code
+            )
+            return base
+        parser_version = str(getattr(outcome, "parser_version", "") or "")
+        if parser_version != _LOGS_PARSER:
+            base["code"] = "job_unavailable"
+            return base
+        records = getattr(outcome, "records", ()) or ()
+        if len(records) != 1 or not isinstance(records[0], Mapping):
+            base["code"] = "job_unavailable"
+            return base
+        try:
+            return _validate_logs_page_record(
+                record,
+                records[0],
+                stream=stream,
+                offset=offset_value,
+                limit=limit_value,
+            )
+        except _RetrievalMalformed:
+            base["code"] = "job_unavailable"
+            return base
+
+    async def _dispatch_artifact_observe(
+        self,
+        record: "jobcore.JobRecord",
+        target_cfg: TargetConfig,
+        *,
+        expected_data_plan_digest: str | None,
+        artifact_op: str,
+        mount: str,
+        path: str,
+        recursive: bool | None = None,
+        cursor: str | None = None,
+        entry_limit: int | None = None,
+        offset: int | None = None,
+        byte_limit: int | None = None,
+        version: str | None = None,
+    ):
+        transport = self._slurm_transport()
+        lifecycle = getattr(transport, "lifecycle", None)
+        if not callable(lifecycle):
+            raise PolicyError(
+                "job_unavailable", "job artifacts are unavailable"
+            )
+        from .bundle import LifecycleRequest
+
+        request_id = "artifacts-" + uuid.uuid4().hex
+        try:
+            outcome = lifecycle(
+                target_cfg,
+                LifecycleRequest(
+                    request_id=request_id,
+                    op="OBSERVE",
+                    plan_digest=record.plan_digest,
+                    managed_job_id=record.job_id,
+                    scheduler_id=record.slurm_job_id,
+                    partition=record.partition,
+                    cluster=record.cluster,
+                    site_user=(
+                        target_cfg.user
+                        if isinstance(target_cfg.user, str)
+                        else None
+                    ),
+                    settings_path=record.settings_path,
+                    expected_data_plan_digest=expected_data_plan_digest,
+                    artifact_op=artifact_op,
+                    artifact_mount=mount,
+                    artifact_path=path,
+                    artifact_recursive=recursive,
+                    artifact_cursor=cursor,
+                    artifact_entry_limit=entry_limit,
+                    artifact_offset=offset,
+                    artifact_byte_limit=byte_limit,
+                    artifact_version=version,
+                ),
+                timeout=30.0,
+            )
+            if inspect.isawaitable(outcome):
+                outcome = await outcome
+        except Exception as exc:  # noqa: BLE001 - fail closed, no raw output
+            log.warning(
+                "job %s: artifact %s failed: %s",
+                record.job_id,
+                artifact_op,
+                type(exc).__name__,
+            )
+            self._recheck_active_target(record.target)
+            raise PolicyError(
+                "job_unavailable", "job artifacts are unavailable"
+            ) from None
+        status = str(getattr(outcome, "status", "") or "")
+        code = str(getattr(outcome, "code", "") or "")
+        if status != "ok":
+            mapped = _map_artifact_helper_failure(status, code)
+            raise PolicyError(
+                mapped,
+                _ARTIFACT_ERROR_MESSAGES.get(
+                    mapped, "job artifacts are unavailable"
+                ),
+            )
+        return outcome
+
+    async def job_artifact_list(
+        self,
+        client: Client,
+        job_id: str,
+        *,
+        mount: str,
+        path: str = "",
+        recursive: bool = False,
+        cursor: str | None = None,
+        limit: int = _ARTIFACT_LIST_DEFAULT_LIMIT,
+    ) -> dict[str, Any]:
+        """List current directories/files under one recorded headless mount."""
+        with self._ended_by_revocation(client):
+            return await self._job_artifact_list(
+                client,
+                job_id,
+                mount=mount,
+                path=path,
+                recursive=recursive,
+                cursor=cursor,
+                limit=limit,
+            )
+
+    async def _job_artifact_list(
+        self,
+        client: Client,
+        job_id: str,
+        *,
+        mount: str,
+        path: str = "",
+        recursive: bool = False,
+        cursor: str | None = None,
+        limit: int = _ARTIFACT_LIST_DEFAULT_LIMIT,
+    ) -> dict[str, Any]:
+        record = self._authorized_owned_headless_job(
+            client, job_id, require_terminal=True
+        )
+        target_cfg = self._active_target(record.target)
+        if target_cfg is None:
+            raise PolicyError(
+                "target_mismatch", "recorded target is not configured"
+            )
+        post_check, expected_digest = self._authorize_artifact_mount(
+            record, target_cfg, mount
+        )
+        await self._require_job_retrieval_capability(
+            target_cfg,
+            requires_data_mount=mount != "workspace",
+            mode="artifact",
+        )
+        outcome = await self._dispatch_artifact_observe(
+            record,
+            target_cfg,
+            expected_data_plan_digest=expected_digest,
+            artifact_op="list",
+            mount=mount,
+            path=path,
+            recursive=recursive,
+            cursor=cursor,
+            entry_limit=limit,
+        )
+        self._recheck_active_target(record.target)
+        if (
+            str(getattr(outcome, "parser_version", "") or "")
+            != _ARTIFACT_LIST_PARSER
+        ):
+            raise PolicyError(
+                "job_unavailable", "job artifacts are unavailable"
+            )
+        records = getattr(outcome, "records", ()) or ()
+        if len(records) != 1 or not isinstance(records[0], Mapping):
+            raise PolicyError(
+                "job_unavailable", "job artifacts are unavailable"
+            )
+        try:
+            result = _validate_artifact_list_record(
+                record,
+                records[0],
+                mount=mount,
+                path=path,
+                recursive=recursive,
+                limit=limit,
+            )
+        except _RetrievalMalformed:
+            raise PolicyError(
+                "job_unavailable", "job artifacts are unavailable"
+            ) from None
+        post_check()
+        return result
+
+    async def job_artifact_read(
+        self,
+        client: Client,
+        job_id: str,
+        *,
+        mount: str,
+        path: str,
+        offset: int = 0,
+        limit: int = _ARTIFACT_READ_DEFAULT_LIMIT,
+        version: str | None = None,
+    ) -> dict[str, Any]:
+        """Read one bounded page of current artifact bytes from a headless job."""
+        with self._ended_by_revocation(client):
+            return await self._job_artifact_read(
+                client,
+                job_id,
+                mount=mount,
+                path=path,
+                offset=offset,
+                limit=limit,
+                version=version,
+            )
+
+    async def _job_artifact_read(
+        self,
+        client: Client,
+        job_id: str,
+        *,
+        mount: str,
+        path: str,
+        offset: int = 0,
+        limit: int = _ARTIFACT_READ_DEFAULT_LIMIT,
+        version: str | None = None,
+    ) -> dict[str, Any]:
+        record = self._authorized_owned_headless_job(
+            client, job_id, require_terminal=True
+        )
+        target_cfg = self._active_target(record.target)
+        if target_cfg is None:
+            raise PolicyError(
+                "target_mismatch", "recorded target is not configured"
+            )
+        post_check, expected_digest = self._authorize_artifact_mount(
+            record, target_cfg, mount
+        )
+        await self._require_job_retrieval_capability(
+            target_cfg,
+            requires_data_mount=mount != "workspace",
+            mode="artifact",
+        )
+        outcome = await self._dispatch_artifact_observe(
+            record,
+            target_cfg,
+            expected_data_plan_digest=expected_digest,
+            artifact_op="read",
+            mount=mount,
+            path=path,
+            offset=offset,
+            byte_limit=limit,
+            version=version,
+        )
+        self._recheck_active_target(record.target)
+        if (
+            str(getattr(outcome, "parser_version", "") or "")
+            != _ARTIFACT_READ_PARSER
+        ):
+            raise PolicyError(
+                "job_unavailable", "job artifacts are unavailable"
+            )
+        records = getattr(outcome, "records", ()) or ()
+        if len(records) != 1 or not isinstance(records[0], Mapping):
+            raise PolicyError(
+                "job_unavailable", "job artifacts are unavailable"
+            )
+        try:
+            result = _validate_artifact_read_record(
+                record,
+                records[0],
+                mount=mount,
+                path=path,
+                offset=offset,
+                limit=limit,
+                version=version,
+            )
+        except _RetrievalMalformed:
+            raise PolicyError(
+                "job_unavailable", "job artifacts are unavailable"
+            ) from None
+        except _ArtifactChanged:
+            raise PolicyError(
+                "artifact_changed", "artifact changed during retrieval"
+            ) from None
+        post_check()
         return result
 
     async def _cleanup_job_resources(
@@ -12355,6 +13566,7 @@ class Gateway:
             "headless_jobs_v1": False,
             "target_workspace_v1": False,
             "data_mounts_v1": False,
+            "job_artifacts_v1": False,
             "parser_version": "",
             "parser_versions": {},
         }
@@ -12420,6 +13632,8 @@ class Gateway:
                 is True,
                 "data_mounts_v1": getattr(caps, "data_mounts_v1", False)
                 is True,
+                "job_artifacts_v1": getattr(caps, "job_artifacts_v1", False)
+                is True,
                 "parser_version": getattr(caps, "parser_version", ""),
                 "renderer_revision": getattr(caps, "renderer_revision", ""),
                 "bundle_revision": getattr(caps, "bundle_revision", ""),
@@ -12453,6 +13667,7 @@ class Gateway:
             "headless_jobs_v1",
             "target_workspace_v1",
             "data_mounts_v1",
+            "job_artifacts_v1",
         ):
             if capability_key not in raw:
                 raw[capability_key] = (
@@ -12555,6 +13770,219 @@ class Gateway:
                 409,
             )
 
+    def _record_expected_data_plan_digest(
+        self, record: "jobcore.JobRecord"
+    ) -> str | None:
+        handles = tuple(getattr(record, "data_handles", ()) or ())
+        if not handles:
+            return None
+        digest = getattr(record, "data_plan_digest", None)
+        if not isinstance(digest, str):
+            raise PolicyError(
+                "job_unavailable", "recorded data plan is unavailable"
+            )
+        matched = _DATA_PLAN_DIGEST_RE.fullmatch(digest)
+        if matched is None:
+            raise PolicyError(
+                "job_unavailable", "recorded data plan is unavailable"
+            )
+        return matched.group(1)
+
+    async def _require_job_retrieval_capability(
+        self,
+        target_cfg: TargetConfig,
+        *,
+        requires_data_mount: bool,
+        mode: str,
+    ) -> None:
+        name = self._target_name_of(target_cfg)
+        if (
+            self.slurm_transport is None
+            and self._live_tunnel_for_target(name) is None
+        ):
+            raise PolicyError(
+                "job_unavailable", "target route is not connected"
+            )
+        helper = await self._transport_capability_dict(target_cfg)
+        if helper.get("available") is not True:
+            message = (
+                "job artifacts are unavailable"
+                if mode == "artifact"
+                else "job log paging is unavailable"
+            )
+            raise PolicyError("job_unavailable", message)
+        required = (
+            "headless_jobs_v1",
+            "target_workspace_v1",
+            "job_artifacts_v1",
+        )
+        for key in required:
+            if not self._helper_supports(helper, key):
+                raise PolicyError(
+                    "unsupported_capability",
+                    "target helper does not support headless job retrieval",
+                )
+        if requires_data_mount and not self._helper_supports(
+            helper, "data_mounts_v1"
+        ):
+            raise PolicyError(
+                "unsupported_capability",
+                "target helper does not support headless job retrieval",
+            )
+
+    def _recheck_active_target(self, name: str) -> TargetConfig:
+        target = self._active_target(name)
+        if target is None:
+            raise PolicyError(
+                "target_mismatch", "recorded target is not configured"
+            )
+        return target
+
+    def _record_data_grant_recheck(self, record: "jobcore.JobRecord"):
+        plan = gd.reconstruct_record_plan(record)
+
+        def _data_post_check() -> None:
+            ok, reason = self._data_access().recheck_plan_for_activation(
+                plan=plan,
+                client=record.owner_client_id,
+                target=record.target,
+                shared=False,
+                audience=(),
+            )
+            if not ok:
+                code = _DATA_RETRIEVAL_REASON_CODES.get(
+                    reason or "", "data_access_denied"
+                )
+                raise PolicyError(
+                    code, "data grant or source is no longer available"
+                )
+
+        return _data_post_check
+
+    def _authorize_paged_log_retrieval(
+        self,
+        record: "jobcore.JobRecord",
+        target_cfg: TargetConfig,
+    ):
+        handles = tuple(getattr(record, "data_handles", ()) or ())
+        mounts = tuple(getattr(record, "data_mounts", ()) or ())
+        workspace_scope = getattr(record, "workspace_scope", None)
+        checks = []
+        expected_digest = None
+        if workspace_scope is not None:
+            workspace_post, expected_digest = self._authorize_artifact_mount(
+                record, target_cfg, "workspace"
+            )
+            checks.append(workspace_post)
+        elif (
+            getattr(record, "workspace_mode", None) is not None
+            or getattr(record, "workspace_dir", None) is not None
+        ):
+            raise PolicyError(
+                "job_unavailable", "recorded workspace is no longer available"
+            )
+        if handles or mounts:
+            if not handles:
+                raise PolicyError(
+                    "job_unavailable", "recorded data plan is unavailable"
+                )
+            expected_digest = self._record_expected_data_plan_digest(record)
+            if expected_digest is None:
+                raise PolicyError(
+                    "job_unavailable", "recorded data plan is unavailable"
+                )
+            data_post = self._record_data_grant_recheck(record)
+            data_post()
+            checks.append(data_post)
+        if not checks:
+            return (lambda: None), expected_digest
+        if len(checks) == 1:
+            return checks[0], expected_digest
+
+        def _post_check() -> None:
+            for check in checks:
+                check()
+
+        return _post_check, expected_digest
+
+    def _authorize_artifact_mount(
+        self,
+        record: "jobcore.JobRecord",
+        target_cfg: TargetConfig,
+        mount: str,
+    ):
+        if mount == "workspace":
+            scope = getattr(record, "workspace_scope", None)
+            mode = getattr(record, "workspace_mode", None)
+            workspace_dir = getattr(record, "workspace_dir", None)
+            if (
+                scope not in ("private", "shared")
+                or mode not in ("ro", "rw")
+                or not isinstance(workspace_dir, str)
+                or not workspace_dir
+            ):
+                raise PolicyError(
+                    "mount_not_selected", "recorded workspace is not selected"
+                )
+            try:
+                expected_dir = workspace_dir_for_principal(
+                    target_cfg, record.owner_client_id, scope
+                )
+            except Exception:  # noqa: BLE001 - fail closed on layout defect
+                raise PolicyError(
+                    "job_unavailable",
+                    "recorded workspace is no longer available",
+                ) from None
+            if expected_dir != workspace_dir:
+                raise PolicyError(
+                    "job_unavailable",
+                    "recorded workspace is no longer available",
+                )
+            if scope == "shared":
+                if not self._shared_use_allowed_for_principal(
+                    record.owner_client_id, record.target
+                ):
+                    raise PolicyError(
+                        "data_access_denied",
+                        "shared workspace access is no longer permitted",
+                    )
+
+                def _post_check() -> None:
+                    if not self._shared_use_allowed_for_principal(
+                        record.owner_client_id, record.target
+                    ):
+                        raise PolicyError(
+                            "data_access_denied",
+                            "shared workspace access is no longer permitted",
+                        )
+            else:
+
+                def _post_check() -> None:
+                    return None
+            expected_digest = self._record_expected_data_plan_digest(record)
+            return _post_check, expected_digest
+        handles = tuple(getattr(record, "data_handles", ()) or ())
+        if mount not in handles:
+            raise PolicyError(
+                "mount_not_selected", "recorded data mount is not selected"
+            )
+        mounts = getattr(record, "data_mounts", ()) or ()
+        if not any(
+            isinstance(item, Mapping) and item.get("handle") == mount
+            for item in mounts
+        ):
+            raise PolicyError(
+                "mount_not_selected", "recorded data mount is not selected"
+            )
+        expected_digest = self._record_expected_data_plan_digest(record)
+        if expected_digest is None:
+            raise PolicyError(
+                "job_unavailable", "recorded data plan is unavailable"
+            )
+        _data_post_check = self._record_data_grant_recheck(record)
+        _data_post_check()
+        return _data_post_check, expected_digest
+
     @staticmethod
     def _settings_require_build_manifest_v2(
         settings: Mapping[str, Any] | None,
@@ -12612,6 +14040,7 @@ class Gateway:
             "headless_jobs_v1": bool(helper.get("headless_jobs_v1")),
             "target_workspace_v1": bool(helper.get("target_workspace_v1")),
             "data_mounts_v1": bool(helper.get("data_mounts_v1")),
+            "job_artifacts_v1": bool(helper.get("job_artifacts_v1")),
         }
         payload["data"] = {
             "supported": bool(
@@ -14024,15 +15453,23 @@ class Gateway:
         return web.json_response({"jobs": self.list_jobs(client, target)})
 
     async def h_job_logs(self, request: web.Request) -> web.Response:
+        self._begin_audit(request, None, None, "job_logs")
         client = self._auth(request)
+        request["audit_context"]["principal"] = client.client_id
         job_id = request.match_info["job_id"]
-        self._begin_audit(request, client, None, "job_logs")
         stream = request.query.get("stream", "both")
         try:
-            record = self._authorized_job(client, job_id)
+            record = self._authorized_log_job(client, job_id)
             request["audit_context"]["target"] = record.target
             request["audit_context"]["job_id"] = record.job_id
-            result = await self.job_logs(client, record.job_id, stream=stream)
+            offset, limit = _parse_job_logs_paging_query(request)
+            result = await self.job_logs(
+                client,
+                record.job_id,
+                stream=stream,
+                offset=offset,
+                limit=limit,
+            )
         except PolicyError as exc:
             if exc.code == "not_found":
                 raise web.HTTPNotFound(text=JOB_NOT_FOUND_TEXT) from None
@@ -14048,6 +15485,50 @@ class Gateway:
             correlation_id=request.get("correlation_id"),
             ensure_ascii=False,
         )
+
+    async def h_job_artifacts(self, request: web.Request) -> web.Response:
+        self._begin_audit(request, None, None, "job_artifacts")
+        client = self._auth(request)
+        request["audit_context"]["principal"] = client.client_id
+        job_id = request.match_info["job_id"]
+        record = self._authorized_owned_headless_job(
+            client, job_id, require_terminal=True
+        )
+        request["audit_context"]["target"] = record.target
+        request["audit_context"]["job_id"] = record.job_id
+        params = _parse_job_artifacts_query(request)
+        result = await self.job_artifact_list(
+            client, record.job_id, **params
+        )
+        response = _bounded_json_response(
+            result,
+            correlation_id=request.get("correlation_id"),
+            ensure_ascii=False,
+        )
+        self._audit_success(request)
+        return response
+
+    async def h_job_artifact_read(self, request: web.Request) -> web.Response:
+        self._begin_audit(request, None, None, "job_artifact_read")
+        client = self._auth(request)
+        request["audit_context"]["principal"] = client.client_id
+        job_id = request.match_info["job_id"]
+        record = self._authorized_owned_headless_job(
+            client, job_id, require_terminal=True
+        )
+        request["audit_context"]["target"] = record.target
+        request["audit_context"]["job_id"] = record.job_id
+        params = _parse_job_artifact_read_query(request)
+        result = await self.job_artifact_read(
+            client, record.job_id, **params
+        )
+        response = _bounded_json_response(
+            result,
+            correlation_id=request.get("correlation_id"),
+            ensure_ascii=False,
+        )
+        self._audit_success(request)
+        return response
 
     async def h_get_job(self, request: web.Request) -> web.Response:
         client = self._auth(request)
@@ -16122,6 +17603,11 @@ class Gateway:
         router.add_post("/v1/jobs/{job_id}/release", self.h_release_job)
         router.add_post("/v1/jobs/{job_id}/diagnose", self.h_diagnose)
         router.add_get("/v1/jobs/{job_id}/logs", self.h_job_logs)
+        router.add_get("/v1/jobs/{job_id}/artifacts", self.h_job_artifacts)
+        router.add_get(
+            "/v1/jobs/{job_id}/artifacts/read",
+            self.h_job_artifact_read,
+        )
         router.add_post("/v1/data/requests", self.h_data_request_create)
         router.add_get("/v1/data/requests", self.h_data_requests_list)
         router.add_get(
@@ -16653,7 +18139,10 @@ def _is_new_structured_route(request: web.Request) -> bool:
             "detach",
             "release",
             "logs",
+            "artifacts",
         ):
+            return True
+        if path.endswith("/artifacts/read"):
             return True
         try:
             wait = request.query.get("wait")

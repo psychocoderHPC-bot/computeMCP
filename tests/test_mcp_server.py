@@ -627,11 +627,29 @@ class _HiddenJobClient:
             {"job_id": "job-" + "0" * 32, "environment": "other-env"},
         ),
         ("computeMCP_job_logs", {"job_id": "job-" + "0" * 32}),
+        (
+            "computeMCP_job_artifacts",
+            {"job_id": "job-" + "0" * 32, "mount": "workspace"},
+        ),
+        (
+            "computeMCP_job_artifact_download",
+            {
+                "job_id": "job-" + "0" * 32,
+                "mount": "workspace",
+                "path": "out.bin",
+                "local_path": "__LOCAL_PATH__",
+            },
+        ),
     ),
 )
-async def test_job_tools_surface_structured_not_found(tool, arguments):
+async def test_job_tools_surface_structured_not_found(tool, arguments, tmp_path):
     from compute_mcp.mcp_server import JOB_NOT_FOUND_TEXT, build_server
 
+    if arguments.get("local_path") == "__LOCAL_PATH__":
+        arguments = {
+            **arguments,
+            "local_path": str(tmp_path / "out.bin"),
+        }
     server = build_server(_HiddenJobClient())
     with pytest.raises(Exception) as excinfo:
         await server.call_tool(tool, arguments)
@@ -659,6 +677,40 @@ async def test_job_tools_preserve_structured_gateway_error_codes():
     text = str(excinfo.value)
     assert "operation_denied" in text, text
     assert "forbidden" in text, text
+
+
+async def test_job_request_preserves_structured_404_artifact_code(monkeypatch):
+    from compute_mcp.mcp_server import (
+        GatewayClient,
+        GatewayRequestError,
+        build_server,
+    )
+
+    client = GatewayClient("http://127.0.0.1:1", "token")
+
+    async def failed_request(method, path, **kwargs):
+        raise GatewayRequestError(
+            method,
+            path,
+            404,
+            json.dumps(
+                {
+                    "code": "artifact_not_found",
+                    "message": "artifact not found",
+                }
+            ),
+        )
+
+    monkeypatch.setattr(client, "request", failed_request)
+    server = build_server(client)
+    with pytest.raises(Exception) as excinfo:
+        await server.call_tool(
+            "computeMCP_job_artifacts",
+            {"job_id": "job-" + "0" * 32, "mount": "workspace"},
+        )
+    text = str(excinfo.value)
+    assert "artifact_not_found" in text, text
+    assert "job not found" not in text, text
 
 
 async def test_exec_forwards_job_id():

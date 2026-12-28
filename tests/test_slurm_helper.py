@@ -24,14 +24,17 @@ import copy
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import pwd
+import re
 import shutil
 import signal
 import stat
 import subprocess
 import sys
 import time
+import types
 import zipfile
 from pathlib import Path
 
@@ -693,6 +696,7 @@ def test_helper_version_capabilities_and_help():
     assert "managed_binding_v1" not in payload
     assert payload["stdout_stderr_separated"] is True
     assert payload["test_only_estimate"] is True
+    assert payload["job_artifacts_v1"] is True
     assert payload["parser_version"] == "computemcp-slurm-ops-parser-v5"
     assert payload["parser_versions"]["squeue"] == "squeue-delimited-v4"
     assert payload["parser_versions"]["sacct_binding"] == "sacct-binding-v4"
@@ -4592,9 +4596,13 @@ def test_bundle_manifest_matches_helper_capabilities_and_files():
     assert payload["inspect_kinds"] == manifest["inspect_kinds"]
     assert payload["parser_version"] == manifest["parser_version"]
     assert payload["parser_versions"] == manifest["parser_versions"]
+    assert manifest["bundle_revision"] == 3
+    assert manifest["job_artifacts_v1"] is True
+    assert manifest["remote_costs"]["OBSERVE"] == 1
     assert payload["job_name_binding_v1"] == manifest["job_name_binding_v1"]
     assert payload["stdout_stderr_separated"] == manifest["stdout_stderr_separated"]
     assert payload["test_only_estimate"] == manifest["test_only_estimate"]
+    assert payload["job_artifacts_v1"] == manifest["job_artifacts_v1"]
 
 
 def test_bundle_loader_includes_helper_and_manifest_with_required_files():
@@ -6128,3 +6136,2817 @@ def test_strict_cancel_accounting_only_nonterminal_zero_scancel(scheduler):
     assert result["code"] == "binding_not_found", result
     assert scheduler.invocations("sacct") == []
     assert scheduler.invocations("scancel") == []
+
+
+# ---------------------------------------------------------------------------
+# Job artifact retrieval and log paging
+# ---------------------------------------------------------------------------
+
+
+def _retrieval_quote(value):
+    if value == "":
+        return "''"
+    if all(not ch.isspace() and ch not in "\\'\"" for ch in value):
+        return value
+    escaped = []
+    for ch in value:
+        if ch == "\\":
+            escaped.append("\\\\")
+        elif ch == "'":
+            escaped.append("\\'")
+        elif ch == "\n":
+            escaped.append("\\n")
+        elif ch == "\r":
+            escaped.append("\\r")
+        elif ch == "\t":
+            escaped.append("\\t")
+        else:
+            escaped.append(ch)
+    return "$'" + "".join(escaped) + "'"
+
+
+def _write_frozen_settings(path, job_id, settings):
+    lines = ["# computeMCP per-job settings for job %s (synthetic)" % job_id]
+    for key, value in settings.items():
+        lines.append(
+            "export %s=%s" % (key, _retrieval_quote(str(value)))
+        )
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.chmod(path, 0o600)
+
+
+def _retrieval_fixture(
+    module,
+    tmp_path,
+    *,
+    job_id="job-art1",
+    workspace=True,
+    settings_overrides=None,
+    remove_settings_keys=(),
+):
+    root = tmp_path / ("retrieval-" + job_id)
+    system = "rosi"
+    queue = "q1"
+    environment = "dev"
+    client = "A"
+    generation = "a" * 16
+    storage = root / "storage"
+    state_dir = (
+        storage / system / "state" / "jobs" / job_id
+    )
+    state_dir.mkdir(parents=True, exist_ok=True)
+    jobs_dir = state_dir.parent
+    state_root = jobs_dir.parent
+    for directory in (state_root, jobs_dir, state_dir):
+        os.chmod(directory, 0o700)
+    deployment_id = "%s/queues/%s/environments/%s" % (
+        system,
+        queue,
+        environment,
+    )
+    environment_dir = storage / deployment_id
+    image_dir = environment_dir / "images" / generation
+    sandbox_dir = image_dir / "sandbox"
+    writable = (
+        environment_dir
+        / "writable"
+        / generation
+        / "agents"
+        / client
+        / "sandbox"
+    )
+    home_base = (
+        root
+        / "homes"
+        / "site"
+        / "queues"
+        / queue
+        / "environments"
+        / environment
+    )
+    workspace_dir = (
+        root
+        / "homes"
+        / "site"
+        / "workspaces"
+        / "agents"
+        / client
+    )
+    if workspace:
+        workspace_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(workspace_dir, 0o700)
+    run_payload = base64.b64encode(
+        json.dumps(
+            {
+                "version": 1,
+                "argv": ["/bin/true"],
+                "env": {},
+                "cwd": None,
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).decode("ascii")
+    settings = {
+        "COMPUTEMCP_SYSTEM": system,
+        "COMPUTEMCP_STORAGE_ROOT": str(storage),
+        "COMPUTEMCP_STATE_DIR": str(state_dir),
+        "COMPUTEMCP_JOB_ID": job_id,
+        "COMPUTEMCP_JOB_KIND": "private",
+        "COMPUTEMCP_CLIENT_ID": client,
+        "COMPUTEMCP_QUEUE": queue,
+        "COMPUTEMCP_ENVIRONMENT": environment,
+        "COMPUTEMCP_DEPLOYMENT_ID": deployment_id,
+        "COMPUTEMCP_RECIPE_BUILD_REVISION": "sha256:" + generation,
+        "COMPUTEMCP_ENVIRONMENT_DIR": str(environment_dir),
+        "COMPUTEMCP_IMAGE_DIR": str(image_dir),
+        "COMPUTEMCP_SANDBOX_DIR": str(sandbox_dir),
+        "COMPUTEMCP_WRITABLE_SANDBOX_DIR": str(writable),
+        "COMPUTEMCP_HOME_BASE": str(home_base),
+        "COMPUTEMCP_ROOT_MODE": "fakeroot",
+        "COMPUTEMCP_CONTAINER_RUNTIME": "docker",
+        "COMPUTEMCP_IMAGE": "docker://ubuntu:22.04",
+        "COMPUTEMCP_SSH_USER": "agent",
+        "COMPUTEMCP_RUN_MODE": "headless",
+        "COMPUTEMCP_RUN_PAYLOAD": run_payload,
+    }
+    if workspace:
+        settings["COMPUTEMCP_WORKSPACE_DIR"] = str(workspace_dir)
+        settings["COMPUTEMCP_WORKSPACE_MODE"] = "rw"
+        settings["COMPUTEMCP_WORKSPACE_SCOPE"] = "private"
+    if settings_overrides:
+        for key, value in settings_overrides.items():
+            settings[key] = str(value)
+    for key in remove_settings_keys:
+        settings.pop(key, None)
+    settings_path = state_dir / ("srun-%s.settings" % system)
+    _write_frozen_settings(settings_path, job_id, settings)
+    return {
+        "module": module,
+        "root": root,
+        "job_id": job_id,
+        "system": system,
+        "client": client,
+        "storage_root": storage,
+        "state_dir": state_dir,
+        "state_root": state_root,
+        "jobs_dir": jobs_dir,
+        "settings_path": settings_path,
+        "settings": settings,
+        "workspace_dir": workspace_dir,
+        "home_base": home_base,
+        "environment_dir": environment_dir,
+        "image_dir": image_dir,
+        "writable": writable,
+        "deployment_id": deployment_id,
+    }
+
+
+def _install_retrieval_plan(
+    module,
+    fixture,
+    native_path,
+    *,
+    handle="data_0123456789abcdef",
+    grant_id="dgrant_0123456789abcdef",
+    mount_path="/mnt/data0",
+):
+    mount = {
+        "handle": handle,
+        "grant_id": grant_id,
+        "native_path": str(native_path),
+        "mount_path": mount_path,
+        "access": "ro",
+        "resource_revision": 1,
+        "grant_revision": 1,
+    }
+    raw = {
+        "shared": False,
+        "mounts": [mount],
+        "handles": [handle],
+        "audience": [],
+    }
+    digest = module._data_plan_digest(
+        handles=[handle],
+        mounts=[mount],
+        shared=False,
+        audience=[],
+    )
+    raw["plan_digest"] = digest
+    normalized = module._validate_data_mounts(raw)
+    module._write_data_plan(str(fixture["state_dir"]), normalized)
+    return handle, digest
+
+
+def _retrieval_request(fixture, **fields):
+    request = {
+        "protocol_version": 1,
+        "request_id": "retrieval-1",
+        "op": "OBSERVE",
+        "plan_digest": PLAN_DIGEST,
+        "managed_job_id": fixture["job_id"],
+        "scheduler_id": "42",
+        "settings_path": str(fixture["settings_path"]),
+    }
+    request.update(fields)
+    return request
+
+
+def _run_helper_request(module, request):
+    return module.run_request(json.dumps(request).encode("utf-8"))
+
+
+def _assert_rejected(result, code):
+    assert result["status"] == "rejected", result
+    assert result["code"] == code, result
+
+
+def _write_result(state_dir, job_id, slurm_job_id="42", **extra):
+    payload = {
+        "version": 1,
+        "job_id": job_id,
+        "slurm_job_id": slurm_job_id,
+        "exit_code": 3,
+        "state": "failed",
+        "finished_at": 123.5,
+    }
+    payload.update(extra)
+    (state_dir / "result.json").write_text(
+        json.dumps(payload), encoding="utf-8"
+    )
+
+
+def _page_log_stream(module, fixture, stream, limit):
+    offset = 0
+    chunks = []
+    pages = 0
+    last = None
+    prefix = stream + "_"
+    while True:
+        request = _retrieval_request(
+            fixture,
+            include_logs=True,
+            log_offset=offset,
+            log_limit=limit,
+        )
+        result = _run_helper_request(module, request)
+        assert result["status"] == "ok", result
+        assert result["parser_version"] == "computemcp-slurm-logs-v1"
+        record = result["records"][0]
+        assert record["paging"] is True
+        assert record["log_offset"] == offset
+        assert record["log_limit"] == limit
+        assert record["managed_job_id"] == fixture["job_id"]
+        assert record["scheduler_id"] == "42"
+        assert record[prefix + "offset"] == offset
+        assert record[prefix + "eof"] == record[prefix + "complete"]
+        chunks.append(record[stream])
+        size = record[prefix + "size"]
+        present = record[prefix + "present"]
+        next_offset = record[prefix + "next_offset"]
+        if present:
+            assert isinstance(size, int) and size >= 0
+            assert record[prefix + "eof"] == (next_offset >= size)
+            assert record[prefix + "truncated"] == (
+                next_offset < size
+            )
+            if offset < size:
+                assert next_offset > offset
+                assert (
+                    next_offset - offset
+                    <= limit + module.LOG_ANSI_CSI_MAX_BYTES
+                )
+            else:
+                assert next_offset == size
+        else:
+            assert size is None
+            assert next_offset == offset
+            assert record[prefix + "eof"] is True
+            assert record[prefix + "truncated"] is False
+            assert record[stream] == ""
+        last = record
+        pages += 1
+        assert pages < 1000
+        if record[prefix + "complete"]:
+            break
+        offset = next_offset
+    return "".join(chunks), last, pages
+
+
+def test_job_artifacts_manifest_and_capabilities_contract():
+    module = _load_helper_module()
+    caps = module.capabilities_payload()
+    assert caps["job_artifacts_v1"] is True
+    assert caps["operations"] == [
+        "INSPECT",
+        "TEST_ONLY",
+        "SUBMIT",
+        "OBSERVE",
+        "CANCEL",
+        "ATTACH",
+        "DETACH",
+        "DATA_PROBE",
+        "DATA_ACTIVATE",
+    ]
+    assert caps["parser_version"] == "computemcp-slurm-ops-parser-v5"
+    manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
+    assert manifest["bundle_revision"] == 3
+    assert manifest["job_artifacts_v1"] is True
+    assert manifest["operations"] == caps["operations"]
+    assert manifest["remote_costs"]["OBSERVE"] == 1
+    assert manifest["parser_versions"] == caps["parser_versions"]
+
+
+def test_artifact_relative_path_and_canonical_cursor_validation():
+    module = _load_helper_module()
+    assert module.ARTIFACT_CURSOR_MAX_CHARS == 4096
+    long_valid = "/".join(["a" * 255] * 4)
+    assert len(long_valid) == 1023
+    for value in (
+        "a",
+        "a/b.txt",
+        "file name.txt",
+        "ümlaut.txt",
+        "a" * 255,
+        long_valid,
+    ):
+        assert (
+            module._validate_artifact_relative_path(
+                value, allow_empty=False
+            )
+            == value
+        )
+    assert module._validate_artifact_relative_path(
+        "", allow_empty=True
+    ) == ""
+    invalid_paths = [
+        "",
+        "/abs",
+        "a//b",
+        "a/./b",
+        "a/../b",
+        "..",
+        "../x",
+        "a/",
+        "a\\b",
+        "a\x00b",
+        "a\x1fb",
+        "a\x7fb",
+        "a\u0085b",
+        "a\u202eb",
+        "a\udcffb",
+        "a" * 256,
+        "é" * 128,
+        "/".join(["a" * 255] * 5),
+    ]
+    for value in invalid_paths:
+        with pytest.raises(module.RequestRejected) as excinfo:
+            module._validate_artifact_relative_path(
+                value, allow_empty=False
+            )
+        assert excinfo.value.code == "path_invalid"
+    with pytest.raises(module.RequestRejected) as excinfo:
+        module._validate_artifact_relative_path(
+            "a" * 256, allow_empty=True
+        )
+    assert excinfo.value.code == "path_invalid"
+
+    after = "dir/" + "x" * 200
+    token = module._artifact_cursor_encode(after)
+    assert re.match(r"^[A-Za-z0-9_-]+$", token)
+    assert "=" not in token
+    assert module._artifact_cursor_decode(token) == after
+    long_after = "/".join(["x" * 200] * 5)
+    long_token = module._artifact_cursor_encode(long_after)
+    assert len(long_token) > 512
+    assert len(long_token) <= module.ARTIFACT_CURSOR_MAX_CHARS
+    assert module._artifact_cursor_decode(long_token) == long_after
+    decoded_raw = base64.urlsafe_b64decode(
+        token + "=" * ((4 - len(token) % 4) % 4)
+    )
+    assert json.loads(decoded_raw.decode("utf-8")) == {
+        "after": after,
+        "v": 1,
+    }
+
+    def _encode_raw(raw):
+        return (
+            base64.urlsafe_b64encode(raw)
+            .decode("ascii")
+            .rstrip("=")
+        )
+
+    invalid_cursors = [
+        "",
+        token + "=",
+        token + "+",
+        token + "/",
+        "A" * (module.ARTIFACT_CURSOR_MAX_CHARS + 1),
+        _encode_raw(
+            json.dumps(
+                {"after": after, "v": 1},
+                ensure_ascii=False,
+            ).encode("utf-8")
+        ),
+        _encode_raw(
+            json.dumps(
+                {"after": after, "v": 1, "x": 2},
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ),
+        _encode_raw(b'{"after":"a","after":"b","v":1}'),
+        _encode_raw(b'{"after":"a","v":2}'),
+        _encode_raw(b'{"after":"a","v":true}'),
+        _encode_raw(b'{"after":"","v":1}'),
+        _encode_raw(b'{"after":"/abs","v":1}'),
+        _encode_raw(b'{"after":"../x","v":1}'),
+        _encode_raw(b'{"after":"a\\\\b","v":1}'),
+        _encode_raw(b'{"after":"a","v":1'),
+        _encode_raw(b"\xff\xfe"),
+    ]
+    for cursor in invalid_cursors:
+        with pytest.raises(module.RequestRejected) as excinfo:
+            module._artifact_cursor_decode(cursor)
+        assert excinfo.value.code == "invalid_cursor", cursor
+
+
+def test_artifact_list_quote_heavy_path_cursor_within_4096_bound(tmp_path):
+    module = _load_helper_module()
+    fixture = _retrieval_fixture(
+        module, tmp_path, job_id="job-quote-cursor"
+    )
+    workspace = fixture["workspace_dir"]
+    components = ['"' * 100] * 10
+    long_path = "/".join(components)
+    assert len(long_path.encode("utf-8")) == 1009
+    parent = workspace
+    for component in components[:-1]:
+        parent = parent / component
+        parent.mkdir()
+    (parent / components[-1]).write_text("x", encoding="utf-8")
+    (parent / "z").write_text("y", encoding="utf-8")
+    parent_path = "/".join(components[:-1])
+    first = _run_helper_request(
+        module,
+        _retrieval_request(
+            fixture,
+            artifact_op="list",
+            artifact_mount="workspace",
+            artifact_path=parent_path,
+            artifact_recursive=False,
+            artifact_entry_limit=1,
+        ),
+    )
+    assert first["status"] == "ok", first
+    first_record = first["records"][0]
+    assert [
+        item["path"] for item in first_record["entries"]
+    ] == [long_path]
+    cursor = first_record["next_cursor"]
+    assert cursor is not None
+    assert len(cursor) > 2048
+    assert len(cursor) <= 4096
+    assert len(cursor) <= module.ARTIFACT_CURSOR_MAX_CHARS
+    assert module._artifact_cursor_decode(cursor) == long_path
+    assert first_record["complete"] is False
+    assert first_record["truncated"] is False
+    second = _run_helper_request(
+        module,
+        _retrieval_request(
+            fixture,
+            artifact_op="list",
+            artifact_mount="workspace",
+            artifact_path=parent_path,
+            artifact_recursive=False,
+            artifact_entry_limit=1,
+            artifact_cursor=cursor,
+        ),
+    )
+    assert second["status"] == "ok", second
+    second_record = second["records"][0]
+    assert [
+        item["path"] for item in second_record["entries"]
+    ] == [parent_path + "/z"]
+    assert second_record["next_cursor"] is None
+    assert second_record["complete"] is True
+    assert second_record["truncated"] is False
+
+
+def test_artifact_list_recursive_global_sort_pagination_and_skips(tmp_path):
+    module = _load_helper_module()
+    fixture = _retrieval_fixture(module, tmp_path, job_id="job-list")
+    workspace = fixture["workspace_dir"]
+    (workspace / "a-b").write_text("dash", encoding="utf-8")
+    (workspace / "a").mkdir()
+    (workspace / "a" / "child").write_text("child", encoding="utf-8")
+    (workspace / "z").write_text("z", encoding="utf-8")
+    outside = tmp_path / "outside-list"
+    outside.mkdir()
+    (outside / "secret").write_text("secret", encoding="utf-8")
+    (workspace / "linkfile").symlink_to(outside / "secret")
+    (workspace / "linkdir").symlink_to(outside, target_is_directory=True)
+    os.mkfifo(workspace / "fifo")
+    dir_fd = os.open(workspace, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        bad_fd = os.open(
+            b"bad\xffname",
+            os.O_CREAT | os.O_WRONLY,
+            0o600,
+            dir_fd=dir_fd,
+        )
+        os.close(bad_fd)
+    finally:
+        os.close(dir_fd)
+    _write_result(fixture["state_dir"], fixture["job_id"])
+
+    result = _run_helper_request(
+        module,
+        _retrieval_request(
+            fixture,
+            artifact_op="list",
+            artifact_mount="workspace",
+            artifact_path="",
+        ),
+    )
+    assert result["status"] == "ok", result
+    assert (
+        result["parser_version"]
+        == "computemcp-slurm-artifact-list-v1"
+    )
+    record = result["records"][0]
+    assert record["artifact_op"] == "list"
+    assert record["mount"] == "workspace"
+    assert record["path"] == ""
+    assert record["recursive"] is False
+    assert record["entries"] == [
+        {"path": "a", "type": "directory", "size": None},
+        {"path": "a-b", "type": "file", "size": 4},
+        {"path": "z", "type": "file", "size": 1},
+    ]
+    assert record["next_cursor"] is None
+    assert record["truncated"] is False
+    assert record["complete"] is True
+    assert record["result"]["exit_code"] == 3
+    assert record["result"]["state"] == "failed"
+
+    recursive = _run_helper_request(
+        module,
+        _retrieval_request(
+            fixture,
+            artifact_op="list",
+            artifact_mount="workspace",
+            artifact_path="",
+            artifact_recursive=True,
+        ),
+    )
+    assert recursive["status"] == "ok", recursive
+    recursive_record = recursive["records"][0]
+    paths = [item["path"] for item in recursive_record["entries"]]
+    assert paths == ["a", "a-b", "a/child", "z"]
+    assert paths == sorted(paths)
+    assert paths.index("a-b") < paths.index("a/child")
+    assert recursive_record["complete"] is True
+    assert recursive_record["truncated"] is False
+
+    sub = _run_helper_request(
+        module,
+        _retrieval_request(
+            fixture,
+            artifact_op="list",
+            artifact_mount="workspace",
+            artifact_path="a",
+            artifact_recursive=True,
+        ),
+    )
+    assert sub["status"] == "ok", sub
+    assert [
+        item["path"] for item in sub["records"][0]["entries"]
+    ] == ["a/child"]
+
+    collected = []
+    cursor = None
+    pages = 0
+    while True:
+        fields = {
+            "artifact_op": "list",
+            "artifact_mount": "workspace",
+            "artifact_path": "",
+            "artifact_recursive": True,
+            "artifact_entry_limit": 2,
+        }
+        if cursor is not None:
+            fields["artifact_cursor"] = cursor
+        page = _run_helper_request(
+            module, _retrieval_request(fixture, **fields)
+        )
+        assert page["status"] == "ok", page
+        page_record = page["records"][0]
+        assert len(page_record["entries"]) <= 2
+        collected.extend(
+            item["path"] for item in page_record["entries"]
+        )
+        pages += 1
+        cursor = page_record["next_cursor"]
+        if cursor is None:
+            assert page_record["complete"] is True
+            assert page_record["truncated"] is False
+            break
+        assert page_record["complete"] is False
+        assert page_record["truncated"] is False
+        assert pages < 10
+    assert pages == 2
+    assert collected == ["a", "a-b", "a/child", "z"]
+
+    for artifact_path, code in (
+        ("missing", "artifact_not_found"),
+        ("a-b", "path_invalid"),
+        ("../outside", "path_invalid"),
+        ("/etc/passwd", "path_invalid"),
+        ("linkdir", "symlink_rejected"),
+        ("linkfile", "symlink_rejected"),
+    ):
+        result = _run_helper_request(
+            module,
+            _retrieval_request(
+                fixture,
+                artifact_op="list",
+                artifact_mount="workspace",
+                artifact_path=artifact_path,
+            ),
+        )
+        _assert_rejected(result, code)
+
+
+def test_artifact_list_depth_cap_and_streaming_scan_cap(tmp_path):
+    module = _load_helper_module()
+    fixture = _retrieval_fixture(module, tmp_path, job_id="job-depth")
+    workspace = fixture["workspace_dir"]
+    current = workspace
+    for index in range(1, 8):
+        current = current / ("d%d" % index)
+        current.mkdir()
+    (current / "file8").write_text("ok", encoding="utf-8")
+    result = _run_helper_request(
+        module,
+        _retrieval_request(
+            fixture,
+            artifact_op="list",
+            artifact_mount="workspace",
+            artifact_path="",
+            artifact_recursive=True,
+        ),
+    )
+    assert result["status"] == "ok", result
+    record = result["records"][0]
+    assert record["truncated"] is False
+    assert record["complete"] is True
+    assert "d1/d2/d3/d4/d5/d6/d7/file8" in [
+        item["path"] for item in record["entries"]
+    ]
+    deeper = current / "d8"
+    deeper.mkdir()
+    (deeper / "file9").write_text("no", encoding="utf-8")
+    capped = _run_helper_request(
+        module,
+        _retrieval_request(
+            fixture,
+            artifact_op="list",
+            artifact_mount="workspace",
+            artifact_path="",
+            artifact_recursive=True,
+        ),
+    )
+    assert capped["status"] == "ok", capped
+    capped_record = capped["records"][0]
+    assert capped_record["truncated"] is True
+    assert capped_record["complete"] is False
+    assert capped_record["next_cursor"] is None
+    capped_paths = [
+        item["path"] for item in capped_record["entries"]
+    ]
+    assert capped_paths == sorted(capped_paths)
+    assert "d1/d2/d3/d4/d5/d6/d7/d8" in capped_paths
+    assert not any("file9" in path for path in capped_paths)
+
+    cap_fixture = _retrieval_fixture(
+        module, tmp_path, job_id="job-scan-cap"
+    )
+    many = cap_fixture["workspace_dir"] / "many"
+    many.mkdir()
+    for index in range(5001):
+        path = many / ("f%05d" % index)
+        path.write_bytes(b"")
+    scan = _run_helper_request(
+        module,
+        _retrieval_request(
+            cap_fixture,
+            artifact_op="list",
+            artifact_mount="workspace",
+            artifact_path="many",
+            artifact_entry_limit=100,
+        ),
+    )
+    assert scan["status"] == "ok", scan
+    scan_record = scan["records"][0]
+    assert scan_record["truncated"] is True
+    assert scan_record["complete"] is False
+    assert scan_record["next_cursor"] is None
+    assert len(scan_record["entries"]) == 100
+    scan_paths = [item["path"] for item in scan_record["entries"]]
+    assert scan_paths == sorted(scan_paths)
+    assert all(path.startswith("many/f") for path in scan_paths)
+
+
+def test_artifact_root_symlink_and_fd_confinement(tmp_path, monkeypatch):
+    module = _load_helper_module()
+    fixture = _retrieval_fixture(module, tmp_path, job_id="job-root")
+    workspace = fixture["workspace_dir"]
+    (workspace / "file.txt").write_text("data", encoding="utf-8")
+    (workspace / "symfile").symlink_to(workspace / "file.txt")
+    target = tmp_path / "target-dir"
+    target.mkdir()
+    (target / "x").write_text("secret", encoding="utf-8")
+    (workspace / "symdir").symlink_to(target, target_is_directory=True)
+    os.mkfifo(workspace / "pipe")
+    for artifact_path, code in (
+        ("../etc/passwd", "path_invalid"),
+        ("/etc/passwd", "path_invalid"),
+        ("a//b", "path_invalid"),
+        ("symfile", "symlink_rejected"),
+        ("symdir", "symlink_rejected"),
+        ("symdir/x", "symlink_rejected"),
+        ("missing", "artifact_not_found"),
+        ("pipe", "path_invalid"),
+    ):
+        result = _run_helper_request(
+            module,
+            _retrieval_request(
+                fixture,
+                artifact_op="read",
+                artifact_mount="workspace",
+                artifact_path=artifact_path,
+            ),
+        )
+        _assert_rejected(result, code)
+
+    alias_fixture = _retrieval_fixture(
+        module, tmp_path, job_id="job-alias"
+    )
+    (alias_fixture["workspace_dir"] / "ok.txt").write_text(
+        "alias", encoding="utf-8"
+    )
+    alias = tmp_path / "alias-homes"
+    alias.symlink_to(
+        alias_fixture["root"] / "homes", target_is_directory=True
+    )
+    alias_fixture["settings"]["COMPUTEMCP_HOME_BASE"] = str(
+        alias / "site" / "queues" / "q1" / "environments" / "dev"
+    )
+    alias_fixture["settings"]["COMPUTEMCP_WORKSPACE_DIR"] = str(
+        alias / "site" / "workspaces" / "agents" / "A"
+    )
+    _write_frozen_settings(
+        alias_fixture["settings_path"],
+        alias_fixture["job_id"],
+        alias_fixture["settings"],
+    )
+    alias_result = _run_helper_request(
+        module,
+        _retrieval_request(
+            alias_fixture,
+            artifact_op="list",
+            artifact_mount="workspace",
+            artifact_path="",
+        ),
+    )
+    assert alias_result["status"] == "ok", alias_result
+    assert [
+        item["path"] for item in alias_result["records"][0]["entries"]
+    ] == ["ok.txt"]
+
+    dup_root = _retrieval_fixture(
+        module, tmp_path, job_id="job-root-dup"
+    )
+    original_fstat = os.fstat
+
+    def altered_fstat(fd):
+        st = original_fstat(fd)
+        if stat.S_ISDIR(st.st_mode):
+            return types.SimpleNamespace(
+                st_mode=st.st_mode,
+                st_dev=st.st_dev,
+                st_ino=st.st_ino + 1,
+                st_uid=st.st_uid,
+                st_size=st.st_size,
+                st_mtime_ns=st.st_mtime_ns,
+                st_ctime_ns=st.st_ctime_ns,
+            )
+        return st
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module.os, "fstat", altered_fstat)
+        with pytest.raises(module.RequestRejected) as excinfo:
+            module._open_artifact_root(
+                str(dup_root["workspace_dir"])
+            )
+        assert excinfo.value.code == "symlink_rejected"
+
+    file_dup = _retrieval_fixture(
+        module, tmp_path, job_id="job-file-dup"
+    )
+    (file_dup["workspace_dir"] / "f.txt").write_text(
+        "dup", encoding="utf-8"
+    )
+
+    def altered_file_fstat(fd):
+        st = original_fstat(fd)
+        try:
+            target_path = os.readlink("/proc/self/fd/%d" % fd)
+        except OSError:
+            target_path = ""
+        if stat.S_ISREG(st.st_mode) and target_path.endswith("f.txt"):
+            return types.SimpleNamespace(
+                st_mode=st.st_mode,
+                st_dev=st.st_dev,
+                st_ino=st.st_ino + 1,
+                st_uid=st.st_uid,
+                st_size=st.st_size,
+                st_mtime_ns=st.st_mtime_ns,
+                st_ctime_ns=st.st_ctime_ns,
+            )
+        return st
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module.os, "fstat", altered_file_fstat)
+        result = _run_helper_request(
+            module,
+            _retrieval_request(
+                file_dup,
+                artifact_op="read",
+                artifact_mount="workspace",
+                artifact_path="f.txt",
+            ),
+        )
+        _assert_rejected(result, "artifact_changed")
+
+    fifo_fixture = _retrieval_fixture(
+        module, tmp_path, job_id="job-fifo-swap"
+    )
+    fifo_path = fifo_fixture["workspace_dir"] / "pipe"
+    os.mkfifo(fifo_path)
+    original_stat = os.stat
+    fifo_stat = original_stat(fifo_path)
+
+    def regular_stat(path, *args, **kwargs):
+        if str(path) == "pipe":
+            return types.SimpleNamespace(
+                st_mode=stat.S_IFREG | 0o600,
+                st_dev=fifo_stat.st_dev,
+                st_ino=fifo_stat.st_ino,
+                st_uid=fifo_stat.st_uid,
+                st_size=fifo_stat.st_size,
+                st_mtime_ns=fifo_stat.st_mtime_ns,
+                st_ctime_ns=fifo_stat.st_ctime_ns,
+            )
+        return original_stat(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module.os, "stat", regular_stat)
+        result = _run_helper_request(
+            module,
+            _retrieval_request(
+                fifo_fixture,
+                artifact_op="read",
+                artifact_mount="workspace",
+                artifact_path="pipe",
+            ),
+        )
+    _assert_rejected(result, "artifact_changed")
+
+    symlink_root_fixture = _retrieval_fixture(
+        module, tmp_path, job_id="job-root-symlink"
+    )
+    real_workspace = symlink_root_fixture["root"] / "real-workspace"
+    symlink_root_fixture["workspace_dir"].rename(real_workspace)
+    symlink_root_fixture["workspace_dir"].symlink_to(
+        real_workspace, target_is_directory=True
+    )
+    result = _run_helper_request(
+        module,
+        _retrieval_request(
+            symlink_root_fixture,
+            artifact_op="list",
+            artifact_mount="workspace",
+            artifact_path="",
+        ),
+    )
+    _assert_rejected(result, "symlink_rejected")
+
+    for job_id, mutate, code in (
+        ("job-root-missing", lambda ws: shutil.rmtree(ws), "mount_unavailable"),
+        (
+            "job-root-file",
+            lambda ws: (
+                shutil.rmtree(ws),
+                ws.write_text("not dir", encoding="utf-8"),
+            ),
+            "mount_unavailable",
+        ),
+    ):
+        missing_fixture = _retrieval_fixture(
+            module, tmp_path, job_id=job_id
+        )
+        mutate(missing_fixture["workspace_dir"])
+        result = _run_helper_request(
+            module,
+            _retrieval_request(
+                missing_fixture,
+                artifact_op="list",
+                artifact_mount="workspace",
+                artifact_path="",
+            ),
+        )
+        _assert_rejected(result, code)
+
+
+def test_artifact_read_paging_version_mutation_and_no_progress(
+    tmp_path, monkeypatch
+):
+    module = _load_helper_module()
+    fixture = _retrieval_fixture(module, tmp_path, job_id="job-read")
+    workspace = fixture["workspace_dir"]
+    content = bytes(range(256)) * 200
+    (workspace / "file.bin").write_bytes(content)
+    (workspace / "small.bin").write_bytes(b"0123456789abcdef")
+    _write_result(fixture["state_dir"], fixture["job_id"])
+    base = _retrieval_request(
+        fixture,
+        artifact_op="read",
+        artifact_mount="workspace",
+        artifact_path="file.bin",
+    )
+    full = _run_helper_request(module, base)
+    assert full["status"] == "ok", full
+    assert (
+        full["parser_version"]
+        == "computemcp-slurm-artifact-read-v1"
+    )
+    record = full["records"][0]
+    assert record["size"] == len(content)
+    assert record["offset"] == 0
+    assert record["next_offset"] == len(content)
+    assert record["eof"] is True
+    assert record["complete"] is True
+    assert record["truncated"] is False
+    assert record["bytes_read"] == len(content)
+    assert record["sha256"] == hashlib.sha256(content).hexdigest()
+    assert base64.b64decode(record["data_b64"]) == content
+    assert re.match(r"^[0-9a-f]{64}$", record["artifact_version"])
+    assert record["result"]["exit_code"] == 3
+
+    chunks = []
+    offset = 0
+    version = None
+    pages = 0
+    while True:
+        fields = {
+            "artifact_offset": offset,
+            "artifact_byte_limit": 7000,
+        }
+        if version is not None:
+            fields["artifact_version"] = version
+        result = _run_helper_request(
+            module, _retrieval_request(fixture, **{**base, **fields})
+        )
+        assert result["status"] == "ok", result
+        page = result["records"][0]
+        raw_page = base64.b64decode(page["data_b64"])
+        assert page["offset"] == offset
+        assert page["next_offset"] == offset + page["bytes_read"]
+        assert page["bytes_read"] == len(raw_page) <= 7000
+        assert page["size"] == len(content)
+        assert page["eof"] == (page["next_offset"] >= page["size"])
+        assert page["complete"] is page["eof"]
+        assert page["truncated"] == (
+            page["next_offset"] < page["size"]
+        )
+        assert page["sha256"] == hashlib.sha256(raw_page).hexdigest()
+        assert page["artifact_version"] == version or version is None
+        version = page["artifact_version"]
+        assert re.match(r"^[0-9a-f]{64}$", version)
+        chunks.append(raw_page)
+        if page["complete"]:
+            break
+        assert page["next_offset"] > page["offset"]
+        offset = page["next_offset"]
+        pages += 1
+        assert pages < 100
+    assert b"".join(chunks) == content
+    assert pages > 1
+
+    empty_sha = hashlib.sha256(b"").hexdigest()
+    for empty_offset in (len(content), len(content) + 10):
+        result = _run_helper_request(
+            module,
+            _retrieval_request(
+                fixture,
+                **{
+                    **base,
+                    "artifact_offset": empty_offset,
+                    "artifact_byte_limit": 10,
+                },
+            ),
+        )
+        assert result["status"] == "ok", result
+        page = result["records"][0]
+        assert page["offset"] == empty_offset
+        assert page["next_offset"] == len(content)
+        assert page["bytes_read"] == 0
+        assert page["data_b64"] == ""
+        assert page["sha256"] == empty_sha
+        assert page["eof"] is True
+        assert page["complete"] is True
+        assert page["truncated"] is False
+        assert page["artifact_version"] == version
+
+    result = _run_helper_request(
+        module,
+        _retrieval_request(
+            fixture,
+            **{**base, "artifact_version": "0" * 64},
+        ),
+    )
+    _assert_rejected(result, "artifact_changed")
+
+    small = _retrieval_request(
+        fixture,
+        artifact_op="read",
+        artifact_mount="workspace",
+        artifact_path="small.bin",
+        artifact_byte_limit=8,
+    )
+    original_pread = os.pread
+    calls = {"n": 0}
+
+    def slow_pread(fd, count, offset):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise InterruptedError()
+        return original_pread(fd, min(count, 1), offset)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module.os, "pread", slow_pread)
+        result = _run_helper_request(module, small)
+    assert result["status"] == "ok", result
+    assert calls["n"] > 8
+    assert (
+        base64.b64decode(result["records"][0]["data_b64"])
+        == b"01234567"
+    )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            module.os, "pread", lambda fd, count, offset: b""
+        )
+        result = _run_helper_request(module, small)
+    _assert_rejected(result, "artifact_changed")
+
+    for byte_limit in (4, 10):
+        mut_path = workspace / ("mut-%d.bin" % byte_limit)
+        mut_path.write_bytes(b"0123456789")
+        before = os.stat(mut_path)
+        mutated = {"done": False}
+
+        def mutate_once(fd, count, offset):
+            chunk = original_pread(fd, count, offset)
+            if not mutated["done"]:
+                mutated["done"] = True
+                with open(mut_path, "r+b") as handle:
+                    handle.write(b"9876543210")
+                os.utime(
+                    mut_path,
+                    ns=(
+                        before.st_atime_ns,
+                        before.st_mtime_ns + 1_000_000_000,
+                    ),
+                )
+            return chunk
+
+        with monkeypatch.context() as patch:
+            patch.setattr(module.os, "pread", mutate_once)
+            result = _run_helper_request(
+                module,
+                _retrieval_request(
+                    fixture,
+                    artifact_op="read",
+                    artifact_mount="workspace",
+                    artifact_path=mut_path.name,
+                    artifact_byte_limit=byte_limit,
+                ),
+            )
+        _assert_rejected(result, "artifact_changed")
+
+    between_path = workspace / "between.bin"
+    between_path.write_bytes(b"0123456789")
+    first = _run_helper_request(
+        module,
+        _retrieval_request(
+            fixture,
+            artifact_op="read",
+            artifact_mount="workspace",
+            artifact_path="between.bin",
+            artifact_byte_limit=4,
+        ),
+    )
+    assert first["status"] == "ok", first
+    first_version = first["records"][0]["artifact_version"]
+    before = os.stat(between_path)
+    between_path.write_bytes(b"abcdefghij")
+    os.utime(
+        between_path,
+        ns=(before.st_atime_ns, before.st_mtime_ns + 1_000_000_000),
+    )
+    second = _run_helper_request(
+        module,
+        _retrieval_request(
+            fixture,
+            artifact_op="read",
+            artifact_mount="workspace",
+            artifact_path="between.bin",
+            artifact_offset=4,
+            artifact_byte_limit=4,
+            artifact_version=first_version,
+        ),
+    )
+    _assert_rejected(second, "artifact_changed")
+
+
+def test_artifact_data_plan_binding_and_protected_root_codes(
+    tmp_path, monkeypatch
+):
+    module = _load_helper_module()
+    data_root = tmp_path / "data-source"
+    data_root.mkdir()
+    (data_root / "f.txt").write_text("data", encoding="utf-8")
+    data_settings = {
+        "COMPUTEMCP_DEPLOYMENT_GENERATION": "1",
+        "COMPUTEMCP_DATA_ACTIVATION_TIMEOUT": "60",
+    }
+    fixture = _retrieval_fixture(
+        module,
+        tmp_path,
+        job_id="job-data",
+        settings_overrides=data_settings,
+    )
+    handle, digest = _install_retrieval_plan(module, fixture, data_root)
+    expected = digest.split(":", 1)[1]
+    base = _retrieval_request(
+        fixture,
+        artifact_op="list",
+        artifact_mount=handle,
+        artifact_path="",
+        expected_data_plan_digest=expected,
+    )
+    result = _run_helper_request(module, base)
+    assert result["status"] == "ok", result
+    assert [
+        item["path"] for item in result["records"][0]["entries"]
+    ] == ["f.txt"]
+    read_result = _run_helper_request(
+        module,
+        _retrieval_request(
+            fixture,
+            artifact_op="read",
+            artifact_mount=handle,
+            artifact_path="f.txt",
+            expected_data_plan_digest=expected,
+        ),
+    )
+    assert read_result["status"] == "ok", read_result
+    assert (
+        base64.b64decode(read_result["records"][0]["data_b64"])
+        == b"data"
+    )
+
+    _assert_rejected(
+        _run_helper_request(
+            module,
+            _retrieval_request(
+                fixture,
+                artifact_op="list",
+                artifact_mount=handle,
+                artifact_path="",
+                expected_data_plan_digest="f" * 64,
+            ),
+        ),
+        "constraint_mismatch",
+    )
+    _assert_rejected(
+        _run_helper_request(
+            module,
+            _retrieval_request(
+                fixture,
+                artifact_op="list",
+                artifact_mount="data_ffffffffffffffff",
+                artifact_path="",
+                expected_data_plan_digest=expected,
+            ),
+        ),
+        "mount_not_selected",
+    )
+    plan_path = fixture["state_dir"] / "data-plan.json"
+    plan_bytes = plan_path.read_bytes()
+    plan_path.unlink()
+    _assert_rejected(
+        _run_helper_request(module, base), "data_plan_missing"
+    )
+    plan_path.write_bytes(b"{bad")
+    _assert_rejected(
+        _run_helper_request(module, base), "data_plan_invalid"
+    )
+    plan_path.unlink()
+    real_plan = fixture["state_dir"] / "real-plan.json"
+    real_plan.write_bytes(plan_bytes)
+    plan_path.symlink_to(real_plan)
+    _assert_rejected(
+        _run_helper_request(module, base), "data_plan_invalid"
+    )
+    plan_path.unlink()
+    plan_path.write_bytes(plan_bytes)
+    original_open = os.open
+
+    def deny_plan_open(path, flags, *args, **kwargs):
+        if str(path) == str(plan_path):
+            raise PermissionError(13, "denied")
+        return original_open(path, flags, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module.os, "open", deny_plan_open)
+        _assert_rejected(
+            _run_helper_request(module, base), "job_state_unreadable"
+        )
+
+    ws_with_plan = _retrieval_fixture(
+        module, tmp_path, job_id="job-ws-plan"
+    )
+    _install_retrieval_plan(module, ws_with_plan, data_root)
+    _assert_rejected(
+        _run_helper_request(
+            module,
+            _retrieval_request(
+                ws_with_plan,
+                artifact_op="list",
+                artifact_mount="workspace",
+                artifact_path="",
+            ),
+        ),
+        "constraint_mismatch",
+    )
+    data_no_plan = _retrieval_fixture(
+        module,
+        tmp_path,
+        job_id="job-data-noplan",
+        settings_overrides={
+            "COMPUTEMCP_DEPLOYMENT_GENERATION": "1"
+        },
+    )
+    _assert_rejected(
+        _run_helper_request(
+            module,
+            _retrieval_request(
+                data_no_plan,
+                artifact_op="list",
+                artifact_mount="workspace",
+                artifact_path="",
+            ),
+        ),
+        "data_plan_missing",
+    )
+
+    missing_root = tmp_path / "missing-data-root"
+    fixture_missing = _retrieval_fixture(
+        module,
+        tmp_path,
+        job_id="job-data-missing",
+        settings_overrides=data_settings,
+    )
+    handle_missing, digest_missing = _install_retrieval_plan(
+        module, fixture_missing, missing_root
+    )
+    _assert_rejected(
+        _run_helper_request(
+            module,
+            _retrieval_request(
+                fixture_missing,
+                artifact_op="list",
+                artifact_mount=handle_missing,
+                artifact_path="",
+                expected_data_plan_digest=digest_missing.split(":", 1)[1],
+            ),
+        ),
+        "mount_unavailable",
+    )
+
+    symlink_data_real = tmp_path / "symlink-data-real"
+    symlink_data_real.mkdir()
+    symlink_data = tmp_path / "symlink-data"
+    symlink_data.symlink_to(symlink_data_real, target_is_directory=True)
+    fixture_symlink = _retrieval_fixture(
+        module,
+        tmp_path,
+        job_id="job-data-symlink",
+        settings_overrides=data_settings,
+    )
+    handle_symlink, digest_symlink = _install_retrieval_plan(
+        module, fixture_symlink, symlink_data
+    )
+    _assert_rejected(
+        _run_helper_request(
+            module,
+            _retrieval_request(
+                fixture_symlink,
+                artifact_op="list",
+                artifact_mount=handle_symlink,
+                artifact_path="",
+                expected_data_plan_digest=digest_symlink.split(":", 1)[1],
+            ),
+        ),
+        "symlink_rejected",
+    )
+
+    for job_id, native in (
+        ("job-data-state-overlap", None),
+        ("job-data-workspace-overlap", None),
+    ):
+        fixture_overlap = _retrieval_fixture(
+            module,
+            tmp_path,
+            job_id=job_id,
+            settings_overrides=data_settings,
+        )
+        target = (
+            fixture_overlap["state_dir"]
+            if "state" in job_id
+            else fixture_overlap["workspace_dir"]
+        )
+        handle_overlap, digest_overlap = _install_retrieval_plan(
+            module, fixture_overlap, target
+        )
+        _assert_rejected(
+            _run_helper_request(
+                module,
+                _retrieval_request(
+                    fixture_overlap,
+                    artifact_op="list",
+                    artifact_mount=handle_overlap,
+                    artifact_path="",
+                    expected_data_plan_digest=digest_overlap.split(
+                        ":", 1
+                    )[1],
+                ),
+            ),
+            "mount_unavailable",
+        )
+
+    no_workspace = _retrieval_fixture(
+        module, tmp_path, job_id="job-no-workspace", workspace=False
+    )
+    _assert_rejected(
+        _run_helper_request(
+            module,
+            _retrieval_request(
+                no_workspace,
+                artifact_op="list",
+                artifact_mount="workspace",
+                artifact_path="",
+            ),
+        ),
+        "mount_not_selected",
+    )
+
+
+def test_artifact_state_and_settings_error_codes(
+    tmp_path, monkeypatch
+):
+    module = _load_helper_module()
+
+    def _list_job(fixture):
+        return _run_helper_request(
+            module,
+            _retrieval_request(
+                fixture,
+                artifact_op="list",
+                artifact_mount="workspace",
+                artifact_path="",
+            ),
+        )
+
+    missing_state = _retrieval_fixture(
+        module, tmp_path, job_id="job-state-missing"
+    )
+    shutil.rmtree(missing_state["state_dir"])
+    _assert_rejected(_list_job(missing_state), "job_state_missing")
+
+    state_unreadable = _retrieval_fixture(
+        module, tmp_path, job_id="job-state-unreadable"
+    )
+    original_lstat = os.lstat
+
+    def deny_lstat(path, *args, **kwargs):
+        if str(path) == str(state_unreadable["state_dir"]):
+            raise PermissionError(13, "denied")
+        return original_lstat(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module.os, "lstat", deny_lstat)
+        _assert_rejected(
+            _list_job(state_unreadable), "job_state_unreadable"
+        )
+
+    state_symlink = _retrieval_fixture(
+        module, tmp_path, job_id="job-state-symlink"
+    )
+    real_state = state_symlink["root"] / "real-state-dir"
+    state_symlink["state_dir"].rename(real_state)
+    state_symlink["state_dir"].symlink_to(
+        real_state, target_is_directory=True
+    )
+    _assert_rejected(_list_job(state_symlink), "state_dir_invalid")
+
+    state_group = _retrieval_fixture(
+        module, tmp_path, job_id="job-state-group"
+    )
+    os.chmod(state_group["state_dir"], 0o770)
+    _assert_rejected(_list_job(state_group), "state_dir_invalid")
+
+    state_shape = _retrieval_fixture(
+        module, tmp_path, job_id="job-state-shape"
+    )
+    state_shape_request = _retrieval_request(
+        state_shape,
+        artifact_op="list",
+        artifact_mount="workspace",
+        artifact_path="",
+        settings_path=str(tmp_path / "notstate" / "srun-site.settings"),
+    )
+    _assert_rejected(
+        _run_helper_request(module, state_shape_request),
+        "state_dir_invalid",
+    )
+
+    settings_missing = _retrieval_fixture(
+        module, tmp_path, job_id="job-settings-missing"
+    )
+    settings_missing["settings_path"].unlink()
+    _assert_rejected(
+        _list_job(settings_missing), "settings_missing"
+    )
+
+    settings_insecure = _retrieval_fixture(
+        module, tmp_path, job_id="job-settings-mode"
+    )
+    os.chmod(settings_insecure["settings_path"], 0o644)
+    _assert_rejected(
+        _list_job(settings_insecure), "settings_insecure"
+    )
+    settings_symlink = _retrieval_fixture(
+        module, tmp_path, job_id="job-settings-symlink"
+    )
+    real_settings = settings_symlink["state_dir"] / "real.settings"
+    settings_symlink["settings_path"].rename(real_settings)
+    settings_symlink["settings_path"].symlink_to(real_settings)
+    _assert_rejected(
+        _list_job(settings_symlink), "settings_insecure"
+    )
+
+    settings_corrupt = _retrieval_fixture(
+        module, tmp_path, job_id="job-settings-corrupt"
+    )
+    settings_corrupt["settings_path"].write_text(
+        "garbage\n", encoding="utf-8"
+    )
+    os.chmod(settings_corrupt["settings_path"], 0o600)
+    _assert_rejected(
+        _list_job(settings_corrupt), "settings_invalid"
+    )
+    settings_unreadable = _retrieval_fixture(
+        module, tmp_path, job_id="job-settings-unreadable"
+    )
+    original_open = os.open
+
+    def deny_settings_open(path, flags, *args, **kwargs):
+        if str(path) == str(settings_unreadable["settings_path"]):
+            raise PermissionError(13, "denied")
+        return original_open(path, flags, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module.os, "open", deny_settings_open)
+        _assert_rejected(
+            _list_job(settings_unreadable), "job_state_unreadable"
+        )
+    settings_missing_key = _retrieval_fixture(
+        module,
+        tmp_path,
+        job_id="job-settings-missing-key",
+        remove_settings_keys=("COMPUTEMCP_SYSTEM",),
+    )
+    _assert_rejected(
+        _list_job(settings_missing_key), "settings_invalid"
+    )
+
+    shared_kind = _retrieval_fixture(
+        module, tmp_path, job_id="job-settings-shared"
+    )
+    shared_kind["settings"]["COMPUTEMCP_JOB_KIND"] = "shared"
+    _write_frozen_settings(
+        shared_kind["settings_path"],
+        shared_kind["job_id"],
+        shared_kind["settings"],
+    )
+    _assert_rejected(
+        _list_job(shared_kind), "constraint_mismatch"
+    )
+    non_headless = _retrieval_fixture(
+        module, tmp_path, job_id="job-settings-nonheadless"
+    )
+    non_headless["settings"].pop("COMPUTEMCP_RUN_MODE")
+    _write_frozen_settings(
+        non_headless["settings_path"],
+        non_headless["job_id"],
+        non_headless["settings"],
+    )
+    _assert_rejected(
+        _list_job(non_headless), "constraint_mismatch"
+    )
+
+
+def test_artifact_and_paging_guarded_result_versus_legacy(
+    tmp_path, monkeypatch
+):
+    module = _load_helper_module()
+    fixture = _retrieval_fixture(module, tmp_path, job_id="job-result")
+    (fixture["workspace_dir"] / "file.txt").write_text(
+        "ok", encoding="utf-8"
+    )
+    state_dir = fixture["state_dir"]
+    result_path = state_dir / "result.json"
+    _write_result(state_dir, fixture["job_id"], extra_field="drop")
+    expected = {
+        "version": 1,
+        "job_id": fixture["job_id"],
+        "slurm_job_id": "42",
+        "exit_code": 3,
+        "state": "failed",
+        "finished_at": 123.5,
+    }
+    assert module._read_guarded_result(
+        str(state_dir), fixture["job_id"], "42"
+    ) == expected
+    assert module._read_log_result(str(state_dir)) == expected
+
+    _write_result(state_dir, "job-other")
+    assert (
+        module._read_guarded_result(
+            str(state_dir), fixture["job_id"], "42"
+        )
+        is None
+    )
+    legacy = module._read_log_result(str(state_dir))
+    assert legacy["job_id"] == "job-other"
+
+    _write_result(state_dir, fixture["job_id"], slurm_job_id="999")
+    assert (
+        module._read_guarded_result(
+            str(state_dir), fixture["job_id"], "42"
+        )
+        is None
+    )
+    assert (
+        module._read_guarded_result(
+            str(state_dir), fixture["job_id"], None
+        )["slurm_job_id"]
+        == "999"
+    )
+    assert module._read_log_result(str(state_dir))["slurm_job_id"] == "999"
+
+    artifact = _run_helper_request(
+        module,
+        _retrieval_request(
+            fixture,
+            artifact_op="list",
+            artifact_mount="workspace",
+            artifact_path="",
+        ),
+    )
+    assert artifact["status"] == "ok", artifact
+    assert artifact["records"][0]["result"] is None
+    artifact_no_scheduler = _retrieval_request(
+        fixture,
+        artifact_op="list",
+        artifact_mount="workspace",
+        artifact_path="",
+    )
+    artifact_no_scheduler.pop("scheduler_id")
+    artifact = _run_helper_request(module, artifact_no_scheduler)
+    assert artifact["status"] == "ok", artifact
+    assert artifact["records"][0]["result"]["slurm_job_id"] == "999"
+
+    _write_result(state_dir, fixture["job_id"])
+    real_result = state_dir / "result-real.json"
+    real_result.write_bytes(result_path.read_bytes())
+    result_path.unlink()
+    result_path.symlink_to(real_result)
+    assert (
+        module._read_guarded_result(
+            str(state_dir), fixture["job_id"], "42"
+        )
+        is None
+    )
+    with pytest.raises(module.RequestRejected) as excinfo:
+        module._read_log_result(str(state_dir))
+    assert excinfo.value.code == "invalid_log_file"
+
+    result_path.unlink()
+    _write_result(state_dir, fixture["job_id"])
+    original_open = os.open
+
+    def deny_result_open(path, flags, *args, **kwargs):
+        if str(path) == str(result_path):
+            raise PermissionError(13, "denied")
+        return original_open(path, flags, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module.os, "open", deny_result_open)
+        assert (
+            module._read_guarded_result(
+                str(state_dir), fixture["job_id"], "42"
+            )
+            is None
+        )
+        with pytest.raises(module.RequestRejected) as excinfo:
+            module._read_log_result(str(state_dir))
+        assert excinfo.value.code == "logs_unavailable"
+
+    result_path.write_text("{bad", encoding="utf-8")
+    assert (
+        module._read_guarded_result(
+            str(state_dir), fixture["job_id"], "42"
+        )
+        is None
+    )
+    assert module._read_log_result(str(state_dir)) is None
+
+
+def test_guarded_result_rejects_malformed_json_and_types(tmp_path):
+    module = _load_helper_module()
+    fixture = _retrieval_fixture(
+        module, tmp_path, job_id="job-result-bad"
+    )
+    state_dir = fixture["state_dir"]
+    workspace = fixture["workspace_dir"]
+    (workspace / "file.txt").write_text("ok", encoding="utf-8")
+    (state_dir / "slurm-42.out").write_bytes(b"hello\n")
+    result_path = state_dir / "result.json"
+    base = (
+        b'{"version":1,"job_id":"job-result-bad",'
+        b'"slurm_job_id":"42","exit_code":3,'
+    )
+    malformed_payloads = [
+        base + b'"state":"failed","finished_at":NaN}',
+        base + b'"state":"failed","finished_at":Infinity}',
+        base + b'"state":"\\ud800","finished_at":123.5}',
+        (
+            base
+            + b'"state":"failed","state":"completed","finished_at":123.5}'
+        ),
+        (
+            b'{"version":"1","job_id":"job-result-bad",'
+            b'"slurm_job_id":"42","exit_code":true,"state":123,'
+            b'"finished_at":false}'
+        ),
+        (
+            b'{"version":1,"job_id":"job-result-bad",'
+            b'"slurm_job_id":"42","exit_code":3,"state":["failed"],'
+            b'"finished_at":123.5}'
+        ),
+    ]
+
+    def reject_constant(value):
+        raise ValueError(value)
+
+    for raw in malformed_payloads:
+        result_path.write_bytes(raw)
+        assert (
+            module._read_guarded_result(
+                str(state_dir), fixture["job_id"], "42"
+            )
+            is None
+        ), raw
+        listed = _run_helper_request(
+            module,
+            _retrieval_request(
+                fixture,
+                artifact_op="list",
+                artifact_mount="workspace",
+                artifact_path="",
+            ),
+        )
+        assert listed["status"] == "ok", (raw, listed)
+        assert listed["records"][0]["result"] is None, raw
+        read = _run_helper_request(
+            module,
+            _retrieval_request(
+                fixture,
+                artifact_op="read",
+                artifact_mount="workspace",
+                artifact_path="file.txt",
+            ),
+        )
+        assert read["status"] == "ok", (raw, read)
+        assert read["records"][0]["result"] is None, raw
+        paged = _run_helper_request(
+            module,
+            _retrieval_request(
+                fixture,
+                include_logs=True,
+                log_offset=0,
+                log_limit=4,
+            ),
+        )
+        assert paged["status"] == "ok", (raw, paged)
+        assert paged["records"][0]["result"] is None, raw
+        encoded = module._encode_result(paged)
+        json.loads(
+            encoded.decode("utf-8"),
+            parse_constant=reject_constant,
+        )
+
+
+def test_legacy_result_tolerance_and_guarded_result_strictness(tmp_path):
+    module = _load_helper_module()
+    fixture = _retrieval_fixture(
+        module, tmp_path, job_id="job-result-legacy"
+    )
+    state_dir = fixture["state_dir"]
+    result_path = state_dir / "result.json"
+    job_id = fixture["job_id"]
+    base = {
+        "version": 1,
+        "job_id": job_id,
+        "slurm_job_id": "42",
+        "exit_code": 3,
+        "state": "failed",
+        "finished_at": 123.5,
+    }
+
+    def write(payload):
+        result_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    # Wrong-typed fields: legacy keeps the remaining valid fields, guarded
+    # rejects the whole result.
+    for overrides, dropped in (
+        ({"exit_code": "0"}, {"exit_code"}),
+        ({"version": True}, {"version"}),
+        ({"finished_at": True}, {"finished_at"}),
+        ({"state": ["failed"]}, {"state"}),
+    ):
+        write(dict(base, **overrides))
+        expected = {
+            key: value for key, value in base.items() if key not in dropped
+        }
+        assert module._read_log_result(str(state_dir)) == expected
+        assert (
+            module._read_guarded_result(str(state_dir), job_id, "42")
+            is None
+        )
+
+    # Overlong string fields are dropped by both while valid fields remain.
+    write(dict(base, state="s" * 257))
+    expected = {key: value for key, value in base.items() if key != "state"}
+    assert module._read_log_result(str(state_dir)) == expected
+    assert (
+        module._read_guarded_result(str(state_dir), job_id, "42") == expected
+    )
+
+    # Legacy base behavior accepts non-finite floats; guarded is strict.
+    for nonfinite in (float("nan"), float("inf"), float("-inf")):
+        write(dict(base, finished_at=nonfinite))
+        legacy = module._read_log_result(str(state_dir))
+        assert legacy is not None
+        assert set(legacy) == set(base)
+        assert legacy["exit_code"] == 3
+        if math.isnan(nonfinite):
+            assert math.isnan(legacy["finished_at"])
+        else:
+            assert legacy["finished_at"] == nonfinite
+        assert (
+            module._read_guarded_result(str(state_dir), job_id, "42")
+            is None
+        )
+
+    # Legacy base behavior accepts lone surrogates in string fields; guarded
+    # rejects them.
+    write(dict(base, state="bad\ud800"))
+    legacy = module._read_log_result(str(state_dir))
+    assert legacy is not None
+    assert legacy["state"] == "bad\ud800"
+    assert (
+        module._read_guarded_result(str(state_dir), job_id, "42") is None
+    )
+
+    # Non-object JSON stays None for both.
+    result_path.write_text("[]", encoding="utf-8")
+    assert module._read_log_result(str(state_dir)) is None
+    assert (
+        module._read_guarded_result(str(state_dir), job_id, "42") is None
+    )
+
+
+def test_log_paging_reconstruction_and_eof_boundaries(tmp_path):
+    module = _load_helper_module()
+    fixture = _retrieval_fixture(module, tmp_path, job_id="job-logs")
+    state_dir = fixture["state_dir"]
+    pattern = (
+        "héllo\t\x1b[32mgreen\x1b[0m\n".encode("utf-8")
+        + b"\x00\x7f\xff\xc3\x28"
+        + b"plain text\n"
+    )
+    out_full = (pattern * 3000)[:45000]
+    err_full = (
+        ("error é\n".encode("utf-8") * 6000)[:40000]
+        + b"\x1b[31merr\x1b[0m"
+    )
+    (state_dir / "slurm-42.out").write_bytes(out_full)
+    (state_dir / "slurm-42.err").write_bytes(err_full)
+    _write_result(
+        state_dir, fixture["job_id"], exit_code=7, extra_field="drop"
+    )
+    default_page = _run_helper_request(
+        module,
+        _retrieval_request(
+            fixture, include_logs=True, log_offset=0
+        ),
+    )
+    assert default_page["status"] == "ok", default_page
+    default_record = default_page["records"][0]
+    assert default_record["log_limit"] == 32768
+    assert default_record["paging"] is True
+    assert default_record["stdout_offset"] == 0
+    assert default_record["stdout_size"] == len(out_full)
+    assert default_record["stdout_next_offset"] > 0
+    assert (
+        default_record["stdout_next_offset"]
+        <= 32768 + module.LOG_ANSI_CSI_MAX_BYTES
+    )
+    assert default_record["stdout_truncated"] == (
+        default_record["stdout_next_offset"] < default_record["stdout_size"]
+    )
+    assert default_record["stdout_eof"] == (
+        default_record["stdout_next_offset"] >= default_record["stdout_size"]
+    )
+    assert default_record["stderr_size"] == len(err_full)
+    assert default_record["result"]["exit_code"] == 7
+    assert default_record["result"]["state"] == "failed"
+    assert "sha256" not in default_record
+    assert "stdout_sha256" not in default_record
+
+    for stream, full in (("stdout", out_full), ("stderr", err_full)):
+        text, last, pages = _page_log_stream(
+            module, fixture, stream, 4096
+        )
+        assert pages > 1
+        assert text == module._sanitize_log_bytes(full)
+        assert last["result"]["exit_code"] == 7
+        assert last["result"]["state"] == "failed"
+
+    eof_cases = [
+        (b"A" * 10 + b"\xc3", "A" * 10 + "\ufffd"),
+        (b"B" * 6 + b"\x1b[", "B" * 6 + " ["),
+        (b"x" * 3 + "é".encode("utf-8") + b"y" * 5, "xxxéyyyyy"),
+        (b"ab\x1b[31mcd", "abcd"),
+        (b"\x1b[" + b"1" * 1021 + b"m" + b"tail", "tail"),
+        (
+            b"\x1b[" + b"1" * 1022 + b"m" + b"tail",
+            " [" + "1" * 1022 + "m" + "tail",
+        ),
+    ]
+    for raw, expected_text in eof_cases:
+        (state_dir / "slurm-42.out").write_bytes(raw)
+        (state_dir / "slurm-42.err").write_bytes(b"")
+        assert module._sanitize_log_bytes(raw) == expected_text
+        for limit in (4, 7, 32768):
+            text, last, _pages = _page_log_stream(
+                module, fixture, "stdout", limit
+            )
+            assert text == expected_text, (raw[:20], limit, text)
+            assert last["result"]["exit_code"] == 7
+
+    (state_dir / "slurm-42.out").write_bytes(b"abc")
+    (state_dir / "slurm-42.err").unlink()
+    for offset in (3, 10):
+        result = _run_helper_request(
+            module,
+            _retrieval_request(
+                fixture,
+                include_logs=True,
+                log_offset=offset,
+                log_limit=4,
+            ),
+        )
+        assert result["status"] == "ok", result
+        record = result["records"][0]
+        assert record["stdout_present"] is True
+        assert record["stdout"] == ""
+        assert record["stdout_offset"] == offset
+        assert record["stdout_next_offset"] == 3
+        assert record["stdout_size"] == 3
+        assert record["stdout_eof"] is True
+        assert record["stdout_complete"] is True
+        assert record["stdout_truncated"] is False
+        assert record["stderr_present"] is False
+        assert record["stderr"] == ""
+        assert record["stderr_offset"] == offset
+        assert record["stderr_next_offset"] == offset
+        assert record["stderr_size"] is None
+        assert record["stderr_eof"] is True
+        assert record["stderr_complete"] is True
+        assert record["stderr_truncated"] is False
+
+    data_settings = {
+        "COMPUTEMCP_DEPLOYMENT_GENERATION": "1",
+        "COMPUTEMCP_DATA_ACTIVATION_TIMEOUT": "60",
+    }
+    data_root = tmp_path / "paging-data"
+    data_root.mkdir()
+    data_fixture = _retrieval_fixture(
+        module,
+        tmp_path,
+        job_id="job-logs-data",
+        settings_overrides=data_settings,
+    )
+    _handle, digest = _install_retrieval_plan(
+        module, data_fixture, data_root
+    )
+    (data_fixture["state_dir"] / "slurm-42.out").write_bytes(b"hello")
+    paging_base = _retrieval_request(
+        data_fixture, include_logs=True, log_offset=0, log_limit=4
+    )
+    _assert_rejected(
+        _run_helper_request(
+            module,
+            {
+                **paging_base,
+                "expected_data_plan_digest": "0" * 64,
+            },
+        ),
+        "constraint_mismatch",
+    )
+    paging_without_plan = dict(paging_base)
+    _assert_rejected(
+        _run_helper_request(module, paging_without_plan),
+        "constraint_mismatch",
+    )
+    plan_path = data_fixture["state_dir"] / "data-plan.json"
+    plan_path.unlink()
+    _assert_rejected(
+        _run_helper_request(
+            module,
+            {
+                **paging_base,
+                "expected_data_plan_digest": digest.split(":", 1)[1],
+            },
+        ),
+        "data_plan_missing",
+    )
+
+    missing_state = _retrieval_fixture(
+        module, tmp_path, job_id="job-logs-missing-state"
+    )
+    shutil.rmtree(missing_state["state_dir"])
+    _assert_rejected(
+        _run_helper_request(
+            module,
+            _retrieval_request(
+                missing_state,
+                include_logs=True,
+                log_offset=0,
+                log_limit=4,
+            ),
+        ),
+        "job_state_missing",
+    )
+    missing_settings = _retrieval_fixture(
+        module, tmp_path, job_id="job-logs-missing-settings"
+    )
+    missing_settings["settings_path"].unlink()
+    _assert_rejected(
+        _run_helper_request(
+            module,
+            _retrieval_request(
+                missing_settings,
+                include_logs=True,
+                log_offset=0,
+                log_limit=4,
+            ),
+        ),
+        "settings_missing",
+    )
+
+
+def test_log_paging_retries_transient_empty_pread(tmp_path, monkeypatch):
+    module = _load_helper_module()
+    fixture = _retrieval_fixture(
+        module, tmp_path, job_id="job-pread-retry"
+    )
+    payload = b"hello world\n"
+    (fixture["state_dir"] / "slurm-42.out").write_bytes(payload)
+    real_pread = module._pread_log_bytes
+    calls = []
+
+    def flaky_pread(fd, offset, count):
+        calls.append((offset, count))
+        if len(calls) == 1:
+            return b""
+        return real_pread(fd, offset, count)
+
+    monkeypatch.setattr(module, "_pread_log_bytes", flaky_pread)
+    first = _run_helper_request(
+        module,
+        _retrieval_request(
+            fixture,
+            include_logs=True,
+            log_offset=0,
+            log_limit=4,
+        ),
+    )
+    assert first["status"] == "ok", first
+    assert len(calls) == 2
+    first_record = first["records"][0]
+    assert first_record["stdout"] == "hell"
+    assert first_record["stdout_offset"] == 0
+    assert first_record["stdout_next_offset"] == 4
+    assert first_record["stdout_size"] == len(payload)
+    assert first_record["stdout_eof"] is False
+    assert first_record["stdout_complete"] is False
+    assert first_record["stdout_truncated"] is True
+    second = _run_helper_request(
+        module,
+        _retrieval_request(
+            fixture,
+            include_logs=True,
+            log_offset=4,
+            log_limit=4,
+        ),
+    )
+    assert second["status"] == "ok", second
+    second_record = second["records"][0]
+    assert second_record["stdout"] == "o wo"
+    assert second_record["stdout_next_offset"] == 8
+    assert second_record["stdout_complete"] is False
+
+
+def test_log_paging_rejects_persistent_empty_pread(tmp_path, monkeypatch):
+    module = _load_helper_module()
+    fixture = _retrieval_fixture(
+        module, tmp_path, job_id="job-pread-stuck"
+    )
+    (fixture["state_dir"] / "slurm-42.out").write_bytes(b"abcdefghij")
+    calls = []
+
+    def empty_pread(fd, offset, count):
+        calls.append((offset, count))
+        return b""
+
+    monkeypatch.setattr(module, "_pread_log_bytes", empty_pread)
+    result = _run_helper_request(
+        module,
+        _retrieval_request(
+            fixture,
+            include_logs=True,
+            log_offset=0,
+            log_limit=4,
+        ),
+    )
+    assert result["status"] == "rejected", result
+    assert result["code"] == "logs_unavailable", result
+    assert result["records"] == []
+    assert len(calls) == 2
+
+
+def test_log_paging_truncation_at_or_below_offset_is_eof(
+    tmp_path, monkeypatch
+):
+    module = _load_helper_module()
+    fixture = _retrieval_fixture(
+        module, tmp_path, job_id="job-pread-truncate"
+    )
+    out_path = fixture["state_dir"] / "slurm-42.out"
+    payload = b"x" * 100
+    for new_size in (50, 20):
+        out_path.write_bytes(payload)
+        calls = []
+
+        def truncating_pread(
+            fd, offset, count, target=new_size, path=out_path
+        ):
+            calls.append((offset, count))
+            os.truncate(str(path), target)
+            return b""
+
+        with monkeypatch.context() as patch:
+            patch.setattr(module, "_pread_log_bytes", truncating_pread)
+            result = _run_helper_request(
+                module,
+                _retrieval_request(
+                    fixture,
+                    include_logs=True,
+                    log_offset=50,
+                    log_limit=4,
+                ),
+            )
+        assert result["status"] == "ok", result
+        assert len(calls) == 1
+        record = result["records"][0]
+        assert record["stdout"] == ""
+        assert record["stdout_offset"] == 50
+        assert record["stdout_size"] == new_size
+        assert record["stdout_next_offset"] == new_size
+        assert record["stdout_eof"] is True
+        assert record["stdout_complete"] is True
+        assert record["stdout_truncated"] is False
+
+
+def test_log_paging_wire_validation_and_legacy_tail_unchanged(tmp_path):
+    module = _load_helper_module()
+    fixture = _retrieval_fixture(module, tmp_path, job_id="job-legacy")
+    state_dir = fixture["state_dir"]
+    legacy_keys = {
+        "managed_job_id",
+        "scheduler_id",
+        "stdout",
+        "stderr",
+        "stdout_present",
+        "stderr_present",
+        "stdout_truncated",
+        "stderr_truncated",
+        "result",
+    }
+    out_raw = (
+        b"\x1b[31mHEAD\x1b[0m\n"
+        + b"x" * 40000
+        + b"\x00\xfftail"
+    )
+    (state_dir / "slurm-42.out").write_bytes(out_raw)
+    (state_dir / "slurm-42.err").write_text(
+        "err\n", encoding="utf-8"
+    )
+    legacy = module._handle_logs_read(
+        {"settings_path": str(fixture["settings_path"])},
+        {"managed_job_id": fixture["job_id"], "scheduler_id": "42"},
+    )
+    assert legacy["status"] == "ok", legacy
+    assert legacy["parser_version"] == "computemcp-slurm-logs-v1"
+    legacy_record = legacy["records"][0]
+    assert set(legacy_record) == legacy_keys
+    assert legacy_record["stdout"] == module._sanitize_log_bytes(
+        out_raw[-32768:]
+    )
+    assert legacy_record["stdout_truncated"] is True
+    assert legacy_record["stderr"] == "err\n"
+    assert legacy_record["stderr_truncated"] is False
+    assert legacy_record["result"] is None
+
+    (state_dir / "slurm-42.out").write_bytes(
+        b"\x1b[31mred\x1b[0m\n\x00ok\n"
+    )
+    short_legacy = module._handle_logs_read(
+        {"settings_path": str(fixture["settings_path"])},
+        {"managed_job_id": fixture["job_id"], "scheduler_id": "42"},
+    )["records"][0]
+    assert short_legacy["stdout"] == "red\n ok\n"
+    assert short_legacy["stdout_truncated"] is False
+
+    (state_dir / "slurm-42.out").write_bytes(
+        b"\x1b[" + b"1" * 1022 + b"m" + b"tail"
+    )
+    long_csi_legacy = module._handle_logs_read(
+        {"settings_path": str(fixture["settings_path"])},
+        {"managed_job_id": fixture["job_id"], "scheduler_id": "42"},
+    )["records"][0]
+    expected_long = " [" + "1" * 1022 + "m" + "tail"
+    assert long_csi_legacy["stdout"] == expected_long
+    long_csi_paged = _run_helper_request(
+        module,
+        _retrieval_request(
+            fixture,
+            include_logs=True,
+            log_offset=0,
+            log_limit=32768,
+        ),
+    )
+    assert long_csi_paged["status"] == "ok", long_csi_paged
+    assert long_csi_paged["records"][0]["stdout"] == expected_long
+
+    (state_dir / "slurm-42.out").write_bytes(b"hello")
+    (state_dir / "slurm-42.err").unlink()
+    _write_result(
+        state_dir, "job-other", slurm_job_id="999", exit_code=5
+    )
+    legacy_mismatch = module._handle_logs_read(
+        {"settings_path": str(fixture["settings_path"])},
+        {"managed_job_id": fixture["job_id"], "scheduler_id": "42"},
+    )["records"][0]
+    assert legacy_mismatch["result"]["job_id"] == "job-other"
+    paging_mismatch = _run_helper_request(
+        module,
+        _retrieval_request(
+            fixture,
+            include_logs=True,
+            log_offset=0,
+            log_limit=4,
+        ),
+    )
+    assert paging_mismatch["status"] == "ok", paging_mismatch
+    paging_record = paging_mismatch["records"][0]
+    assert paging_record["stdout"] == "hell"
+    assert paging_record["stderr_present"] is False
+    assert paging_record["result"] is None
+
+    (state_dir / "result.json").unlink()
+    (state_dir / "slurm-42.out").unlink()
+    legacy_absent = module._handle_logs_read(
+        {"settings_path": str(fixture["settings_path"])},
+        {"managed_job_id": fixture["job_id"], "scheduler_id": "42"},
+    )["records"][0]
+    assert legacy_absent["stdout"] == ""
+    assert legacy_absent["stderr"] == ""
+    assert legacy_absent["stdout_present"] is False
+    assert legacy_absent["stderr_present"] is False
+    assert legacy_absent["stdout_truncated"] is False
+    assert legacy_absent["stderr_truncated"] is False
+
+    validation_cases = [
+        (
+            {"include_logs": True, "log_limit": 4},
+            "invalid_request",
+        ),
+        (
+            {"include_logs": True, "log_offset": -1},
+            "invalid_request",
+        ),
+        (
+            {"include_logs": True, "log_offset": True},
+            "invalid_request",
+        ),
+        (
+            {"include_logs": True, "log_offset": "0"},
+            "invalid_request",
+        ),
+        (
+            {"include_logs": True, "log_offset": 0, "log_limit": 3},
+            "invalid_request",
+        ),
+        (
+            {
+                "include_logs": True,
+                "log_offset": 0,
+                "log_limit": 32769,
+            },
+            "invalid_request",
+        ),
+        (
+            {
+                "include_logs": True,
+                "log_offset": 0,
+                "log_limit": True,
+            },
+            "invalid_request",
+        ),
+        (
+            {
+                "include_logs": True,
+                "log_offset": 0,
+                "expected_data_plan_digest": "abc",
+            },
+            "invalid_request",
+        ),
+        (
+            {
+                "include_logs": True,
+                "expected_data_plan_digest": "0" * 64,
+            },
+            "unknown_field",
+        ),
+        (
+            {"log_offset": 0},
+            "unknown_field",
+        ),
+        (
+            {"include_logs": False, "log_offset": 0},
+            "unknown_field",
+        ),
+        (
+            {"include_logs": False, "log_limit": 4},
+            "unknown_field",
+        ),
+    ]
+    for fields, code in validation_cases:
+        result = _run_helper_request(
+            module, _retrieval_request(fixture, **fields)
+        )
+        _assert_rejected(result, code)
+    explicit_null = _run_helper_request(
+        module,
+        _retrieval_request(
+            fixture,
+            include_logs=True,
+            log_offset=0,
+            log_limit=4,
+            expected_data_plan_digest=None,
+        ),
+    )
+    assert explicit_null["status"] == "ok", explicit_null
+
+    cancel_with_artifact = lifecycle_request(
+        "CANCEL",
+        managed_job_id=fixture["job_id"],
+        scheduler_id="42",
+        partition="p1",
+        artifact_op="list",
+    )
+    result = module.run_request(
+        json.dumps(cancel_with_artifact).encode("utf-8")
+    )
+    _assert_rejected(result, "unknown_field")
+
+
+def test_artifact_observe_wire_validation_and_parser_versions(tmp_path):
+    module = _load_helper_module()
+    fixture = _retrieval_fixture(module, tmp_path, job_id="job-wire")
+    workspace = fixture["workspace_dir"]
+    (workspace / "file.txt").write_text("data", encoding="utf-8")
+    (workspace / "other.txt").write_text("other", encoding="utf-8")
+    base_list = _retrieval_request(
+        fixture,
+        artifact_op="list",
+        artifact_mount="workspace",
+        artifact_path="",
+    )
+    list_result = _run_helper_request(module, base_list)
+    assert list_result["status"] == "ok", list_result
+    assert (
+        list_result["parser_version"]
+        == "computemcp-slurm-artifact-list-v1"
+    )
+    base_read = _retrieval_request(
+        fixture,
+        artifact_op="read",
+        artifact_mount="workspace",
+        artifact_path="file.txt",
+    )
+    read_result = _run_helper_request(module, base_read)
+    assert read_result["status"] == "ok", read_result
+    assert (
+        read_result["parser_version"]
+        == "computemcp-slurm-artifact-read-v1"
+    )
+
+    page = _run_helper_request(
+        module,
+        _retrieval_request(
+            fixture,
+            artifact_op="list",
+            artifact_mount="workspace",
+            artifact_path="",
+            artifact_entry_limit=1,
+        ),
+    )
+    cursor = page["records"][0]["next_cursor"]
+    assert cursor is not None
+    assert page["records"][0]["complete"] is False
+    assert page["records"][0]["truncated"] is False
+    next_page = _run_helper_request(
+        module,
+        _retrieval_request(
+            fixture,
+            artifact_op="list",
+            artifact_mount="workspace",
+            artifact_path="",
+            artifact_entry_limit=1,
+            artifact_cursor=cursor,
+        ),
+    )
+    assert next_page["status"] == "ok", next_page
+    assert [
+        item["path"] for item in next_page["records"][0]["entries"]
+    ] == ["other.txt"]
+
+    invalid_cases = [
+        (
+            {
+                "artifact_op": "list",
+                "artifact_mount": "workspace",
+                "artifact_path": "",
+                "include_logs": True,
+            },
+            "invalid_request",
+        ),
+        (
+            {
+                "artifact_op": "list",
+                "artifact_mount": "workspace",
+                "artifact_path": "",
+                "include_data_activation": True,
+            },
+            "invalid_request",
+        ),
+        (
+            {
+                "artifact_op": "list",
+                "artifact_mount": "workspace",
+                "artifact_path": "",
+                "log_offset": 0,
+            },
+            "unknown_field",
+        ),
+        (
+            {"artifact_op": "bad", "artifact_mount": "workspace", "artifact_path": ""},
+            "invalid_request",
+        ),
+        (
+            {"artifact_op": "list", "artifact_path": ""},
+            "missing_required_filter",
+        ),
+        (
+            {"artifact_op": "list", "artifact_mount": "workspace"},
+            "missing_required_filter",
+        ),
+        (
+            {
+                "artifact_op": "read",
+                "artifact_mount": "workspace",
+                "artifact_path": "",
+            },
+            "path_invalid",
+        ),
+        (
+            {
+                "artifact_op": "list",
+                "artifact_mount": "data_short",
+                "artifact_path": "",
+            },
+            "invalid_request",
+        ),
+        (
+            {
+                "artifact_op": "list",
+                "artifact_mount": "data:0123456789abcdef",
+                "artifact_path": "",
+            },
+            "invalid_request",
+        ),
+        (
+            {
+                "artifact_op": "list",
+                "artifact_mount": "../workspace",
+                "artifact_path": "",
+            },
+            "invalid_request",
+        ),
+        (
+            {
+                "artifact_op": "list",
+                "artifact_mount": "workspace",
+                "artifact_path": "/etc",
+            },
+            "path_invalid",
+        ),
+        (
+            {
+                "artifact_op": "list",
+                "artifact_mount": "workspace",
+                "artifact_path": "../x",
+            },
+            "path_invalid",
+        ),
+        (
+            {
+                "artifact_op": "list",
+                "artifact_mount": "workspace",
+                "artifact_path": "a\\b",
+            },
+            "path_invalid",
+        ),
+        (
+            {
+                "artifact_op": "list",
+                "artifact_mount": "workspace",
+                "artifact_path": "a\x00b",
+            },
+            "path_invalid",
+        ),
+        (
+            {
+                "artifact_op": "list",
+                "artifact_mount": "workspace",
+                "artifact_path": "a" * 1025,
+            },
+            "path_invalid",
+        ),
+        (
+            {
+                "artifact_op": "list",
+                "artifact_mount": "workspace",
+                "artifact_path": "a" * 256,
+            },
+            "path_invalid",
+        ),
+        (
+            {
+                "artifact_op": "read",
+                "artifact_mount": "workspace",
+                "artifact_path": "file.txt",
+                "artifact_recursive": False,
+            },
+            "invalid_request",
+        ),
+        (
+            {
+                "artifact_op": "read",
+                "artifact_mount": "workspace",
+                "artifact_path": "file.txt",
+                "artifact_cursor": None,
+            },
+            "invalid_request",
+        ),
+        (
+            {
+                "artifact_op": "read",
+                "artifact_mount": "workspace",
+                "artifact_path": "file.txt",
+                "artifact_entry_limit": 10,
+            },
+            "invalid_request",
+        ),
+        (
+            {
+                "artifact_op": "list",
+                "artifact_mount": "workspace",
+                "artifact_path": "",
+                "artifact_offset": 0,
+            },
+            "invalid_request",
+        ),
+        (
+            {
+                "artifact_op": "list",
+                "artifact_mount": "workspace",
+                "artifact_path": "",
+                "artifact_byte_limit": 10,
+            },
+            "invalid_request",
+        ),
+        (
+            {
+                "artifact_op": "list",
+                "artifact_mount": "workspace",
+                "artifact_path": "",
+                "artifact_version": None,
+            },
+            "invalid_request",
+        ),
+        (
+            {
+                "artifact_op": "read",
+                "artifact_mount": "workspace",
+                "artifact_path": "file.txt",
+                "artifact_offset": -1,
+            },
+            "invalid_request",
+        ),
+        (
+            {
+                "artifact_op": "read",
+                "artifact_mount": "workspace",
+                "artifact_path": "file.txt",
+                "artifact_offset": True,
+            },
+            "invalid_request",
+        ),
+        (
+            {
+                "artifact_op": "read",
+                "artifact_mount": "workspace",
+                "artifact_path": "file.txt",
+                "artifact_byte_limit": 0,
+            },
+            "invalid_request",
+        ),
+        (
+            {
+                "artifact_op": "read",
+                "artifact_mount": "workspace",
+                "artifact_path": "file.txt",
+                "artifact_byte_limit": 65537,
+            },
+            "invalid_request",
+        ),
+        (
+            {
+                "artifact_op": "read",
+                "artifact_mount": "workspace",
+                "artifact_path": "file.txt",
+                "artifact_version": "a" * 63,
+            },
+            "invalid_request",
+        ),
+        (
+            {
+                "artifact_op": "read",
+                "artifact_mount": "workspace",
+                "artifact_path": "file.txt",
+                "artifact_version": "A" * 64,
+            },
+            "invalid_request",
+        ),
+        (
+            {
+                "artifact_op": "list",
+                "artifact_mount": "workspace",
+                "artifact_path": "",
+                "artifact_recursive": 1,
+            },
+            "invalid_request",
+        ),
+        (
+            {
+                "artifact_op": "list",
+                "artifact_mount": "workspace",
+                "artifact_path": "",
+                "artifact_entry_limit": 0,
+            },
+            "invalid_request",
+        ),
+        (
+            {
+                "artifact_op": "list",
+                "artifact_mount": "workspace",
+                "artifact_path": "",
+                "artifact_entry_limit": 101,
+            },
+            "invalid_request",
+        ),
+        (
+            {
+                "artifact_op": "list",
+                "artifact_mount": "workspace",
+                "artifact_path": "",
+                "artifact_cursor": 123,
+            },
+            "invalid_request",
+        ),
+        (
+            {
+                "artifact_op": "list",
+                "artifact_mount": "workspace",
+                "artifact_path": "",
+                "artifact_cursor": "not*base64",
+            },
+            "invalid_cursor",
+        ),
+        (
+            {
+                "artifact_op": "list",
+                "artifact_mount": "workspace",
+                "artifact_path": "",
+                "artifact_cursor": cursor + "=",
+            },
+            "invalid_cursor",
+        ),
+        (
+            {
+                "artifact_op": "list",
+                "artifact_mount": "workspace",
+                "artifact_path": "",
+                "expected_data_plan_digest": "sha256:" + "a" * 64,
+            },
+            "invalid_request",
+        ),
+        (
+            {
+                "artifact_op": "list",
+                "artifact_mount": "workspace",
+                "artifact_path": "",
+                "expected_data_plan_digest": "A" * 64,
+            },
+            "invalid_request",
+        ),
+        (
+            {
+                "artifact_op": "list",
+                "artifact_mount": "workspace",
+                "artifact_path": "",
+                "expected_data_plan_digest": "a" * 63,
+            },
+            "invalid_request",
+        ),
+    ]
+    for fields, code in invalid_cases:
+        result = _run_helper_request(
+            module, _retrieval_request(fixture, **fields)
+        )
+        _assert_rejected(result, code)
+
+    no_settings = _retrieval_request(
+        fixture,
+        artifact_op="list",
+        artifact_mount="workspace",
+        artifact_path="",
+    )
+    no_settings.pop("settings_path")
+    _assert_rejected(
+        _run_helper_request(module, no_settings),
+        "missing_required_filter",
+    )
+    no_job = _retrieval_request(
+        fixture,
+        artifact_op="list",
+        artifact_mount="workspace",
+        artifact_path="",
+    )
+    no_job.pop("managed_job_id")
+    _assert_rejected(
+        _run_helper_request(module, no_job),
+        "missing_required_filter",
+    )
+    artifact_without_op = _retrieval_request(
+        fixture, artifact_mount="workspace"
+    )
+    _assert_rejected(
+        _run_helper_request(module, artifact_without_op),
+        "unknown_field",
+    )
+    cancel_with_new_field = lifecycle_request(
+        "CANCEL",
+        managed_job_id=fixture["job_id"],
+        scheduler_id="42",
+        partition="p1",
+        log_offset=0,
+    )
+    _assert_rejected(
+        module.run_request(
+            json.dumps(cancel_with_new_field).encode("utf-8")
+        ),
+        "unknown_field",
+    )
+
+
+def test_artifact_fd_cleanup_on_success_and_errors(tmp_path):
+    module = _load_helper_module()
+    fixture = _retrieval_fixture(module, tmp_path, job_id="job-fd")
+    workspace = fixture["workspace_dir"]
+    (workspace / "file.txt").write_text("data", encoding="utf-8")
+    (workspace / "link").symlink_to(workspace / "file.txt")
+    before = len(os.listdir("/proc/self/fd"))
+    requests = [
+        _retrieval_request(
+            fixture,
+            artifact_op="list",
+            artifact_mount="workspace",
+            artifact_path="",
+        ),
+        _retrieval_request(
+            fixture,
+            artifact_op="list",
+            artifact_mount="workspace",
+            artifact_path="../x",
+        ),
+        _retrieval_request(
+            fixture,
+            artifact_op="read",
+            artifact_mount="workspace",
+            artifact_path="file.txt",
+        ),
+        _retrieval_request(
+            fixture,
+            artifact_op="read",
+            artifact_mount="workspace",
+            artifact_path="link",
+        ),
+        _retrieval_request(
+            fixture,
+            artifact_op="read",
+            artifact_mount="workspace",
+            artifact_path="missing",
+        ),
+        _retrieval_request(
+            fixture,
+            artifact_op="read",
+            artifact_mount="workspace",
+            artifact_path="../escape",
+        ),
+    ]
+    for request in requests:
+        _run_helper_request(module, request)
+    after = len(os.listdir("/proc/self/fd"))
+    assert after == before

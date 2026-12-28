@@ -266,9 +266,11 @@ without running any scheduler command. `--version`, `--capabilities` and
   requests, including `OBSERVE` and `CANCEL`, omit it; one-query operations
   keep the 15 s default.  The additive manifest/`--capabilities` fields
   `environment_support`, `job_name_binding_v1`, `stdout_stderr_separated`,
-  `test_only_estimate` and `build_manifest_v2` advertise optional helper
-  behavior, and `inspect_kinds` lists the exact advertised inspection kinds;
-  `bundle_revision` is `2`, while `helper_protocol` and
+  `test_only_estimate`, `build_manifest_v2`, `headless_jobs_v1`,
+  `target_workspace_v1`, `data_mounts_v1` and `job_artifacts_v1` advertise
+  optional helper behavior, and `inspect_kinds` lists the exact advertised
+  inspection kinds;
+  `bundle_revision` is `3`, while `helper_protocol` and
   `min_helper_protocol` stay `1` for the typed helper JSON contract; mux protocol is `3` with minimum `3`, so
   older mux protocol-2/helper peers fail closed
   (`unsupported_protocol`/`unsupported_capability`) with no legacy fallback.
@@ -285,6 +287,51 @@ without running any scheduler command. `--version`, `--capabilities` and
   administrator confirms them (clients cannot self-confirm; legacy drafts fail
   `stale_draft`).  Helper sanitization rejects C1 controls, bidi
   overrides/isolates and zero-width characters.
+* **Read-only retrieval and log paging** (`job_artifacts_v1`). The additive
+  `OBSERVE` fields are validated strictly and remain disabled for legacy
+  requests when absent. `include_logs=true` with `log_offset` (int `>= 0`)
+  and optional `log_limit` (`4..32768`, default `32768`) selects byte-offset
+  log paging; the legacy 32 KiB tail is returned unchanged and keeps its exact
+  record keys when both fields are absent. Paging returns sanitized text for
+  both streams plus per-stream `offset`, `next_offset`, `size`, `eof`,
+  `complete` and `truncated`, with `paging`, `log_offset`, `log_limit` and
+  guarded `result` metadata. Each raw page consumes at most `log_limit` bytes,
+  except that a bounded CSI sequence starting at the page offset may complete
+  within `log_limit + 1024` bytes; logs have no checksum. The shared
+  deterministic byte sanitizer strips bounded CSI sequences of at most 1024
+  bytes, maps invalid UTF-8 bytes one-for-one to U+FFFD, and preserves
+  page-independent concatenation for all byte inputs including EOF-truncated
+  UTF-8 and CSI sequences. `artifact_op` (`list` or `read`) selects read-only
+  artifact retrieval and is mutually exclusive with
+  `include_logs=true`/`include_data_activation=true`. It requires
+  `managed_job_id`, `settings_path`, `artifact_mount` (`workspace` or a
+  recorded `data_<handle>`) and `artifact_path` (strict relative POSIX path,
+  at most 1024 UTF-8 bytes, components at most 255 bytes, no absolute paths,
+  traversal, empty components, controls, backslash or surrogates).
+  `artifact_recursive`, `artifact_cursor`, `artifact_entry_limit` (`1..100`,
+  default `50`) apply to `list`; `artifact_offset`, `artifact_byte_limit`
+  (`1..65536`, default `65536`) and `artifact_version` (64 lowercase hex)
+  apply to `read`. Listing uses streaming directory-fd scans capped at 5000
+  examined entries (including skipped symlinks and special files) and
+  recursion depth 8, globally sorts full relative POSIX paths,
+  skips symlinks and special files, and uses canonical base64url cursor JSON
+  `{"after":"<path>","v":1}` of at most 4096 chars. Reads use
+  `O_NOFOLLOW`/`O_NONBLOCK`, component dev/ino checks, a pread loop for exact
+  current bytes, and a pre/post `fstat` identity token (`sha256` of
+  dev:ino:size:mtime_ns:ctime_ns) that rejects a supplied-version mismatch,
+  mid-read mutation or between-page change as `artifact_changed`. A same-size
+  in-place write on a filesystem whose timestamps stay unchanged within a
+  coarse timestamp tick can go undetected until metadata changes. Roots come
+  only from protected frozen settings and the persisted data plan validated
+  against `expected_data_plan_digest` (64 lowercase hex without the `sha256:`
+  prefix; null requires no plan file); roots overlapping state, storage,
+  environment, image, writable, host home, workspace, home base or bundle
+  paths, and final root symlinks, are rejected. Artifact list/read parser
+  versions are `computemcp-slurm-artifact-list-v1` and
+  `computemcp-slurm-artifact-read-v1`; paging logs keep
+  `computemcp-slurm-logs-v1`. Guarded `result.json` metadata returns null on
+  missing, unreadable, symlinked, malformed or job/scheduler-id-mismatched
+  content without failing the page or artifact request.
 
 ## Queue-local environment deployments (config v2)
 
@@ -303,15 +350,19 @@ Target-scoped workspaces live outside `D` at
 `R/workspaces/agents/<client>` or `R/workspaces/shared`, where `R` is the
 target root (`<home_base>/<target>` or `<storage-root>-homes/<target>`). They
 are mounted at `/computemcp/workspace` and use the same path across queues of
-one target. The shipped manifest advertises `headless_jobs_v1` and
-`target_workspace_v1`; the helper validates `COMPUTEMCP_WORKSPACE_*` and the
+one target. The shipped manifest advertises `headless_jobs_v1`,
+`target_workspace_v1` and `job_artifacts_v1`; the helper validates
+`COMPUTEMCP_WORKSPACE_*` and the
 base64 `COMPUTEMCP_RUN_PAYLOAD`, the provisioner creates the safe leaf
 directory at mode 0700, and `computemcp-job.sh` calls
 `computemcp-container.sh run` when `COMPUTEMCP_RUN_MODE=headless` and writes
 `result.json` before exiting with the command status. Headless submissions
 render `--output`/`--error` into `slurm-%j.out`/`slurm-%j.err` under the
 protected job state directory; `OBSERVE` with `include_logs=true` returns
-bounded sanitized tails plus the `result.json` summary for `job_logs`.
+bounded sanitized tails plus the `result.json` summary for `job_logs`, and
+`OBSERVE` with `log_offset` returns byte-offset log pages. Read-only
+`OBSERVE` artifact list/read operations expose the recorded workspace or
+selected data root with the bounds and path safety described above.
 
 ## Data-directory mounts and activation gate
 

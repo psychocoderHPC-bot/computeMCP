@@ -47,6 +47,12 @@ from compute_mcp.schemas.mcp import (
     FileUploadTarRequest,
     FileUploadTreeRequest,
     FileWriteRequest,
+    ARTIFACT_CURSOR_MAX_CHARS,
+    ARTIFACT_LIST_DEFAULT_LIMIT,
+    ARTIFACT_READ_DEFAULT_LIMIT,
+    JOB_LOG_PAGING_DEFAULT_LIMIT,
+    JobArtifactDownloadRequest,
+    JobArtifactsRequest,
     JobDiagnoseRequest,
     JobListRequest,
     JobLogsRequest,
@@ -125,6 +131,27 @@ VALID_PAYLOADS: list[tuple[type[BaseModel], dict[str, object]]] = [
     (JobListRequest, {}),
     (JobStatusRequest, {"job_id": "J7"}),
     (JobLogsRequest, {"job_id": "J7", "stream": "both"}),
+    (JobLogsRequest, {"job_id": "J7", "offset": 0, "limit": 4096}),
+    (
+        JobArtifactsRequest,
+        {
+            "job_id": "J7",
+            "mount": "workspace",
+            "path": "out",
+            "recursive": True,
+            "cursor": "eyJhZnRlciI6ImEiLCJ2IjoxfQ",
+            "limit": 25,
+        },
+    ),
+    (
+        JobArtifactDownloadRequest,
+        {
+            "job_id": "J7",
+            "mount": "data_" + "a" * 16,
+            "path": "run/output.h5",
+            "local_path": "/tmp/output.h5",
+        },
+    ),
     (JobWaitRequest, {"job_id": "J7"}),
     (JobStopRequest, {"job_id": "J7"}),
     (SessionCreateRequest, {"target": "rosi"}),
@@ -238,7 +265,7 @@ def _invalid(
 
 
 def test_every_tool_has_a_valid_representative_payload() -> None:
-    assert len(VALID_PAYLOADS) == 33
+    assert len(VALID_PAYLOADS) == 36
     covered = {model.__name__ for model, _ in VALID_PAYLOADS}
     expected = {
         "TargetsRequest",
@@ -253,6 +280,8 @@ def test_every_tool_has_a_valid_representative_payload() -> None:
         "JobListRequest",
         "JobStatusRequest",
         "JobLogsRequest",
+        "JobArtifactsRequest",
+        "JobArtifactDownloadRequest",
         "JobWaitRequest",
         "JobStopRequest",
         "SessionCreateRequest",
@@ -870,6 +899,99 @@ def test_target_draft_association_previous_and_overrides() -> None:
         })
 
 
+def test_artifact_request_boundaries() -> None:
+    _invalid(JobArtifactsRequest, {"job_id": "J7", "mount": "raw-path"})
+    _invalid(
+        JobArtifactsRequest,
+        {"job_id": "J7", "mount": "data_" + "a" * 15},
+    )
+    _invalid(
+        JobArtifactsRequest,
+        {"job_id": "J7", "mount": "workspace", "path": "/abs"},
+    )
+    _invalid(
+        JobArtifactsRequest,
+        {"job_id": "J7", "mount": "workspace", "path": "a/../b"},
+    )
+    _invalid(
+        JobArtifactsRequest,
+        {"job_id": "J7", "mount": "workspace", "path": "a//b"},
+    )
+    _invalid(
+        JobArtifactsRequest,
+        {"job_id": "J7", "mount": "workspace", "path": "a\\b"},
+    )
+    _invalid(
+        JobArtifactsRequest,
+        {"job_id": "J7", "mount": "workspace", "path": "a\x00b"},
+    )
+    _invalid(
+        JobArtifactsRequest,
+        {"job_id": "J7", "mount": "workspace", "path": "a\u200bb"},
+    )
+    _invalid(
+        JobArtifactsRequest,
+        {"job_id": "J7", "mount": "workspace", "path": "\udc80"},
+    )
+    _invalid(
+        JobArtifactsRequest,
+        {"job_id": "J7", "mount": "workspace", "path": "a" * 1025},
+    )
+    _invalid(
+        JobArtifactsRequest,
+        {"job_id": "J7", "mount": "workspace", "cursor": "x" * 4097},
+    )
+    _invalid(
+        JobArtifactsRequest,
+        {"job_id": "J7", "mount": "workspace", "cursor": "bad="},
+    )
+    _invalid(
+        JobArtifactsRequest,
+        {"job_id": "J7", "mount": "workspace", "limit": 101},
+    )
+    _invalid(
+        JobArtifactsRequest,
+        {"job_id": "J7", "mount": "workspace", "limit": 0},
+    )
+    _invalid(
+        JobArtifactsRequest,
+        {"job_id": "J7", "mount": "workspace", "recursive": "true"},
+    )
+    _invalid(
+        JobArtifactDownloadRequest,
+        {
+            "job_id": "J7",
+            "mount": "workspace",
+            "path": "",
+            "local_path": "/tmp/x",
+        },
+    )
+    _invalid(
+        JobLogsRequest,
+        {"job_id": "J7", "limit": 64},
+    )
+    _invalid(
+        JobLogsRequest,
+        {"job_id": "J7", "offset": -1},
+    )
+    _invalid(
+        JobLogsRequest,
+        {"job_id": "J7", "offset": 0, "limit": 3},
+    )
+    _invalid(
+        JobLogsRequest,
+        {"job_id": "J7", "offset": 0, "limit": 32769},
+    )
+    _invalid(
+        JobLogsRequest,
+        {"job_id": "J7", "offset": True},
+    )
+    valid = JobLogsRequest.model_validate(
+        {"job_id": "J7", "offset": 0, "limit": 4}
+    )
+    assert valid.limit == 4
+
+
 def test_session_create_cwd_is_bounded_by_utf8_bytes() -> None:
     from compute_mcp.config import SESSION_CWD_MAX_BYTES
 
@@ -898,6 +1020,32 @@ def test_defaults_and_explicit_field_values_match_handler_contract() -> None:
 
     logs = JobLogsRequest.model_validate({"job_id": "J7"})
     assert logs.stream == "both"
+    assert logs.offset is None
+    assert logs.limit is None
+    paged_logs = JobLogsRequest.model_validate({"job_id": "J7", "offset": 0})
+    assert paged_logs.limit is None
+    paged_limit = JobLogsRequest.model_validate(
+        {"job_id": "J7", "offset": 0, "limit": JOB_LOG_PAGING_DEFAULT_LIMIT}
+    )
+    assert paged_limit.limit == JOB_LOG_PAGING_DEFAULT_LIMIT
+    artifacts = JobArtifactsRequest.model_validate(
+        {"job_id": "J7", "mount": "workspace"}
+    )
+    assert artifacts.path == ""
+    assert artifacts.recursive is False
+    assert artifacts.cursor is None
+    assert artifacts.limit == ARTIFACT_LIST_DEFAULT_LIMIT
+    download = JobArtifactDownloadRequest.model_validate(
+        {
+            "job_id": "J7",
+            "mount": "workspace",
+            "path": "a.txt",
+            "local_path": "/tmp/a.txt",
+        }
+    )
+    assert download.path == "a.txt"
+    assert ARTIFACT_READ_DEFAULT_LIMIT == 65536
+    assert ARTIFACT_CURSOR_MAX_CHARS == 4096
     wait = JobWaitRequest.model_validate({"job_id": "J7"})
     assert wait.timeout == 30.0
     session = SessionCreateRequest.model_validate({"target": "rosi"})

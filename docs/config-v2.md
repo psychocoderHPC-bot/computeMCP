@@ -345,7 +345,9 @@ build-stage setup digest, the build helper revision and `build-revision`.
   closed. Manifests require version 2. The helper and bundle advertise the
   additive capability
   `build_manifest_v2: true` while keeping helper protocol 1, renderer
-  `computemcp-slurm-renderer-v2` and `bundle_revision = 2`.
+  `computemcp-slurm-renderer-v2` and current `bundle_revision = 3` (revision 3
+  adds the additive `job_artifacts_v1` retrieval capability; deployed revision
+  2 manifests remain accepted).
 - **Publication and retention:** fakeroot and clean artifacts stage under a
   hidden same-filesystem directory
   `<environment-dir>/images/.staging-<generation>.XXXXXX`, fsync key files,
@@ -850,8 +852,10 @@ examples.
   ignoring locks. Older job readers reject schema 4 records; drain or finish
   affected records before downgrade. Preset support requires no helper, mux or
   bundle protocol change: helper protocol 1, mux version 3 with minimum
-  protocol 3, bundle revision 2 and renderer
-  `computemcp-slurm-renderer-v2` remain current.
+  protocol 3, bundle revision 3 and renderer
+  `computemcp-slurm-renderer-v2` remain current. Revision 3 adds only the
+  additive `job_artifacts_v1` capability for headless artifact/log-paging
+  retrieval.
 
 ## 4. Discovery stubs and scheduler test policy
 
@@ -1515,7 +1519,12 @@ change the allocation charge.
   `sinfo-delimited-v2`, `squeue-delimited-v4`, `sacct-delimited-v3`,
   `sacctmgr-delimited-v1`, `squeue-binding-v4`, `sacct-binding-v4` and
   `sbatch-delimited-v1`, plus the additive capabilities `job_name_binding_v1`,
-  `stdout_stderr_separated`, `test_only_estimate` and `build_manifest_v2`.
+  `stdout_stderr_separated`, `test_only_estimate`, `build_manifest_v2`,
+  `headless_jobs_v1`, `target_workspace_v1`, `data_mounts_v1` and
+  `job_artifacts_v1`. Artifact list/read records use parser versions
+  `computemcp-slurm-artifact-list-v1` and
+  `computemcp-slurm-artifact-read-v1`; paged logs keep
+  `computemcp-slurm-logs-v1`.
   The gateway reads and validates the deployed `bundle-manifest.json` over the
   route connection with a fixed bounded remote `head -c 262145 -- <quoted path>`
   read (one byte past the 256 KiB helper response bound, so missing, empty or
@@ -1807,11 +1816,29 @@ and submit; the workspace path is computed by the target and mounted at
 [slurm-managed-queues.md](slurm-managed-queues.md#532-headless-private-jobs-and-target-scoped-workspace).
 Schema-5 job records store those fields while legacy schema-3 and schema-4
 records remain readable. Headless execution requires the bundle manifest
-capabilities `headless_jobs_v1` and `target_workspace_v1`.
+capabilities `headless_jobs_v1` and `target_workspace_v1`; completed headless
+artifact listing/download and log paging additionally require
+`job_artifacts_v1` (and `data_mounts_v1` for data handles). Retrieval reads
+recorded `workspace` or exact recorded `data_...` mounts with relative paths
+only, current live bytes (no snapshot, TTL or gateway copy), owner-only
+headless authorization (no administrator bypass for headless logs or
+artifacts), owner-private terminal headless jobs, a live target route,
+pre/post grant and shared-workspace shared-use rechecks, and no new job,
+endpoint, container, activation or mutation. Safe codes include
+`job_not_started`, `job_expired`, `job_unavailable`, `mount_not_selected`,
+`artifact_not_found`, `artifact_changed`, `symlink_rejected`, `invalid_cursor`
+and `unsupported_capability`. Non-headless logs keep existing admin behavior;
+legacy log tails keep the 32 KiB default and need no `job_artifacts_v1`.
 
 ### 7.2 MCP tools
 
-The tool set now has 32 tools, including `computeMCP_job_logs`. Additive
+The tool set now has 42 tools, including `computeMCP_job_logs`,
+`computeMCP_job_artifacts` and `computeMCP_job_artifact_download`.
+`computeMCP_job_logs` adds optional `offset`/`limit` raw-byte paging while
+omitting both keeps the legacy tail; `computeMCP_job_artifacts(job_id, mount,
+path="", recursive=false, cursor=null, limit=50)` and
+`computeMCP_job_artifact_download(job_id, mount, path, local_path)` use closed
+schemas and recorded mounts. Additive
 `environment: str | None = None` is accepted on six tools:
 
 - `computeMCP_job_start(target, ..., environment?)` (private and shared)
@@ -1863,8 +1890,12 @@ The endpoint table also includes `GET /v1/targets/{target}/drafts/{draft_id}`,
 `POST /v1/targets/{target}/drafts/{draft_id}/confirm`,
 `POST /v1/targets/{target}/drafts/{draft_id}/export`,
 `POST /v1/targets/{target}/drafts/{draft_id}/installer-preview`,
-`POST /v1/targets/{target}/drafts/{draft_id}/installer-apply` and
-`POST /v1/jobs/{job_id}/detach`. `POST /v1/targets/{target}/shared` rejects
+`POST /v1/targets/{target}/drafts/{draft_id}/installer-apply`,
+`POST /v1/jobs/{job_id}/detach`, `GET /v1/jobs/{job_id}/logs` (optional
+`offset`/`limit` paging), `GET /v1/jobs/{job_id}/artifacts` and
+`GET /v1/jobs/{job_id}/artifacts/read` (owner-only terminal headless retrieval
+over recorded workspace/data mounts with structured errors).
+`POST /v1/targets/{target}/shared` rejects
 `queue` and `walltime` fields with 400 `invalid_request` (MCP also rejects them
 locally for shared starts); it accepts open-route shared use with no
 queue/walltime. Admin/ACL denial returns structured JSON `operation_denied`
@@ -2037,7 +2068,14 @@ negotiation) and the typed helper operations `DATA_PROBE` (route-node
 directory observation without shell interpolation) and `DATA_ACTIVATE`
 (one-use activation decision file write). Older helpers without the
 capability reject data payloads/operations and fail closed; the gateway sends
-data fields only after capability negotiation.
+data fields only after capability negotiation. Headless artifact/log-paging
+retrieval of a data handle reuses the recorded plan: the gateway requires a
+valid recorded `data_plan_digest`, sends it to the helper, rechecks current
+grants before and after the helper result and discards output on revocation or
+source change; a shared workspace rechecks current shared-use before and after.
+Bundle revision 3 advertises `job_artifacts_v1` in addition to
+`data_mounts_v1`; deploy the gateway first so an old gateway does not reject
+the unknown manifest key.
 
 The gatewayctl additions are the eight `data-*` commands (`data-requests`,
 `data-request`, `data-approve`, `data-request-cancel`, `data-deny`,
@@ -2185,7 +2223,14 @@ protocol 2 and legacy mux aliases/actions are rejected or removed.
   record cluster; known-ID accounting uses exact `-j` user/cluster with no
   lookback. Build generation requires `build_manifest_v2`; mixed/partial build
   settings fail closed, and helper protocol 1, renderer
-  `computemcp-slurm-renderer-v2` and bundle revision 2 is current.
+  `computemcp-slurm-renderer-v2`, bundle revision 3 and additive capability
+  `job_artifacts_v1` are current. Headless artifact/log-paging retrieval
+  requires `job_artifacts_v1` (plus headless/workspace and data-mount
+  capabilities as applicable), a live target route and a terminal private
+  headless record; an old deployed manifest returns `unsupported_capability`
+  while legacy logs work, and a new bundle deployed to an old gateway fails
+  closed on the unknown manifest key (deploy gateway first). Legacy log tails
+  keep their 32 KiB output/codes and require no `job_artifacts_v1`.
 - Target-level `idle_stop` is inherited by environment targets only; the
   declaring target keeps its default container out of the idle watcher.
 - Managed-stage validation (prohibited stage options such as `export` or
@@ -2347,7 +2392,12 @@ symlinks inside a tree retain container semantics; copied data and UNIX
 privileges/hard links remain outside the grant; revocation blocks queued
 startup and new shared attaches, closes affected shared sessions, and cannot
 retract already-running private processes/mounts until they end or are
-cancelled. This is not full hostile-user sandboxing. Audit records include
+cancelled. Headless artifact/log retrieval is read-only over recorded
+workspace/data mounts with relative paths, descriptor-relative `O_NOFOLLOW`
+opens, device/inode checks and pre/post identity tokens; it rechecks recorded
+data grants and shared-workspace shared-use before and after the helper result,
+never accepts host paths, never allocates a job or endpoint, and reads current
+live bytes with no snapshot/TTL/gateway copy. This is not full hostile-user sandboxing. Audit records include
 actor/target/request/grant/job IDs, revisions and correlation IDs without
 data contents or credentials.
 
@@ -2382,7 +2432,8 @@ data contents or credentials.
 | Scheduler parser/hostlist bounds | Helper parser `computemcp-slurm-ops-parser-v5`; squeue and squeue-binding projections use `0x1F` delimiter; parser versions `sinfo-delimited-v2`, `squeue-delimited-v4`, `sacct-delimited-v3`, `sacctmgr-delimited-v1`, `squeue-binding-v4`, `sacct-binding-v4`, `sbatch-delimited-v1`, pinned in `bundle-manifest.json`; nodelists at most 512 bytes, 64 comma groups, 64 range items, 18-digit range endpoints, never expanded; partition lists at most 16 entries; squeue comments bounded at 256 characters without control characters; malformed ordinary rows isolated with at most 64 skips and 10 warnings, managed rows fail closed; all-malformed/over-limit pages and conflicting duplicates fail closed; `sinfo -N` partition node counts derive from distinct accepted rows; `ALLOCATED+`/`ALLOC+` and node-state suffix flags (`-` planned and `?` degraded remain available) normalized; blank `MaxNodes` becomes unlimited |
 | `image-digest` | `sha256:` plus 64 lowercase hex for clean images |
 | Job record schema | Readable canonical records are schema 3 (frozen environment/deployment identity), schema 4 (locked-preset selector/alias/binding lock digests/parent chain), schema 5 (headless/workspace fields) and schema 6 (explicit data mounts/shared attach ledger); schema 1/2 records are rejected, never relabeled. All readable schemas require non-empty legacy internal `correlation_token` and matching `scheduler_binding` at load; schema-4+ preset records require matching `requested_selectors.target` and deployment identity target/deployment_id/queue/environment/partition metadata. Additive fields include `revision` (CAS), `auth_verified`/`auth_verified_at`, `scheduler_running_at`, `scheduler_status`/`scheduler_code`, `deployment_binding_digest`, `dispatch_lease`, and one-time host-key adoption marker/timestamp. Schema 6 adds frozen `data_handles`, `data_mounts`, `data_audience`, `data_audience_grants`, `data_plan_digest`, `data_attached_clients` and `data_activated_at`; schema 3/4/5 records remain readable with empty data, and old readers reject newer schema versions including schema 6 fail closed |
-| Data-directory grants | State under `<state-root>/data/`; record schema `schema_version = 1`; 32 pending requests per client/target (`rate_limited` 422); list limit 1..200 default 50; bounded regex <= 256 chars / <= 50000 scanned records; malformed/expired/cross-context cursor returns `invalid_cursor` 400; 32 unique handles per job sorted normalized; plan digest `sha256:<64hex>` (private includes full mount spec; shared uses client-independent mount facts/audience, excluding per-client grant IDs/revisions); activation decision window 60 s; `COMPUTEMCP_DATA_ACTIVATION_TIMEOUT` default 600 s range 1..3600 s; paths <= 1024 UTF-8 bytes and bind-safe (no `,`/`:`), protected destinations/roots (`/computemcp-runtime`, `/libx32`, managed homes/workspace) rejected; no expiry in v1 (`expires_at: null`); no TOML keys; helper capability `data_mounts_v1`; no implicit mounts, no automatic remount/restart/delete, single-node container launch scope |
+| Data-directory grants | State under `<state-root>/data/`; record schema `schema_version = 1`; 32 pending requests per client/target (`rate_limited` 422); list limit 1..200 default 50; bounded regex <= 256 chars / <= 50000 scanned records; malformed/expired/cross-context cursor returns `invalid_cursor` 400; 32 unique handles per job sorted normalized; plan digest `sha256:<64hex>` (private includes full mount spec; shared uses client-independent mount facts/audience, excluding per-client grant IDs/revisions); activation decision window 60 s; `COMPUTEMCP_DATA_ACTIVATION_TIMEOUT` default 600 s range 1..3600 s; paths <= 1024 UTF-8 bytes and bind-safe (no `,`/`:`), protected destinations/roots (`/computemcp-runtime`, `/libx32`, managed homes/workspace) rejected; no expiry in v1 (`expires_at: null`); no TOML keys; helper capability `data_mounts_v1`; no implicit mounts, no automatic remount/restart/delete, single-node container launch scope; headless retrieval rechecks grants/shared-use pre/post helper with the recorded plan digest |
+| Headless artifact and log retrieval | Tools `computeMCP_job_artifacts`/`computeMCP_job_artifact_download` and paged `computeMCP_job_logs`; routes `GET /v1/jobs/{job_id}/artifacts`, `/artifacts/read` and extended `/logs`; recorded `workspace` or `data_[A-Za-z0-9_-]{16,64}` mount only; relative POSIX paths <= 1024 UTF-8 bytes, components <= 255 bytes; list limit 1..100 default 50, streaming scan cap 5000 examined entries (including skipped entries), depth cap 8, canonical base64url cursor <= 4096 chars; read page 1..65536 default 65536; log paging offset >= 0 raw bytes, limit 4..32768 default 32768, bounded ANSI CSI 1024 bytes (`limit + 1024` raw page only for a CSI starting at the page offset); page text <= 65536 chars; helper response 256 KiB, gateway 262144 bytes; `sha256`/`artifact_version` 64 lowercase hex; atomic local download temp+replace with symlink/directory refusal and no partial output; current-bytes only, no snapshot/TTL/gateway copy/retention cleanup; owner-only headless logs and artifacts (no admin bypass), non-headless logs unchanged; bundle revision 3 capability `job_artifacts_v1`, gateway-first deploy |
 | State/draft permissions | State/draft dirs 0700, files 0600; protected deployment templates/manifests are read-only during jobs |
 
 ## 12. Rollback
@@ -2428,7 +2479,13 @@ back it up with the state root and keep historical requests separate from
 active/revoked grants. Upgrading requires a bundle helper advertising
 `data_mounts_v1`; freeze nonempty data submissions and drain schema-6 data jobs
 before downgrading to a gateway/helper that cannot read schema 6 or accept
-`DATA_PROBE`/`DATA_ACTIVATE` (older helpers fail closed). Revocation/release
+`DATA_PROBE`/`DATA_ACTIVATE` (older helpers fail closed). Headless artifact and
+log-paging retrieval requires bundle revision 3 capability `job_artifacts_v1`;
+deploy the gateway before the bundle, freeze retrieval before downgrading the
+gateway (an old gateway rejects the new manifest key fail-closed), and keep
+legacy log tails working without the capability. Retrieval reads current live
+bytes with no snapshot/TTL/gateway copy and never deletes workspace, data or
+job state. Revocation/release
 never deletes underlying data and requires explicit operator cancellation when
 full removal from a running container is needed.
 
@@ -2513,7 +2570,9 @@ Operator-only site validation, separate from repository tests:
 - Verify deployed `bundle-manifest.json` capability and contract negotiation
   (and helper `--capabilities` as an operator diagnostic) for
   `environment_support`, `job_name_binding_v1`, `stdout_stderr_separated`,
-  `test_only_estimate` and `build_manifest_v2`, `parser_version`/
+  `test_only_estimate`, `build_manifest_v2`, `headless_jobs_v1`,
+  `target_workspace_v1`, `data_mounts_v1` and `job_artifacts_v1`,
+  `bundle_revision` 3, `parser_version`/
   `parser_versions` (v5 overall; binding v4), `renderer_revision`/`inspect_kinds` equality,
   protected settings and manifest v2 verification, clean SIF/account
   verification, generation and writable locks, and that a second concurrent
@@ -2521,8 +2580,15 @@ Operator-only site validation, separate from repository tests:
   acquiring the writable-sandbox lock before generation, build, configure or
   home writes. Confirm an old deployed manifest fails
   closed for typed inspection/TEST_ONLY, managed known-ID observe/cancel and
-  new builds, and that a custom accounting lookback requires a helper that
-  accepts the additive OBSERVE field. Exercise federated accounting with and
+  new builds (and fails headless artifact/log-paging retrieval with
+  `unsupported_capability` while legacy logs work), and that a custom
+  accounting lookback requires a helper that
+  accepts the additive OBSERVE field. Verify headless retrieval on real
+  storage for exact workspace/data-handle bytes and sha256, current-bytes
+  mutations, logs over 32 KiB reconstruction, traversal/symlink rejection,
+  grant/shared-workspace revocation fail-closed codes, route-closed/expired
+  codes, owner-only no-admin-bypass, no extra job allocation and
+  Docker/Podman/Apptainer x host-key off/secured coverage (all six cells). Exercise federated accounting with and
   without a configured cluster: `--clusters=<cluster>`, `--local`, `Cluster`
   row filtering and cluster recovery from `sacct`. Confirm the helper scopes
   `sacct`/`sacctmgr` with the configured route cluster and uses `--local`

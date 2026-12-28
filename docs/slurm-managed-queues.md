@@ -72,6 +72,7 @@ of the idle watcher. Containerless host access requires explicit
 | Status, wait, diagnose, accounting | Current access to the owned record. Scheduler queries additionally require the enabled inspection operation. Another client's private job is never exposed. |
 | Stop | Existing authorized private owner or operator, with exact managed-record and verified scheduler binding to the live job. Ambiguous/recycled/mismatched evidence refuses cancellation (zero `scancel` calls) and retains quota; a documented residual verify-to-cancel race remains because Slurm has no atomic verify+scancel. After revocation, operator cleanup and reconciliation remain available. |
 | Data-directory request/approval/mounts | Request creation/list/cancel/status and own-grant release need the authenticated client; operator approval, denial, proactive grants, cross-client inspection and revocation of others require explicit `admin = true`. Effective job selection requires an active grant for the caller's current identity generation and target; shared jobs require audience-wide compatible grants (eligible non-admin shared-use clients for the pinned queue/environment) and exactly matching mounts on reuse. A data grant never grants queue, target or environment access; handles are not authorization. |
+| Headless artifact list/download and log paging | Owner-only for private managed headless jobs: the owning client with current target access and an open target route. `admin = true` has no bypass for headless log reads (legacy or paging) or artifacts; an administrator requesting another owner's headless job receives the same 404 `not_found` as a foreign or unknown job id. Non-headless logs keep the existing administrator behavior. Artifacts require a terminal record, complete managed binding and a recorded `workspace` or `data_...` mount; data mounts recheck current grants before and after the helper call, and shared workspace scope rechecks current shared-use before and after the helper call. Retrieval never allocates or mutates a job, endpoint, container or mount. |
 | Install, reload, change policy, edit ACLs | Existing operator control plane only. No MCP tool exists for configuration writes, installation, reload or raw argv. Draft confirmation and the `association_confirmed` create field are admin-only (`admin = true`, which grants full target/queue/environment access across configured targets); clients cannot confirm their own proposed association. |
 
 Administrative `computeMCP-gatewayctl` credentials may substitute for client
@@ -1703,12 +1704,18 @@ Slurm writes a headless job's stdout and stderr to protected per-job files
 `<storage-root>/<target>/state/jobs/<job_id>/slurm-<slurm_job_id>.out` and
 `.err`; the same directory holds `result.json` with `exit_code`, `state`,
 `job_id`, `slurm_job_id` and `finished_at`. `computeMCP_job_logs` (or
-`GET /v1/jobs/{job_id}/logs?stream=both|stdout|stderr`) returns at most 32 KiB
-per selected stream, sanitized for control characters, plus the small result
-summary. Missing logs while a job is pending report `available: false` with a
-safe `code`; a foreign or unknown job id returns the same not-found answer.
-Start-time Slurm rejection messages still appear in the submission error
-diagnostics; logs are bounded and owner-scoped.
+`GET /v1/jobs/{job_id}/logs?stream=both|stdout|stderr`) defaults to at most
+32 KiB per selected stream, sanitized for control characters, plus the small
+result summary. Missing logs while a job is pending report `available: false`
+with a safe `code`; a foreign or unknown job id returns the same not-found
+answer. Start-time Slurm rejection messages still appear in the submission
+error diagnostics; logs are bounded and owner-scoped.
+
+Headless log reads (legacy tail and paging) are owner-only with no
+administrator bypass. An `admin = true` client requesting another owner's
+headless job receives the same 404 `not_found` as a foreign or unknown job id.
+Non-headless logs keep their existing authorization behavior, including the
+administrator non-headless 400 path.
 
 Headless submission and shared-job workspace mounting are gated on helper
 manifest capabilities `headless_jobs_v1` and `target_workspace_v1`. The helper validates the payload
@@ -1718,6 +1725,247 @@ creates the expected leaf directory with mode `0700`; and
 code. Symlink, traversal and overlap checks reject a workspace that crosses
 state, deploy, environment, image or home trees. The workspace exposes shared
 data only inside the container namespace; it does not grant host access.
+
+#### Artifact and full-log retrieval for completed headless jobs
+
+Completed headless jobs have no SSH or container endpoint, but they can expose
+recorded workspace files, one recorded data-handle directory and complete
+stdout/stderr without allocating a second job, opening an endpoint, starting a
+container, activating data or mutating job state. Retrieval reads current file
+bytes over the existing authenticated target route and typed `OBSERVE` helper
+operation; it accepts only the job's recorded mounts and relative paths, never
+host paths, and every call is a read-only operation.
+
+MCP surface (HTTP routes in section 7.3). Existing `computeMCP_file_*` tools
+remain endpoint-scoped and still return `headless_no_endpoint` for a headless
+job; retrieval uses only the dedicated tools and routes below:
+
+- `computeMCP_job_artifacts(job_id, mount, path="", recursive=false,
+  cursor=null, limit=50)` lists directories and regular files under the
+  recorded workspace or one recorded data handle. `mount` is `workspace` or
+  the exact recorded handle matching `data_[A-Za-z0-9_-]{16,64}`, never a raw
+  path or destination alias. `path` is relative POSIX text, empty only for the
+  mount root. Entries
+  contain relative `path`, `type` (`file` or `directory`) and `size` (`null`
+  for directories); symlinks and special files are skipped, never followed.
+  `limit` is 1..100 (default 50), the cursor is opaque canonical base64url
+  (no padding) of canonical JSON with at most 4096 characters, and non-canonical
+  or malformed cursors return 400 `invalid_cursor`. Entries are sorted
+  globally by full relative POSIX path string for both flat and recursive
+  listings, so resumption with a cursor is stable across sibling
+  directories. A page cut by `limit` returns `next_cursor` with
+  `truncated=false` and `complete=false`; the bounded scan cap (5000 examined
+  entries including skipped symlinks and special files) or recursion depth cap
+  (8) returns the gathered entries with
+  `truncated=true`, `complete=false`, `next_cursor=null`; `complete` is true
+  only when `next_cursor` is null and not truncated. The response carries
+  `job_id`, `target`, `run_mode="headless"`, `mount`, `path`, `recursive`,
+  `entries`, `next_cursor`, `truncated`, `complete` and guarded `result`.
+- `computeMCP_job_artifact_download(job_id, mount, path, local_path)`
+  downloads the exact current bytes of one recorded workspace or data-handle
+  file to a local Terok path atomically. `path` must be a non-empty relative
+  file path. The handler refuses a symlink or directory destination, creates
+  missing parent directories, writes to a same-directory temporary file
+  created exclusively, hashes the exact bytes, preserves the existing file
+  mode when replacing, and atomically replaces the destination only after the
+  full verified page loop succeeds. Any failure removes the temporary file
+  and leaves the destination untouched; zero-byte files create an empty file.
+  The response carries `job_id`, `target`, `mount`, `path`, `local_path`,
+  `size`, `bytes_written`, cumulative `sha256`, `complete=true`,
+  `truncated=false`, `pages` and guarded `result`.
+- The internal read route `GET /v1/jobs/{job_id}/artifacts/read` serves bounded
+  exact-byte pages to the download loop. Query `mount`, non-empty relative
+  `path`, optional `offset` (default 0, at least 0), optional `limit` (1..65536,
+  default 65536) and optional `version` (64 lowercase hex). A page response
+  carries `size`, `offset`, `next_offset`, `eof`, `complete`, `truncated`,
+  `bytes_read`, lowercase hex `sha256` of the raw page, strict base64
+  `data_base64`, opaque 64-hex `artifact_version` and guarded `result`.
+  `offset == size` and `offset > size` return an empty EOF page with
+  `next_offset=size`; negative or non-integer offsets are rejected at the
+  boundary. The download loop passes the previous page's `artifact_version` as
+  `version` on the next request and requires constant size, contiguous offsets,
+  matching page checksum, a stable version, progress unless EOF and the final
+  total size; a version, size or content change between pages or during a page
+  returns 409 `artifact_changed` and publishes no partial file. There is no MCP
+  page-read tool; large exact-byte downloads stay out of the MCP JSON response,
+  matching `computeMCP_file_download`.
+- `computeMCP_job_logs(job_id, stream="both", offset=null, limit=null)` keeps
+  the legacy 32 KiB tail byte-compatible when both `offset` and `limit` are
+  omitted. Supplying `offset` switches to raw log-file byte-offset paging;
+  `limit` defaults to 32768 and accepts 4..32768, and `limit` without `offset`
+  returns 400 `invalid_request`. Paging adds `paging=true`, `offset` and
+  `limit` and returns per selected stream: sanitized page text, `present`,
+  `offset`, `next_offset`, `size`, `eof`, `complete`, `truncated` and guarded
+  `result`. `stream="stdout"` or `"stderr"` removes the other stream's fields
+  exactly like legacy; `stream="both"` returns both streams at the same
+  requested offset and callers must continue each stream independently with
+  its own offsets and size. An absent log file reports `present=false`, empty
+  text, `size=null`, `next_offset=offset`, `eof=true`, `complete=true`,
+  `truncated=false`. A page returns at most `limit` raw bytes except that a
+  valid bounded ANSI CSI sequence (at most 1024 bytes) starting at the page
+  offset may complete within `limit + 1024` raw bytes; callers always continue
+  with the returned `next_offset`. Non-EOF pages cut only at a valid UTF-8
+  scalar boundary or before a bounded CSI sequence; EOF pages sanitize all
+  remaining bytes. Sanitization is deterministic per byte and shared with the
+  legacy tail: controls map to spaces except newline/tab, invalid UTF-8 bytes
+  map to `U+FFFD` one byte at a time, ANSI CSI sequences up to 1024 bytes are
+  stripped and longer or incomplete sequences stay literal. Concatenating
+  pages from offset 0 by following `next_offset` equals the full sanitized log.
+  Logs have no checksum because sanitization transforms raw bytes; artifacts
+  return `sha256`. Result metadata is guarded on every page: a missing,
+  unreadable, symlinked or malformed `result.json`, or one whose `job_id` or
+  `slurm_job_id` disagrees with the record, becomes `result=null` and never
+  fails the page. Legacy log output, codes, truncation booleans, parser
+  compatibility and result handling are otherwise unchanged.
+
+Current-bytes semantics, route prerequisite and retention:
+
+- Workspace and data files are read from the live recorded storage at request
+  time. Mutations after job completion are visible on the next request: added
+  or removed files change listings, and changed content yields new bytes and
+  new `sha256`. There is no completion snapshot, no gateway copy, no TTL and no
+  gateway-managed artifact retention or cleanup. Changing a file during a page
+  or between download pages returns `artifact_changed` instead of mixed bytes.
+  Change detection compares dev/inode/size/mtime_ns/ctime_ns around each read;
+  a same-size in-place write on a filesystem whose timestamps stay unchanged
+  within a coarse timestamp tick can go undetected until metadata changes.
+  Sites own cleanup of cluster job state, workspaces and data directories;
+  retrieval never deletes workspace, data files or job state. An owned
+  terminal record whose cluster state, settings or data plan is missing returns
+  `job_expired`; other unavailable or unsafe states return `job_unavailable`.
+- Both artifact routes and log paging require the target's authenticated route
+  to be live before helper dispatch. A closed or disconnected route returns
+  503 `job_unavailable` (`target-open` with `--2fa` when required reopens it);
+  legacy log tail keeps its existing capability-fallback behavior. Missing
+  deployed helper capability `job_artifacts_v1` returns 409
+  `unsupported_capability`; an unavailable helper, timeout, truncated output,
+  malformed page or transport failure returns 503 `job_unavailable` before
+  dispatch or an HTTP 200 `available=false` envelope for post-dispatch legacy
+  and paging log failures per section 7.3. Retrieval never allocates an extra
+  job or scheduler allocation; the job, scheduler id, record and mounts stay
+  unchanged.
+
+Authorization, mounts, path confinement and grants:
+
+- Artifact requests accept owner-private managed terminal headless records
+  only. Unknown, foreign, hidden or administrator non-owner headless job ids
+  return 404 `not_found`; shared, non-headless or non-private records return
+  400 `invalid_request`; incomplete managed bindings return 409
+  `incomplete_binding`; owned non-terminal records return 409
+  `job_not_started`. The owner must still have current target access. Headless
+  log reads in both modes enforce the same owner-only 404 rule with no
+  administrator bypass.
+- Workspace access requires the recorded `workspace_scope` and
+  `workspace_mode`, the recorded `workspace_dir` matching the target layout and
+  a deployed `target_workspace_v1`; missing or unrecorded selections return 409
+  `mount_not_selected` for artifact workspace requests, while a layout mismatch
+  or unavailable root returns 503 `job_unavailable`. Paged log retrieval
+  applies the same recorded workspace layout check when the record has a
+  workspace selection and accepts a log record with no workspace selection. A
+  shared workspace scope additionally requires current shared-use authorization
+  before helper dispatch and again after the helper result; absent or revoked
+  authorization returns 403 `data_access_denied` and discards any helper
+  result. Private workspace scope has no shared-use check.
+- Data-handle access requires the exact handle in the record's recorded
+  `data_handles`/`data_mounts`; an unrecorded handle returns 409
+  `mount_not_selected`. The gateway requires a valid `sha256:<64hex>`
+  `record.data_plan_digest` when data handles are recorded (otherwise 503
+  `job_unavailable`), reconstructs the frozen plan and rechecks current grants
+  both before helper dispatch and after the helper result. Paged log retrieval
+  rechecks all recorded data handles this way even though logs do not select a
+  single mount. Current grant or source failures map to `data_grant_revoked`
+  409, `data_not_found` 404, `data_access_denied` 403, `data_source_changed`
+  422 and `shared_data_access_conflict` 409 (unknown failures map to
+  `data_access_denied`), and discard helper bytes. The helper derives allowed
+  roots only from protected frozen settings and the persisted `data-plan.json`,
+  requires the plan digest to match the expected digest sent by the gateway and
+  rejects missing, malformed or mismatched plans.
+- Paths are confined to the derived root with component-by-component
+  descriptor-relative traversal and no symlink following at the root, any
+  intermediate component or the final entry. The root and every directory open
+  use `O_DIRECTORY|O_NOFOLLOW` with device/inode verification; final reads use
+  `O_RDONLY|O_NOFOLLOW|O_NONBLOCK` so FIFO or device swaps cannot block, and a
+  regular-file device/inode/size/mtime/ctime identity token is computed before
+  and after the read. Requested paths reject absolute paths, `.`/`..`
+  components, duplicate or trailing slashes, backslashes, NUL/control/Cc/Cf
+  characters, non-UTF-8/surrogate text, components over 255 bytes and paths
+  over 1024 UTF-8 bytes; static errors never echo submitted paths. A root
+  overlapping protected state, storage, environment, image, writable, host
+  home or bundle paths, or root `/`, is rejected. Symlinks return 400
+  `symlink_rejected`, traversal or existing wrong types return 400
+  `invalid_request`, and missing components (intermediate directory or final
+  entry) return 404 `artifact_not_found`.
+- Retrieval writes nothing: no workspace or data writes even when the recorded
+  mount is `rw`, no chmod, rename, unlink, remount, data activation, container
+  start, job submission, cancellation or job-record mutation. Audit records
+  use operations `job_artifacts` and `job_artifact_read` (logs keep
+  `job_logs`) and carry principal, target, job id, code/status and correlation
+  id without relative artifact paths, file bytes, host paths or raw helper
+  output.
+
+Safe code and status contract:
+
+| Condition | Artifact routes | Log paging (`offset` supplied) | Legacy log tail |
+|---|---|---|---|
+| Invalid params or `limit` without `offset` | 400 `invalid_request` | 400 `invalid_request` | 400 `invalid_request` |
+| Unknown/foreign job or admin non-owner headless | 404 `not_found` | 404 `not_found` | 404 `not_found` (owner-only headless) |
+| Non-headless/shared/non-private; non-headless admin | 400 `invalid_request` | 400 `invalid_request` | 400 `invalid_request` (existing) |
+| Incomplete binding / missing target | 409 `incomplete_binding` / 404 `not_found` | HTTP 200 `available=false` same codes | HTTP 200 `available=false` existing codes |
+| Owned non-terminal artifact request; pending/no slurm id logs | 409 `job_not_started` | HTTP 200 `available=false, code="job_not_started"` | HTTP 200 `available=false, code="job_not_started"` |
+| Terminal owned record missing cluster state/settings/plan | 409 `job_expired` | HTTP 200 `available=false, code="job_expired"` (non-terminal `logs_unavailable`) | existing helper code mapping |
+| Unreadable/unsafe helper state, settings, plan or mount root; corrupt persisted data plan in record | 503 `job_unavailable` or 503 `state_corrupt` (corrupt persisted data plan in record) | 503 `state_corrupt` (corrupt persisted data plan in record) or 503 `job_unavailable` (missing/invalid recorded digest); helper state/settings/plan/mount-root failures return HTTP 200 `available=false` mapped code | existing helper code mapping |
+| Route closed or helper unavailable pre-dispatch | 503 `job_unavailable` | 503 structured `job_unavailable` | existing capability fallback |
+| Missing required deployed capability, or old helper `unknown_field`/`unsupported_operation` | 409 `unsupported_capability` | 409 structured `unsupported_capability` pre-dispatch; HTTP 200 `code="unsupported_capability"` post-dispatch | existing codes; legacy tail requires no `job_artifacts_v1` |
+| Helper transport failure, timeout, truncated or malformed output/parser post-dispatch | 503 `job_unavailable` | HTTP 200 `available=false, code="job_unavailable"` | existing `logs_unavailable` / `malformed_logs_response` |
+| Unrecorded/malformed workspace or handle | 409 `mount_not_selected` | n/a for request handles (no mount selection; absent workspace selection is valid); malformed recorded workspace returns 409 `mount_not_selected` or 503 `job_unavailable`, layout mismatch returns 503 `job_unavailable` | n/a |
+| Shared workspace shared-use absent/revoked | 403 `data_access_denied` | 403 `data_access_denied` (when workspace scope is shared) | n/a |
+| Data grant/source revoked, missing, changed or denied | 409 `data_grant_revoked` / 404 `data_not_found` / 422 `data_source_changed` / 403 `data_access_denied` / 409 `shared_data_access_conflict` | same mapping for all recorded data handles | existing |
+| Path traversal, absolute, control or wrong type | 400 `invalid_request` | n/a | n/a |
+| Symlink root/component/final | 400 `symlink_rejected` | n/a | n/a |
+| Missing artifact file or intermediate directory | 404 `artifact_not_found` | n/a | n/a |
+| Mid-read mutation or page version mismatch | 409 `artifact_changed` | n/a | n/a |
+| Non-canonical or malformed cursor | 400 `invalid_cursor` | n/a | n/a |
+| List scan/depth cap | HTTP 200 `truncated=true, complete=false, next_cursor=null` | n/a | n/a |
+| Offset at or beyond size | HTTP 200 empty EOF page (`next_offset=size`) | HTTP 200 empty EOF page | n/a |
+| Logs not created | n/a | HTTP 200 `available=false, code="logs_not_created"` (unless result present) | HTTP 200 `available=false, code="logs_not_created"` |
+
+Capability compatibility and deploy order:
+
+- Retrieval is an additive capability flag `job_artifacts_v1` on the shipped
+  bundle manifest (helper protocol 1, mux protocol 3, typed operations
+  unchanged; the existing `OBSERVE` operation accepts additive request fields
+  and returns new artifact list/read and log-paging records). The manifest
+  `bundle_revision` is 3; the helper advertises `job_artifacts_v1` in
+  `--capabilities`. Artifact list/read responses use
+  `computemcp-slurm-artifact-list-v1` and
+  `computemcp-slurm-artifact-read-v1`; paged logs keep
+  `computemcp-slurm-logs-v1`. These response parser checks are separate from
+  the manifest `parser_versions` mapping.
+- Upgrade the gateway first, then deploy the bundle. An old gateway rejects
+  the unknown `job_artifacts_v1` manifest key fail-closed and reports the
+  helper unavailable; never rely on it ignoring the key. A new gateway reading
+  an old deployed manifest treats `job_artifacts_v1` as false and rejects
+  artifacts and paged logs with 409 `unsupported_capability` while legacy logs,
+  `OBSERVE` and `SUBMIT` remain functional. An old helper that receives the
+  additive fields rejects them with `unknown_field`; the gateway maps that to
+  409 `unsupported_capability` for artifacts and paged logs (HTTP 200 envelope
+  `code="unsupported_capability"` for paged logs post-dispatch). There is no
+  silent fallback, no new typed operation and no auto-redeploy bypass; the
+  bundle content digest triggers redeploy of the changed bundle on the next
+  connect. Deployed revision 2 remains readable: `bundle_revision` 3 signals
+  the capability addition and has no functional equality gate.
+
+Retrieval response and helper bounds stay below the existing limits: helper
+request 65536 bytes and response 256 KiB; gateway response 262144 bytes with
+`ensure_ascii=False` (an unexpected overflow maps to `response_too_large` 503);
+artifact page bytes 1..65536; artifact list page 1..100 default 50; scan cap
+5000 examined entries including skipped entries and depth cap 8; relative path
+at most 1024 UTF-8 bytes and each
+component at most 255 bytes; canonical cursor at most 4096 characters; log page
+4..32768 default 32768 with at most 1024 extra raw bytes only to complete a
+bounded CSI sequence starting at the page offset; log page text at most 65536
+characters. Artifact and log-paging `OBSERVE` requests cost 1 remote operation
+like other `OBSERVE` calls.
 
 ### 5.4 Diagnose an owned job
 
@@ -2259,6 +2507,24 @@ stopping a running simulation to add a mount. Detach/reattach to the same
 running container preserves frozen mounts; recreating a container is a new
 activation requiring current authorization.
 
+Headless artifact listing/download and log-paging retrieval recheck the
+recorded data selection on every request. The gateway requires a valid
+`sha256:<64hex>` `record.data_plan_digest` when data handles are recorded (else
+fail closed with 503 `job_unavailable`), strips the prefix to send
+`expected_data_plan_digest` to the helper, reconstructs the frozen plan and
+rechecks current grants before helper dispatch and again after the helper
+result (`data_grant_revoked` 409, `data_not_found` 404, `data_access_denied`
+403, `data_source_changed` 422, `shared_data_access_conflict` 409; unknown
+failures map to `data_access_denied`). The helper derives data roots only from
+validated frozen settings and the persisted `data-plan.json`, requires the plan
+digest to match `sha256:` plus the expected digest and rejects missing,
+malformed or mismatched plans; a workspace-only job sends null and rejects an
+unexpected plan. Retrieval also verifies the recorded workspace layout when a
+workspace selection is recorded, and a shared workspace scope rechecks current
+shared-use authorization before and after the helper result (403
+`data_access_denied` when absent or revoked). Retrieval never mounts,
+activates, remounts or mutates data.
+
 #### Errors, audit and limitations
 
 Stable codes: `data_not_found` (404), `data_access_denied` (403),
@@ -2479,7 +2745,9 @@ exit 2, and bootstrap prints the shorthand `--access-target` approval command (c
 | `computeMCP_target_draft` | `computeMCP_target_draft(source_target, partition, name, overrides=None, walltime=None, association=None, previous=None, environment=None)`. Offline draft with redacted artifacts and incomplete markers; v2 pending trust omits the host pin. |
 | `computeMCP_job_test` | `computeMCP_job_test(target, draft_id=None, revision=None, queue=None, walltime=None, overrides=None, environment=None)`. Dedicated TEST_ONLY route; exactly one selector form (draft form rejects environment); never creates a job. |
 | `computeMCP_job_diagnose` | `computeMCP_job_diagnose(job_id, environment=None)`. Owned job projection; no cancellation or resubmission. |
-| `computeMCP_job_logs` | `computeMCP_job_logs(job_id, stream="both")`. Bounded, sanitized Slurm stdout/stderr and result summary for a headless private job; `stream` is `both`, `stdout` or `stderr`; returns `available: false` with a safe `code` when logs are not created yet. |
+| `computeMCP_job_artifacts` | `computeMCP_job_artifacts(job_id, mount, path="", recursive=False, cursor=None, limit=50)`. Owner-only terminal headless artifact listing for recorded `workspace` or exact recorded `data_...` handle; relative POSIX paths, bounded 1..100 page, canonical cursor <= 4096 chars, 5000-entry/8-depth caps, symlinks/special files skipped; returns entries with path/type/size, next_cursor, truncated, complete and guarded result. |
+| `computeMCP_job_artifact_download` | `computeMCP_job_artifact_download(job_id, mount, path, local_path)`. Owner-only atomic exact-current-bytes download of one recorded workspace/data-handle file to a local Terok path via bounded internal read pages; refuses symlink/directory destination, removes temp on failure, returns size, bytes_written, cumulative sha256, complete=true, truncated=false, pages and guarded result. |
+| `computeMCP_job_logs` | `computeMCP_job_logs(job_id, stream="both", offset=None, limit=None)`. Bounded, sanitized Slurm stdout/stderr and result summary for a headless private job; omitting both paging params keeps the legacy 32 KiB tail; `offset` selects raw-byte paging (`limit` 4..32768 default 32768) with paging, offset/next_offset/size/eof/complete/truncated fields per stream; `stream` is `both`, `stdout` or `stderr`; returns `available: false` with a safe `code` when logs are not created yet. Legacy tail requires no `job_artifacts_v1`. |
 | `computeMCP_data_request` | `computeMCP_data_request(target, path, access, reason, label=None, request_id=None)`. Request approval for a directory (`ro`/`rw` explicit); returns pending request promptly; never blocks/probes/grants. `request_id` is an idempotency key. |
 | `computeMCP_data_requests` | `computeMCP_data_requests(target=None, status="pending", cursor=None, limit=None)`. Own requests; status `pending`/`approved`/`denied`/`cancelled`/`all`; limit 1..200; returns `{"items","next_cursor"}`. |
 | `computeMCP_data_request_status` | `computeMCP_data_request_status(request_id)`. Own request detail including decision and approved resource/grant metadata; foreign/unknown share `data_not_found`. |
@@ -2520,7 +2788,9 @@ New or extended endpoints, relative to `/v1`:
 | `POST /targets/{target}/drafts/{draft_id}/installer-preview` / `installer-apply` | Admin-only offline installer preview/apply with expected revision/digest; apply requires `expected_revision` (400 `expected_revision_required` when absent); unresolved artifacts are rejected. |
 | `POST /targets/{target}/sbatch-test` | Closed body with exactly one of `{draft_id, revision}` or `{queue, walltime?, overrides?, environment?}`; returns `SchedulerTestResult`; never creates a job record. |
 | `POST /jobs/{job_id}/diagnose` | Owned/operator-visible job diagnosis mapping; v2 optional `environment` filter. |
-| `GET /jobs/{job_id}/logs` | Bounded headless job logs (`stream=both|stdout|stderr`); owner/operator authorization, sanitized stdout/stderr and `result.json` summary. |
+| `GET /jobs/{job_id}/logs` | Headless job logs (`stream=both|stdout|stderr`); optional `offset` (at least 0) and `limit` (4..32768, requires `offset`) select raw-byte paging, omitted keeps the legacy 32 KiB tail. Headless log reads are owner-only with no administrator bypass (non-headless logs keep existing authorization); sanitized stdout/stderr, guarded `result.json` summary and safe unavailable codes; paging returns per-stream offset/next_offset/size/eof/complete/truncated fields. |
+| `GET /jobs/{job_id}/artifacts` | Owner-only terminal headless artifact listing over recorded `workspace` or exact `data_...` mount; query `mount`, optional `path` (default empty root), `recursive` (`true`/`false` strict), `cursor` (canonical <= 4096 chars), `limit` (1..100 default 50); unknown query keys rejected 400; returns entries, `next_cursor`, `truncated`, `complete` and guarded `result`; structured errors. |
+| `GET /jobs/{job_id}/artifacts/read` | Owner-only terminal headless bounded exact-current-bytes page read for download: query `mount`, non-empty relative `path`, optional `offset` (>= 0, default 0), `limit` (1..65536 default 65536), `version` (64 lowercase hex); returns size, offsets, eof/complete/truncated, bytes_read, page sha256, strict base64 data, `artifact_version` and guarded `result`; unknown query keys rejected 400; structured errors. |
 | `POST /jobs/{job_id}/cancel` | Existing job stop retained. |
 | `POST /jobs/{job_id}/detach` | Detach the job relay without cancelling the scheduler job. |
 
@@ -2611,7 +2881,8 @@ Error mapping for new interfaces:
 | Scheduler submit outcome is lost/ambiguous | 503 with audit code `submission_uncertain` and record `uncertainty_code = submit_uncertain`; charge retained for reconciliation, never automatically retried; use `target-open` to reconcile or admin `job-release` only when confirmed absent. |
 | Alias on a denied surface or job route without matching explicit job id | 403 `operation_denied` for an authorized alias; 404 `not_found` for unknown/ungranted aliases; never falls back to direct target access. |
 | Data directory source/destination or shared selection conflict | 422 `data_source_protected`/`data_source_invalid`/`data_source_missing`/`data_source_not_directory`/`data_source_changed`/`data_source_unavailable`/`rate_limited` (pending cap); 409 `mount_path_conflict`/`shared_data_access_conflict`/`data_grant_revoked`/`request_state_conflict`/`route_required`; 403 `data_access_denied`; 404 `data_not_found` (identical for foreign/unknown); 400 `invalid_regex`/`invalid_cursor`; 504 `data_activation_timeout`; 409 `data_capability_missing`; 503 `state_corrupt`. No path/grant existence leakage; never fall back to raw mounts or implicit selection. |
-| Unsupported helper/site feature, transport loss, timeout, stale/truncated/unavailable data | Explicit `unsupported`, `unavailable` or timeout/inconclusive code; never try a less restricted command or fall back to a direct submit path. Helpers without `environment_support` fail closed with 409 `unsupported` on managed environment plans; helpers without `data_mounts_v1` fail closed on nonempty data selections with `data_capability_missing`/unsupported capability. |
+| Headless artifact/log retrieval conditions | 404 `not_found` (unknown/foreign/admin non-owner headless), 400 `invalid_request` (non-headless/shared/non-private, traversal/absolute/control/wrong type), 409 `incomplete_binding`, 409 `job_not_started` (artifact non-terminal or paged/slurm-pending logs envelope), 409 `job_expired` (terminal owned record missing cluster state/settings/plan; paging logs envelope), 503 `job_unavailable` (route closed, helper unavailable/timeout/malformed/transport, unreadable/unsafe/corrupt helper state/settings/plan/mount root) or 503 `state_corrupt` (corrupt persisted data plan in record), 409 `unsupported_capability` (missing deployed `job_artifacts_v1` or old helper `unknown_field`/`unsupported_operation`; paging logs envelope post-dispatch), 409 `mount_not_selected`, 403 `data_access_denied` (shared workspace shared-use absent/revoked or data denied), `data_grant_revoked`/`data_not_found`/`data_source_changed`/`shared_data_access_conflict`, 400 `symlink_rejected`, 404 `artifact_not_found`, 409 `artifact_changed`, 400 `invalid_cursor`. Legacy log tail keeps its existing codes and requires no `job_artifacts_v1`. List scan/depth caps and offset >= size are HTTP 200 success envelopes with `truncated=true`/empty EOF page. |
+| Unsupported helper/site feature, transport loss, timeout, stale/truncated/unavailable data | Explicit `unsupported`, `unavailable` or timeout/inconclusive code; never try a less restricted command or fall back to a direct submit path. Helpers without `environment_support` fail closed with 409 `unsupported` on managed environment plans; helpers without `data_mounts_v1` fail closed on nonempty data selections with `data_capability_missing`/unsupported capability. Helpers without `job_artifacts_v1` reject artifact and log-paging requests with `unsupported_capability` (legacy logs stay functional). |
 
 ### 7.4 `computeMCP-slurm` read-only shim
 
@@ -2923,14 +3194,19 @@ a denied managed request.
   rejected; TEST_ONLY is never downgraded to submit. The remote mux helper
   executes only the fixed sibling operations helper, never a shell or generic
   exec.
-- The bundle ships and validates `bundle-manifest.json` (bundle revision 2,
+- The bundle ships and validates `bundle-manifest.json` (bundle revision 3,
   helper protocol 1, renderer `computemcp-slurm-renderer-v2`, parser version
   `computemcp-slurm-ops-parser-v5`, `parser_versions` for
   `sinfo-delimited-v2`, `squeue-delimited-v4`, `sacct-delimited-v3`,
   `sacctmgr-delimited-v1`, `squeue-binding-v4`, `sacct-binding-v4` and
   `sbatch-delimited-v1`, declared file list, and additive capability booleans
   `environment_support`, `job_name_binding_v1`, `stdout_stderr_separated`,
-  `test_only_estimate` and `build_manifest_v2`). Federated accounting rows
+  `test_only_estimate`, `build_manifest_v2`, `headless_jobs_v1`,
+  `target_workspace_v1`, `data_mounts_v1` and `job_artifacts_v1`). Helper
+  artifact list/read records use parser versions
+  `computemcp-slurm-artifact-list-v1` and
+  `computemcp-slurm-artifact-read-v1`; paged logs keep
+  `computemcp-slurm-logs-v1`. Federated accounting rows
   carry `Cluster` (13 accounting fields; binding rows 10 without Comment) and `sacct` queries
   use `--clusters=<cluster>` when a cluster is known and `--local` otherwise;
   the gateway sends `cluster` only to accounting/own-association queries using
@@ -2950,15 +3226,21 @@ a denied managed request.
   route connection (local shipped manifest only for in-process adapters),
   rejects a deployed `parser_version`/`parser_versions`, `renderer_revision` or
   `inspect_kinds` set mismatch before dispatch, and checks response
-  `parser_version` for inspection, `TEST_ONLY` and managed `OBSERVE`; helper
-  `--capabilities` remains an operator diagnostic. An explicitly advertised
+  `parser_version` for inspection, `TEST_ONLY`, managed `OBSERVE` and artifact
+  list/read records (paged logs validate `computemcp-slurm-logs-v1`, legacy
+  tail stays parser-version tolerant); helper `--capabilities` remains an
+  operator diagnostic. An explicitly advertised
   `inspect_kinds` list is authoritative, so generic `INSPECT` never widens it
   and an empty list fails closed. Known-ID managed
   observe/cancel requires `job_name_binding_v1` and fails closed without numeric
   fallback on an old deployed manifest; typed inspection/TEST_ONLY require
   `stdout_stderr_separated` (and `test_only_estimate` for TEST_ONLY); build
   generation requires `build_manifest_v2` and manifest format version 2; mixed
-  or partial build settings fail closed.
+  or partial build settings fail closed. Artifact list/download and log paging
+  require `job_artifacts_v1` (plus `headless_jobs_v1`,
+  `target_workspace_v1` and `data_mounts_v1` for data mounts) and fail closed
+  with 409 `unsupported_capability` when missing; legacy log tail does not
+  require `job_artifacts_v1`.
 - Host-key verification stays enforced for target and container hops. Drafts
   never acquire host keys, build images or start containers. A draft can be
   scheduler-tested while its container SSH identity remains explicitly pending
@@ -3056,14 +3338,18 @@ Before enabling a site, verify that:
 - Structured `slurm_audit` JSON records cover allowed and denied operations
   (including preview, sbatch/shared, slurm/capabilities, drafts/draft-confirm,
   sbatch-test, diagnose, connect/open/refresh, cancel, detach, job-release,
-  exec, sessions, files and reload) with correlation ID (validated
+  exec, sessions, files, reload, headless logs, `job_artifacts` and
+  `job_artifact_read`) with correlation ID (validated
   `X-Correlation-ID` header or generated `corr-...`), principal, operation,
   target, outcome/code, HTTP status, safe environment/deployment identifiers,
   plan digest and policy revision, job id where authorized, bounded sanitized
   reason/operator/scheduler evidence, effective resource vector where
   available (nodes/gpus/cpus/memory_mib) and non-negative `duration_ms`.
-  Secrets, scripts, raw scheduler output and foreign job identifiers are never
-  logged. The gateway writes audit records to its logger and keeps no
+  Secrets, scripts, raw scheduler output, foreign job identifiers, relative
+  artifact paths, file bytes and host paths are never logged; headless
+  artifact/log audit records start before authentication so denied requests
+  keep the operation name, and include job id/target after authorization. The
+  gateway writes audit records to its logger and keeps no
   gateway-managed audit file or in-memory archive; retention is whatever the
   operator's logging configuration provides. Scheduler diagnostics are treated
   as data, never as instructions.
@@ -3107,6 +3393,26 @@ cannot retract already-running processes until the shared container stops.
 Audit logs record actor/target/request/grant/job IDs, revisions and correlation
 IDs without data contents, credentials or full sensitive environments.
 
+Headless artifact and log retrieval is read-only and bound to recorded mounts.
+It never allocates a job or scheduler allocation, starts a container, opens an
+SSH/container endpoint, sends a data activation, remounts or writes workspace or
+data files (an `rw` workspace is still read-only for retrieval), and never
+modifies a job record. Artifact paths reject traversal, absolute paths,
+controls, symlink components/final entries and special files through
+descriptor-relative `O_NOFOLLOW` opens with device/inode checks. The helper
+derives allowed roots from protected frozen settings and the digest-checked
+`data-plan.json`, never from request paths; requested paths are relative POSIX
+text and errors never echo them. Data grants are rechecked before and after the
+helper result, shared workspace scope rechecks current shared-use before and
+after the result, and mid-read identity or page-version changes return
+`artifact_changed` instead of mixed bytes. Reads use current live bytes with no
+snapshot, gateway copy, TTL or managed retention; workspace and data outputs are
+never deleted by retrieval and sites own cluster cleanup. Mutable storage means
+a file can still change immediately after a completed read; `sha256` describes
+the exact bytes returned, not future content. Logs have no checksum because
+sanitization transforms raw bytes; paging completeness comes from raw
+`offset`/`next_offset` concatenation.
+
 ## 10. Limits and defaults
 
 | Item | Default / bound |
@@ -3128,7 +3434,8 @@ IDs without data contents, credentials or full sensitive environments.
 | Process kill grace | Default 2 s; `process-kill-grace-seconds = 0` is honored exactly |
 | Rolling rate window | 60 s; future-dated events clamped to current clock after wall-clock step-back; dynamic per-principal fair share across active and waiting principals with aggregate cap (lone principal uses full limit when nobody else is active/waiting); waiting entries store their request cost and are recorded/refreshed only when it fits effective pool and fair-share principal limits; oversized requests denied without waiting or reserving capacity; dynamic lower limits prune unservable waiters; servable entries survive window boundaries with 3-window/180 s TTL, bounded 128 per pool per bucket (overflow evicts the oldest excess waiting principals first and retains the current newest principal) and served removal (simultaneous denials share the oldest tier) |
 | Operator reserved rate capacity | 120 operations/min/pool |
-| Remote cost | partitions 1, jobs 1, accounting 1, diagnose 1, own_associations 1, discover_partitions 2, TEST_ONLY 1, SUBMIT 1, OBSERVE 1, CANCEL 1 |
+| Remote cost | partitions 1, jobs 1, accounting 1, diagnose 1, own_associations 1, discover_partitions 2, TEST_ONLY 1, SUBMIT 1, OBSERVE 1, CANCEL 1; artifact list/read and log paging use OBSERVE cost 1 |
+| Headless artifact and log retrieval | Artifact list limit 1..100 default 50; bounded streaming scan cap 5000 entries; recursion depth cap 8; relative paths <= 1024 UTF-8 bytes and each component <= 255 bytes; canonical base64url cursor <= 4096 chars; artifact read page 1..65536 default 65536; log paging `offset` >= 0 raw bytes and `limit` 4..32768 default 32768; bounded ANSI CSI sequence cap 1024 bytes, so a raw log page is at most `limit + 1024` bytes only to complete a CSI sequence starting at the page offset; log page text <= 65536 chars; helper request 65536 / response 256 KiB / gateway response 262144 bytes with `ensure_ascii=False` (overflow `response_too_large` 503); `sha256` and `artifact_version` are 64 lowercase hex; download validates constant size, contiguous offsets, page checksum/version, progress and final total size; current-bytes only, no snapshot/TTL/gateway copy/retention cleanup |
 | Draft store | `<state-root>/drafts/`, directory 0700, files 0600 |
 | Data directory grants | `<state-root>/data/` (`requests/`, `resources/`, `grants/`, `identities.json`, `activation/`, `tx/`, `.lock`, `.cursor_key`); record schema `schema_version = 1`; 32 pending requests cap per client/target (`rate_limited` 422); list limit 1..200 default 50; regex pattern <= 256 chars and <= 50000 scanned records; cursor <= 4096 chars bound to principal/filter/sort (`invalid_cursor` 400); 32 unique handles per job, sorted normalized; plan digest `sha256:<64hex>` (private includes full mount spec; shared uses client-independent mount facts and audience, excluding per-client grant IDs/revisions); helper-validated plan digest with missing/malformed/mismatch fail-closed for nonempty selections; `ACTIVATION_WINDOW_SECONDS = 60`; `COMPUTEMCP_DATA_ACTIVATION_TIMEOUT` default 600 s range 1..3600 s; paths <= 1024 UTF-8 bytes and bind-safe (no `,`/`:`); no expiry in v1 (`expires_at: null`); no bulk approve/revoke or hard delete; no TOML keys |
 | Managed job binding | Readable `jobs/<job_id>/job.json` records are schema 3 (frozen rendered argv/script digest, `settings`, `settings_path`, legacy internal correlation_token/scheduler_binding identity derived from the non-secret job-name token for new records, plus additive `revision`, readiness/auth, `dispatch_lease` with unique `dispatch_owner` and binding fields), schema 4 (locked-preset selector/alias/binding lock digests/parent chain), schema 5 (headless/workspace fields) and schema 6 (data-mount selection/shared attach ledger); schema 1/2 records are rejected. All readable schemas require non-empty legacy internal `correlation_token` and matching `scheduler_binding`; schema-4+ preset records also require consistent `requested_selectors.target` and deployment identity target/deployment_id/queue/environment/partition metadata; older readers reject newer schema 5/6 records fail closed. Job directory 0700, files 0600. Cluster-side settings are `<storage-root>/<target>/state/jobs/<job_id>/srun-<target>.settings`, mode 0600, bound into the trusted batch script. Records without a `dispatch_lease` key retain a 300 s crash-recovery grace after numeric `authorized_at` (or stay in flight until resolved when no timestamp exists). Durable locks use a persistent flock guard with token/inode fencing and lease auto-renew while held; `detached` is an additive public substate (`detached: true` while state stays ready); a same-host live pid stays authoritative after lease expiry; stale `.tmp-*` publication dirs older than 1 h are pruned; corrupt-state errors carry surviving target/pool scope |
@@ -3182,6 +3489,13 @@ Rollout sequence:
 8. Deployment identities include `container.host_home` and target
    `clean_home`; rotating either requires replacing an active shared job, and
    prior frozen identities without those fields fail closed for shared reuse.
+9. For headless artifact and full-log retrieval, upgrade the gateway first and
+   then deploy bundle revision 3 with `job_artifacts_v1`; an old gateway
+   rejects the unknown manifest key fail-closed and reports the helper
+   unavailable, while a new gateway against an old deployed manifest returns
+   409 `unsupported_capability` for artifacts and paged logs and keeps legacy
+   logs, `OBSERVE` and `SUBMIT` working. The changed bundle content digest
+   triggers redeploy on the next connect.
 
 Rejected and unsupported forms:
 
@@ -3213,7 +3527,12 @@ Rejected and unsupported forms:
   `source_identity`/`source_identity_verified`, `build_setup_digest`,
   `build_helper_revision` and `build-revision`; mixed/partial build settings
   fail closed; helper protocol 1, renderer
-  `computemcp-slurm-renderer-v2` and bundle revision 2 is current.
+  `computemcp-slurm-renderer-v2`, bundle revision 3 and capability
+  `job_artifacts_v1` are current. A deployed revision-2 manifest with
+  `job_artifacts_v1` absent remains accepted, but artifact and log-paging
+  retrieval fail closed with 409 `unsupported_capability`; legacy logs,
+  `OBSERVE` and `SUBMIT` remain functional. A new bundle on an old gateway
+  fails closed on the unknown manifest key; deploy gateway-first.
 - Target-level `idle_stop` is inherited by environment targets only. The
   declaring target keeps its default container out of the idle watcher.
 - Managed-stage validation applies to all queue stages: prohibited options,
@@ -3324,6 +3643,19 @@ Operator-only site checklist, separate from automated tests:
   closure/affected job reports match the documented semantics, and document
   the mutable-storage threat boundary (`ro` is mount-level only; no dataset
   snapshots/hashes; single-node container launch scope).
+- Verify headless artifact and full-log retrieval on real storage and both
+  direct and mux routes: exact bytes and `sha256` for small and large workspace
+  and data-handle files, list paths/types/sizes and pagination caps,
+  current-bytes mutations after completion (add/remove/change visible), logs
+  over 32 KiB reconstructed from raw-offset pages for both stdout and stderr
+  with nonzero exit and result metadata, traversal/absolute/symlink/special
+  file rejection, foreign/unrecorded/revoked data grant/shared workspace
+  revoked fail-closed codes, expired/missing state and closed-route safe codes,
+  old deployed manifest capability gate, owner-only no administrator bypass for
+  headless logs and artifacts, and confirmation that retrieval allocates no
+  second job or new scheduler id (`job_list`/Slurm ids unchanged). Cover
+  Docker/Podman/Apptainer × host-key `off`/`secured` (all six live-stack
+  matrix cells).
 - Verify pool coverage: every target using the same physical capacity, including
   aliases, is enrolled in the pool; confirm membership and native scheduler
   limits. Do not claim a site-wide bound if coverage is
@@ -3417,8 +3749,9 @@ Operator-only site checklist, separate from automated tests:
   `job ... is not ready (state cluster_mismatch)`; attach refused without
   transport; unset route cluster or null record cluster allowed), deployed
   `bundle-manifest.json` `environment_support`, `job_name_binding_v1`,
-  `stdout_stderr_separated`, `test_only_estimate` and `build_manifest_v2`,
-  `renderer_revision`/`inspect_kinds` equality and parser-version matching
+  `stdout_stderr_separated`, `test_only_estimate`, `build_manifest_v2`,
+  `headless_jobs_v1`, `target_workspace_v1`, `data_mounts_v1` and
+  `job_artifacts_v1`, `renderer_revision`/`inspect_kinds` equality and parser-version matching
   (plus helper `--capabilities` as an operator diagnostic) with parser
   v5/`0x1F` and capability checks, accounting `--clusters`/`--local` and
   `Cluster` field checks, manifest v2 verification, mutable-tag
@@ -3499,11 +3832,13 @@ Failure modes and unsupported cases:
   contain `|` cannot use the affected accounting queries.
 - Missing route, missing helper, protocol-incompatible helper, missing
   capability (`environment_support`, `job_name_binding_v1`,
-  `build_manifest_v2`), unsupported site feature or renderer mismatch: explicit
+  `build_manifest_v2`, `job_artifacts_v1`, `data_mounts_v1`),
+  unsupported site feature or renderer mismatch: explicit
   unavailable or unsupported result; operator action required; never fall back
   to alternate submission, numeric cancellation, an old attach stage or a second
   login. Helpers without `job_name_binding_v1` refuse managed known-ID
-  observe/cancel with zero `scancel` calls.
+  observe/cancel with zero `scancel` calls; missing `job_artifacts_v1` refuses
+  artifact and log-paging retrieval while legacy log tails stay available.
 - Missing or insecure (`group/world-readable`) per-job settings, an untrusted or
   misbound batch script, or a managed record with an incomplete frozen
   settings/binding fail closed before `sbatch`/attach/exec; inspect the job

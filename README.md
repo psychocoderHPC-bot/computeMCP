@@ -644,9 +644,12 @@ computeMCP-gatewayctl job-stop job-<id>              # explicit cancel
   post-start banner failure.
 
 Agent tools: `computeMCP_job_start`, `computeMCP_job_list`,
-`computeMCP_job_status`, `computeMCP_job_wait`, and `computeMCP_job_stop`.
+`computeMCP_job_status`, `computeMCP_job_wait`, `computeMCP_job_stop`,
+`computeMCP_job_logs`, `computeMCP_job_artifacts` and
+`computeMCP_job_artifact_download`.
 Exec, PTY, and file tools accept an optional `job_id`. With no `job_id` they
-address the target's current shared job only. Persistent PTY sessions report
+address the target's current shared job only. Existing file tools remain
+endpoint-scoped and return `headless_no_endpoint` for a headless job. Persistent PTY sessions report
 foreground completion from the session API: `running`, `command_exit_status`,
 and `shell_integration` on read/get/list, and `computeMCP_session_read(wait=...)`
 returns early when a command completes (including redirected output). Bash
@@ -668,10 +671,34 @@ apply. Private interactive and headless jobs also accept explicit
 `data_handles` for operator-approved research directories; omitted/empty means
 no data mounts, and handles never select a queue or environment. Headless jobs
 capture Slurm stdout/stderr under the protected job state
-and expose bounded tails through `computeMCP_job_logs` so the agent can
-distinguish start or execution failures from a successful run. See [docs/slurm-managed-queues.md](docs/slurm-managed-queues.md) for the
-path rules, schema-5/schema-6 lifecycle, data-mount activation and helper
-capability gates.
+and expose both the legacy 32 KiB tail and raw-byte offset paging through
+`computeMCP_job_logs` (`offset`/`limit`, returned `next_offset`, overflow up to
+`limit + 1024` only to complete a bounded ANSI CSI sequence, no log checksum).
+Completed headless jobs also list and download current bytes from the recorded
+workspace or one recorded `data_...` handle with
+`computeMCP_job_artifacts`/`computeMCP_job_artifact_download` and
+`GET /v1/jobs/{job_id}/artifacts` plus `/artifacts/read`: relative paths only,
+symlink/traversal rejection, `sha256` exact bytes, bounded list pages/cursor and
+atomic local download. Retrieval reads current live bytes with no completion
+snapshot, TTL, gateway copy or gateway retention cleanup; files changed, added
+or removed after completion are visible, and mid-read mutation returns
+`artifact_changed`. Headless artifact access and log reads (legacy or paging)
+are owner-only with no administrator bypass; foreign/unknown ids return the
+same 404. Data-mount retrieval requires a valid recorded plan digest and
+rechecks current grants before and after the helper call; a shared workspace
+rechecks current shared-use before and after; private workspace requires the
+recorded workspace selection. Retrieval requires a live target route and the
+deployed `job_artifacts_v1` capability (bundle revision 3), allocates no
+second job, changes no scheduler id, opens no endpoint/container and mutates no
+job state or files. Legacy log tails keep their existing output and codes and
+do not require `job_artifacts_v1`. Upgrade the gateway before deploying the
+bundle; an old gateway rejects the unknown manifest key fail-closed and an old
+deployed manifest returns `unsupported_capability` for artifacts and paged
+logs. Missing cluster state for an owned terminal record returns `job_expired`;
+unavailable/closed route/helper failures return `job_unavailable`. See
+[docs/slurm-managed-queues.md](docs/slurm-managed-queues.md) for the
+path rules, schema-5/schema-6 lifecycle, data-mount activation, retrieval
+contract and helper capability gates.
 
 See [docs/architecture.md](docs/architecture.md) for the route/job state split
 and the job transport, [docs/operations.md](docs/operations.md) for the operator
@@ -811,6 +838,8 @@ drafts fail `stale_draft`).
 
 MCP tools: `computeMCP_slurm`, `computeMCP_job_preview`,
 `computeMCP_target_draft`, `computeMCP_job_test`, `computeMCP_job_diagnose`,
+`computeMCP_job_artifacts`, `computeMCP_job_artifact_download` and additive
+log-paging parameters on `computeMCP_job_logs`,
 plus optional `queue`/`walltime` on `computeMCP_job_start` and additive
 `slurm_capabilities` in `computeMCP_status`. The read-only shim:
 
@@ -898,12 +927,17 @@ computeMCP-slurm --target rosi sacct --job-id job-example
   is inconclusive `submit_outcome_uncertain`); CLI test-only text renders
   `estimate_status`. Helper manifest
   capabilities add `job_name_binding_v1`, `stdout_stderr_separated`,
-  `test_only_estimate` and `build_manifest_v2`; the manifest also pins
+  `test_only_estimate`, `build_manifest_v2`, `headless_jobs_v1`,
+  `target_workspace_v1`, `data_mounts_v1` and `job_artifacts_v1`; the bundle
+  manifest `bundle_revision` is 3. The manifest also pins
   `renderer_revision` and `inspect_kinds`, whose mismatch fails closed, with
   parser version
   `computemcp-slurm-ops-parser-v5` and per-scheduler `parser_versions`
   (including `squeue-delimited-v4`, `sacct-delimited-v3` and
-  `sinfo-delimited-v2`). Mux honors validated `timeout_s` for every typed
+  `sinfo-delimited-v2`). Artifact list/read helper records use
+  `computemcp-slurm-artifact-list-v1` and
+  `computemcp-slurm-artifact-read-v1`; paged logs keep
+  `computemcp-slurm-logs-v1`. Mux honors validated `timeout_s` for every typed
   operation; managed lifecycle requests including `OBSERVE` and `CANCEL`
   default to the 900 s provision budget when omitted and one-query operations
   keep the bounded 15 s transport default. Mux speaks protocol 3 (minimum 3)
@@ -1059,6 +1093,11 @@ work, and poll status after the operator runs
 Job preview is strictly offline: it opens no route, contacts no helper, probes
 no filesystem and reports availability `unchecked`; shared preview projects
 the caller's own grant IDs and never another participant's grant identity.
+Completed headless jobs reuse the same recorded selection for artifact and
+log-paging retrieval: the gateway requires the recorded `data_plan_digest` for
+data handles, rechecks current grants before and after the helper result and
+rechecks current shared-use for a shared workspace; revoked grants or changed
+sources fail closed and discard helper output.
 
 ```python
 computeMCP_data_request(target="jupiter", path="/project/plasma/input",
@@ -1430,8 +1469,10 @@ partition.
   Denying an approved but uncollected enrollment removes the appended client block and
   token hash atomically. Structured `slurm_audit` JSON records cover preview/submit/shared/
   inspection/draft/test/diagnose/connect/open/refresh/cancel/detach/
-  job-release/exec/sessions/files/reload with validated/generated correlation
-  ID, duration_ms, resource vector where available and sanitized fields; the
+  job-release/exec/sessions/files/reload/job_artifacts/job_artifact_read/headless
+  logs with validated/generated correlation
+  ID, duration_ms, resource vector where available and sanitized fields (no
+  relative artifact paths, file bytes or host paths); the
   gateway keeps no audit archive (retention is operator logging configuration).
   Config writers share persistent `<config>.lock` (`<token>.lock` for tokens);
   setup/add-target waits are bounded (default 10 s,

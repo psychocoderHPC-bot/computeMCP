@@ -13,6 +13,8 @@ from the registered tool signatures before the boundary migration.
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 from pathlib import Path
 from typing import IO, NamedTuple, TypeGuard, TypeVar
@@ -416,6 +418,41 @@ _CALL_CASES: tuple[tuple[str, dict[str, object], _CallRecord], ...] = (
         _CallRecord("GET", "/v1/jobs/J7/logs", None, {"stream": "stderr"}, None),
     ),
     (
+        "computeMCP_job_logs",
+        {"job_id": "J7", "stream": "stdout", "offset": 0, "limit": 4096},
+        _CallRecord(
+            "GET",
+            "/v1/jobs/J7/logs",
+            None,
+            {"stream": "stdout", "offset": 0, "limit": 4096},
+            None,
+        ),
+    ),
+    (
+        "computeMCP_job_artifacts",
+        {
+            "job_id": "J7",
+            "mount": "workspace",
+            "path": "out",
+            "recursive": True,
+            "cursor": "eyJhZnRlciI6ImEiLCJ2IjoxfQ",
+            "limit": 25,
+        },
+        _CallRecord(
+            "GET",
+            "/v1/jobs/J7/artifacts",
+            None,
+            {
+                "mount": "workspace",
+                "path": "out",
+                "recursive": "true",
+                "limit": "25",
+                "cursor": "eyJhZnRlciI6ImEiLCJ2IjoxfQ",
+            },
+            None,
+        ),
+    ),
+    (
         "computeMCP_job_wait",
         {"job_id": "J7", "timeout": 5},
         _CallRecord(
@@ -761,7 +798,15 @@ _SCHEMA_CONTRACT: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     "computeMCP_job_status": (frozenset({"job_id"}), frozenset()),
     "computeMCP_job_logs": (
         frozenset({"job_id"}),
-        frozenset({"stream"}),
+        frozenset({"stream", "offset", "limit"}),
+    ),
+    "computeMCP_job_artifacts": (
+        frozenset({"job_id", "mount"}),
+        frozenset({"path", "recursive", "cursor", "limit"}),
+    ),
+    "computeMCP_job_artifact_download": (
+        frozenset({"job_id", "mount", "path", "local_path"}),
+        frozenset(),
     ),
     "computeMCP_job_wait": (
         frozenset({"job_id"}),
@@ -925,6 +970,26 @@ _INVALID_CASES: tuple[tuple[str, dict[str, object], str], ...] = (
         {"session_id": "s1", "clean": "true"},
         "clean",
     ),
+    (
+        "computeMCP_job_artifacts",
+        {"job_id": "J7", "mount": "workspace", "path": "../escape"},
+        "path",
+    ),
+    (
+        "computeMCP_job_artifact_download",
+        {
+            "job_id": "J7",
+            "mount": "workspace",
+            "path": "a.txt",
+            "local_path": "",
+        },
+        "local_path",
+    ),
+    (
+        "computeMCP_job_logs",
+        {"job_id": "J7", "offset": -1},
+        "offset",
+    ),
 )
 
 
@@ -1083,6 +1148,118 @@ async def test_file_transfer_tools_forward_identical_payloads(
         _DownloadRecord("hal", "/remote/x", "J1")
     ]
     assert download_file.read_bytes() == b"downloaded"
+
+
+class _ArtifactPageClient(_RecordingClient):
+    def __init__(self, pages: list[dict[str, object]]) -> None:
+        super().__init__()
+        self.pages = list(pages)
+        self.index = 0
+
+    async def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        json: dict[str, object] | None = None,
+        params: dict[str, object] | None = None,
+        timeout: float | None = None,
+    ) -> dict[str, object]:
+        self.calls.append(_CallRecord(method, path, json, params, timeout))
+        page = self.pages[self.index]
+        self.index += 1
+        return page
+
+
+def _artifact_page(
+    *,
+    job_id: str,
+    content: bytes,
+    offset: int,
+    next_offset: int,
+    eof: bool,
+    version: str,
+) -> dict[str, object]:
+    page = content
+    size = 6
+    return {
+        "job_id": job_id,
+        "target": "rosi",
+        "run_mode": "headless",
+        "mount": "workspace",
+        "path": "out.bin",
+        "size": size,
+        "offset": offset,
+        "next_offset": next_offset,
+        "eof": eof,
+        "complete": eof,
+        "truncated": not eof,
+        "bytes_read": len(page),
+        "sha256": hashlib.sha256(page).hexdigest(),
+        "data_base64": base64.b64encode(page).decode("ascii"),
+        "artifact_version": version,
+        "result": None,
+    }
+
+
+async def test_job_artifact_download_pages_and_replaces_atomically(
+    tmp_path: Path,
+) -> None:
+    version = "a" * 64
+    client = _ArtifactPageClient(
+        [
+            _artifact_page(
+                job_id="J7",
+                content=b"abc",
+                offset=0,
+                next_offset=3,
+                eof=False,
+                version=version,
+            ),
+            _artifact_page(
+                job_id="J7",
+                content=b"def",
+                offset=3,
+                next_offset=6,
+                eof=True,
+                version=version,
+            ),
+        ]
+    )
+    server = build_server(client)
+    destination = tmp_path / "nested" / "out.bin"
+    await server.call_tool(
+        "computeMCP_job_artifact_download",
+        {
+            "job_id": "J7",
+            "mount": "workspace",
+            "path": "out.bin",
+            "local_path": str(destination),
+        },
+    )
+    assert destination.read_bytes() == b"abcdef"
+    assert client.calls == [
+        _CallRecord(
+            "GET",
+            "/v1/jobs/J7/artifacts/read",
+            None,
+            {"mount": "workspace", "path": "out.bin", "offset": 0, "limit": 65536},
+            None,
+        ),
+        _CallRecord(
+            "GET",
+            "/v1/jobs/J7/artifacts/read",
+            None,
+            {
+                "mount": "workspace",
+                "path": "out.bin",
+                "offset": 3,
+                "limit": 65536,
+                "version": version,
+            },
+            None,
+        ),
+    ]
 
 
 async def test_closed_schemas_match_pre_change_required_optional_sets() -> None:

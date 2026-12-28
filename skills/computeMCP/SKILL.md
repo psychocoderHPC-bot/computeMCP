@@ -207,7 +207,9 @@ computeMCP_job_start(target, kind="private"|"shared", overrides?, root_mode?, cl
 computeMCP_job_preview(target, kind="private"|"shared", queue?, walltime?, overrides?, root_mode?, clean_home?, environment?, run_mode?, command?, env?, cwd?, workspace?, data_handles?)
 computeMCP_job_list(target?)                  # own private jobs + each shared job
 computeMCP_job_status(job_id)                 # state, slurm_job_id, root_mode, home, base_digest, node
-computeMCP_job_logs(job_id, stream="both")    # bounded Slurm stdout/stderr and result.json
+computeMCP_job_logs(job_id, stream="both", offset?, limit?) # 32 KiB tail or raw-offset paging
+computeMCP_job_artifacts(job_id, mount, path?, recursive?, cursor?, limit?) # list recorded artifacts
+computeMCP_job_artifact_download(job_id, mount, path, local_path) # atomic exact-current-bytes download
 computeMCP_job_wait(job_id, timeout=30.0)     # wait for ready or terminal
 computeMCP_job_stop(job_id)                   # cancel, safe to repeat
 computeMCP_job_diagnose(job_id, environment?) # owned job state/reason/estimate, never cancels
@@ -343,13 +345,81 @@ Headless private jobs and workspaces:
   not select queues, environments or extra compute resources.
 - A headless job has no SSH endpoint: `job_wait` waits for scheduler terminal
   state, exec/PTY/files/detach return `headless_no_endpoint`, and the result is
-  in `result.json` under the job state directory. Use
-  `computeMCP_job_logs(job_id, stream="both"|"stdout"|"stderr")` to read the
-  bounded, sanitized Slurm stdout/stderr and result summary when a job fails
-  to start or exits nonzero; `available: false` with a safe `code` means the
-  logs are not created yet or unavailable, never guess. Capability reporting
-  must include `headless_jobs_v1` and `target_workspace_v1`; a missing
-  capability fails closed.
+  in `result.json` under the job state directory. Existing `computeMCP_file_*`
+  tools stay endpoint-scoped and do not accept `job_id` artifact semantics.
+- Headless log reads are owner-only with no administrator bypass, for both the
+  legacy tail and paging: another owner's job returns the same 404 `not_found`
+  as a foreign or unknown id. Non-headless logs keep existing admin behavior.
+  Use `computeMCP_job_logs(job_id, stream="both"|"stdout"|"stderr")` for the
+  legacy bounded 32 KiB tail per stream and result summary; `available: false`
+  with a safe `code` means logs are not created yet or unavailable, never
+  guess. Add `offset` (raw log-file byte offset from 0) and optional `limit`
+  (4..32768, default 32768; `limit` without `offset` is `invalid_request`) to
+  page the complete sanitized stdout/stderr. Paging returns `paging: true`,
+  `offset`, `limit` and per selected stream text, present, offset,
+  next_offset, size, eof, complete, truncated and guarded result;
+  `stream="both"` returns both streams at the same requested offset and each
+  must be continued independently with its own `next_offset`. Pages never cut
+  a valid UTF-8 scalar or bounded ANSI CSI sequence; a CSI sequence starting
+  exactly at the page offset may extend the page up to `limit + 1024` raw
+  bytes, so always continue with the returned `next_offset`. EOF pages
+  sanitize all remaining bytes; concatenated pages equal the full sanitized
+  log. Logs have no checksum; artifacts return `sha256`. A missing,
+  unreadable, symlinked or mismatched `result.json` becomes `result: null`
+  without failing the page. Legacy tail output/codes/parser compatibility are
+  unchanged and the legacy tail does not require `job_artifacts_v1`.
+- Completed headless jobs expose recorded files without a second job,
+  endpoint or container. `computeMCP_job_artifacts(job_id, mount, path="",
+  recursive=false, cursor=null, limit=50)` lists relative entries
+  (path/type/size) under recorded `mount="workspace"` or one exact recorded
+  `data_...` handle; `limit` is 1..100, symlinks/special files are skipped,
+  ordering is global relative path string order, cursors are canonical opaque
+  values <= 4096 chars (non-canonical returns `invalid_cursor`), and the 5000
+  entry/8 depth caps return `truncated: true, complete: false,
+  next_cursor: null`. `computeMCP_job_artifact_download(job_id, mount, path,
+  local_path)` downloads exact current bytes atomically to a local Terok path
+  (refuses symlink/directory destinations, temp file + atomic replace, removes
+  temp on failure, returns size, bytes_written, cumulative `sha256`,
+  `complete: true`, `truncated: false`, pages and guarded result). Paths are
+  relative POSIX text <= 1024 UTF-8 bytes/component <= 255 bytes with no
+  leading/trailing slash, `//`, `.`/`..`, backslash, controls, surrogates or
+  non-UTF-8; absolute paths, traversal, symlink components/final entries and
+  special files are rejected (`invalid_request`/`symlink_rejected`), and
+  missing files return 404 `artifact_not_found`.
+- Artifact reads are owner-private terminal headless only: non-terminal
+  returns 409 `job_not_started`; shared/non-headless returns 400
+  `invalid_request`; foreign/unknown/admin non-owner returns 404 `not_found`;
+  incomplete binding returns 409 `incomplete_binding`. Only the recorded
+  workspace or handle is accepted (`mount_not_selected` 409 otherwise); data
+  mounts recheck current grants before and after the helper result
+  (`data_grant_revoked`/`data_not_found`/`data_access_denied`/
+  `data_source_changed`/`shared_data_access_conflict`), and a shared workspace
+  rechecks current shared-use before and after (403 `data_access_denied` when
+  absent/revoked). The route must be live (`target-open` with `--2fa` when
+  required); a closed route or unavailable helper returns 503
+  `job_unavailable` for artifacts and paged logs (legacy tail unchanged).
+  Missing cluster state/settings/plan for an owned terminal record returns
+  `job_expired`; mid-read mutation or page version mismatch returns 409
+  `artifact_changed`; unsafe/corrupt/unreadable state returns
+  `job_unavailable`.
+- Retrieval reads current live bytes: no completion snapshot, no gateway copy,
+  no TTL, no gateway retention cleanup. Mutations after completion are visible
+  (added/removed/changed files); an `rw` workspace is still read only for
+  retrieval. The helper derives roots from protected settings and the
+  digest-checked persisted data plan; the gateway requires a valid
+  `record.data_plan_digest` for data handles. Retrieval never allocates another
+  job, changes scheduler ids, opens an endpoint, starts a container, activates
+  data, remounts or mutates job records. Sites own cleanup of job state,
+  workspace and data storage.
+- Capability reporting must include `headless_jobs_v1`,
+  `target_workspace_v1`, `job_artifacts_v1` and (for data mounts)
+  `data_mounts_v1`; missing `job_artifacts_v1` fails artifact and log-paging
+  retrieval closed with 409 `unsupported_capability` while legacy logs work.
+  Bundle revision is 3; deploy the gateway before the bundle (an old gateway
+  rejects the unknown manifest key fail-closed). Old deployed manifests report
+  `job_artifacts_v1=false`; old helpers reject new fields with `unknown_field`,
+  mapped to `unsupported_capability` (HTTP 200 envelope for paged logs
+  post-dispatch). No silent fallback.
 
 Offline target discovery and draft:
 
@@ -1054,6 +1124,16 @@ audience evidence. A nonempty data job with a missing, malformed or
 digest-mismatched plan file fails closed before any container or user command;
 an empty selection has no plan file and keeps baseline startup.
 
+Headless retrieval of a selected data mount rechecks the recorded selection on
+every request: the gateway requires the job's valid `data_plan_digest`,
+reconstructs the frozen plan and rechecks current grants before and after the
+helper result; the helper requires persisted `data-plan.json` to match the
+expected digest. A revoked grant or changed source fails closed and helper
+bytes are discarded. Shared workspace retrieval likewise rechecks current
+shared-use authorization before and after the helper call; private workspace
+retrieval requires only ownership, the recorded workspace selection and an
+open route.
+
 Mount selections cannot be changed in a running container. Request a new
 job/container only with the intended resource authorization; do not stop a
 running simulation to add a mount. Reuse an existing submission's `request_id`
@@ -1422,7 +1502,9 @@ writable sandboxes are upgraded in place by `configure`.
 | `computeMCP_status(target)` | State/route/clients/`sharing`/`node_info`/`agent`/errors for one system |
 | `computeMCP_exec(target, command, cwd?, timeout?, env?, stdin?, job_id?)` | Short non-interactive command (synchronous; default 900 s timeout; partial output discarded on timeout; use sessions for multi-minute work) |
 | `computeMCP_job_start(target, kind?, overrides?, root_mode?, clean_home?, request_id?, queue?, walltime?, environment?, run_mode?, command?, env?, cwd?, workspace?, data_handles?)` | Start the shared job or submit a private Slurm job; `target` also accepts a granted locked-preset alias for private jobs; optional managed queue/walltime, config v2 queue-local environment, private headless/workspace fields and explicit sorted `data_handles` (at most 32; omitted/empty = no data mounts); response adds readiness booleans, data mount metadata and, for multi-node, `multi_node_scope` |
-| `computeMCP_job_logs(job_id, stream="both")` | Bounded, sanitized Slurm stdout/stderr and result summary for a headless job; safe unavailable code when logs are not created yet |
+| `computeMCP_job_logs(job_id, stream="both", offset=null, limit=null)` | Bounded, sanitized Slurm stdout/stderr and result summary for a headless job; omitted offset/limit keeps the legacy 32 KiB tail, offset selects raw-byte paging (limit 4..32768 default 32768, limit without offset rejected); owner-only no admin bypass for headless logs; safe unavailable codes when logs are not created or retrieval is unavailable |
+| `computeMCP_job_artifacts(job_id, mount, path="", recursive=false, cursor=null, limit=50)` | Owner-only terminal headless listing of recorded `workspace` or exact recorded `data_...` handle; relative POSIX paths, entries path/type/size, page limit 1..100, canonical cursor <= 4096 chars, 5000-entry/8-depth caps, symlinks/special files skipped, guarded result; no job/endpoint/mount mutation |
+| `computeMCP_job_artifact_download(job_id, mount, path, local_path)` | Owner-only atomic exact-current-bytes download of one recorded workspace/data-handle file to a local Terok path via bounded read pages; refuses symlink/directory destination, removes temp on failure, returns size, bytes_written, cumulative sha256, complete/truncated, pages and guarded result |
 | `computeMCP_job_preview(target, kind?, queue?, walltime?, overrides?, root_mode?, clean_home?, environment?, run_mode?, command?, env?, cwd?, workspace?, data_handles?)` | Sanitized preview; `target` also accepts a granted locked-preset alias; adds selector/preset locks/digests/budgets, v2 `queue_limits` and projected `data_mounts` additively; validates the same explicit `data_handles` as start; never reserves, opens, probes or submits |
 | `computeMCP_slurm(target, operation, queue?, job_id?, partition?, cursor?, environment?)` | Read-only closed inspection operation (`partitions`, `jobs`, `accounting`, `diagnose`, `discover_partitions`, `own_associations`); v2 environment narrows scope |
 | `computeMCP_target_draft(source_target, partition, name, overrides?, walltime?, association?, previous?, environment?)` | Offline immutable target draft; no live writes, redacted artifacts may be incomplete; v2 pending trust omits pins/hooks/secrets |
@@ -1675,6 +1757,16 @@ computeMCP_exec(
   stale data, expired/revoked draft, rate limits and malformed output. Report
   the safe error and operator action; do not fall back to a less restricted
   command or the shim's native binary.
+- Headless artifact and log retrieval is read-only and uses only recorded
+  workspace/data mounts and relative paths: never pass absolute paths,
+  traversal, symlinks or host paths, log in as an administrator to bypass
+  headless ownership, allocate a second job to fetch outputs, or expect a
+  snapshot/TTL. Reads return current live bytes with `sha256` for artifacts;
+  logs have no checksum and paging completeness comes from raw
+  `offset`/`next_offset` concatenation. Retrieval requires an open route and
+  `job_artifacts_v1`; missing capability fails closed with
+  `unsupported_capability`, and mutations after completion are visible on the
+  next request.
 - Read [docs/slurm-managed-queues.md](../../docs/slurm-managed-queues.md) for the
   managed queues permissions matrix, CLI/MCP/HTTP reference, worked examples,
   clean start, rollback and site checklist, and

@@ -109,7 +109,11 @@ name a configured target, and an arbitrary SSH hostname is never accepted.
   intersection and exact reuse matching with a per-client explicit attach
   ledger; compute-node startup waits for a one-use gateway activation decision
   bound to job/deployment/nonce/plan digest through helper capability
-  `data_mounts_v1`. Revocation blocks queued/pre-activation startup and new
+  `data_mounts_v1`. Headless artifact/log retrieval is read-only over recorded
+  workspace/data mounts through `job_artifacts_v1`, with owner-only headless
+  access (no administrator bypass), current-bytes reads, path confinement and
+  pre/post grant rechecks; it allocates no job and opens no endpoint.
+  Revocation blocks queued/pre-activation startup and new
   shared attaches but cannot instantly retract already-running private mounts,
   delete data, or recall copied data; grants reference mutable storage, not
   snapshots, and this is not full hostile-user sandboxing.
@@ -153,10 +157,16 @@ name a configured target, and an arbitrary SSH hostname is never accepted.
   are rejected. See
   [slurm-managed-queues.md](slurm-managed-queues.md#9-security-and-threat-model).
 - **New remote scheduler work goes through fixed typed helpers.** Inspection,
-  `--test-only` validation and managed lifecycle calls use the fixed
+  `--test-only` validation, managed lifecycle calls and read-only headless
+  artifact/log retrieval use the fixed
   `computemcp-slurm-ops.py` helper (or mux protocol v3 typed streams) with
   typed JSON, fixed executable paths, fixed scheduler templates, a clean
-  environment (`TZ=UTC`) and bounded output/timeouts. Optional gateway-process
+  environment (`TZ=UTC`) and bounded output/timeouts. Headless retrieval
+  extends the existing typed `OBSERVE` operation additively (no new operation)
+  and requires deployed capability `job_artifacts_v1`; artifacts list/download
+  and raw-offset log paging read current live bytes over the recorded mounts
+  without allocating a job, opening an endpoint, starting a container or
+  mutating job state. Optional gateway-process
   `COMPUTEMCP_SLURM_TOOLS_DIR`, `COMPUTEMCP_SLURM_PATH` (the removed
   `COMPUTEMCP_SLURM_HELPER_PATH` alias is rejected fail-closed) and
   `COMPUTEMCP_SLURM_CONF` prepend trusted
@@ -495,15 +505,23 @@ A protocol-incompatible helper is rejected; the gateway never opens a second
 login, never falls back to a live submission or numeric cancellation, and never
 downgrades `TEST_ONLY` into `SUBMIT`. The bundle
 manifest pins helper protocol 1, renderer `computemcp-slurm-renderer-v2`,
-parser version `computemcp-slurm-ops-parser-v5` with `parser_versions`,
-`inspect_kinds`, and additive capabilities `environment_support`,
-`job_name_binding_v1`, `stdout_stderr_separated`, `test_only_estimate` and
-`build_manifest_v2`; the gateway verifies these values, `renderer_revision`,
-`inspect_kinds` and parser versions from the deployed `bundle-manifest.json`
-(enforcing response `parser_version` where expected) and treats helper
-`--capabilities` as an operator diagnostic; all bundle files, including
-`computemcp-slurm-ops.py` and `bundle-manifest.json`, participate in the
-bundle content digest. The gateway-side direct helper decoder tolerates leading
+bundle revision 3, parser version `computemcp-slurm-ops-parser-v5` with
+`parser_versions`, `inspect_kinds`, and additive capabilities
+`environment_support`, `job_name_binding_v1`, `stdout_stderr_separated`,
+`test_only_estimate`, `build_manifest_v2`, `headless_jobs_v1`,
+`target_workspace_v1`, `data_mounts_v1` and `job_artifacts_v1`; helper
+artifact list/read records use `computemcp-slurm-artifact-list-v1` and
+`computemcp-slurm-artifact-read-v1`, and paged logs keep
+`computemcp-slurm-logs-v1`. The gateway verifies these values,
+`renderer_revision`, `inspect_kinds` and parser versions from the deployed
+`bundle-manifest.json` (enforcing response `parser_version` where expected) and
+treats helper `--capabilities` as an operator diagnostic; all bundle files,
+including `computemcp-slurm-ops.py` and `bundle-manifest.json`, participate in
+the bundle content digest. Deploy the gateway before the bundle revision 3:
+an old gateway rejects the unknown `job_artifacts_v1` manifest key fail-closed,
+while a new gateway reading an old deployed manifest treats the capability as
+false and rejects artifacts and paged logs with `unsupported_capability`
+without affecting legacy logs, `OBSERVE` or `SUBMIT`. The gateway-side direct helper decoder tolerates leading
 shell startup lines before one complete trailing JSON object, but rejects
 trailing content, control characters, duplicate JSON keys and non-finite
 numbers. Helper response/record projection rejects C1 controls, bidi
@@ -696,8 +714,10 @@ owner UID/GID and rejects root/include group/world-write bits, retains
 referenced fragments/backups on failed rollback.
 Structured `slurm_audit` JSON records cover preview/submit/shared/inspection/
 draft/test/diagnose/connect/open/refresh/cancel/detach/exec/sessions/files/
-reload with correlation id, duration and resource vector; retention belongs to
-operator logging configuration (no gateway archive). Generation identity is a
+reload/job_artifacts/job_artifact_read/headless logs with correlation id,
+duration and resource vector; retention belongs to
+operator logging configuration (no gateway archive). Headless retrieval audit
+records omit relative artifact paths, file bytes and host paths. Generation identity is a
 versioned build manifest v2 covering selected build-stage setup digest, build
 helper revision, architecture, canonical source identity (mutable OCI tags are
 verified false) and optional recipe/local `build-revision`; `container.gpus`
@@ -833,6 +853,11 @@ Data-directory access is a separate explicit flow from job/queue policy:
    and sources are revalidated immediately before runtime argv construction.
    Both helpers/operations are gated by capability `data_mounts_v1` in the
    manifest, helper capabilities and mux negotiation; old helpers fail closed.
+   Headless artifact/log retrieval over a data handle requires a valid
+   recorded `data_plan_digest`, rechecks current grants before and after the
+   helper result and binds the persisted plan digest; a shared workspace
+   rechecks current shared-use before and after, and retrieval never
+   allocates, mounts, activates or mutates job state.
 4. Runtime dispatchers build argv arrays: Docker uses
    `--mount type=bind,src=...,dst=...,readonly` (never `-v`, which creates
    missing sources); Apptainer uses `--bind src:dst[:ro]` plus
@@ -1070,8 +1095,13 @@ layout/manifest/account/root/home isolation, queue-limit preview and writer
 behavior, schema-3/schema-4 replay and recovery, job-release and unsent-intent
 semantics, exact managed binding/identity, per-job dial accounts, serialized
 transitions, pending-trust adoption, snapshot unavailable reporting,
-stdout/stderr separation and build manifest v2/protected host identity. Data
-access suites cover strict path/selection validation, durable request/resource/
+stdout/stderr separation and build manifest v2/protected host identity.
+Headless retrieval suites cover owner-only artifact list/download and log
+paging over workspace and data handles, `job_artifacts_v1`/bundle revision 3
+compatibility, current-bytes mutation detection, bounded ANSI CSI/UTF-8 log
+paging, traversal/symlink rejection, grant and shared-workspace rechecks,
+route-closed/expired unavailable codes and absence of extra job allocation.
+Data access suites cover strict path/selection validation, durable request/resource/
 grant state and transactions, identity generations/tombstones, activation
 gate/helper capability `data_mounts_v1`, actual Docker/Apptainer argv arrays and
 read-only semantics, CLI/MCP/HTTP parities and documentation contracts. The

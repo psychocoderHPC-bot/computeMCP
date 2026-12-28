@@ -541,7 +541,14 @@ Revocation and release behavior:
   processes may retain access until the shared container stops; full removal
   requires explicit operator cancellation of the shared job. Jobs accepted
   before upgrade have no data mounts; old helpers lack capability
-  `data_mounts_v1` and reject nonempty mount plans.
+  `data_mounts_v1` and reject nonempty mount plans. Headless artifact and
+  log-paging retrieval rechecks current grants before and after the helper
+  result and requires the recorded `data_plan_digest`; shared workspace
+  retrieval also rechecks current shared-use before and after. Upgrade the
+  gateway before deploying bundle revision 3 with `job_artifacts_v1`; an old
+  gateway rejects the unknown manifest key fail-closed, while a new gateway
+  reading an old deployed manifest returns 409 `unsupported_capability` for
+  artifacts and paged logs and keeps legacy logs working.
 
 Approval validates source and destination against protected roots and managed
 homes: `/`, credential/control/state/bundle/image/writable/identity storage,
@@ -757,7 +764,13 @@ The login-node job transport (a direct-tcpip forward per job, or the mux
 helper's explicit `kind: "relay"` `OPEN` frame carrying the job id and loopback
 endpoint in mux mode) gets each job's relay endpoint from the job record, and
 the bundle keeps each job's cluster-side files under
-`<storage-root>/<target>/state/jobs/<job_id>/`. The runtime shell helpers
+`<storage-root>/<target>/state/jobs/<job_id>/`. Headless artifact and log
+retrieval reads those cluster-side logs, protected settings, `result.json` and
+persisted `data-plan.json` plus the recorded workspace/data paths through the
+same route, with no gateway copy or snapshot. Missing cluster state for an owned
+terminal record returns `job_expired`; workspace and data outputs are never
+deleted by retrieval, and sites own cleanup of cluster job state, workspaces
+and data directories. The runtime shell helpers
 validate an explicit `COMPUTEMCP_STATE_DIR` and the effective state directory
 against homes, `home_base`, `host_home`, deploy, environment, image and
 writable paths and reject a state directory containing the storage root. A
@@ -1626,10 +1639,12 @@ and target stop detach all managed relays concurrently under a 5 s bound; the
 shared-job creation profile lease auto-renews while remote submit is in flight
 and releases on every exit. Structured `slurm_audit` JSON records cover preview,
 submit/shared, inspection, drafts, tests, diagnose, connect/open/refresh,
-cancel, detach, job-release, exec, sessions, files, reload and data
+cancel, detach, job-release, exec, sessions, files, reload, headless logs,
+`job_artifacts`, `job_artifact_read` and data
 request/decision/grant/revoke/activation/mount-failure events with
 correlation id, duration, resource vector where available and bounded sanitized
-fields; retention is the operator's logging configuration.
+fields (no relative artifact paths, file bytes or host paths); retention is
+the operator's logging configuration.
 
 `client*` and the all-clients `sessions` view require an admin token. The
 explicit strict boolean `[clients.<id>] admin = true` authorizes admin routes
@@ -1683,10 +1698,10 @@ computeMCP-gatewayctl client-revoke --fingerprint sha256:0123456789ab worker
 
 `client-revoke` removes `[clients.worker]` from the entry configuration file and
 its hash from the token file, then reloads. The token stops working, the
-sessions of the client close, and its running commands and transfers end. The
-connection of an interrupted request is dropped; the remote process may need a
-moment to notice. A later reload that removes a client from the configuration
-has the same effect.
+sessions of the client close, and its running commands, transfers and in-flight
+headless artifact and paged-log retrieval requests end. The connection of an
+interrupted request is dropped; the remote process may need a moment to notice.
+A later reload that removes a client from the configuration has the same effect.
 
 The command changes nothing and reports an error when:
 
@@ -2257,6 +2272,9 @@ POST   /v1/targets/{target}/drafts/{draft_id}/revoke | /confirm | /export
 POST   /v1/targets/{target}/drafts/{draft_id}/installer-preview | /installer-apply
 POST   /v1/targets/{target}/sbatch-test
 GET    /v1/jobs ; GET /v1/jobs/{job_id}
+GET    /v1/jobs/{job_id}/logs               # headless stdout/stderr tail or offset/limit paging
+GET    /v1/jobs/{job_id}/artifacts          # owner-only headless workspace/data listing
+GET    /v1/jobs/{job_id}/artifacts/read     # owner-only bounded exact-byte read page
 POST   /v1/jobs/{job_id}/cancel | /detach | /diagnose
 POST   /v1/jobs/{job_id}/release             # admin: audited unsent/absent release
 POST   /v1/exec
@@ -2276,6 +2294,25 @@ GET    /v1/enroll-requests                   # admin: live PENDING/APPROVED only
 POST   /v1/enroll-requests/{request}/approve # admin: explicit access tree, 409 busy
 POST   /v1/enroll-requests/{request}/deny    # admin
 ```
+
+Headless retrieval endpoints are authenticated and structured-error routes.
+`GET /v1/jobs/{job_id}/logs` keeps the legacy 32 KiB tail when `offset`/`limit`
+are omitted and switches to raw-byte paging when `offset` is supplied (limit
+4..32768 default 32768; `limit` without `offset` is 400 `invalid_request`).
+`GET /v1/jobs/{job_id}/artifacts` and `/artifacts/read` are owner-only terminal
+headless artifact list/download-page routes keyed by recorded `workspace` or
+exact recorded `data_...` mount and relative paths. Headless log reads (both
+modes) and artifacts have no administrator bypass (foreign/unknown/admin
+non-owner returns 404 `not_found`), while non-headless logs keep existing
+admin behavior. Missing capability `job_artifacts_v1` returns structured 409
+`unsupported_capability`; closed route, helper unavailable, timeout or malformed
+result returns 503 `job_unavailable` (or a paged-log HTTP 200
+`available=false` envelope after dispatch); missing state on an owned terminal
+record returns 409 `job_expired` (`code="job_expired"` paged-log envelope).
+Missing artifact files, mid-read changes, symlinks, invalid cursors and path
+violations map to `artifact_not_found`, `artifact_changed`, `symlink_rejected`,
+`invalid_cursor` and `invalid_request`. Retrieval never allocates a job, opens
+an endpoint/container, activates data or mutates records.
 
 `GET /v1/files/read?encoding=stream` streams raw bytes; `PUT
 /v1/files/upload` streams the request body into SFTP without buffering; both

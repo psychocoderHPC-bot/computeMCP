@@ -146,6 +146,7 @@ def test_transport_capability_flags_match_capability_set() -> None:
         build_manifest_v2=True,
         headless_jobs_v1=True,
         target_workspace_v1=True,
+        job_artifacts_v1=True,
     )
     flags: TransportCapabilityFlags = {
         "environment_support": caps.environment_support,
@@ -155,6 +156,7 @@ def test_transport_capability_flags_match_capability_set() -> None:
         "build_manifest_v2": caps.build_manifest_v2,
         "headless_jobs_v1": caps.headless_jobs_v1,
         "target_workspace_v1": caps.target_workspace_v1,
+        "job_artifacts_v1": caps.job_artifacts_v1,
     }
     assert set(flags) == set(TransportCapabilityFlags.__required_keys__)
     assert all(value is True for value in flags.values())

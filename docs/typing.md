@@ -19,10 +19,13 @@ Place request, response, record and settings models under
   `validate_default=True`, `frozen=True`), `BoundaryError(boundary, issues)`,
   `FieldIssue(loc, type, msg)`, `field_issues`, `to_issue`, `parse_closed` and
   `parse_text`, with `MAX_ISSUES = 50`.
-- `mcp.py`: one closed request model per public MCP tool (33
+- `mcp.py`: one closed request model per public MCP tool (42
   `<ToolCamel>Request` models from `TargetsRequest` through
   `FileChmodRequest`). `TargetsRequest.detail` is a `minimal`/`full` literal
-  defaulting to `full`. Discriminated unions cover `job_start` and `job_preview`
+  defaulting to `full`. `JobArtifactsRequest` and
+  `JobArtifactDownloadRequest` validate recorded mount selectors, relative
+  POSIX paths and canonical artifact cursors; `JobLogsRequest` adds optional
+  raw-byte paging `offset`/`limit` with `limit` requiring `offset`. Discriminated unions cover `job_start` and `job_preview`
   (private versus shared), `slurm` (six inspection operations) and `job_test`
   (draft versus queue selectors). Helper models are `Workspace`,
   `PreservedOverrides`, `DraftOverrides`, `TestOverrides`,

@@ -159,7 +159,7 @@ def test_t04_clean_venv_install_built_wheel_entry_points_help_packaged_helpers_r
     manifest = json.loads(
         (bundle_dir / "bundle-manifest.json").read_text(encoding="utf-8")
     )
-    assert manifest["bundle_revision"] == 2
+    assert manifest["bundle_revision"] == 3
     assert manifest["helper_protocol"] == 1
     assert manifest["renderer_revision"] == "computemcp-slurm-renderer-v2"
     assert manifest["operations"] == [
@@ -178,6 +178,7 @@ def test_t04_clean_venv_install_built_wheel_entry_points_help_packaged_helpers_r
     assert manifest["remote_costs"]["DATA_PROBE"] == 0
     assert manifest["remote_costs"]["DATA_ACTIVATE"] == 0
     assert manifest["data_mounts_v1"] is True
+    assert manifest["job_artifacts_v1"] is True
     for filename in manifest["files"]:
         assert (bundle_dir / filename).is_file(), filename
     assert "legacy_actions" not in manifest
@@ -196,6 +197,7 @@ def test_t04_clean_venv_install_built_wheel_entry_points_help_packaged_helpers_r
     assert helper_caps["operations"] == manifest["operations"]
     assert {"DATA_PROBE", "DATA_ACTIVATE"} <= set(helper_caps["operations"])
     assert helper_caps["data_mounts_v1"] is True
+    assert helper_caps["job_artifacts_v1"] is True
     # Installed MCP server module exposes the new closed tools.
     tools = _run(
         [
@@ -215,5 +217,7 @@ def test_t04_clean_venv_install_built_wheel_entry_points_help_packaged_helpers_r
         "computeMCP_target_draft",
         "computeMCP_job_test",
         "computeMCP_job_diagnose",
+        "computeMCP_job_artifacts",
+        "computeMCP_job_artifact_download",
     ):
         assert name in names

@@ -238,6 +238,7 @@ class FakeTransport:
             "build_manifest_v2": True,
             "headless_jobs_v1": True,
             "target_workspace_v1": True,
+            "job_artifacts_v1": True,
             "parser_versions": {
                 "sinfo": "fake-v2",
                 "squeue": "fake-v2",
