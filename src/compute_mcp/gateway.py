@@ -766,8 +766,10 @@ def _clean_retrieval_result(
                 return None
             clean[key] = value
         else:
-            if not isinstance(value, str) or len(value) > 256:
+            if not isinstance(value, str):
                 return None
+            if len(value) > 256:
+                continue
             try:
                 value.encode("utf-8")
             except UnicodeEncodeError:

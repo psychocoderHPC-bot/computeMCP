@@ -4954,7 +4954,7 @@ def _validate_log_state_dir(settings_path, managed_job_id):
     return state_dir
 
 
-def _summarize_result_payload(payload):
+def _summarize_result_payload(payload, *, strict=True):
     try:
         if not isinstance(payload, dict):
             return None
@@ -4971,19 +4971,29 @@ def _summarize_result_payload(payload):
                 continue
             value = payload[key]
             if key in ("version", "exit_code"):
-                if type(value) is not int:
-                    return None
-                result[key] = value
-            elif key == "finished_at":
-                if type(value) is int:
-                    result[key] = value
-                elif type(value) is float:
-                    if not math.isfinite(value):
+                if strict:
+                    if type(value) is not int:
                         return None
                     result[key] = value
-                else:
+                elif isinstance(value, int) and not isinstance(value, bool):
+                    result[key] = value
+            elif key == "finished_at":
+                if strict:
+                    if type(value) is int:
+                        result[key] = value
+                    elif type(value) is float:
+                        if not math.isfinite(value):
+                            return None
+                        result[key] = value
+                    else:
+                        return None
+                elif isinstance(value, (int, float)) and not isinstance(
+                    value, bool
+                ):
+                    result[key] = value
+            elif strict:
+                if type(value) is not str:
                     return None
-            elif type(value) is str:
                 if len(value) > 256:
                     continue
                 try:
@@ -4991,8 +5001,8 @@ def _summarize_result_payload(payload):
                 except UnicodeEncodeError:
                     return None
                 result[key] = value
-            else:
-                return None
+            elif isinstance(value, str) and len(value) <= 256:
+                result[key] = value
         return result or None
     except Exception:
         return None
@@ -5008,7 +5018,7 @@ def _read_log_result(state_dir):
         payload = json.loads(raw.decode("utf-8"))
     except Exception:
         return None
-    return _summarize_result_payload(payload)
+    return _summarize_result_payload(payload, strict=False)
 
 
 def _read_guarded_result(state_dir, expected_job_id, expected_scheduler_id):

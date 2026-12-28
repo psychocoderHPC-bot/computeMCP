@@ -24,6 +24,7 @@ import copy
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import pwd
 import re
@@ -7879,6 +7880,86 @@ def test_guarded_result_rejects_malformed_json_and_types(tmp_path):
             encoded.decode("utf-8"),
             parse_constant=reject_constant,
         )
+
+
+def test_legacy_result_tolerance_and_guarded_result_strictness(tmp_path):
+    module = _load_helper_module()
+    fixture = _retrieval_fixture(
+        module, tmp_path, job_id="job-result-legacy"
+    )
+    state_dir = fixture["state_dir"]
+    result_path = state_dir / "result.json"
+    job_id = fixture["job_id"]
+    base = {
+        "version": 1,
+        "job_id": job_id,
+        "slurm_job_id": "42",
+        "exit_code": 3,
+        "state": "failed",
+        "finished_at": 123.5,
+    }
+
+    def write(payload):
+        result_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    # Wrong-typed fields: legacy keeps the remaining valid fields, guarded
+    # rejects the whole result.
+    for overrides, dropped in (
+        ({"exit_code": "0"}, {"exit_code"}),
+        ({"version": True}, {"version"}),
+        ({"finished_at": True}, {"finished_at"}),
+        ({"state": ["failed"]}, {"state"}),
+    ):
+        write(dict(base, **overrides))
+        expected = {
+            key: value for key, value in base.items() if key not in dropped
+        }
+        assert module._read_log_result(str(state_dir)) == expected
+        assert (
+            module._read_guarded_result(str(state_dir), job_id, "42")
+            is None
+        )
+
+    # Overlong string fields are dropped by both while valid fields remain.
+    write(dict(base, state="s" * 257))
+    expected = {key: value for key, value in base.items() if key != "state"}
+    assert module._read_log_result(str(state_dir)) == expected
+    assert (
+        module._read_guarded_result(str(state_dir), job_id, "42") == expected
+    )
+
+    # Legacy base behavior accepts non-finite floats; guarded is strict.
+    for nonfinite in (float("nan"), float("inf"), float("-inf")):
+        write(dict(base, finished_at=nonfinite))
+        legacy = module._read_log_result(str(state_dir))
+        assert legacy is not None
+        assert set(legacy) == set(base)
+        assert legacy["exit_code"] == 3
+        if math.isnan(nonfinite):
+            assert math.isnan(legacy["finished_at"])
+        else:
+            assert legacy["finished_at"] == nonfinite
+        assert (
+            module._read_guarded_result(str(state_dir), job_id, "42")
+            is None
+        )
+
+    # Legacy base behavior accepts lone surrogates in string fields; guarded
+    # rejects them.
+    write(dict(base, state="bad\ud800"))
+    legacy = module._read_log_result(str(state_dir))
+    assert legacy is not None
+    assert legacy["state"] == "bad\ud800"
+    assert (
+        module._read_guarded_result(str(state_dir), job_id, "42") is None
+    )
+
+    # Non-object JSON stays None for both.
+    result_path.write_text("[]", encoding="utf-8")
+    assert module._read_log_result(str(state_dir)) is None
+    assert (
+        module._read_guarded_result(str(state_dir), job_id, "42") is None
+    )
 
 
 def test_log_paging_reconstruction_and_eof_boundaries(tmp_path):

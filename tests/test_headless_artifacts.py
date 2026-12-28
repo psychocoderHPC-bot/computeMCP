@@ -2215,6 +2215,49 @@ async def test_artifact_quote_heavy_cursor_http_and_mcp_bound(tmp_path):
         await env.gw.stop()
 
 
+def test_bundle_lifecycle_payload_artifact_cursor_bound():
+    from compute_mcp import bundle as bundle_module
+
+    quote_path = "/".join(['"' * 250 for _ in range(4)])
+    assert len(quote_path.encode("utf-8")) == 1003
+    cursor = _canonical_cursor(quote_path)
+    assert 2048 < len(cursor) <= 4096
+    manifest = SimpleNamespace(
+        renderer_revision="computemcp-slurm-renderer-v2"
+    )
+    settings_path = (
+        "/scratch/operator/computemcp/site/state/jobs/"
+        + JOB_ID
+        + "/srun-site.settings"
+    )
+    request = bundle_module.LifecycleRequest(
+        request_id="artifacts-bundle-cursor",
+        op="OBSERVE",
+        plan_digest=PLAN_DIGEST,
+        managed_job_id=JOB_ID,
+        scheduler_id="42",
+        partition="p1",
+        site_user="site-login",
+        settings_path=settings_path,
+        artifact_op="list",
+        artifact_mount="workspace",
+        artifact_path="",
+        artifact_cursor=cursor,
+    )
+    payload = bundle_module._build_lifecycle_payload(request, manifest)
+    assert payload["artifact_cursor"] == cursor
+    serialized = json.loads(
+        json.dumps(payload, separators=(",", ":"), sort_keys=True)
+    )
+    assert serialized["artifact_cursor"] == cursor
+    assert len(serialized["artifact_cursor"]) == len(cursor)
+
+    overlong = dataclasses.replace(request, artifact_cursor="A" * 4097)
+    with pytest.raises(bundle_module._RequestRejected) as excinfo:
+        bundle_module._build_lifecycle_payload(overlong, manifest)
+    assert excinfo.value.code == "invalid_cursor"
+
+
 @pytest.mark.asyncio
 async def test_artifact_list_result_cleaning_and_malformed_records(tmp_path):
     env, transport, client = await _artifact_gateway(tmp_path)
@@ -2300,7 +2343,6 @@ async def test_retrieval_result_cleaning_rejects_nonfinite_and_surrogates(
             base_result(version=True),
             base_result(finished_at=True),
             base_result(state=["completed"]),
-            base_result(state="s" * 257),
             [base_result()],
         ]
         endpoints = (
@@ -2318,6 +2360,20 @@ async def test_retrieval_result_cleaning_rejects_nonfinite_and_surrogates(
                 assert response.status == 200, (path, bad, text)
                 body = json.loads(text)
                 assert body["result"] is None, (path, bad, body)
+
+        # Overlong string fields are omitted from the cleaned result, matching
+        # the helper's strict guarded-result summarizer.
+        transport.result_override = base_result(state="s" * 257)
+        expected_without_state = base_result()
+        expected_without_state.pop("state")
+        for path, params in endpoints:
+            response = await _get(
+                client, record.job_id, "tok-alpaka", path, params
+            )
+            text = await response.text()
+            assert response.status == 200, (path, text)
+            body = json.loads(text)
+            assert body["result"] == expected_without_state, (path, body)
 
         # Unknown extra keys with non-JSON values are not propagated.
         transport.result_override = base_result(extra=float("nan"))

@@ -314,7 +314,7 @@ without running any scheduler command. `--version`, `--capabilities` and
   apply to `read`. Listing uses streaming directory-fd scans capped at 5000
   entries and recursion depth 8, globally sorts full relative POSIX paths,
   skips symlinks and special files, and uses canonical base64url cursor JSON
-  `{"after":"<path>","v":1}` of at most 2048 chars. Reads use
+  `{"after":"<path>","v":1}` of at most 4096 chars. Reads use
   `O_NOFOLLOW`/`O_NONBLOCK`, component dev/ino checks, a pread loop for exact
   current bytes, and a pre/post `fstat` identity token (`sha256` of
   dev:ino:size:mtime_ns:ctime_ns) that rejects a supplied-version mismatch,
