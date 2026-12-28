@@ -863,6 +863,7 @@ async def probe_source_directory(
             "data_source_unavailable",
             f"data source verification failed ({type(exc).__name__})",
             422,
+            transient=True,
         ) from None
     status = str(getattr(outcome, "status", "") or "")
     code = str(getattr(outcome, "code", "") or "")
@@ -886,6 +887,7 @@ async def probe_source_directory(
             "data_source_unavailable",
             "data source could not be verified over the route",
             422,
+            transient=True,
         )
     records = getattr(outcome, "records", ()) or ()
     if not records or not isinstance(records[0], Mapping):
@@ -893,6 +895,7 @@ async def probe_source_directory(
             "data_source_unavailable",
             "data source verification returned no result",
             422,
+            transient=True,
         )
     record = records[0]
     record_code = record.get("code")

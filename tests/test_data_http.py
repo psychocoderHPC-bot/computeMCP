@@ -59,6 +59,7 @@ class DataFakeTransport:
         self.capability_calls = 0
         self.capabilities_unavailable = False
         self.activate_fail: str | None = None
+        self.probe_fail: str | None = None
         self.default_nested_mounts = False
         self.default_parent_trusted = True
         self._seq = 9000
@@ -176,6 +177,16 @@ class DataFakeTransport:
 
     async def data_probe(self, target, request, **kwargs):
         self.probe_calls.append(request)
+        if self.probe_fail == "timeout":
+            raise asyncio.TimeoutError()
+        if self.probe_fail == "transport":
+            raise ConnectionError("route transport reset")
+        if self.probe_fail == "status":
+            return SimpleNamespace(
+                status="unavailable",
+                code="route_unavailable",
+                records=(),
+            )
         path = request.target_path
         record = copy.deepcopy(
             self.probe_responses.get(path, self.default_probe(path))
@@ -1794,6 +1805,55 @@ async def test_activation_rejects_non_writable_rw_source(tmp_path):
         assert transport.activate_calls[-1].allowed is False
         assert transport.activate_calls[-1].reason_code == "data_source_unavailable"
         assert gw.job_store.load_record(job_id).data_activated_at is None
+    finally:
+        await close_gateway(gw, client)
+
+
+@pytest.mark.parametrize("failure", ["timeout", "transport", "status"])
+async def test_activation_transient_probe_failure_is_deferred(tmp_path, failure):
+    gw, transport, client = await make_gateway(tmp_path)
+    try:
+        grant = await admin_grant(
+            transport, client, path="/project/act-probe-transient", access="ro"
+        )
+        start = await client.post(
+            "/v1/targets/site/sbatch",
+            headers=auth("tok-alice"),
+            json={
+                "queue": "q1",
+                "environment": "dev",
+                "request_id": "act-probe-transient",
+                "data_handles": [grant["handle"]],
+            },
+        )
+        assert start.status == 200, await start.text()
+        job_id = (await start.json())["job_id"]
+        record = gw.job_store.load_record(job_id)
+        transport.pending_activation = {
+            "job_id": job_id,
+            "deployment_generation": record.generation,
+            "nonce": "probe-transient-nonce",
+            "plan_digest": record.data_plan_digest,
+            "target": "site",
+            "shared": False,
+            "handles": list(record.data_handles),
+            "requested_at": time.time(),
+        }
+        service = gw._data_access()
+        transport.probe_fail = failure
+        deferred = await gw.process_data_activations_once()
+        assert deferred == []
+        assert transport.activate_calls == []
+        assert service.stored_activation_decision(job_id) is None
+        assert gw.job_store.load_record(job_id).data_activated_at is None
+
+        transport.probe_fail = None
+        retried = await gw.process_data_activations_once()
+        assert retried and retried[0]["outcome"] == "activated"
+        assert transport.activate_calls[-1].allowed is True
+        assert gw.job_store.load_record(job_id).data_activated_at is not None
+        stored = service.stored_activation_decision(job_id)
+        assert stored is not None and stored.allowed is True
     finally:
         await close_gateway(gw, client)
 
