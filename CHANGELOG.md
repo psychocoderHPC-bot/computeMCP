@@ -6,27 +6,15 @@ semantic versioning.
 
 ## [Unreleased]
 
-### Added
-
-- Persistent writable Apptainer sandbox data-mount conflicts now atomically
-  quarantine pre-existing sandbox-local directory/file leaves into
-  `<sandbox-parent>/data-mount-quarantine/q-*/payload` with a strict 0600
-  manifest, structured `destination_quarantined` warning, idempotent recovery
-  and fail-closed symlink/special-file/live-owner/cross-device/tamper checks;
-  clean SIF and Docker image content stays fail-closed. Every expected data
-  mount is verified active in the runtime namespace (`/proc/self/mountinfo`
-  mountpoint and ro/rw options plus destination source dev/inode) before
-  interactive ready/endpoint publication or headless user execution, with
-  data-enabled headless Apptainer runs entering the requested cwd only after
-  verification and Docker headless wrappers checking a read-only mount spec.
-
 ### Changed
 
 - Managed Apptainer fakeroot jobs now defer login-side writable-sandbox/home
   configuration for interactive and headless jobs alike (freshly writing a
   per-job `writable-deferred` marker) and wait for the persistent writable
   sandbox lock on the compute node with a bounded, interruptible deadline
-  honoring `SLURM_JOB_END_TIME` and `COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS`.
+  honoring `SLURM_JOB_END_TIME` and `COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS`
+  (default 3600 s, maximum 86400 s; setting allowlisted/validated and emitted
+  by `write_settings`).
   Concurrent submissions queue and run serially instead of exiting 75, while
   deadline expiry still exits 75 with a timeout message and SIGTERM/INT
   releases without starting a container. Clean root mode and headless
@@ -127,6 +115,19 @@ semantic versioning.
   `DATA_PROBE`, `DATA_ACTIVATE`, compute-node and container job startup and the
   data gate never create or repair missing source directories, and runtime
   activation/startup still fails closed on a missing source.
+- Persistent writable Apptainer sandbox data-mount conflicts now atomically
+  quarantine pre-existing sandbox-local directory/file leaves into
+  `<sandbox-parent>/data-mount-quarantine/q-*/payload` with a strict 0600
+  manifest, structured `destination_quarantined` warning, idempotent recovery
+  (including manifest-less crash windows and preserved entries from a recreated
+  sandbox inode) and fail-closed symlink/special-file/live-owner/cross-device/
+  tamper checks; clean SIF and Docker image content stays fail-closed. Every
+  expected data mount is verified active in the runtime namespace
+  (`/proc/self/mountinfo` mountpoint and ro/rw options plus destination source
+  dev/inode) before interactive ready/endpoint publication or headless user
+  execution, with data-enabled headless Apptainer and Docker runs entering the
+  requested cwd only after verification (Docker wrappers check a read-only
+  mount spec). Consumed data activation leases recheck expiry before mount.
 - An administrator can suspend a target with `target-disable` and resume it with
   `target-enable`, or with the new target key `enabled`. A suspended target is
   not dialed and refuses every operation with `target_suspended` (409); client

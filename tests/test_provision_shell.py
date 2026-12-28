@@ -1757,6 +1757,7 @@ def test_slurm_settings_roundtrip_data_activation_keys(tmp_path, stubs):
     )
     env["COMPUTEMCP_DEPLOYMENT_GENERATION"] = "42"
     env["COMPUTEMCP_DATA_ACTIVATION_TIMEOUT"] = "600"
+    env["COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS"] = "0.5"
     try:
         result = _raw_run_provision(env, workdir, "prepare")
         assert result.returncode == 0, (result.returncode, result.stderr)
@@ -1766,15 +1767,16 @@ def test_slurm_settings_roundtrip_data_activation_keys(tmp_path, stubs):
             [
                 "bash",
                 "-c",
-                f"source {settings}; printf '%s|%s' "
+                f"source {settings}; printf '%s|%s|%s' "
                 '"$COMPUTEMCP_DEPLOYMENT_GENERATION" '
-                '"$COMPUTEMCP_DATA_ACTIVATION_TIMEOUT"',
+                '"$COMPUTEMCP_DATA_ACTIVATION_TIMEOUT" '
+                '"$COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS"',
             ],
             capture_output=True,
             text=True,
         )
         assert check.returncode == 0, check.stderr
-        assert check.stdout == "42|600"
+        assert check.stdout == "42|600|0.5"
     finally:
         _cleanup()
 
@@ -1786,6 +1788,7 @@ def test_slurm_settings_omits_data_activation_keys_when_unset(tmp_path, stubs):
     )
     env.pop("COMPUTEMCP_DEPLOYMENT_GENERATION", None)
     env.pop("COMPUTEMCP_DATA_ACTIVATION_TIMEOUT", None)
+    env.pop("COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS", None)
     try:
         result = _raw_run_provision(env, workdir, "prepare")
         assert result.returncode == 0, (result.returncode, result.stderr)
@@ -1793,6 +1796,7 @@ def test_slurm_settings_omits_data_activation_keys_when_unset(tmp_path, stubs):
         text = settings.read_text()
         assert "COMPUTEMCP_DEPLOYMENT_GENERATION" not in text
         assert "COMPUTEMCP_DATA_ACTIVATION_TIMEOUT" not in text
+        assert "COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS" not in text
     finally:
         _cleanup()
 
@@ -1810,6 +1814,10 @@ def test_slurm_settings_omits_data_activation_keys_when_unset(tmp_path, stubs):
         ("COMPUTEMCP_DATA_ACTIVATION_TIMEOUT", "abc"),
         ("COMPUTEMCP_DATA_ACTIVATION_TIMEOUT", "1; touch /tmp/injected"),
         ("COMPUTEMCP_DATA_ACTIVATION_TIMEOUT", ""),
+        ("COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS", "-1"),
+        ("COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS", "86401"),
+        ("COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS", "abc"),
+        ("COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS", "1; touch /tmp/injected"),
     ],
 )
 def test_slurm_settings_rejects_unsafe_data_activation_values(
@@ -4658,7 +4666,20 @@ def _write_writable_stub_bundle(tmp_path, port, log):
         'case "$1" in\n'
         f"    start) printf '%s\\n' '{port}' > \"$COMPUTEMCP_STATE_DIR/container.port\" ;;\n"
         "    stop) exit 0 ;;\n"
-        "    configure) exit 0 ;;\n"
+        "    configure)\n"
+        "        if ! python3 - \"$COMPUTEMCP_WRITABLE_SANDBOX_DIR.lock\" <<'PYL'\n"
+        "import fcntl, os, sys\n"
+        "fd = os.open(sys.argv[1], os.O_RDWR)\n"
+        "try:\n"
+        "    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+        "except BlockingIOError:\n"
+        "    raise SystemExit(0)\n"
+        "else:\n"
+        "    raise SystemExit(1)\n"
+        "finally:\n"
+        "    os.close(fd)\n"
+        "PYL\n"
+        "        then echo configure-without-lock >> '{log}'; exit 9; fi ;;\n"
         "esac\n",
     )
     return bundle
@@ -4784,48 +4805,126 @@ def test_job_sh_writable_lock_wait_invalid_and_slurm_end_time(tmp_path):
         writable=writable,
         port=port,
     )
-    for extra in (
-        ("export COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS=bogus",),
-        ("export SLURM_JOB_END_TIME=not-a-number",),
-    ):
-        settings = tmp_path / "invalid.settings"
-        settings.write_text(
-            base_settings.read_text(encoding="utf-8")
-            + "\n".join(extra)
-            + "\n",
-            encoding="utf-8",
-        )
-        result = subprocess.run(
-            ["/bin/bash", str(JOB), str(settings)],
+    invalid_settings = tmp_path / "invalid.settings"
+    invalid_settings.write_text(
+        base_settings.read_text(encoding="utf-8")
+        + "export COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS=bogus\n",
+        encoding="utf-8",
+    )
+    invalid = subprocess.run(
+        ["/bin/bash", str(JOB), str(invalid_settings)],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        env={"SLURM_JOB_ID": "1006", "PATH": "/usr/bin:/bin"},
+        cwd=tmp_path,
+    )
+    assert invalid.returncode == 2, (invalid.returncode, invalid.stderr)
+    assert "Invalid writable-sandbox lock wait configuration" in invalid.stderr
+    assert not log.exists()
+
+    # Unparseable SLURM_JOB_END_TIME is ignored in favor of the finite budget,
+    # and a Slurm job end within the 30 s margin forces an immediate timeout
+    # (75) when the lock is held, without starting the container.
+    budget_settings = tmp_path / "budget.settings"
+    budget_settings.write_text(
+        base_settings.read_text(encoding="utf-8")
+        + "export COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS=0.5\n",
+        encoding="utf-8",
+    )
+    with lock_path.open("a+") as held:
+        fcntl.flock(held.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        bad_end = subprocess.run(
+            ["/bin/bash", str(JOB), str(budget_settings)],
             capture_output=True,
             text=True,
             timeout=10,
-            env={"SLURM_JOB_ID": "1006", "PATH": "/usr/bin:/bin"},
+            env={
+                "SLURM_JOB_ID": "1007",
+                "PATH": "/usr/bin:/bin",
+                "SLURM_JOB_END_TIME": "not-a-number",
+            },
             cwd=tmp_path,
         )
-        assert result.returncode == 2, (extra, result.returncode, result.stderr)
-        assert "Invalid writable-sandbox lock wait configuration" in result.stderr
-        assert not log.exists()
-    # A Slurm job end within the 30 s margin forces an immediate timeout (75)
-    # when the lock is held, without starting the container.
-    with lock_path.open("a+") as held:
-        fcntl.flock(held.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        end_env = {
-            "SLURM_JOB_ID": "1007",
-            "PATH": "/usr/bin:/bin",
-            "SLURM_JOB_END_TIME": str(int(time.time()) + 1),
-        }
+        assert bad_end.returncode == 75, (bad_end.returncode, bad_end.stderr)
+        assert "remained busy" in bad_end.stderr
         result = subprocess.run(
             ["/bin/bash", str(JOB), str(base_settings)],
             capture_output=True,
             text=True,
             timeout=10,
-            env=end_env,
+            env={
+                "SLURM_JOB_ID": "1008",
+                "PATH": "/usr/bin:/bin",
+                "SLURM_JOB_END_TIME": str(int(time.time()) + 1),
+            },
             cwd=tmp_path,
         )
     assert result.returncode == 75, (result.returncode, result.stderr)
     assert "remained busy" in result.stderr
     assert not log.exists()
+
+def test_job_sh_interrupt_during_deferred_configure_cleans_without_start(tmp_path):
+    case = tmp_path / "configure-int"
+    case.mkdir()
+    port = _free_port()
+    log = case / "container.log"
+    bundle = case / "bundle"
+    bundle.mkdir()
+    _write_stub(
+        bundle / "computemcp-container.sh",
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f"printf '%s\\n' \"$1\" >> '{log}'\n"
+        "case \"$1\" in\n"
+        "  configure) sleep 5; exit 0 ;;\n"
+        "  start) exit 0 ;;\n"
+        "esac\n",
+    )
+    state = case / "state"
+    state.mkdir()
+    (state / "writable-deferred").write_text("", encoding="utf-8")
+    writable = case / "writable" / "sandbox"
+    writable.mkdir(parents=True)
+    settings = _writable_job_settings(
+        case,
+        state=state,
+        bundle=bundle,
+        writable=writable,
+        port=port,
+    )
+    proc = subprocess.Popen(
+        ["/bin/bash", str(JOB), str(settings)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        env={"SLURM_JOB_ID": "1009", "PATH": "/usr/bin:/bin"},
+        cwd=case,
+        start_new_session=True,
+    )
+    try:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if log.exists() and "configure" in log.read_text(encoding="utf-8"):
+                break
+            if proc.poll() is not None:
+                break
+            time.sleep(0.05)
+        assert log.exists() and "configure" in log.read_text(encoding="utf-8")
+        started = time.monotonic()
+        os.killpg(proc.pid, signal.SIGTERM)
+        proc.wait(timeout=5)
+        assert time.monotonic() - started < 3
+    finally:
+        with contextlib.suppress(OSError):
+            os.killpg(proc.pid, signal.SIGTERM)
+        with contextlib.suppress(Exception):
+            proc.wait(timeout=5)
+    assert proc.returncode == 0
+    lines = log.read_text(encoding="utf-8").splitlines()
+    assert "configure" in lines and "start" not in lines
+    assert not (state / "ready").exists()
+    assert _lock_is_free(Path(str(writable) + ".lock"))
 
 
 def test_job_sh_wait_cancel_releases_without_start(tmp_path):

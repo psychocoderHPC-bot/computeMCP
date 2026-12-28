@@ -121,6 +121,7 @@ def _make_tools(
     build_fail: bool = False,
     configure_fail: bool = False,
     instance_list_fail: bool = False,
+    verify_fail: bool = False,
 ):
     bindir = tmp_path / "fakebin"
     bindir.mkdir(parents=True, exist_ok=True)
@@ -166,6 +167,11 @@ def _make_tools(
                 exit 0 ;;
               exec)
                 if [ "{1 if exec_fail else 0}" = 1 ]; then exit 1; fi
+                if [[ "$*" == *computemcp-inspect* ]]; then exit 0; fi
+                if [ "{1 if verify_fail else 0}" = 1 ] && [[ "$*" == *computemcp-verify-mounts* ]]; then
+                  echo "data mount rejected [mount_not_active]: test verification failure" >&2
+                  exit 2
+                fi
                 echo 1000
                 exit 0 ;;
               instance)
@@ -2901,3 +2907,194 @@ def test_distinct_client_writable_sandboxes_run_concurrently(tmp_path):
     cur, peak = map(int, counter.read_text(encoding="utf-8").split())
     assert cur == 0
     assert peak == 2
+
+
+def _write_runtime_data_plan(
+    root: Path,
+    source: Path,
+    destination: str = "/mnt/computemcp/data",
+    access: str = "ro",
+) -> Path:
+    import hashlib
+
+    handle = "data_" + "a" * 16
+    grant = "dgrant_" + "b" * 16
+    mount = {
+        "handle": handle,
+        "grant_id": grant,
+        "native_path": str(source),
+        "mount_path": destination,
+        "access": access,
+        "resource_revision": 1,
+        "grant_revision": 1,
+    }
+    payload = {
+        "handles": [handle],
+        "mounts": [mount],
+        "shared": False,
+        "audience": [],
+    }
+    digest = "sha256:" + hashlib.sha256(
+        json.dumps(
+            payload,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+            allow_nan=False,
+        ).encode("utf-8")
+    ).hexdigest()
+    plan = {
+        "plan_digest": digest,
+        "shared": False,
+        "handles": [handle],
+        "audience": [],
+        "mounts": [mount],
+    }
+    path = root / "data-plan.json"
+    path.write_text(json.dumps(plan, sort_keys=True), encoding="utf-8")
+    path.chmod(0o600)
+    return path
+
+
+def _runtime_log_text(log: Path) -> str:
+    return log.read_text(encoding="utf-8")
+
+
+def test_v2_fakeroot_and_clean_interactive_verify_mounts_before_endpoint(
+    tmp_path,
+):
+    path, config, target = _load(tmp_path)
+    source = tmp_path / "verify-source"
+    source.mkdir()
+    plan_path = _write_runtime_data_plan(tmp_path, source)
+    layout = environment_deployment_layout(
+        target, "q1", "dev", principal="alpaka"
+    )
+
+    # v2 fakeroot: failed verification stops before banner/endpoint and cleans
+    # up the tracked destination plus detached writable-lock holder.
+    fail_root = tmp_path / "fakeroot-fail"
+    fail_root.mkdir()
+    fail_tools = _make_tools(fail_root, verify_fail=True)
+    env, _settings, state = _env_for(
+        target,
+        _plan(config, queue="q1"),
+        tmp_path,
+        fail_tools,
+        job_id="v2-verify-fakeroot-fail",
+    )
+    prepared = _prepare(env, tmp_path, "v2-verify-fakeroot-fail")
+    assert prepared.returncode == 0, prepared.stderr
+    settings_file = _settings_path_from(prepared)
+    failed = _start_container(
+        settings_file,
+        env,
+        tmp_path,
+        overrides={"COMPUTEMCP_DATA_PLAN_FILE": str(plan_path)},
+    )
+    assert failed.returncode != 0
+    assert "mount_not_active" in failed.stderr
+    log_text = _runtime_log_text(fail_tools["log"])
+    start_index = log_text.index("instance start")
+    verify_index = log_text.index("computemcp-verify-mounts", start_index)
+    stop_index = log_text.index("instance stop", verify_index)
+    assert start_index < verify_index < stop_index
+    assert not (state / "container.endpoint").exists()
+    assert not (state / "ready").exists()
+    assert not (Path(layout.private_sandbox) / "mnt/computemcp/data").exists()
+    assert not (state / "writable-lock.holder.pid").exists()
+    with contextlib.suppress(OSError):
+        _kill_banner(state)
+
+    # v2 fakeroot: successful verification publishes the endpoint and keeps
+    # the instance running.
+    ok_root = tmp_path / "fakeroot-ok"
+    ok_root.mkdir()
+    ok_tools = _make_tools(ok_root)
+    env, _settings, state = _env_for(
+        target,
+        _plan(config, queue="q1"),
+        tmp_path,
+        ok_tools,
+        job_id="v2-verify-fakeroot-ok",
+    )
+    prepared = _prepare(env, tmp_path, "v2-verify-fakeroot-ok")
+    assert prepared.returncode == 0, prepared.stderr
+    settings_file = _settings_path_from(prepared)
+    started = _start_container(
+        settings_file,
+        env,
+        tmp_path,
+        overrides={"COMPUTEMCP_DATA_PLAN_FILE": str(plan_path)},
+    )
+    try:
+        assert started.returncode == 0, started.stderr
+        assert (state / "container.endpoint").is_file()
+        log_text = _runtime_log_text(ok_tools["log"])
+        assert "instance start" in log_text
+        assert "computemcp-verify-mounts" in log_text[log_text.index("instance start"):]
+        assert "instance stop" not in log_text
+    finally:
+        _kill_banner(state)
+
+    # v2 clean SIF: failed verification stops before endpoint/digest publish.
+    clean_root = tmp_path / "clean-fail"
+    clean_root.mkdir()
+    clean_tools = _make_tools(clean_root, verify_fail=True)
+    clean_plan = _plan(config, queue="q1", environment="bench")
+    env, _settings, clean_state = _env_for(
+        target,
+        clean_plan,
+        tmp_path,
+        clean_tools,
+        job_id="v2-verify-clean-fail",
+    )
+    prepared = _prepare(env, tmp_path, "v2-verify-clean-fail")
+    assert prepared.returncode == 0, prepared.stderr
+    settings_file = _settings_path_from(prepared)
+    failed = _start_container(
+        settings_file,
+        env,
+        tmp_path,
+        overrides={"COMPUTEMCP_DATA_PLAN_FILE": str(plan_path)},
+    )
+    assert failed.returncode != 0
+    assert "mount_not_active" in failed.stderr
+    log_text = _runtime_log_text(clean_tools["log"])
+    start_index = log_text.index("instance start")
+    verify_index = log_text.index("computemcp-verify-mounts", start_index)
+    stop_index = log_text.index("instance stop", verify_index)
+    assert start_index < verify_index < stop_index
+    assert not (clean_state / "container.endpoint").exists()
+    assert not (clean_state / "ready").exists()
+    with contextlib.suppress(OSError):
+        _kill_banner(clean_state)
+
+    # v2 clean SIF: successful verification allows endpoint publication.
+    clean_ok_root = tmp_path / "clean-ok"
+    clean_ok_root.mkdir()
+    clean_ok_tools = _make_tools(clean_ok_root)
+    env, _settings, clean_state = _env_for(
+        target,
+        clean_plan,
+        tmp_path,
+        clean_ok_tools,
+        job_id="v2-verify-clean-ok",
+    )
+    prepared = _prepare(env, tmp_path, "v2-verify-clean-ok")
+    assert prepared.returncode == 0, prepared.stderr
+    settings_file = _settings_path_from(prepared)
+    started = _start_container(
+        settings_file,
+        env,
+        tmp_path,
+        overrides={"COMPUTEMCP_DATA_PLAN_FILE": str(plan_path)},
+    )
+    try:
+        assert started.returncode == 0, started.stderr
+        assert (clean_state / "container.endpoint").is_file()
+        assert (clean_state / "image.digest").is_file()
+        log_text = _runtime_log_text(clean_ok_tools["log"])
+        assert "computemcp-verify-mounts" in log_text
+    finally:
+        _kill_banner(clean_state)

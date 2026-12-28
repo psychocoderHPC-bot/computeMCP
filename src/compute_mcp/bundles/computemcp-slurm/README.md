@@ -414,9 +414,13 @@ data): login `prepare` verifies/builds the immutable template and writes the
 per-job `writable-deferred` marker; the compute job configures the writable
 sandbox and home under the acquired writable-sandbox lock. Managed jobs wait
 for that lock with a bounded, interruptible deadline (`SLURM_JOB_END_TIME`
-minus a 30 s margin and/or `COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS`, empty/0
-unlimited) and serialize instead of failing fast; a bounded deadline expiry
-still exits 75 with a clear timeout message. Clean root mode keeps disposable
+minus a 30 s margin and/or `COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS`, default
+3600 s and maximum 86400 s; empty/0 uses the default and an unparseable
+`SLURM_JOB_END_TIME` is ignored) and serialize instead of failing fast; a
+bounded deadline expiry still exits 75 with a clear timeout message. The setting
+is allowlisted/validated in managed settings and persisted by
+`computemcp-provision.sh write_settings` when exported by a login provision-env
+hook or supplied in managed settings. Clean root mode keeps disposable
 per-job writes and remains parallel without the lock, and Docker/Podman
 headless skips the persistent sandbox lock. `usage` and preview report
 additive `writable_concurrency` (1 for Apptainer fakeroot, null otherwise) and
@@ -461,8 +465,10 @@ the exact `job_id`, `deployment_generation`, `nonce` and `plan_digest`, have
 `COMPUTEMCP_DATA_ACTIVATION_TIMEOUT` (default 600 s, allowed range 1..3600 s).
 A denied, expired, malformed, mismatched or timed-out decision exits nonzero
 before any container runtime or user command. An accepted decision is consumed
-atomically (rename + inode check + unlink) before continuing; the source
-directories are validated again immediately before the runtime starts. The
+atomically (rename + inode check + unlink) and its bounded 0600 lease metadata
+(`data-activation-consumed.json`) is persisted before continuing; after any
+writable-sandbox lock wait the lease expiry is rechecked and the source
+directories are validated again immediately before mounting. The
 gateway observes the request through `OBSERVE` and answers through the typed
 `DATA_ACTIVATE` helper operation. Pending-request approval of a missing source
 uses the typed `DATA_CREATE_SOURCE` helper operation over the same route when
@@ -539,8 +545,11 @@ timestamp>-<owner>-<random>/payload`, with a strict 0600 `manifest.json`
 recording destination, job/deployment/sandbox identity and payload inode/dev.
 A new empty 0755 directory is then tracked and mounted; a structured
 `data mount warning [destination_quarantined]` reports the preserved path.
-Recovery reconciles interrupted manifest transactions idempotently and fails
-closed with `quarantine_state_invalid` on ambiguous or tampered state; symlink
+Recovery reconciles interrupted manifest transactions idempotently, including
+manifest-less empty or temp-only transaction directories left by a crash before
+manifest publication, and does not block future prepares on preserved entries
+from an older recreated sandbox inode; it fails closed with
+`quarantine_state_invalid` on ambiguous content or tampered state. Symlink
 components, non-directory ancestors, nested filesystem boundaries, special
 files, cross-device bases and live tracking owners fail closed without moving
 content. Quarantine directories are never auto-deleted. The helper never

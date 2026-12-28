@@ -468,7 +468,9 @@ async def test_gateway_list_targets_default_payload_is_pinned_byte_compatible(
         '"request": false, "mounts": false, "job_kinds": [], "max_handles": 0, '
         '"capability": "data_mounts_v1"}, "node_info": [], "agent": '
         '[], "usage": {"target": {"max_jobs": 1, "effective_max_jobs": 1, '
-        '"used": 0, "remaining": 1}, "queues": {}, "environments": {}}, '
+        '"used": 0, "remaining": 1, "writable_concurrency": null, '
+        '"active_writers": 0, "queued_writers": 0}, "queues": {}, '
+        '"environments": {}}, '
         '"effective_rights": {"max_jobs": 1, "effective_max_jobs": 1, '
         '"shared_create": false, "environment_limits": {}, "queues": {}, '
         '"presets": {}}}, {"name": "rosi", "state": "connected", '
@@ -483,11 +485,15 @@ async def test_gateway_list_targets_default_payload_is_pinned_byte_compatible(
         '"capability": "data_mounts_v1"}, '
         '"node_info": [], "agent": [], "job_transport": "direct", '
         '"shared_job_id": null, "usage": {"target": {"max_jobs": 2, '
-        '"effective_max_jobs": 2, "used": 0, "remaining": 2}, "queues": '
-        '{"gpu-h100": {"max_jobs": 2, "effective_max_jobs": 2, "used": 0, '
-        '"remaining": 2, "runnable": true, "reasons": []}, "gpu-v100": '
-        '{"max_jobs": 2, "effective_max_jobs": 2, "used": 0, "remaining": 2, '
-        '"runnable": true, "reasons": []}}, "environments": {}}, '
+        '"effective_max_jobs": 2, "used": 0, "remaining": 2, '
+        '"writable_concurrency": 1, "active_writers": 0, "queued_writers": 0}, '
+        '"queues": {"gpu-h100": {"max_jobs": 2, "effective_max_jobs": 2, '
+        '"used": 0, "remaining": 2, "runnable": true, "reasons": [], '
+        '"writable_concurrency": 1, "active_writers": 0, "queued_writers": 0}, '
+        '"gpu-v100": {"max_jobs": 2, "effective_max_jobs": 2, "used": 0, '
+        '"remaining": 2, "runnable": true, "reasons": [], '
+        '"writable_concurrency": 1, "active_writers": 0, "queued_writers": 0}}, '
+        '"environments": {}}, '
         '"effective_rights": {"max_jobs": 2, "effective_max_jobs": 2, '
         '"shared_create": true, "environment_limits": {}, "queues": '
         '{"gpu-h100": {"max_jobs": 2, "effective_max_jobs": 2, "environments": '
@@ -803,6 +809,9 @@ async def test_gateway_list_targets_detail_minimal_uses_client_private_usage(
             "effective_max_jobs": 4,
             "used": 1,
             "remaining": 3,
+            "writable_concurrency": None,
+            "active_writers": 0,
+            "queued_writers": 0,
         }
         minimal_resp = await client.get(
             "/v1/targets?detail=minimal", headers=auth("alpaka-token")

@@ -1783,6 +1783,7 @@ def test_docker_create_rejects_destination_conflict_before_create(tmp_path, outp
     )
     assert result.returncode != 0
     assert "mount_path_conflict" in result.stderr
+    assert not list(tmp_path.rglob("data-mount-quarantine"))
     invocations = _docker_invocations(log)
     assert not [argv for argv in invocations if argv and argv[0] == "create"]
 
@@ -1962,11 +1963,15 @@ def test_docker_headless_mounts_and_cwd_under_destination(tmp_path):
     user_runs = [argv for argv in invocations if "--name" in argv]
     assert len(user_runs) == 1, invocations
     run = user_runs[0]
-    assert _arg_after(run, "--workdir") == [dest + "/subdir"]
+    assert _arg_after(run, "--workdir") == ["/"]
     assert f"type=bind,src={source},dst={dest},readonly" in _arg_after(
         run, "--mount"
     )
     assert not any(token in ("-v", "--volume") for token in run)
+    wrapper_text = (state / "headless-wrapper").read_text(encoding="utf-8")
+    assert wrapper_text.index("computemcp-verify-mounts verify") < wrapper_text.index(
+        'cd -- "$RUN_CWD_WRAPPER"'
+    )
 
 
 def test_docker_headless_cwd_outside_data_destinations_rejected(tmp_path):
@@ -5443,6 +5448,7 @@ def test_docker_headless_verifier_spec_and_precommand_check(tmp_path):
     runs = [argv for argv in invocations if "--name" in argv]
     assert len(runs) == 1
     run = runs[0]
+    assert _arg_after(run, "--workdir") == ["/"]
     mounts = _arg_after(run, "--mount")
     spec_file = state / "data-mount-verify-spec"
     assert spec_file.is_file() and not spec_file.is_symlink()
@@ -5511,3 +5517,594 @@ def test_docker_headless_verifier_spec_and_precommand_check(tmp_path):
     assert wrapped.returncode != 0
     assert "mount_not_active" in wrapped.stderr
     assert not marker.exists()
+
+
+def _run_prep_direct(
+    sandbox: Path,
+    job_id: str,
+    state: Path,
+    destinations: list[str],
+    *,
+    rewrites: tuple[tuple[str, str], ...] = (),
+) -> subprocess.CompletedProcess:
+    source = _extract_python_block(CONTAINER, "PYDATAPREP")
+    for old, new in rewrites:
+        assert source.count(old) >= 1, old
+        source = source.replace(old, new, 1)
+    state.mkdir(mode=0o700, exist_ok=True)
+    state.chmod(0o700)
+    return subprocess.run(
+        [
+            sys.executable,
+            "-",
+            str(sandbox),
+            "",
+            "",
+            job_id,
+            str(state),
+            str(os.getpid()),
+            *destinations,
+        ],
+        input=source,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+
+def test_apptainer_quarantine_recovers_manifestless_and_temp_only_qdirs(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    dest = "/mnt/computemcp/missing-dest"
+    plan_path = _write_plan(tmp_path / "plan.json", _plan(_mount(1, source, dest)))
+
+    for label, files in (
+        ("empty", {}),
+        ("temp", {"manifest.json.tmp.1234.deadbeef": b"{}\n"}),
+    ):
+        case = tmp_path / label
+        sandbox = _make_apptainer_headless_sandbox(case)
+        base = sandbox.parent / "data-mount-quarantine"
+        base.mkdir(mode=0o700)
+        qdir = base / (
+            "q-20261228T000000Z-0123456789ab-12345678"
+            if label == "empty"
+            else "q-20261228T000001Z-0123456789ab-12345679"
+        )
+        qdir.mkdir(mode=0o700)
+        for name, content in files.items():
+            path = qdir / name
+            path.write_bytes(content)
+            path.chmod(0o600)
+        env = _sandbox_plan_env(case, sandbox, plan_path)
+        result = subprocess.run(
+            ["bash", str(CONTAINER), "run"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert result.returncode == 0, (label, result.stderr)
+        assert not qdir.exists(), label
+        assert (sandbox / dest.lstrip("/")).is_dir()
+        assert not list(base.iterdir()), label
+
+
+def test_apptainer_quarantine_sigkill_after_mkdir_and_after_rename_recover(
+    tmp_path,
+):
+    for label, kill_rewrite in (
+        (
+            "after-mkdir",
+            (
+                "        }\n        write_quarantine_manifest(qdir_fd, doc, qpath)\n        try:\n",
+                "        }\n        os.kill(os.getpid(), 9)\n        try:\n",
+            ),
+        ),
+        (
+            "after-rename",
+            (
+                "        write_quarantine_manifest(qdir_fd, complete, qpath)\n",
+                "        os.kill(os.getpid(), 9)\n",
+            ),
+        ),
+    ):
+        case = tmp_path / label
+        source = case / "source"
+        source.mkdir(parents=True)
+        dest = "/mnt/computemcp/data"
+        plan_path = _write_plan(case / "plan.json", _plan(_mount(1, source, dest)))
+        sandbox = _make_apptainer_headless_sandbox(case)
+        leaf = sandbox / dest.lstrip("/")
+        leaf.mkdir(parents=True)
+        (leaf / "preserved.txt").write_text("payload\n", encoding="utf-8")
+        state = case / "state"
+        killed = _run_prep_direct(
+            sandbox,
+            f"job-{label}",
+            state,
+            [dest],
+            rewrites=(kill_rewrite,),
+        )
+        assert killed.returncode == -9, (label, killed.returncode, killed.stderr)
+        env = _sandbox_plan_env(case, sandbox, plan_path, COMPUTEMCP_JOB_ID=f"job-{label}")
+        recovered = subprocess.run(
+            ["bash", str(CONTAINER), "run"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert recovered.returncode == 0, (label, recovered.stderr)
+        manifests = _quarantine_manifests(sandbox)
+        assert len(manifests) == 1, (label, manifests)
+        qdir, doc = manifests[0]
+        assert doc["state"] == "complete"
+        assert (qdir / "payload" / "preserved.txt").read_text(encoding="utf-8") == "payload\n"
+        assert leaf.is_dir() and list(leaf.iterdir()) == []
+
+
+def test_apptainer_quarantine_concurrent_prepare_race(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    dest = "/mnt/computemcp/data"
+    sandbox = _make_apptainer_headless_sandbox(tmp_path)
+    leaf = sandbox / dest.lstrip("/")
+    leaf.mkdir(parents=True)
+    (leaf / "race.txt").write_text("race\n", encoding="utf-8")
+    source_code = _extract_python_block(CONTAINER, "PYDATAPREP")
+    script_path = tmp_path / "prep-race.py"
+    script_path.write_text(source_code, encoding="utf-8")
+    procs = []
+    for index in range(2):
+        state = tmp_path / f"state-{index}"
+        state.mkdir(mode=0o700)
+        procs.append(
+            subprocess.Popen(
+                [
+                    sys.executable,
+                    str(script_path),
+                    str(sandbox),
+                    "",
+                    "",
+                    f"race-job-{index}",
+                    str(state),
+                    str(os.getpid()),
+                    dest,
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+        )
+    results = [proc.communicate(timeout=30) for proc in procs]
+    assert [proc.returncode for proc in procs] == [0, 0], results
+    manifests = _quarantine_manifests(sandbox)
+    assert len(manifests) == 1
+    qdir, doc = manifests[0]
+    assert doc["state"] == "complete"
+    assert (qdir / "payload" / "race.txt").read_text(encoding="utf-8") == "race\n"
+    assert leaf.is_dir() and list(leaf.iterdir()) == []
+
+
+def test_apptainer_quarantine_old_sandbox_inode_entry_does_not_block_prepare(
+    tmp_path,
+):
+    source = tmp_path / "source"
+    source.mkdir()
+    old_dest = "/mnt/computemcp/data"
+    plan_path = _write_plan(
+        tmp_path / "plan.json",
+        _plan(_mount(1, source, old_dest)),
+    )
+    sandbox = _make_apptainer_headless_sandbox(tmp_path)
+    leaf = sandbox / old_dest.lstrip("/")
+    leaf.mkdir(parents=True)
+    (leaf / "old.txt").write_text("old\n", encoding="utf-8")
+    env = _sandbox_plan_env(tmp_path, sandbox, plan_path)
+    first = subprocess.run(
+        ["bash", str(CONTAINER), "run"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert first.returncode == 0, first.stderr
+    qdir, doc = _quarantine_manifests(sandbox)[0]
+    manifest = qdir / "manifest.json"
+    doc["sandbox_ino"] += 1
+    manifest.write_text(json.dumps(doc, sort_keys=True) + "\n", encoding="utf-8")
+    manifest.chmod(0o600)
+    # Simulate a recreated writable sandbox: the preserved old quarantine
+    # entry must not block future prepares.
+    leaf.rmdir()
+    second = subprocess.run(
+        ["bash", str(CONTAINER), "run"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert second.returncode == 0, second.stderr
+    assert leaf.is_dir()
+    assert (qdir / "payload" / "old.txt").read_text(encoding="utf-8") == "old\n"
+    assert json.loads(manifest.read_text(encoding="utf-8"))["state"] == "complete"
+
+
+def test_apptainer_quarantine_no_base_skips_parent_feasibility_checks(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    dest = "/mnt/computemcp/missing"
+    plan_path = _write_plan(tmp_path / "plan.json", _plan(_mount(1, source, dest)))
+    sandbox = _make_apptainer_headless_sandbox(tmp_path)
+    env = _sandbox_plan_env(tmp_path, sandbox, plan_path)
+    # Rewrite the parent ownership check to fail; with no quarantine base and
+    # no residue, prepare must succeed without ever evaluating it.
+    prep_source = _extract_python_block(CONTAINER, "PYDATAPREP")
+    old = "    if pst.st_uid != os.getuid():\n"
+    assert prep_source.count(old) == 1
+    prep_source = prep_source.replace(old, "    if True:\n", 1)
+    state = Path(env["COMPUTEMCP_STATE_DIR"])
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-",
+            str(sandbox),
+            "",
+            "",
+            env["COMPUTEMCP_JOB_ID"],
+            str(state),
+            str(os.getpid()),
+            dest,
+        ],
+        input=prep_source,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    assert not (sandbox.parent / "data-mount-quarantine").exists()
+
+
+def test_apptainer_quarantine_edge_rejections_and_missing_payload(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    dest = "/mnt/computemcp/data"
+    plan_path = _write_plan(tmp_path / "plan.json", _plan(_mount(1, source, dest)))
+
+    # Regular-file ancestor fails closed.
+    file_root = tmp_path / "file-ancestor"
+    file_sandbox = _make_apptainer_headless_sandbox(file_root)
+    ancestor = file_sandbox / "mnt/computemcp"
+    ancestor.parent.mkdir(parents=True)
+    ancestor.write_text("not-a-directory\n", encoding="utf-8")
+    file_env = _sandbox_plan_env(file_root, file_sandbox, plan_path)
+    file_res = subprocess.run(
+        ["bash", str(CONTAINER), "run"],
+        env=file_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert file_res.returncode != 0
+    assert "mount_path_conflict" in file_res.stderr
+    assert not (file_sandbox.parent / "data-mount-quarantine").exists()
+
+    # Unreadable destination directory fails closed.
+    unreadable_root = tmp_path / "unreadable"
+    unreadable_sandbox = _make_apptainer_headless_sandbox(unreadable_root)
+    unreadable_leaf = unreadable_sandbox / dest.lstrip("/")
+    unreadable_leaf.mkdir(parents=True)
+    (unreadable_leaf / "secret.txt").write_text("x", encoding="utf-8")
+    unreadable_env = _sandbox_plan_env(unreadable_root, unreadable_sandbox, plan_path)
+    unreadable_leaf.chmod(0o000)
+    try:
+        unreadable_res = subprocess.run(
+            ["bash", str(CONTAINER), "run"],
+            env=unreadable_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    finally:
+        unreadable_leaf.chmod(0o755)
+    assert unreadable_res.returncode != 0
+    assert "mount_path_conflict" in unreadable_res.stderr
+    assert not (unreadable_sandbox.parent / "data-mount-quarantine").exists()
+
+    # Foreign-owned base branch fails closed (rewrite ownership check).
+    foreign_root = tmp_path / "foreign-base"
+    foreign_sandbox = _make_apptainer_headless_sandbox(foreign_root)
+    foreign_leaf = foreign_sandbox / dest.lstrip("/")
+    foreign_leaf.mkdir(parents=True)
+    (foreign_leaf / "x.txt").write_text("x", encoding="utf-8")
+    base = foreign_sandbox.parent / "data-mount-quarantine"
+    base.mkdir(mode=0o700)
+    foreign_state = foreign_root / "state"
+    prep_source = _extract_python_block(CONTAINER, "PYDATAPREP")
+    needle = "        if bst.st_uid != os.getuid():\n"
+    assert prep_source.count(needle) == 1
+    prep_source = prep_source.replace(needle, "        if True:\n", 1)
+    foreign_res = subprocess.run(
+        [
+            sys.executable,
+            "-",
+            str(foreign_sandbox),
+            "",
+            "",
+            "job-foreign",
+            str(foreign_state),
+            str(os.getpid()),
+            dest,
+        ],
+        input=prep_source,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert foreign_res.returncode != 0
+    assert "quarantine_failed" in foreign_res.stderr
+    assert (foreign_leaf / "x.txt").read_text(encoding="utf-8") == "x"
+
+    # Complete quarantine with missing payload fails closed.
+    missing_root = tmp_path / "missing-payload"
+    missing_sandbox = _make_apptainer_headless_sandbox(missing_root)
+    missing_leaf = missing_sandbox / dest.lstrip("/")
+    missing_leaf.mkdir(parents=True)
+    (missing_leaf / "old.txt").write_text("old\n", encoding="utf-8")
+    missing_env = _sandbox_plan_env(missing_root, missing_sandbox, plan_path)
+    first = subprocess.run(
+        ["bash", str(CONTAINER), "run"],
+        env=missing_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert first.returncode == 0, first.stderr
+    qdir, _doc = _quarantine_manifests(missing_sandbox)[0]
+    shutil.rmtree(qdir / "payload")
+    missing_res = subprocess.run(
+        ["bash", str(CONTAINER), "run"],
+        env=missing_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert missing_res.returncode != 0
+    assert "quarantine_state_invalid" in missing_res.stderr
+    assert "missing payload" in missing_res.stderr
+
+
+def test_apptainer_quarantine_aborted_manifest_recovery_removes_qdir(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    plan_path = _write_plan(
+        tmp_path / "plan.json", _plan(_mount(1, source, "/srv/new/dest"))
+    )
+    sandbox = _make_apptainer_headless_sandbox(tmp_path)
+    old_dest = "/srv/old/dest"
+    old_leaf = sandbox / old_dest.lstrip("/")
+    old_leaf.mkdir(parents=True)
+    (old_leaf / "keep.txt").write_text("keep\n", encoding="utf-8")
+    old_stat = old_leaf.stat()
+    base = sandbox.parent / "data-mount-quarantine"
+    base.mkdir(mode=0o700)
+    qid = "q-20261228T000002Z-0123456789ab-1234567a"
+    qdir = base / qid
+    qdir.mkdir(mode=0o700)
+    doc = {
+        "version": 1,
+        "state": "aborted",
+        "quarantine_id": qid,
+        "created_at": "2026-12-28T00:00:00Z",
+        "sandbox": str(sandbox),
+        "sandbox_dev": sandbox.stat().st_dev,
+        "sandbox_ino": sandbox.stat().st_ino,
+        "deployment_id": "",
+        "generation": "",
+        "job_id": "job-aborted",
+        "owner_token": "0" * 32,
+        "destination": old_dest,
+        "relative_path": old_dest.lstrip("/"),
+        "content_type": "directory",
+        "source_dev": old_stat.st_dev,
+        "source_ino": old_stat.st_ino,
+        "payload": "payload",
+        "tracking_paths_removed": [],
+        "reason": "pre-existing sandbox destination content",
+    }
+    manifest = qdir / "manifest.json"
+    manifest.write_text(json.dumps(doc, sort_keys=True) + "\n", encoding="utf-8")
+    manifest.chmod(0o600)
+    env = _sandbox_plan_env(tmp_path, sandbox, plan_path)
+    result = subprocess.run(
+        ["bash", str(CONTAINER), "run"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    assert not qdir.exists()
+    assert (old_leaf / "keep.txt").read_text(encoding="utf-8") == "keep\n"
+    assert (sandbox / "srv/new/dest").is_dir()
+
+
+def test_verify_data_mount_script_mountinfo_and_escape_edges(tmp_path):
+    mountinfo = tmp_path / "mountinfo"
+    script_text = _verifier_test_script(
+        tmp_path, mountinfo, tmp_path / "verify-edge.sh"
+    )
+    stat_bin = _fake_stat_bin(tmp_path)
+    expected = "650:100"
+    escaped = r"/mnt/computemcp/input\040data"
+    raw_dest = "/mnt/computemcp/input data"
+    env = {
+        "PATH": str(stat_bin) + ":/usr/bin:/bin",
+        "FAKE_STAT_VALUE": expected,
+        "LD_LIBRARY_PATH": "/nonexistent/loader/path",
+    }
+
+    def run(args):
+        return subprocess.run(
+            ["/bin/sh", "-c", script_text, *args],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+
+    # Missing mountinfo file fails closed.
+    missing = run(
+        ["computemcp-verify-mounts", "verify", "1", "ro", expected, raw_dest, escaped]
+    )
+    assert missing.returncode != 0
+    assert "mount_verify_unavailable" in missing.stderr
+    mountinfo.write_text(
+        "1 0 0:1 / / rw - rootfs rootfs rw\n"
+        f"2 1 8:1 / {escaped} ro,relatime - ext4 /dev/loop0 ro\n"
+        "3 1 0:2 / /tmp rw - tmpfs tmpfs rw\n",
+        encoding="utf-8",
+    )
+    multiple = run(
+        ["computemcp-verify-mounts", "verify", "1", "ro", expected, raw_dest, escaped]
+    )
+    assert multiple.returncode == 0, multiple.stderr
+
+    # Non-space mountinfo escapes (backslash) are matched exactly.
+    raw_backslash = "/mnt/computemcp/a\\b"
+    escaped_backslash = r"/mnt/computemcp/a\134b"
+    mountinfo.write_text(
+        f"4 1 8:1 / {escaped_backslash} rw,relatime - ext4 /dev/loop0 rw\n",
+        encoding="utf-8",
+    )
+    backslash = run(
+        [
+            "computemcp-verify-mounts",
+            "verify",
+            "1",
+            "rw",
+            expected,
+            raw_backslash,
+            escaped_backslash,
+        ]
+    )
+    assert backslash.returncode == 0, backslash.stderr
+
+
+def test_consumed_activation_lease_written_and_expiry_rechecked_before_mount(
+    tmp_path,
+):
+    # data-gate persists the consumed decision lease with expiry metadata.
+    source = tmp_path / "source"
+    source.mkdir()
+    plan = _plan(_mount(1, source, "/mnt/computemcp/data", "ro"))
+    result, state, _request, log = _run_job_with_writer(
+        tmp_path,
+        plan,
+        make_decision=lambda request: _decision_for(request),
+    )
+    assert result.returncode != 0  # stub publishes no container port
+    lease_path = state / "data-activation-consumed.json"
+    assert lease_path.is_file()
+    lease = json.loads(lease_path.read_text(encoding="utf-8"))
+    assert lease["version"] == 1
+    assert lease["job_id"] == "job-data-runtime1"
+    assert lease["deployment_generation"] == 7
+    assert lease["plan_digest"] == plan["plan_digest"]
+    assert lease["expires_at"] >= lease["issued_at"]
+    assert stat.S_IMODE(lease_path.stat().st_mode) == 0o600
+    assert not (state / "data-activation-decision.json").exists()
+
+    # The running container helper rejects expired or missing leases before
+    # mounting/executing when job.sh marks the lease required.
+    log2 = tmp_path / "apptainer-lease.log"
+    env = _apptainer_env(tmp_path / "lease-case", log2)
+    case_root = tmp_path / "lease-case"
+    sandbox = _make_apptainer_headless_sandbox(case_root)
+    case_state = Path(env["COMPUTEMCP_STATE_DIR"])
+    _write_headless_spec(case_state, "/home/ubuntu")
+    case_plan_path = _write_plan(case_state / "data-plan.json", plan)
+    env.update(
+        {
+            "COMPUTEMCP_SANDBOX_DIR": str(sandbox),
+            "COMPUTEMCP_DATA_PLAN_FILE": str(case_plan_path),
+            "COMPUTEMCP_RUN_MODE": "headless",
+            "COMPUTEMCP_JOB_KIND": "private",
+            "COMPUTEMCP_JOB_ID": "job-lease",
+            "COMPUTEMCP_DEPLOYMENT_GENERATION": "7",
+            "COMPUTEMCP_DATA_ACTIVATION_LEASE_REQUIRED": "1",
+        }
+    )
+    case_lease_path = case_state / "data-activation-consumed.json"
+
+    # Missing lease fails closed.
+    missing = subprocess.run(
+        ["bash", str(CONTAINER), "run"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert missing.returncode != 0
+    assert "data_activation_invalid" in missing.stderr
+    assert not [
+        entry
+        for entry in _runtime_log(log2)
+        if entry["argv"] and entry["argv"][0] == "exec"
+    ]
+
+    def write_case_lease(**overrides):
+        now = time.time()
+        doc = {
+            "version": 1,
+            "job_id": "job-lease",
+            "deployment_generation": 7,
+            "plan_digest": plan["plan_digest"],
+            "issued_at": now - 10,
+            "expires_at": now + 60,
+            "consumed_at": now,
+        }
+        doc.update(overrides)
+        case_lease_path.write_text(json.dumps(doc, sort_keys=True) + "\n", encoding="utf-8")
+        case_lease_path.chmod(0o600)
+
+    # Expired lease fails closed after the wait window before mount/run.
+    write_case_lease(expires_at=time.time() - 1)
+    expired = subprocess.run(
+        ["bash", str(CONTAINER), "run"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert expired.returncode != 0
+    assert "data_activation_expired" in expired.stderr
+    assert not [
+        entry
+        for entry in _runtime_log(log2)
+        if entry["argv"] and entry["argv"][0] == "exec"
+    ]
+
+    # Digest mismatch fails closed.
+    write_case_lease(plan_digest="sha256:" + "f" * 64)
+    mismatch = subprocess.run(
+        ["bash", str(CONTAINER), "run"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert mismatch.returncode != 0
+    assert "data_activation_invalid" in mismatch.stderr
+
+    # Valid lease permits the headless run after source revalidation.
+    write_case_lease()
+    valid = subprocess.run(
+        ["bash", str(CONTAINER), "run"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert valid.returncode == 0, valid.stderr

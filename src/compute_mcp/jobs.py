@@ -3337,10 +3337,28 @@ def _record_sandbox_generation(record: JobRecord) -> str | None:
         generation = identity.get("generation")
         if isinstance(generation, str) and generation:
             return generation[7:] if generation.startswith("sha256:") else generation
+    if isinstance(identity, Mapping):
+        revision = identity.get("recipe_build_revision")
+        if isinstance(revision, str) and revision:
+            return revision[7:] if revision.startswith("sha256:") else revision
     revision = getattr(record, "recipe_build_revision", None)
     if isinstance(revision, str) and revision:
         return revision[7:] if revision.startswith("sha256:") else revision
     return None
+
+
+def _record_is_fakeroot_apptainer(record: JobRecord) -> bool:
+    identity = getattr(record, "deployment_identity", None)
+    mapping = identity if isinstance(identity, Mapping) else {}
+    root_mode = getattr(record, "root_mode", None)
+    if root_mode is None:
+        root_mode = mapping.get("root_mode")
+    runtime = mapping.get("runtime")
+    if root_mode is not None and root_mode != "fakeroot":
+        return False
+    if runtime is not None and runtime != "apptainer":
+        return False
+    return True
 
 
 def _writer_counts(
@@ -3370,6 +3388,8 @@ def _writer_counts(
         if queue is not None and getattr(record, "queue", None) != queue:
             continue
         if environment is not None and getattr(record, "environment", None) != environment:
+            continue
+        if not _record_is_fakeroot_apptainer(record):
             continue
         if record.kind == "private":
             if record.owner_client_id != principal:
@@ -3545,6 +3565,9 @@ def usage_report(
                 "effective_max_jobs": int(effective),
                 "used": int(used),
                 "remaining": max(0, int(effective) - int(used)),
+                "writable_concurrency": None,
+                "active_writers": 0,
+                "queued_writers": 0,
             },
             "queues": {},
             "environments": {},
@@ -3641,6 +3664,11 @@ def usage_report(
             env_concurrency = None
             if target_policy is not None:
                 for queue_name in sorted(target_policy.queues):
+                    if not queue_visible(snapshot, principal, target, queue_name):
+                        continue
+                    queue_entry = queue_access(client_policy, target, queue_name)
+                    if queue_entry is None or env_name not in queue_entry.environments:
+                        continue
                     profile = target_policy.queues[queue_name]
                     if (
                         isinstance(profile, QueueProfile)

@@ -1064,6 +1064,17 @@ method. After approval re-run `computeMCP_data_list`/`computeMCP_data_resolve`,
 use the EFFECTIVE mode and container path, and only then pass the handles to
 preview and start.
 
+For persistent writable Apptainer sandboxes, pre-existing sandbox-local
+content at a data destination leaf is automatically quarantined under the
+sandbox parent's `data-mount-quarantine/` directory with a manifest (preserved,
+never auto-deleted; tell the user to inspect/clean it manually if recovery is
+needed) instead of blocking the job. Managed Apptainer fakeroot jobs serialize
+on the writable-sandbox lock with a bounded wait (default 3600 s, max 86400 s;
+`COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS`), so concurrent submissions wait and
+run serially; clean root mode runs concurrently. Usage/preview expose
+`writable_concurrency`, `active_writers`, `queued_writers` and
+`queue_behavior` without changing `max_jobs` admission.
+
 MCP exposes no approve, deny, proactive-grant or cross-client grant-list tool.
 An MCP client with `admin = true` can use `computeMCP_data_requests` and
 `computeMCP_data_request_status` to inspect all clients' requests, and

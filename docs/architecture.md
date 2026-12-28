@@ -914,8 +914,10 @@ Data-directory access is a separate explicit flow from job/queue policy:
    contradictory overlapping source modes are rejected (`mount_path_conflict`)
    without auto-relocation. Persistent writable Apptainer sandbox residue at a
    destination leaf is atomically quarantined with a manifest (preserved, not
-   deleted) and a fresh empty tracked directory; Docker and clean SIF content
-   stay fail-closed. Before ready/endpoint or headless execution, each expected
+   deleted) and a fresh empty tracked directory; crash recovery removes
+   manifest-less empty/temp-only transaction directories and does not block on
+   preserved entries from a recreated sandbox inode; Docker and clean SIF
+   content stay fail-closed. Before ready/endpoint or headless execution, each expected
    mount is verified active in the namespace via `/proc/self/mountinfo`
    mountpoint/access options and destination source inode/dev equality, so a
    missing bind cannot silently use the sandbox-local path. Headless `cwd` may

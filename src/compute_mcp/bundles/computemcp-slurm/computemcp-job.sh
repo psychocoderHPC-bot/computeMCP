@@ -266,6 +266,7 @@ if [ -e "$DATA_PLAN_FILE" ] || [ -L "$DATA_PLAN_FILE" ]; then
         "${COMPUTEMCP_JOB_ID:-}" "${COMPUTEMCP_DEPLOYMENT_GENERATION:-}" \
         "${COMPUTEMCP_SYSTEM:-}" "${COMPUTEMCP_DATA_ACTIVATION_TIMEOUT:-600}"
     export COMPUTEMCP_DATA_PLAN_FILE="$DATA_PLAN_FILE"
+    export COMPUTEMCP_DATA_ACTIVATION_LEASE_REQUIRED=1
 elif [ -n "${COMPUTEMCP_DEPLOYMENT_GENERATION:-}" ] || [ -n "${COMPUTEMCP_DATA_ACTIVATION_TIMEOUT:-}" ]; then
     echo "Data-enabled job is missing its mount plan: $DATA_PLAN_FILE" >&2
     exit 2
@@ -328,25 +329,24 @@ PYLOCK
     }
     LOCK_DEADLINE="$(python3 - "${COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS:-}" "${SLURM_JOB_END_TIME:-}" <<'PYLOCKWAIT'
 import math, sys, time
+DEFAULT_WAIT_SECONDS = 3600.0
+MAX_WAIT_SECONDS = 86400.0
 budget, end = sys.argv[1:3]
 now = time.time()
-deadline = None
+value = DEFAULT_WAIT_SECONDS
 if budget:
     try:
         value = float(budget)
     except ValueError:
         raise SystemExit("invalid COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS")
-    if not budget.replace(".", "", 1).isdigit() or budget.count(".") > 1 or value < 0 or not math.isfinite(value):
+    if not budget.replace(".", "", 1).isdigit() or budget.count(".") > 1 or value < 0 or not math.isfinite(value) or value > MAX_WAIT_SECONDS:
         raise SystemExit("invalid COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS")
-    if value > 0:
-        deadline = now + value
-if end:
-    if not end.isdigit():
-        raise SystemExit("invalid SLURM_JOB_END_TIME")
-    if int(end) > now:
-        limit = max(now, int(end) - 30)
-        deadline = limit if deadline is None else min(deadline, limit)
-print("unlimited" if deadline is None else int(deadline * 1000))
+    if value == 0:
+        value = DEFAULT_WAIT_SECONDS
+deadline = now + value
+if end and end.isdigit() and int(end) > now:
+    deadline = min(deadline, max(now, int(end) - 30))
+print(int(deadline * 1000))
 PYLOCKWAIT
 )" || { echo "Invalid writable-sandbox lock wait configuration." >&2; exit 2; }
     if ! flock -n 7; then

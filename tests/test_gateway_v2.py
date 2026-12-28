@@ -1707,6 +1707,22 @@ async def test_preview_reports_fakeroot_writable_serialization_without_admission
         assert body["usage"]["target"]["max_jobs"] == 2
         assert body["quota_remaining"]["job_slots"] == 2
         assert body["quota_available"] is True
+
+        clean_resp = await client.post(
+            "/v1/targets/rosi/preview",
+            headers=auth("tok-alpaka"),
+            json={"queue": "q-v100", "environment": "benchmark"},
+        )
+        assert clean_resp.status == 200, await clean_resp.text()
+        clean_body = await clean_resp.json()
+        assert clean_body["root_mode"] == "clean"
+        assert clean_body["writable_concurrency"] is None
+        assert clean_body["queue_behavior"] == "parallel"
+        assert clean_body["budgets"]["writable_concurrency"] is None
+        assert clean_body["budgets"]["queue_behavior"] == "parallel"
+        parallel_budget = env.gw._preview_budgets({}, None, None)
+        assert parallel_budget["writable_concurrency"] is None
+        assert parallel_budget["queue_behavior"] == "parallel"
     finally:
         await client.close()
         await env.gw.stop()

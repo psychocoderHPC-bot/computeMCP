@@ -933,6 +933,9 @@ def test_usage_report_private_counts_hidden_names_and_revoked_read(tmp_path):
             "effective_max_jobs": 0,
             "used": 0,
             "remaining": 0,
+            "writable_concurrency": None,
+            "active_writers": 0,
+            "queued_writers": 0,
         },
         "queues": {},
         "environments": {},
@@ -1012,6 +1015,73 @@ def test_usage_report_writable_concurrency_private_shared_clean_and_docker(
     assert shared_report["environments"]["dev"]["writable_concurrency"] == 1
     assert shared_report["environments"]["dev"]["active_writers"] == 2
     assert shared_report["environments"]["dev"]["queued_writers"] == 1
+
+    # Explicit clean-root records and non-Apptainer records are not counted as
+    # persistent fakeroot writers even when the policy default is fakeroot.
+    mixed_store = JobStore(tmp_path / "mixed-writers")
+    fakeroot_record = _seed_record(
+        mixed_store, owner="A", state=jobs.READY, queue="q1", environment="dev"
+    )
+    fakeroot_record.root_mode = "fakeroot"
+    fakeroot_record.deployment_identity = {
+        "runtime": "apptainer",
+        "root_mode": "fakeroot",
+        "recipe_build_revision": "sha256:" + "d" * 64,
+    }
+    mixed_store.save_record(fakeroot_record)
+    for _ in range(2):
+        clean_record = _seed_record(
+            mixed_store, owner="A", state=jobs.READY, queue="q1", environment="dev"
+        )
+        clean_record.root_mode = "clean"
+        clean_record.deployment_identity = {
+            "runtime": "apptainer",
+            "root_mode": "clean",
+            "recipe_build_revision": "sha256:" + "e" * 64,
+        }
+        mixed_store.save_record(clean_record)
+    mixed_report = usage_report(snapshot, mixed_store.scan(), "A", "site")
+    assert mixed_report["environments"]["dev"]["active_writers"] == 1
+    assert mixed_report["environments"]["dev"]["queued_writers"] == 0
+    # Generation falls back to deployment_identity.recipe_build_revision when
+    # the top-level record field is absent.
+    generation_store = JobStore(tmp_path / "identity-generation")
+    for _ in range(2):
+        identity_record = _seed_record(
+            generation_store, owner="A", state=jobs.READY, queue="q1", environment="dev"
+        )
+        identity_record.root_mode = "fakeroot"
+        identity_record.deployment_identity = {
+            "runtime": "apptainer",
+            "root_mode": "fakeroot",
+            "recipe_build_revision": "sha256:" + "f" * 64,
+        }
+        generation_store.save_record(identity_record)
+    generation_report = usage_report(
+        snapshot, generation_store.scan(), "A", "site"
+    )
+    assert generation_report["environments"]["dev"]["active_writers"] == 2
+    assert generation_report["environments"]["dev"]["queued_writers"] == 1
+
+    # Environment concurrency ignores queues not visible/granted to the client:
+    # q1/dev is fakeroot (hidden from B), while B's granted q2/dev is clean.
+    restricted_raw = v2_raw()
+    q2_env = restricted_raw["targets"]["site"]["queues"]["q2"]["environments"]["dev"]
+    q2_env.pop("build-location", None)
+    q2_env["root_mode"] = "clean"
+    q2_env["clean-image"] = "/opt/computemcp-clean.sif"
+    q2_env["image-digest"] = "sha256:" + "d" * 64
+    restricted_raw["clients"]["B"]["access"]["site"] = {
+        "max-jobs": 2,
+        "environment-limits": {"dev": 2},
+        "queues": {"q2": {"environments": ["dev"], "max-jobs": 2}},
+    }
+    restricted_cfg = parse_config(restricted_raw)
+    restricted_snapshot = restricted_cfg.policy_snapshot
+    restricted_report = usage_report(restricted_snapshot, [], "B", "site")
+    assert "q1" not in restricted_report["queues"]
+    assert "dev" in restricted_report["environments"]
+    assert restricted_report["environments"]["dev"]["writable_concurrency"] is None
 
     # Clean root mode has no persistent writable sandbox capacity.
     clean_raw = v2_raw()
@@ -2269,6 +2339,9 @@ def test_split_includes_dotted_grants_wildcards_aliases_unpriced(tmp_path):
             "effective_max_jobs": 0,
             "used": 0,
             "remaining": 0,
+            "writable_concurrency": None,
+            "active_writers": 0,
+            "queued_writers": 0,
         },
         "queues": {},
         "environments": {},

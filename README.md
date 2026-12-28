@@ -644,7 +644,9 @@ computeMCP-gatewayctl job-stop job-<id>              # explicit cancel
   post-start banner failure. Managed Apptainer fakeroot jobs wait/queue on the
   writable-sandbox lock with a bounded interruptible deadline instead of
   failing fast; clean root mode remains concurrent, and preview/usage expose
-  `writable_concurrency` and active/queued writer counts alongside max_jobs.
+  `writable_concurrency` and active/queued writer counts alongside max_jobs;
+  lock-wait budget defaults to 3600 s (maximum 86400 s, configurable through
+  `COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS`).
 
 Agent tools: `computeMCP_job_start`, `computeMCP_job_list`,
 `computeMCP_job_status`, `computeMCP_job_wait`, `computeMCP_job_stop`,
@@ -1176,10 +1178,12 @@ Validation and runtime enforcement:
   `manifest.json` recording destination, identity and inode/dev metadata, then
   create and track an empty 0755 mountpoint. Content is preserved, never
   copied or deleted, and a structured `destination_quarantined` warning names
-  the manifest; interrupted quarantine transactions recover idempotently and
-  tampered/ambiguous state, symlinks, special files, live owners, cross-device
-  bases and clean-SIF/Docker existing content fail closed. Operators inspect
-  and clean quarantine directories manually; nothing is auto-deleted.
+  the manifest; interrupted quarantine transactions (including manifest-less
+  empty/temp-only crash windows and preserved entries from an older recreated
+  sandbox inode) recover idempotently, while tampered/ambiguous state,
+  symlinks, special files, live owners, cross-device bases and clean-SIF/Docker
+  existing content fail closed. Operators inspect and clean quarantine
+  directories manually; nothing is auto-deleted.
 - Before container ready/endpoint publication or headless user execution,
   every expected data mount is verified active inside the runtime namespace:
   exact `/proc/self/mountinfo` mountpoint plus `ro`/`rw` match and destination

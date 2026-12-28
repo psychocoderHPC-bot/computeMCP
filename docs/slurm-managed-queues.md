@@ -1643,10 +1643,13 @@ quota, pool and cancellation rules. Apptainer fakeroot headless jobs still
 acquire the persistent writable-sandbox lock shared with interactive jobs for
 the same client and environment, waiting with a bounded interruptible deadline
 (`SLURM_JOB_END_TIME` minus margin and/or
-`COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS`) so concurrent managed submissions run
-serially instead of failing fast (deadline expiry exits 75). Login prepare for
-every managed Apptainer fakeroot job defers writable/home configuration to the
-compute node via the per-job `writable-deferred` marker. Headless Docker runs
+`COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS`, default 3600 s, maximum 86400 s;
+empty/0 uses the default and unparseable Slurm end time is ignored) so
+concurrent managed submissions run serially instead of failing fast (deadline
+expiry exits 75). The setting is allowlisted/validated in managed settings and
+emitted by `write_settings`. Login prepare for every managed Apptainer fakeroot
+job defers writable/home configuration to the compute node via the per-job
+`writable-deferred` marker. Headless Docker runs
 skip that persistent-sandbox lock and may run concurrently. Clean root mode
 uses disposable tmpfs writes, has no persistent writable sandbox, and can run
 concurrently; preview/usage report additive `writable_concurrency` (1 for
@@ -2444,10 +2447,12 @@ plan/source/security validation, an atomic same-filesystem rename moves it to
 bounded strict 0600 `manifest.json` (destination, job/deployment/sandbox
 identity, payload inode/dev, removed tracking paths), a structured
 `data mount warning [destination_quarantined]` report, and a fresh tracked
-0755 empty mountpoint. Recovery reconciles prepared/aborted/complete manifests
-idempotently; symlinks, non-directory ancestors, special files, filesystem
-boundaries, live tracking owners, tampered quarantine state and all clean-SIF
-or Docker existing content remain fail-closed `mount_path_conflict` or
+0755 empty mountpoint. Recovery reconciles prepared/aborted/complete manifests idempotently,
+including manifest-less empty/temp-only crash windows and preserved entries
+from an older recreated sandbox inode; symlinks, non-directory ancestors,
+special files, filesystem boundaries, live tracking owners, tampered
+quarantine state and all clean-SIF or Docker existing content remain
+fail-closed `mount_path_conflict` or
 `quarantine_state_invalid`/`quarantine_failed` without deleting or copying
 content. Quarantine directories require manual operator inspection/cleanup.
 Before any interactive endpoint/ready publication or headless user command,

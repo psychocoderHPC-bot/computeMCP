@@ -480,12 +480,14 @@ for mount in mounts:
     validate_source(mount["native_path"], mount["access"])
 
 decision_path = os.path.join(state, "data-activation-decision.json")
-try:
-    os.unlink(decision_path)
-except FileNotFoundError:
-    pass
-except OSError as exc:
-    die("data_activation_invalid", "cannot clear stale activation decision: %s" % exc)
+lease_path = os.path.join(state, "data-activation-consumed.json")
+for stale_path in (decision_path, lease_path):
+    try:
+        os.unlink(stale_path)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        die("data_activation_invalid", "cannot clear stale activation state: %s" % exc)
 
 request = {
     "job_id": job_id,
@@ -595,6 +597,24 @@ while True:
                 except OSError:
                     pass
                 die("data_activation_mismatch", "activation decision was replaced during validation")
+            lease_path = os.path.join(state, "data-activation-consumed.json")
+            lease = {
+                "version": 1,
+                "job_id": job_id,
+                "deployment_generation": deployment_generation,
+                "plan_digest": plan_digest,
+                "issued_at": decision["issued_at"],
+                "expires_at": decision["expires_at"],
+                "consumed_at": time.time(),
+            }
+            try:
+                atomic_write(lease_path, lease)
+            except OSError as exc:
+                try:
+                    os.unlink(consumed)
+                except OSError:
+                    pass
+                die("data_activation_invalid", "cannot persist consumed activation lease: %s" % exc)
             try:
                 os.unlink(consumed)
             except OSError as exc:
@@ -2572,13 +2592,27 @@ load_data_mounts() {
         "${WORKSPACE_MODE:-rw}" "${HOST_HOME:-}" <<'PYDATA_MOUNTS'
 import hashlib
 import json
+import math
 import os
 import re
 import stat
 import sys
+import time
 import unicodedata
 
 plan_path, ssh_user, workspace_dir, workspace_mode, host_home = sys.argv[1:6]
+JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+LEASE_KEYS = frozenset(
+    {
+        "version",
+        "job_id",
+        "deployment_generation",
+        "plan_digest",
+        "issued_at",
+        "expires_at",
+        "consumed_at",
+    }
+)
 
 MAX_PLAN_BYTES = 65536
 MAX_MOUNTS = 32
@@ -2932,6 +2966,79 @@ if not isinstance(ssh_user, str) or not USER_RE.fullmatch(ssh_user) or ssh_user 
 
 _plan_digest, _shared, mounts = validate_plan(load_json_bytes(read_plan(plan_path)))
 
+
+def validate_consumed_activation_lease(expected_digest):
+    if os.environ.get("COMPUTEMCP_DATA_ACTIVATION_LEASE_REQUIRED") != "1":
+        return
+    lease_path = os.path.join(os.path.dirname(plan_path), "data-activation-consumed.json")
+    try:
+        lst = os.lstat(lease_path)
+    except OSError as exc:
+        die("data_activation_invalid", "consumed activation lease is missing or inaccessible: %s" % exc)
+    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+        die("data_activation_invalid", "consumed activation lease is not a regular file")
+    if lst.st_uid != os.getuid() or stat.S_IMODE(lst.st_mode) & 0o077:
+        die("data_activation_invalid", "consumed activation lease has unsafe owner or mode")
+    if lst.st_size <= 0 or lst.st_size > 4096:
+        die("data_activation_invalid", "consumed activation lease size is invalid")
+    try:
+        fd = os.open(lease_path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError as exc:
+        die("data_activation_invalid", "consumed activation lease cannot be opened safely: %s" % exc)
+    try:
+        fst = os.fstat(fd)
+        if (
+            not stat.S_ISREG(fst.st_mode)
+            or fst.st_uid != os.getuid()
+            or stat.S_IMODE(fst.st_mode) & 0o077
+            or fst.st_size <= 0
+            or fst.st_size > 4096
+        ):
+            die("data_activation_invalid", "consumed activation lease changed during validation")
+        raw = os.read(fd, 4097)
+    finally:
+        os.close(fd)
+    try:
+        doc = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=reject_duplicate_keys,
+            parse_constant=reject_constant,
+        )
+    except (UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
+        die("data_activation_invalid", "consumed activation lease is invalid JSON: %s" % exc)
+    if not isinstance(doc, dict) or set(doc) != LEASE_KEYS:
+        die("data_activation_invalid", "consumed activation lease has an invalid shape")
+    if type(doc.get("version")) is not int or doc.get("version") != 1:
+        die("data_activation_invalid", "consumed activation lease version is invalid")
+    job_id = os.environ.get("COMPUTEMCP_JOB_ID", "")
+    generation = os.environ.get("COMPUTEMCP_DEPLOYMENT_GENERATION", "")
+    if (
+        not isinstance(doc.get("job_id"), str)
+        or not JOB_ID_RE.fullmatch(doc["job_id"])
+        or doc["job_id"] != job_id
+    ):
+        die("data_activation_invalid", "consumed activation lease job identity mismatch")
+    if (
+        type(doc.get("deployment_generation")) is not int
+        or doc["deployment_generation"] < 0
+        or not re.fullmatch(r"[0-9]{1,18}", generation or "")
+        or doc["deployment_generation"] != int(generation)
+    ):
+        die("data_activation_invalid", "consumed activation lease generation mismatch")
+    if doc.get("plan_digest") != expected_digest:
+        die("data_activation_invalid", "consumed activation lease plan digest mismatch")
+    for label in ("issued_at", "expires_at", "consumed_at"):
+        value = doc.get(label)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            die("data_activation_invalid", "consumed activation lease %s is invalid" % label)
+    if doc["expires_at"] < doc["issued_at"]:
+        die("data_activation_invalid", "consumed activation lease expiry precedes issuance")
+    if doc["expires_at"] < time.time():
+        die("data_activation_expired", "consumed activation lease expired while waiting for the writable-sandbox lock")
+
+
+validate_consumed_activation_lease(_plan_digest)
+
 other_binds = []
 if host_home:
     other_binds.append((normalize_path(host_home, "host home", allow_root=True), "rw"))
@@ -3016,6 +3123,7 @@ data_mount_verify_script_content() {
     cat <<'DATA_VERIFY_SH'
 #!/bin/sh
 set -eu
+unset LD_LIBRARY_PATH LD_PRELOAD LD_AUDIT LD_DEBUG 2>/dev/null || true
 if [ "$#" -lt 2 ]; then
     echo 'data mount rejected [mount_verify_unavailable]: invalid mount verifier invocation' >&2
     exit 2
@@ -4764,6 +4872,14 @@ def open_quarantine_base(create):
     parent = os.path.dirname(root)
     if not parent or parent == "/" or parent == root:
         fail("quarantine_failed", "invalid sandbox parent for quarantine")
+    base_path = os.path.join(parent, QUARANTINE_DIR_NAME)
+    if not create:
+        try:
+            os.lstat(base_path)
+        except FileNotFoundError:
+            return base_path, None
+        except OSError as exc:
+            fail("quarantine_failed", "cannot inspect quarantine base: %s" % exc)
     try:
         pst = os.lstat(parent)
     except OSError as exc:
@@ -4791,7 +4907,6 @@ def open_quarantine_base(create):
             or int(pfst.st_dev) != int(root_fstat.st_dev)
         ):
             fail("quarantine_failed", "quarantine parent changed during validation")
-        base_path = os.path.join(parent, QUARANTINE_DIR_NAME)
         try:
             bst = os.lstat(QUARANTINE_DIR_NAME, dir_fd=parent_fd)
         except FileNotFoundError:
@@ -4803,6 +4918,7 @@ def open_quarantine_base(create):
                 return base_path, None
             try:
                 os.mkdir(QUARANTINE_DIR_NAME, 0o700, dir_fd=parent_fd)
+                fsync_fd(parent_fd, "quarantine base parent")
             except FileExistsError:
                 pass
             except OSError as exc:
@@ -4950,12 +5066,9 @@ def validate_quarantine_manifest(doc, qid, qpath):
         fail("quarantine_state_invalid", "quarantine manifest timestamp is invalid in %s" % qpath)
     if doc.get("sandbox") != root:
         fail("quarantine_state_invalid", "quarantine manifest sandbox mismatch in %s" % qpath)
-    for label, expected in (
-        ("sandbox_dev", int(root_fstat.st_dev)),
-        ("sandbox_ino", int(root_fstat.st_ino)),
-    ):
-        if type(doc.get(label)) is not int or doc.get(label) != expected:
-            fail("quarantine_state_invalid", "quarantine manifest %s mismatch in %s" % (label, qpath))
+    for label in ("sandbox_dev", "sandbox_ino"):
+        if type(doc.get(label)) is not int or doc.get(label) < 0:
+            fail("quarantine_state_invalid", "quarantine manifest %s is invalid in %s" % (label, qpath))
     if doc.get("deployment_id") != deployment_id or doc.get("generation") != generation:
         fail("quarantine_state_invalid", "quarantine manifest identity mismatch in %s" % qpath)
     if not isinstance(doc.get("job_id"), str) or not JOB_ID_RE.fullmatch(doc.get("job_id")):
@@ -5097,7 +5210,9 @@ def remove_aborted_quarantine_dir(base_fd, base_path, name, qdir_fd, tmp_names, 
     except OSError as exc:
         fail("quarantine_state_invalid", "cannot remove quarantine manifest in %s: %s" % (qpath, exc))
     fsync_fd(qdir_fd, "quarantine directory")
-    os.close(qdir_fd)
+
+
+def remove_empty_quarantine_dir(base_fd, name, qpath):
     try:
         os.rmdir(name, dir_fd=base_fd)
     except OSError as exc:
@@ -5148,6 +5263,21 @@ def recover_quarantine(base_fd, base_path):
             ):
                 fail("quarantine_state_invalid", "quarantine directory changed during validation: %s" % qpath)
             tmp_names, payload_stat = inspect_quarantine_directory(qdir_fd, qpath)
+            try:
+                os.lstat(MANIFEST_NAME, dir_fd=qdir_fd)
+                manifest_present = True
+            except FileNotFoundError:
+                manifest_present = False
+            except OSError as exc:
+                fail("quarantine_state_invalid", "cannot inspect quarantine manifest in %s: %s" % (qpath, exc))
+            if not manifest_present:
+                if payload_stat is not None:
+                    fail("quarantine_state_invalid", "quarantine payload exists without manifest in %s" % qpath)
+                remove_aborted_quarantine_dir(base_fd, base_path, name, qdir_fd, tmp_names, qpath)
+                os.close(qdir_fd)
+                qdir_fd = None
+                remove_empty_quarantine_dir(base_fd, name, qpath)
+                continue
             doc = validate_quarantine_manifest(
                 read_quarantine_manifest(qdir_fd, qpath), name, qpath
             )
@@ -5163,6 +5293,34 @@ def recover_quarantine(base_fd, base_path):
                     or int(payload_stat.st_ino) != source_ino
                 ):
                     fail("quarantine_state_invalid", "quarantine payload metadata mismatch in %s" % qpath)
+            state = doc["state"]
+            sandbox_changed = (
+                doc["sandbox_dev"] != int(root_fstat.st_dev)
+                or doc["sandbox_ino"] != int(root_fstat.st_ino)
+            )
+            if sandbox_changed:
+                if state == "aborted":
+                    if payload_stat is not None:
+                        fail("quarantine_state_invalid", "aborted quarantine still contains payload in %s" % qpath)
+                    remove_aborted_quarantine_dir(base_fd, base_path, name, qdir_fd, tmp_names, qpath)
+                    os.close(qdir_fd)
+                    qdir_fd = None
+                    remove_empty_quarantine_dir(base_fd, name, qpath)
+                    continue
+                if payload_stat is None:
+                    # Old sandbox generation aborted before moving content; no
+                    # payload exists and the old destination is gone, so the
+                    # abandoned transaction directory can be removed safely.
+                    remove_aborted_quarantine_dir(base_fd, base_path, name, qdir_fd, tmp_names, qpath)
+                    os.close(qdir_fd)
+                    qdir_fd = None
+                    remove_empty_quarantine_dir(base_fd, name, qpath)
+                    continue
+                if state == "prepared":
+                    doc = dict(doc)
+                    doc["state"] = "complete"
+                    write_quarantine_manifest(qdir_fd, doc, qpath)
+                continue
             dest_info = inspect_existing_destination(doc["destination"])
             dest_matches_source = bool(
                 dest_info is not None
@@ -5170,7 +5328,6 @@ def recover_quarantine(base_fd, base_path):
                 and dest_info["dev"] == source_dev
                 and dest_info["ino"] == source_ino
             )
-            state = doc["state"]
             if state == "complete":
                 if payload_stat is None:
                     fail("quarantine_state_invalid", "complete quarantine is missing payload in %s" % qpath)
@@ -5183,7 +5340,9 @@ def recover_quarantine(base_fd, base_path):
                 if not dest_matches_source:
                     fail("quarantine_state_invalid", "aborted quarantine destination is ambiguous in %s" % qpath)
                 remove_aborted_quarantine_dir(base_fd, base_path, name, qdir_fd, tmp_names, qpath)
+                os.close(qdir_fd)
                 qdir_fd = None
+                remove_empty_quarantine_dir(base_fd, name, qpath)
                 continue
             if payload_stat is not None:
                 if dest_info is not None and not (dest_info["type"] == "directory" and dest_info["empty"]):
@@ -5195,7 +5354,9 @@ def recover_quarantine(base_fd, base_path):
             if not dest_matches_source:
                 fail("quarantine_state_invalid", "prepared quarantine has no payload and ambiguous destination in %s" % qpath)
             remove_aborted_quarantine_dir(base_fd, base_path, name, qdir_fd, tmp_names, qpath)
+            os.close(qdir_fd)
             qdir_fd = None
+            remove_empty_quarantine_dir(base_fd, name, qpath)
         finally:
             if qdir_fd is not None:
                 os.close(qdir_fd)
@@ -5248,6 +5409,7 @@ def quarantine_destination(candidate, base_fd, base_path):
             )
             try:
                 os.mkdir(candidate_id, 0o700, dir_fd=base_fd)
+                fsync_fd(base_fd, "quarantine base")
                 qid = candidate_id
                 break
             except FileExistsError:
@@ -6150,9 +6312,10 @@ docker_run() {
     local ARGS=(run --rm --name "$NAME" --cidfile "$STATE/headless.cid")
     ARGS+=(--label "org.computemcp.owner-uid=$(id -u)" --label "org.computemcp.system=$SYSTEM")
     ARGS+=(${PODMAN_ARGS[@]+"${PODMAN_ARGS[@]}"})
-    if [ "$RUNTIME" = podman ]; then
-        # The runtime enters it as the container's root, which a private home on
-        # a network file system refuses.  The headless wrapper enters RUN_CWD.
+    if [ "$RUNTIME" = podman ] || [ "${#DATA_MOUNT_PATHS[@]}" -gt 0 ]; then
+        # Keep container startup outside the requested cwd until the wrapper
+        # verifies data mounts; Podman also enters as root, which a private
+        # home on a network file system refuses.
         ARGS+=(--workdir /)
     else
         ARGS+=(--workdir "$RUN_CWD")

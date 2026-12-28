@@ -620,9 +620,10 @@ quarantine directory and manifest. Nothing is copied or deleted, and quarantine
 directories are never auto-removed: inspect the manifest to recover files,
 then remove the `q-*` directory manually when retention is no longer needed
 and account for disk usage under the client sandbox parent. Interrupted
-transactions are reconciled on the next prepare; ambiguous or tampered
-quarantine state, symlinks, special files and live owners fail closed without
-touching content. Before ready/endpoint or headless execution, every data
+transactions (including manifest-less empty/temp-only crash windows and
+preserved entries from an older recreated sandbox inode) are reconciled on the
+next prepare; ambiguous or tampered quarantine state, symlinks, special files
+and live owners fail closed without touching content. Before ready/endpoint or headless execution, every data
 destination must verify as an active bind mount with matching access mode and
 host source device/inode; failures stop the container before user code runs.
 

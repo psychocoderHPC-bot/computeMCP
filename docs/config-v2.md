@@ -1115,8 +1115,10 @@ explicit local/recipe mode rejects conflicting request overrides.
   private client (or the shared job) gets its own persistent writable copy from
   the template; concurrent managed writers to the same copy are queued and run
   serially under a bounded interruptible wait (honoring `SLURM_JOB_END_TIME`
-  minus a margin and/or `COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS`; an expired
-  deadline still exits 75 with a timeout message), while manual/direct
+  minus a margin and/or `COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS`, default
+  3600 s and maximum 86400 s; empty/0 uses the default and unparseable Slurm
+  end time is ignored; an expired deadline still exits 75 with a timeout
+  message), while manual/direct
   configure/start contention remains exit 75. Clean root mode has no
   persistent writable sandbox and runs concurrently. The selected home is mounted at
   `/home/<container_user>`. The Dropbear host key is generated inside the
@@ -1569,7 +1571,10 @@ change the allocation charge.
   Managed Apptainer fakeroot jobs defer login-side writable/home configuration
   (login writes a `writable-deferred` marker after template verification) and
   wait for the writable-sandbox lock on the compute node with a bounded
-  interruptible deadline before configuring/starting; a timeout exits 75.
+  interruptible deadline (default 3600 s, maximum 86400 s) before
+  configuring/starting; a timeout exits 75. The setting is allowlisted and
+  validated in managed settings and emitted by `write_settings` when present
+  (for example exported by a login provision-env hook).
   A direct v2 container start acquires the writable lock and holds it through a
   detached lock holder that inherits the open descriptor until the container
   exits or `stop` runs. The holder is recorded in the job state directory and

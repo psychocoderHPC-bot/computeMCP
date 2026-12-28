@@ -1051,9 +1051,15 @@ D/writable/<generation>/shared/sandbox/                shared job root
   generation template once under a lock, verifies its manifest and gives each
   client (or the shared job) an isolated persistent writable copy; login
   prepare and configure acquire the writable-sandbox lock before generation,
-  build, configure or home writes and honor an inherited held-lock descriptor,
-  so a second concurrent writer exits 75 before build/start and leaves
-  writable, home and template files unchanged. A direct v2 container start
+  build, configure or home writes and honor an inherited held-lock descriptor;
+  manual/direct contention exits 75 before build/start and leaves writable,
+  home and template files unchanged. Managed Apptainer fakeroot jobs defer
+  login-side writable/home configuration (`writable-deferred` marker) and wait
+  with a bounded interruptible deadline (default 3600 s, maximum 86400 s,
+  honoring `SLURM_JOB_END_TIME` minus 30 s and
+  `COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS`; the setting is allowlisted/validated
+  and emitted by `write_settings`) so concurrent jobs serialize and timeout
+  exits 75; clean root mode runs concurrently. A direct v2 container start
   holds the writable-sandbox lock through a detached lock holder that inherits
   the open descriptor until the container exits or `stop` runs; the holder
   exits when the instance disappears or the runtime pid file shows exit. The Dropbear host key is
