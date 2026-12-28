@@ -177,19 +177,19 @@ _POSIX_RENAME_UNSUPPORTED_ERRNOS = frozenset(
 )
 
 
-async def _path_exists(sftp: Any, path: str) -> bool:
+async def _existing_path(sftp: Any, path: str) -> Any | None:
+    """Return lstat attributes for *path*, or None when it does not exist."""
     lstat_fn = getattr(sftp, "lstat", None) or getattr(sftp, "stat", None)
     if lstat_fn is None:
-        return False
+        return None
     try:
-        await lstat_fn(path)
+        return await lstat_fn(path)
     except _MISSING_PATH_ERRORS:
-        return False
+        return None
     except OSError as exc:
         if exc.errno == errno.ENOENT:
-            return False
+            return None
         raise
-    return True
 
 
 async def _plain_rename_overwriting(
@@ -199,11 +199,18 @@ async def _plain_rename_overwriting(
 
     Move an existing destination aside first, then rename the source into
     place.  If the source rename fails the original destination is restored,
-    and the backup is removed only after the replacement succeeded.
+    and the backup is removed only after the replacement succeeded.  An
+    existing directory destination is rejected before any rename because the
+    backup cleanup cannot remove directories.
     """
-    if not await _path_exists(sftp, destination):
+    existing = await _existing_path(sftp, destination)
+    if existing is None:
         await sftp.rename(source, destination)
         return
+    if stat_module.S_ISDIR(getattr(existing, "permissions", None) or 0):
+        raise SSHError(
+            f"cannot replace remote directory {destination} with a file"
+        )
     directory, base = posixpath.split(destination)
     backup = posixpath.join(
         directory,
