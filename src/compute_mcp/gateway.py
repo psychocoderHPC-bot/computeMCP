@@ -3440,6 +3440,16 @@ class Gateway:
             )
         except Exception:  # noqa: BLE001 - fail closed on unrenderable hooks
             return False
+        if target.agent_only:
+            # A plan does not know the agent key.  The dial selects the key that
+            # the job authorizes, so any key that it may select is a match.
+            try:
+                self._select_frozen_agent_key(record, target)
+            except JobNotReady:
+                return False
+            expected_env = expected_env | {
+                "COMPUTEMCP_SSH_PUBLIC_KEY": settings["COMPUTEMCP_SSH_PUBLIC_KEY"]
+            }
         for setting_key in (
             "COMPUTEMCP_PROVISION_ENV",
             "COMPUTEMCP_COMPUTE_PROVISION_ENV",

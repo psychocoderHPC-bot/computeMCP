@@ -24,6 +24,7 @@ import threading
 from pathlib import Path
 from types import SimpleNamespace
 
+import asyncssh
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
@@ -2615,6 +2616,47 @@ async def test_gateway_v2_shared_grant_fixed_plan_and_physical_accounting(
         )
         assert private_submit.status == 200, await private_submit.text()
         assert len(env.transport.submits) == 2
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+
+async def test_gateway_v2_agent_only_shared_job_is_reused_while_its_key_can_open_it(
+    tmp_path,
+):
+    raw = shared_raw()
+    rosi = raw["targets"]["rosi"]
+    rosi.pop("client_key", None)
+    rosi["agent_path"] = "/run/agent.sock"
+    submitted, later = (asyncssh.generate_private_key("ssh-ed25519") for _ in range(2))
+    login = {"agent_public_key": submitted}
+    env = await open_gateway(tmp_path, raw=raw)
+    env.gw.runtimes["rosi"].tunnel.connection = SimpleNamespace(get_extra_info=login.get)
+    client = await http_client(env.gw, env.gw.create_app())
+
+    async def post(action, **body):
+        resp = await client.post(
+            f"/v1/targets/rosi/{action}", headers=auth("tok-alpaka"), json=body
+        )
+        return resp.status, await resp.json()
+
+    try:
+        status, created = await post("shared")
+        assert status == 200, created
+
+        # The dial selects the key of the job, whichever key the login accepted.
+        for login["agent_public_key"] in (submitted, later):
+            status, reused = await post("shared")
+            assert (status, reused.get("job_id")) == (200, created["job_id"]), reused
+            status, preview = await post("preview", kind="shared")
+            assert preview["shared_reuse"] == created["job_id"], preview
+
+        # A selected key that the job does not authorize cannot open it.
+        rosi["client_key_sha256"] = later.get_fingerprint()
+        await env.gw.apply_config(parse_config(raw))
+        status, refused = await post("shared")
+        assert (status, refused["code"]) == (409, "shared_profile_conflict")
+        assert len(env.transport.submits) == 1
     finally:
         await client.close()
         await env.gw.stop()
