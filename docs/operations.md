@@ -2451,8 +2451,9 @@ listing hides sessions whose target or job is no longer visible.
 the complete target rows unchanged. With `detail=minimal`, each target row
 contains only `name`, `state`, `sharing`, `remaining_jobs` and `connected`
 (`state == "connected"`); `remaining_jobs` is `null` when usage is unavailable,
-never zero. Invalid `detail` values return `400` `invalid_request`. `GET
-/v1/targets/{target}` always returns full single-target detail.
+never zero. A suspended target has the state `suspended` in this form. Invalid
+`detail` values return `400` `invalid_request`. `GET /v1/targets/{target}` always
+returns full single-target detail.
 
 `GET /v1/targets` and `GET /v1/targets/{target}` return targets allowed by the
 caller's ACL, with `admin = true` seeing every configured target and its

@@ -1009,6 +1009,8 @@ def _minimal_target_row(status: Mapping[str, Any]) -> dict[str, Any]:
     """Project one full target status row to the minimal discovery shape."""
     raw_state = status.get("state")
     state = raw_state if isinstance(raw_state, str) else ""
+    if status.get("enabled") is False:
+        state = "suspended"
     raw_sharing = status.get("sharing")
     sharing = raw_sharing if isinstance(raw_sharing, str) else None
     remaining_jobs: int | None = None
@@ -7026,7 +7028,7 @@ class Gateway:
         return session
 
     def _file_is_job_scoped(self, target_name: str | None) -> bool:
-        target = self.config.targets.get(target_name) if target_name else None
+        target = self._active_target(target_name) if target_name else None
         return target is not None and self._is_multijob(target)
 
     def _resolve_file_job_id(
@@ -7077,8 +7079,7 @@ class Gateway:
                 client, target_name, raw_job_id
             )
         if alias_record is not None:
-            physical = alias_record.target
-            target_cfg = self.config.targets.get(physical)
+            target_cfg = self._active_target(alias_record.target)
             if target_cfg is None or not self._is_multijob(target_cfg):
                 raise web.HTTPBadRequest(
                     text="'job_id' is only valid on a Slurm job target"

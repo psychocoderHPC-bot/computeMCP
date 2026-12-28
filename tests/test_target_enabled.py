@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 import tomlkit
-from aiohttp import ServerDisconnectedError
+from aiohttp import ClientError, ServerDisconnectedError
 
 from compute_mcp.config import ConfigError, load_config, write_target_enabled
 from compute_mcp.gateway import Gateway
@@ -289,6 +289,58 @@ async def test_suspending_ends_a_command_on_its_own_connection(
     gateway.backend.close_connection.assert_awaited_once_with(connection)
 
 
+@pytest.mark.parametrize("paused_at", ["stat", "read", "slow client"])
+async def test_suspending_ends_a_download_on_its_own_connection(
+    api, gateway, entry, monkeypatch, paused_at
+):
+    entry.write_text(CONFIG + 'connect_mode = "dedicated"\n')
+    await post(api, "/v1/reload", ADMIN)
+    paused, connection = asyncio.Event(), object()
+
+    async def reach(step):
+        if step == paused_at:
+            paused.set()
+            await asyncio.Future()
+
+    async def stat(path):
+        await reach("stat")
+        return Mock(permissions=0o100644, size=1 << 40, uid=1, gid=1, mtime=0)
+
+    async def read(size):
+        await reach("read")
+        # The gateway stops reading when the buffers of a slow client are full.
+        asyncio.get_running_loop().call_later(0.2, paused.set)
+        return bytes(size)
+
+    remote_file = AsyncMock()
+    remote_file.__aenter__.return_value = Mock(read=read)
+    sftp = AsyncMock()
+    sftp.__aenter__.return_value = Mock(stat=stat, open=Mock(return_value=remote_file))
+    monkeypatch.setattr(
+        gateway.backend, "open_connection", AsyncMock(return_value=connection)
+    )
+    monkeypatch.setattr(gateway.backend, "sftp_client", Mock(return_value=sftp))
+
+    async def download():
+        query = {"target": "builder", "path": "/big", "encoding": "stream"}
+        response = await api.get("/v1/files/read", headers=WORKER, params=query)
+        await paused.wait()
+        await disabled.wait()
+        await response.read()
+
+    disabled = asyncio.Event()
+    async with asyncio.timeout(5):
+        transfer = asyncio.create_task(download())
+        await paused.wait()
+        assert gateway.runtimes["builder"].operations
+        await post(api, f"{TARGET}/disable", ADMIN)
+        gateway.backend.close_connection.assert_awaited_once_with(connection)
+        disabled.set()
+        with pytest.raises(ClientError):
+            await transfer
+    assert not gateway.runtimes["builder"].operations
+
+
 async def test_session_opened_during_the_suspension_is_dropped(
     api, gateway, monkeypatch
 ):
@@ -425,6 +477,12 @@ async def test_suspended_slurm_target_keeps_its_jobs(cluster):
     ):
         error = await post(api, path, owner, body, status=409)
         assert error["code"] == "target_suspended", path
+    for query in (selector, {"target": "rosi"}):
+        response = await api.get("/v1/files/read", headers=owner, params=query | {"path": "/x"})
+        assert (response.status, (await response.json())["code"]) == (409, "target_suspended")
+    listed = await api.get("/v1/targets", headers=owner, params={"detail": "minimal"})
+    states = {row["name"]: row["state"] for row in (await listed.json())["targets"]}
+    assert states["rosi"] == "suspended"
     assert (await api.get("/v1/targets/rosi", headers=owner)).status == 200
     assert (await api.get(url, headers=owner)).status == 200
     assert (await api.get("/v1/jobs", headers=owner, params=selector)).status == 200

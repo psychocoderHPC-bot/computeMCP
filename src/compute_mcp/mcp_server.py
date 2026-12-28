@@ -1125,8 +1125,8 @@ def build_server(client: GatewayClient) -> MCPServer:
         `detail="minimal"` returns only `name`, `state`, `sharing`,
         `remaining_jobs` and `connected` per target, where `connected` is
         `state == "connected"` and `remaining_jobs` is `null` when usage is
-        unavailable. The minimal form omits `node_info`, `agent`, plan, rights
-        and container details.
+        unavailable; a suspended target has the state `suspended`. The minimal
+        form omits `node_info`, `agent`, plan, rights and container details.
 
         Call this before any other compute tool and only use the returned
         target names. `enabled: false` marks a target that an administrator
