@@ -3398,13 +3398,15 @@ class Gateway:
             and stored_renderer != plan_renderer
         ):
             return False
-        # Operator provision-env hooks are part of the shareable profile even
-        # when they do not affect the rendered sbatch/srun argv.  Recompute the
-        # exact persisted hook strings for the current plan/config so reload
-        # changes to either COMPUTEMCP_PROVISION_ENV (login) or
-        # COMPUTEMCP_COMPUTE_PROVISION_ENV (compute, including login hooks when
-        # building on compute) force a shared_profile_conflict instead of
-        # silently reusing a job rendered with the old hooks.
+        # Operator provision-env hooks and the authorized container SSH
+        # public key are part of the shareable profile even when they do not
+        # affect the rendered sbatch/srun argv.  Recompute the exact persisted
+        # values for the current plan/config so reload changes to
+        # COMPUTEMCP_PROVISION_ENV (login), COMPUTEMCP_COMPUTE_PROVISION_ENV
+        # (compute, including login hooks when building on compute) or
+        # COMPUTEMCP_SSH_PUBLIC_KEY (container client-key rotation) force a
+        # shared_profile_conflict instead of silently reusing a job rendered
+        # with the old hooks or an unattachable container key.
         target = self.config.targets.get(record.target)
         if target is None:
             return False
@@ -3417,17 +3419,18 @@ class Gateway:
             )
         except Exception:  # noqa: BLE001 - fail closed on unrenderable hooks
             return False
-        for hook_key in (
+        for setting_key in (
             "COMPUTEMCP_PROVISION_ENV",
             "COMPUTEMCP_COMPUTE_PROVISION_ENV",
+            "COMPUTEMCP_SSH_PUBLIC_KEY",
         ):
-            stored_hook = settings.get(hook_key, "")
-            expected_hook = expected_env.get(hook_key, "")
-            if not isinstance(stored_hook, str) or not isinstance(
-                expected_hook, str
+            stored_value = settings.get(setting_key, "")
+            expected_value = expected_env.get(setting_key, "")
+            if not isinstance(stored_value, str) or not isinstance(
+                expected_value, str
             ):
                 return False
-            if stored_hook != expected_hook:
+            if stored_value != expected_value:
                 return False
         return True
 

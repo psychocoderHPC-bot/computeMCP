@@ -2766,6 +2766,110 @@ async def test_gateway_v2_shared_reuse_checks_deployment_identity_rotation(
     await run_case("clean_home", rotate_clean_home)
 
 
+@pytest.mark.parametrize("rotation", ["in_place", "config_reload"])
+async def test_gateway_v2_shared_reuse_checks_ssh_public_key_rotation(
+    tmp_path, rotation
+):
+    import asyncssh
+
+    first_key = asyncssh.generate_private_key("ssh-ed25519")
+    second_key = asyncssh.generate_private_key("ssh-ed25519")
+    first_public = first_key.export_public_key().decode("ascii").strip()
+    second_public = second_key.export_public_key().decode("ascii").strip()
+    assert first_public != second_public
+    public_key_path = tmp_path / "container_public_key.pub"
+    public_key_path.write_text(first_public + "\n", encoding="ascii")
+    rotated_path = tmp_path / "container_public_key_rotated.pub"
+    rotated_path.write_text(second_public + "\n", encoding="ascii")
+
+    raw = shared_raw()
+    raw["targets"]["rosi"]["client_public_key"] = str(public_key_path)
+    env = await open_gateway(
+        tmp_path,
+        raw=raw,
+        admin=True,
+        state_name=f"state-key-{rotation}",
+    )
+    client = await http_client(env.gw, env.gw.create_app())
+    try:
+        created = await client.post(
+            "/v1/targets/rosi/shared",
+            headers=auth("tok-alpaka"),
+            json={},
+        )
+        assert created.status == 200, await created.text()
+        job_id = (await created.json())["job_id"]
+        assert len(env.transport.submits) == 1
+        record = env.gw.job_store.load_record(job_id)
+        assert record.settings["COMPUTEMCP_SSH_PUBLIC_KEY"] == first_public
+
+        preview = await client.post(
+            "/v1/targets/rosi/preview",
+            headers=auth("tok-alpaka"),
+            json={"kind": "shared"},
+        )
+        assert preview.status == 200, await preview.text()
+        preview_body = await preview.json()
+        assert preview_body["shared_reuse"] == job_id
+        assert preview_body["settings_conflict"] is False
+
+        if rotation == "in_place":
+            public_key_path.write_text(
+                second_public + "\n", encoding="ascii"
+            )
+        else:
+            rotated_raw = copy.deepcopy(raw)
+            rotated_raw["targets"]["rosi"]["client_public_key"] = str(
+                rotated_path
+            )
+            await env.gw.apply_config(parse_config(rotated_raw))
+            await env.gw.open_target("rosi")
+
+        rotated_preview = await client.post(
+            "/v1/targets/rosi/preview",
+            headers=auth("tok-alpaka"),
+            json={"kind": "shared"},
+        )
+        assert rotated_preview.status == 200, await rotated_preview.text()
+        rotated_body = await rotated_preview.json()
+        assert rotated_body["shared_reuse"] is False
+        assert rotated_body["settings_conflict"] is True
+
+        conflict = await client.post(
+            "/v1/targets/rosi/shared",
+            headers=auth("tok-alpaka"),
+            json={},
+        )
+        assert conflict.status == 409, await conflict.text()
+        assert (await conflict.json())["code"] == "shared_profile_conflict"
+        assert len(env.transport.submits) == 1
+
+        store = env.gw.job_store
+        latest = store.load_record(job_id)
+        store.save_record(
+            dataclasses.replace(
+                latest,
+                state=jobcore.TERMINAL,
+                terminal_at=latest.updated_at,
+                updated_at=latest.updated_at,
+            )
+        )
+        new_response = await client.post(
+            "/v1/targets/rosi/shared",
+            headers=auth("tok-alpaka"),
+            json={},
+        )
+        assert new_response.status == 200, await new_response.text()
+        new_body = await new_response.json()
+        assert new_body["job_id"] != job_id
+        assert len(env.transport.submits) == 2
+        new_record = store.load_record(new_body["job_id"])
+        assert new_record.settings["COMPUTEMCP_SSH_PUBLIC_KEY"] == second_public
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+
 async def test_gateway_v2_managed_preview_clean_home_symlink_escape(tmp_path):
     home_base = tmp_path / "homes"
     raw = gateway_raw()
