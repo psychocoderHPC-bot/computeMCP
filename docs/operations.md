@@ -603,11 +603,14 @@ computeMCP-gatewayctl job-wait job-<id> --timeout 3600
 computeMCP-gatewayctl job-stop job-<id>
 ```
 
-`target-connect frontier` composes steps 1 and 2. On a multi-job Slurm target
-the response can be `pending`; it does not promise that container SSH answers
-immediately. The response reports `state` and `route_state` for the route and
-`job_state` (with the nested `job`) for the shared job. On a non-Slurm Docker
-target `target-connect` keeps its old ready-container behavior.
+On a multi-job Slurm target, `target-connect frontier` is route-only like
+`target-open`: it opens or recovers the login route and reconciles jobs, never
+creates or starts the shared job, and never returns the shared-job `pending`
+state. The response reports `state` and `route_state` for the route. Run
+`target-shared` explicitly to create the shared job; `target-shared` and
+`target-sbatch` can return `pending`, and container SSH is not promised until
+the job is ready. On a non-Slurm Docker target `target-connect` keeps its old
+ready-container behavior.
 
 Managed bundle stages report `pending`, `starting`, `ready` and `terminal`;
 scheduler observation failures surface as unavailable codes and are never
@@ -755,8 +758,9 @@ and `target-sbatch` have no `--2fa`: they reuse an existing live connection
 without a factor and never open a new login.
 
 Opening the connection and running a job command are separate operations. Run
-`target-open <t>` (with `--2fa` when required) first; `target-connect` keeps its
-`--2fa` for the composed multi-job connect and direct target connect.
+`target-open <t>` (with `--2fa` when required) first; on a multi-job Slurm
+target `target-connect` is route-only like `target-open` and keeps its `--2fa`
+for the route login. Direct target connect keeps its `--2fa` as well.
 
 `--2fa` is interactive authentication of the SSH route login itself: the
 factor is a password or keyboard-interactive OTP, or the passphrase of an
@@ -1513,7 +1517,7 @@ plaintext token in the tokens file).
 | `client-refresh <name> [target]` | Refresh live connections for a client's targets; targets without a live connection refuse |
 | `client-stop <name> [target]` | Stop a client's targets |
 | `client-kill <name>` | Close all of a client's sessions |
-| `target-connect <target>` | Connect a target (allocation defaults; `--set` overrides apply only to legacy/non-managed targets); accepts `--2fa`. Managed config v2 Slurm targets accept only `factor` on `/connect` and reject `--set` with exit 2, including with `--dry-run`; use `/preview` or `/sbatch` for typed overrides. On a multi-job Slurm target this opens the route and gets or creates the shared job |
+| `target-connect <target>` | Connect a target (allocation defaults; `--set` overrides apply only to legacy/non-managed targets); accepts `--2fa`. Managed config v2 Slurm targets accept only `factor` on `/connect` and reject `--set` with exit 2, including with `--dry-run`; use `/preview` or `/sbatch` for typed overrides. On a multi-job Slurm target this is route-only like `target-open`: it opens or recovers the route and reconciles jobs, never creates or starts the shared job, and never returns the shared-job `pending` state; use `target-shared` to create the shared job |
 | `target-refresh <target>` | Re-apply retained settings (and `--set` overrides on legacy/non-managed targets) over an existing live connection, recreating the allocation. Managed config v2 Slurm targets reject `--set` with exit 2, including with `--dry-run`; `/refresh` accepts no body fields, and typed overrides go to `/preview` or `/sbatch`. On a multi-job Slurm target this reuses the live route, reattaches ready jobs, and never cancels jobs. Without a live connection, use `target-open` or `target-connect`. Re-reads the target and re-checks the route-control gate under the target lock before mutation; non-admin callers on an operator-managed or route-only route receive `operation_denied` (403) |
 | `target-stop <target>` | Stop a target and release its allocation (`close_command`). On a multi-job Slurm target this detaches and never cancels jobs. Re-reads the target and re-checks the route-control gate under the target lock before mutation; non-admin callers on an operator-managed or route-only route receive `operation_denied` (403) |
 | `target-open <target>` | Open or reuse the login route, reconcile jobs, never submit |

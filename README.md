@@ -510,9 +510,12 @@ computeMCP-gatewayctl job-wait job-<id> --timeout 3600
 computeMCP-gatewayctl job-stop job-<id>              # explicit cancel
 ```
 
-- `target-connect` composes `target-open` and `target-shared`. On a multi-job
-  Slurm target it can return `pending`; it does not promise container SSH is
-  ready.
+- On a multi-job Slurm target, `target-connect` is route-only like
+  `target-open`: it opens or recovers the login route and reconciles jobs,
+  never creates or starts the shared job, and never returns the shared-job
+  `pending` state. Run `target-shared` explicitly to create the shared job;
+  `target-shared` and `target-sbatch` can return `pending`, and container SSH
+  is not promised until the job is ready.
 - `target-stop`, gateway shutdown, and route loss detach the route and leave
   Slurm jobs alone. `target-refresh` reuses the live route and reattaches ready
   jobs; if the route is gone, use `target-open`. Only `job-stop` calls
@@ -670,9 +673,12 @@ and the mapping precedence.
 
 - On a durable multi-job Slurm target, `auto_connect = true` opens the route
   only. It never starts a shared container or submits a job.
-- On a durable multi-job Slurm target, a successful `target-connect` may return
-  `pending`. It no longer promises that container SSH is immediately
-  available.
+- On a durable multi-job Slurm target, `target-connect` is route-only like
+  `target-open`: it opens or recovers the route and reconciles jobs, never
+  creates or starts the shared job, and never returns the shared-job `pending`
+  state. `target-shared` creates the shared job and `target-sbatch` submits a
+  private job; both can return `pending`, and container SSH is not promised
+  until the job is ready.
 - On a durable multi-job Slurm target, gateway shutdown and `target-stop`
   detach jobs instead of cancelling them. `target-refresh` reuses the live
   route and reattaches ready jobs without cancelling any job.
