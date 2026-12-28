@@ -909,6 +909,36 @@ def test_config_v2_example_loads_with_real_loader(tmp_path):
     assert restricted.queues["gpu-v100"].max_jobs == 1
 
 
+def test_config_v2_example_canonical_target_omits_rejected_provision_command(tmp_path):
+    """Canonical Slurm target examples must not offer provision_command."""
+    from compute_mcp.config import parse_config_v2
+
+    tokens = _write_synthetic_tokens(tmp_path)
+    cases = (
+        (V2_EXAMPLE, str(tokens)),
+        (REPO / "config.example.toml", None),
+    )
+    for path, token_file in cases:
+        text = path.read_text(encoding="utf-8")
+        assert "# provision_command = " not in text, path
+        assert "# provision_timeout = " not in text, path
+        assert "rejects a non-empty provision_command" in text, path
+        raw = tomllib.loads(text)
+        raw["targets"]["rosi"]["provision_command"] = ["print-endpoint"]
+        with pytest.raises(ConfigError, match="provision_command is not permitted"):
+            parse_config_v2(raw, token_file=token_file)
+
+
+def test_provisioning_docs_canonical_slurm_reject_provision_command():
+    """The workflow A bundle note must match the canonical Slurm loader."""
+    text = (REPO / "docs" / "provisioning.md").read_text(encoding="utf-8")
+    assert "Only set `provision_command` to" not in text
+    assert "opt back into manual management" in text
+    assert "Canonical Slurm targets reject a" in text
+    assert "non-empty `provision_command` at config load" in text
+    assert "only a non-Slurm bundle target may set `provision_command`" in text
+
+
 def test_sparse_legacy_configs_rejected_and_example_loads_v2(tmp_path):
     config = load_config(REPO / "config.example.toml")
     assert config.config_version == 2
