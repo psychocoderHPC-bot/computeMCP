@@ -3255,7 +3255,10 @@ verify_apptainer_instance_data_mounts() {
     local INSTANCE_NAME="$1" CLEANUP_ROOT="$2"
     [ "${#DATA_MOUNT_PATHS[@]}" -gt 0 ] || return 0
     local VERIFY_RC=0
-    apptainer exec --fakeroot --cleanenv "instance://$INSTANCE_NAME" \
+    # Join the user-namespace instance with --userns.  --fakeroot is ignored
+    # on instance joins and makes setuid Apptainer select the suid starter,
+    # which refuses to join a user namespace.
+    apptainer exec --userns --cleanenv "instance://$INSTANCE_NAME" \
         /bin/sh -c "$DATA_VERIFY_SH" computemcp-verify-mounts verify \
         "${#DATA_MOUNT_PATHS[@]}" "${VERIFY_RECORDS[@]}" || VERIFY_RC=$?
     if [ "$VERIFY_RC" -ne 0 ]; then
@@ -6654,7 +6657,9 @@ PYSTOPHOLD
 }
 
 apptainer_shell() {
-    exec apptainer exec --pwd "/home/$SSH_USER" "instance://$NAME" \
+    # Instances are started with --fakeroot in a user namespace; join with
+    # --userns so a setuid Apptainer install uses the non-suid starter.
+    exec apptainer exec --userns --pwd "/home/$SSH_USER" "instance://$NAME" \
         "$(printf '/usr/local/bin/computemcp-%s-shell' "$SSH_USER")" -l
 }
 
@@ -6665,7 +6670,7 @@ apptainer_fingerprint() {
     else
         KEY_PATH="$(host_key_runtime_path)"
     fi
-    exec apptainer exec --pwd / "instance://$NAME" \
+    exec apptainer exec --userns --pwd / "instance://$NAME" \
         /usr/bin/dropbearkey -y -f "$KEY_PATH"
 }
 

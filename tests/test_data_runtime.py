@@ -5390,11 +5390,18 @@ def test_apptainer_interactive_verification_failure_stops_before_ready(tmp_path)
     entries = _runtime_log(log)
     assert any(entry["argv"][:2] == ["instance", "start"] for entry in entries)
     assert any(entry["argv"][:2] == ["instance", "stop"] for entry in entries)
-    assert any(
-        entry["argv"] and entry["argv"][0] == "exec"
-        and "computemcp-verify-mounts" in entry["argv"]
+    verifier_joins = [
+        entry["argv"]
         for entry in entries
-    )
+        if entry["argv"] and entry["argv"][0] == "exec"
+        and "computemcp-verify-mounts" in entry["argv"]
+    ]
+    assert len(verifier_joins) == 1, entries
+    verify_argv = verifier_joins[0]
+    assert "--userns" in verify_argv, verify_argv
+    assert "--cleanenv" in verify_argv, verify_argv
+    assert "--fakeroot" not in verify_argv, verify_argv
+    assert any(item.startswith("instance://") for item in verify_argv), verify_argv
     assert not (state / "container.endpoint").exists()
     assert not (state / "ready").exists()
     assert not (sandbox / dest.lstrip("/")).exists()
@@ -5436,7 +5443,46 @@ def test_apptainer_clean_interactive_verification_failure_stops_before_endpoint(
     assert "mount_access_mismatch" in result.stderr
     entries = _runtime_log(log)
     assert any(entry["argv"][:2] == ["instance", "stop"] for entry in entries)
+    verifier_joins = [
+        entry["argv"]
+        for entry in entries
+        if entry["argv"] and entry["argv"][0] == "exec"
+        and "computemcp-verify-mounts" in entry["argv"]
+    ]
+    assert len(verifier_joins) == 1, entries
+    verify_argv = verifier_joins[0]
+    assert "--userns" in verify_argv, verify_argv
+    assert "--cleanenv" in verify_argv, verify_argv
+    assert "--fakeroot" not in verify_argv, verify_argv
+    assert any(item.startswith("instance://") for item in verify_argv), verify_argv
     assert not (state / "container.endpoint").exists()
+
+
+def test_apptainer_shell_and_fingerprint_join_use_userns(tmp_path):
+    log = tmp_path / "apptainer.log"
+    env = _apptainer_env(tmp_path, log)
+    for action in ("shell", "fingerprint"):
+        result = subprocess.run(
+            ["bash", str(CONTAINER), action],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert result.returncode == 0, (action, result.stderr)
+    joins = [
+        entry["argv"]
+        for entry in _runtime_log(log)
+        if entry["argv"] and entry["argv"][0] == "exec"
+    ]
+    assert len(joins) == 2, joins
+    for argv in joins:
+        assert "--userns" in argv, argv
+        assert "--fakeroot" not in argv, argv
+        assert any(item.startswith("instance://") for item in argv), argv
+    assert "/usr/local/bin/computemcp-ubuntu-shell" in joins[0], joins[0]
+    assert joins[0][-1] == "-l", joins[0]
+    assert "/usr/bin/dropbearkey" in joins[1], joins[1]
 
 
 def test_docker_interactive_verifier_failure_stops_before_endpoint(tmp_path):

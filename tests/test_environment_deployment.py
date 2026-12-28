@@ -2960,6 +2960,20 @@ def _runtime_log_text(log: Path) -> str:
     return log.read_text(encoding="utf-8")
 
 
+def _assert_apptainer_join_uses_userns(log_text: str) -> None:
+    joins = [
+        line
+        for line in log_text.splitlines()
+        if line.startswith("apptainer exec ") and "instance://" in line
+    ]
+    assert joins, log_text
+    for line in joins:
+        tokens = line.split()
+        assert "--userns" in tokens, line
+        assert "--cleanenv" in tokens, line
+        assert "--fakeroot" not in tokens, line
+
+
 def test_v2_fakeroot_and_clean_interactive_verify_mounts_before_endpoint(
     tmp_path,
 ):
@@ -2999,6 +3013,7 @@ def test_v2_fakeroot_and_clean_interactive_verify_mounts_before_endpoint(
     verify_index = log_text.index("computemcp-verify-mounts", start_index)
     stop_index = log_text.index("instance stop", verify_index)
     assert start_index < verify_index < stop_index
+    _assert_apptainer_join_uses_userns(log_text)
     assert not (state / "container.endpoint").exists()
     assert not (state / "ready").exists()
     assert not (Path(layout.private_sandbox) / "mnt/computemcp/data").exists()
@@ -3033,6 +3048,7 @@ def test_v2_fakeroot_and_clean_interactive_verify_mounts_before_endpoint(
         log_text = _runtime_log_text(ok_tools["log"])
         assert "instance start" in log_text
         assert "computemcp-verify-mounts" in log_text[log_text.index("instance start"):]
+        _assert_apptainer_join_uses_userns(log_text)
         assert "instance stop" not in log_text
     finally:
         _kill_banner(state)
@@ -3065,6 +3081,7 @@ def test_v2_fakeroot_and_clean_interactive_verify_mounts_before_endpoint(
     verify_index = log_text.index("computemcp-verify-mounts", start_index)
     stop_index = log_text.index("instance stop", verify_index)
     assert start_index < verify_index < stop_index
+    _assert_apptainer_join_uses_userns(log_text)
     assert not (clean_state / "container.endpoint").exists()
     assert not (clean_state / "ready").exists()
     with contextlib.suppress(OSError):
@@ -3096,5 +3113,6 @@ def test_v2_fakeroot_and_clean_interactive_verify_mounts_before_endpoint(
         assert (clean_state / "image.digest").is_file()
         log_text = _runtime_log_text(clean_ok_tools["log"])
         assert "computemcp-verify-mounts" in log_text
+        _assert_apptainer_join_uses_userns(log_text)
     finally:
         _kill_banner(clean_state)
