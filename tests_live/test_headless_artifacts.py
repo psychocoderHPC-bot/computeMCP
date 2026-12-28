@@ -444,25 +444,43 @@ async def _stop_live_route(http: LiveHttp, operator: str) -> None:
 async def _disable_live_shared_use(ctx: LiveStack) -> str:
     original = ctx.config_file.read_text(encoding="utf-8")
     lines = original.splitlines(keepends=True)
-    header = "[clients.live.access.live.queues.cpu]"
-    start = next(
-        (index for index, line in enumerate(lines) if line.strip() == header),
-        None,
+
+    def _remove_section_line(
+        header: str, entry: str, missing_message: str
+    ) -> None:
+        start = next(
+            (index for index, line in enumerate(lines) if line.strip() == header),
+            None,
+        )
+        assert start is not None, f"{header} section missing from config"
+        end = len(lines)
+        for index in range(start + 1, len(lines)):
+            if lines[index].lstrip().startswith("["):
+                end = index
+                break
+        section = lines[start + 1 : end]
+        filtered = [line for line in section if line.strip() != entry]
+        assert len(filtered) < len(section), missing_message
+        lines[start + 1 : end] = filtered
+
+    _remove_section_line(
+        "[clients.live.access.live]",
+        "shared-create = true",
+        "live shared-create grant already absent",
     )
-    assert start is not None, "live queue access section missing from config"
-    end = len(lines)
-    for index in range(start + 1, len(lines)):
-        if lines[index].lstrip().startswith("["):
-            end = index
-            break
-    section = lines[start + 1 : end]
-    filtered = [
-        line for line in section if line.strip() != "shared-use = true"
-    ]
-    assert len(filtered) < len(section), "live shared-use grant already absent"
-    lines[start + 1 : end] = filtered
+    _remove_section_line(
+        "[clients.live.access.live.queues.cpu]",
+        "shared-use = true",
+        "live shared-use grant already absent",
+    )
     ctx.config_file.write_text("".join(lines), encoding="utf-8")
-    await gatewayctl_ok(ctx, "operator", ["reload"])
+    try:
+        await gatewayctl_ok(ctx, "operator", ["reload"])
+    except Exception:
+        ctx.config_file.write_text(original, encoding="utf-8")
+        with contextlib.suppress(Exception):
+            await gatewayctl_ok(ctx, "operator", ["reload"])
+        raise
     return original
 
 
