@@ -3393,3 +3393,206 @@ async def test_clean_root_mode_data_mount(
                         http, live, job_id, cancel_token=ctx.token("operator")
                     )
         await _revoke_safely(ctx, grant_ids)
+
+
+# ---------------------------------------------------------------------------
+# Apptainer persistent sandbox quarantine and live host-data visibility
+# ---------------------------------------------------------------------------
+
+
+def _private_writable_sandbox(
+    ctx: LiveStack, environment: str = "ubuntu"
+) -> Path:
+    env_root = (
+        ctx.storage
+        / "live"
+        / "queues"
+        / "cpu"
+        / "environments"
+        / environment
+    )
+    matches = sorted(
+        path
+        for path in env_root.glob("writable/*/agents/live/sandbox")
+        if path.is_dir() and not path.is_symlink()
+    )
+    assert len(matches) == 1, (env_root, matches)
+    return matches[0]
+
+
+async def test_apptainer_quarantines_sandbox_residue_and_mounts_host_data(
+    ctx: LiveStack, http: LiveHttp, data_tree: DataTree
+) -> None:
+    if ctx.runtime != "apptainer":
+        pytest.skip("Apptainer persistent writable-sandbox quarantine test")
+    await open_target(ctx, http, "live", LIVE)
+    live = ctx.token("live")
+    operator = ctx.token("operator")
+    jobs: list[str] = []
+    grant_ids: list[str] = []
+    qdirs_before: set[Path] = set()
+    quarantine_base: Path | None = None
+    residue_path: Path | None = None
+    marker = uuid.uuid4().hex
+    residue_line = f"cmcp-quarantine-residue-{marker}"
+    residue_name = f"residue-{marker}.txt"
+    sentinel_line = f"cmcp-host-sentinel-{marker}"
+    sentinel_path = data_tree.output / f"host-sentinel-{marker}.txt"
+    try:
+        await cancel_all_active_jobs(http, operator)
+        # Run a no-data headless job inside the persistent writable fakeroot
+        # sandbox.  The destination path is not bind-mounted here, so the
+        # command writes residue directly into the sandbox tree.
+        primer_script = (
+            "set -eu\n"
+            f"mkdir -p {shlex.quote(str(data_tree.output))}\n"
+            f"printf '%s\\n' {shlex.quote(residue_line)} > "
+            f"{shlex.quote(str(data_tree.output / residue_name))}\n"
+            f"chmod 0640 {shlex.quote(str(data_tree.output / residue_name))}\n"
+            "printf 'quarantine-primer-ok\\n'\n"
+        )
+        primer, _ = await _submit_private_ok(
+            http,
+            live,
+            data_handles=[],
+            run_mode="headless",
+            command=["/bin/sh", "-c", primer_script],
+            cwd="/computemcp/workspace",
+            workspace={"scope": "shared", "mode": "rw"},
+            request_id=f"quarantine-primer-{marker}",
+        )
+        jobs.append(primer)
+        primer_terminal = await wait_job_terminal(
+            http, live, primer, timeout=300.0
+        )
+        assert primer_terminal.get("state") == "terminal"
+        primer_logs = await job_logs(http, live, primer)
+        assert primer_logs.get("available") is True, primer_logs
+        assert (primer_logs.get("result") or {}).get("exit_code") == 0, primer_logs
+
+        sandbox = _private_writable_sandbox(ctx)
+        dest_dir = sandbox / str(data_tree.output).lstrip("/")
+        residue_path = dest_dir / residue_name
+        assert dest_dir.is_dir() and not dest_dir.is_symlink(), dest_dir
+        assert residue_path.is_file() and not residue_path.is_symlink(), residue_path
+        assert residue_path.read_text(encoding="utf-8") == residue_line + "\n"
+        residue_stat = residue_path.stat()
+        dest_stat = dest_dir.stat()
+        assert stat.S_IMODE(residue_stat.st_mode) == 0o640
+
+        quarantine_base = sandbox.parent / "data-mount-quarantine"
+        if quarantine_base.is_dir():
+            qdirs_before = set(quarantine_base.iterdir())
+
+        output_grant = await _request_and_approve(
+            ctx,
+            http,
+            "live",
+            data_tree.output,
+            requested_access="rw",
+            approve_flags=("--read-write",),
+        )
+        grant_ids.append(output_grant["grant_id"])
+        target_script = (
+            "set -eu\n"
+            f"test ! -e {shlex.quote(str(data_tree.output / residue_name))}\n"
+            f"test \"$(cat {shlex.quote(str(data_tree.output / 'initial.txt'))})\" "
+            "= \"cmcp-live-output-initial\"\n"
+            f"printf '%s\\n' {shlex.quote(sentinel_line)} > "
+            f"{shlex.quote(str(sentinel_path))}\n"
+            f"awk -v p={shlex.quote(str(data_tree.output))} "
+            "'$5 == p {print}' /proc/self/mountinfo\n"
+            "printf 'quarantine-data-ok\\n'\n"
+        )
+        target, _ = await _submit_private_ok(
+            http,
+            live,
+            data_handles=[output_grant["handle"]],
+            run_mode="headless",
+            command=["/bin/sh", "-c", target_script],
+            cwd="/computemcp/workspace",
+            workspace={"scope": "shared", "mode": "rw"},
+            request_id=f"quarantine-target-{marker}",
+        )
+        jobs.append(target)
+        terminal = await wait_job_terminal(http, live, target, timeout=300.0)
+        assert terminal.get("state") == "terminal"
+        logs = await job_logs(http, live, target)
+        assert logs.get("available") is True, logs
+        result = logs.get("result") or {}
+        assert result.get("exit_code") == 0, (result, logs)
+        stdout = str(logs.get("stdout", ""))
+        stderr = str(logs.get("stderr", ""))
+        assert "quarantine-data-ok" in stdout, stdout
+        mounted = find_mountinfo(stdout, str(data_tree.output))
+        assert mounted is not None, (str(data_tree.output), parse_mountinfo(stdout))
+        assert not mountinfo_is_readonly(mounted), mounted
+        assert sentinel_path.is_file(), sentinel_path
+        assert sentinel_path.read_text(encoding="utf-8") == sentinel_line + "\n"
+        assert not (dest_dir / residue_name).exists()
+
+        assert quarantine_base is not None and quarantine_base.is_dir()
+        new_qdirs = sorted(
+            path for path in quarantine_base.iterdir() if path not in qdirs_before
+        )
+        assert len(new_qdirs) == 1, new_qdirs
+        qdir = new_qdirs[0]
+        assert re.fullmatch(
+            r"q-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}-[0-9a-f]{8}", qdir.name
+        ), qdir.name
+        assert qdir.is_dir() and not qdir.is_symlink(), qdir
+        assert stat.S_IMODE(qdir.stat().st_mode) == 0o700
+        manifest_path = qdir / "manifest.json"
+        assert manifest_path.is_file() and not manifest_path.is_symlink()
+        assert stat.S_IMODE(manifest_path.stat().st_mode) == 0o600
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        assert manifest["version"] == 1
+        assert manifest["state"] == "complete"
+        assert manifest["content_type"] == "directory"
+        assert manifest["destination"] == str(data_tree.output)
+        assert manifest["relative_path"] == str(data_tree.output).lstrip("/")
+        assert manifest["sandbox"] == str(sandbox)
+        assert manifest["job_id"] == target
+        assert manifest["payload"] == "payload"
+        payload = qdir / "payload"
+        assert payload.is_dir() and not payload.is_symlink(), payload
+        payload_stat = payload.stat()
+        assert manifest["source_dev"] == dest_stat.st_dev
+        assert manifest["source_ino"] == dest_stat.st_ino
+        assert payload_stat.st_dev == dest_stat.st_dev
+        assert payload_stat.st_ino == dest_stat.st_ino
+        assert stat.S_IMODE(payload_stat.st_mode) == stat.S_IMODE(
+            dest_stat.st_mode
+        )
+        preserved = payload / residue_name
+        assert preserved.is_file() and not preserved.is_symlink()
+        assert preserved.read_text(encoding="utf-8") == residue_line + "\n"
+        preserved_stat = preserved.stat()
+        assert stat.S_IMODE(preserved_stat.st_mode) == 0o640
+        assert preserved_stat.st_mtime_ns == residue_stat.st_mtime_ns
+        warning = (
+            "data mount warning [destination_quarantined]: preserved "
+            f"pre-existing sandbox content for {data_tree.output} at {qdir} "
+            f"(manifest {manifest_path})"
+        )
+        assert warning in stderr, stderr
+    finally:
+        for job_id in jobs:
+            with contextlib.suppress(Exception):
+                status = await job_status(http, operator, job_id)
+                if status.get("state") != "terminal":
+                    await _cancel_and_wait(
+                        http, live, job_id, cancel_token=operator
+                    )
+        await _revoke_safely(ctx, grant_ids)
+        with contextlib.suppress(OSError):
+            sentinel_path.unlink()
+        if quarantine_base is not None and quarantine_base.is_dir():
+            for qdir in list(quarantine_base.iterdir()):
+                if qdir not in qdirs_before:
+                    shutil.rmtree(qdir, ignore_errors=True)
+            with contextlib.suppress(OSError):
+                quarantine_base.rmdir()
+        if residue_path is not None and residue_path.exists():
+            with contextlib.suppress(OSError):
+                residue_path.unlink()

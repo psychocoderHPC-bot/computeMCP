@@ -15,6 +15,7 @@ import base64
 import contextlib
 import json
 import secrets
+import shlex
 import subprocess
 import time
 import tomllib
@@ -1242,3 +1243,278 @@ async def test_audit_log_records_and_no_secret_leak(
     for secret in ctx.all_tokens:
         assert secret not in log_text, "bearer token leaked into gateway log"
     assert "Bearer " not in log_text
+
+
+async def test_apptainer_writable_sandbox_lock_serializes_same_client_jobs(
+    ctx: LiveStack, http: LiveHttp
+) -> None:
+    if ctx.runtime != "apptainer":
+        pytest.skip("Apptainer fakeroot writable-sandbox lock test")
+    await ensure_route(ctx, http, "live")
+    token = ctx.token("live")
+    operator = ctx.token("operator")
+    await cancel_all_active_jobs(http, operator)
+    run_id = uuid.uuid4().hex
+    events_name = f"writable-lock-events-{run_id}.txt"
+    events_path = ctx.homes / "live" / "workspaces" / "shared" / events_name
+    jobs: list[str] = []
+    try:
+        async def submit_job(index: int, hold_seconds: int) -> tuple[str, str]:
+            marker = f"{run_id}-{index}"
+            script = (
+                "set -eu\n"
+                f"events={shlex.quote('/computemcp/workspace/' + events_name)}\n"
+                f"printf 'start %s\\n' {shlex.quote(marker)} >> \"$events\"\n"
+                f"sleep {hold_seconds}\n"
+                f"printf 'end %s\\n' {shlex.quote(marker)} >> \"$events\"\n"
+                f"printf 'done:%s\\n' {shlex.quote(marker)}\n"
+            )
+            response = await http.request(
+                "POST",
+                "/v1/targets/live/sbatch",
+                token=token,
+                json_body={
+                    "queue": "cpu",
+                    "environment": "ubuntu",
+                    "request_id": f"lock-{marker}",
+                    "walltime": "00:05:00",
+                    "run_mode": "headless",
+                    "command": ["/bin/sh", "-c", script],
+                    "cwd": "/computemcp/workspace",
+                    "workspace": {"scope": "shared", "mode": "rw"},
+                },
+                timeout=540.0,
+            )
+            job_id = _job_id(require_ok(response, "writable-lock submit"))
+            return marker, job_id
+
+        marker0, job0 = await submit_job(0, 6)
+        jobs.append(job0)
+        deadline = time.monotonic() + 120.0
+        started = False
+        while time.monotonic() < deadline:
+            if events_path.is_file() and f"start {marker0}" in events_path.read_text(
+                encoding="utf-8"
+            ):
+                started = True
+                break
+            current = await job_status(http, token, job0)
+            assert current.get("state") != "terminal", current
+            await asyncio.sleep(0.2)
+        assert started, "first job did not reach its container command"
+
+        others = await asyncio.gather(submit_job(1, 2), submit_job(2, 2))
+        jobs.extend(job_id for _marker, job_id in others)
+        results = [(marker0, job0), *others]
+        terminals = await asyncio.gather(
+            *[
+                wait_job_terminal(http, token, job_id, timeout=540.0)
+                for _marker, job_id in results
+            ]
+        )
+        for terminal in terminals:
+            assert terminal.get("state") == "terminal", terminal
+
+        waiter_jobs = 0
+        for marker, job_id in results:
+            logs = await job_logs(http, token, job_id)
+            assert logs.get("available") is True, logs
+            result = logs.get("result") or {}
+            assert result.get("exit_code") == 0, (job_id, result, logs)
+            stdout = str(logs.get("stdout", ""))
+            stderr = str(logs.get("stderr", ""))
+            assert f"done:{marker}" in stdout, (job_id, stdout)
+            combined = stdout + "\n" + stderr
+            assert "timed out waiting for the writable-sandbox lock" not in combined
+            if (
+                "is busy; waiting for the current writer to finish." in combined
+                and "Acquired writable sandbox lock for" in combined
+            ):
+                waiter_jobs += 1
+        assert waiter_jobs >= 1, "no job recorded writable-sandbox lock wait/acquire"
+
+        assert events_path.is_file(), events_path
+        lines = [
+            line
+            for line in events_path.read_text(encoding="utf-8").splitlines()
+            if line
+        ]
+        assert len(lines) == 6, lines
+        seen_markers: list[str] = []
+        for index in range(0, len(lines), 2):
+            start_kind, start_marker = lines[index].split(" ", 1)
+            end_kind, end_marker = lines[index + 1].split(" ", 1)
+            assert (start_kind, end_kind) == ("start", "end"), lines
+            assert start_marker == end_marker, lines
+            seen_markers.append(start_marker)
+        assert set(seen_markers) == {marker for marker, _job in results}, lines
+    finally:
+        for job_id in jobs:
+            with contextlib.suppress(Exception):
+                current = await job_status(http, operator, job_id)
+                if current.get("state") != "terminal":
+                    await cancel_job(http, operator, job_id)
+                    await wait_job_terminal(
+                        http, operator, job_id, timeout=240.0
+                    )
+        with contextlib.suppress(OSError):
+            events_path.unlink()
+
+
+async def test_preview_and_usage_report_writable_concurrency(
+    ctx: LiveStack, http: LiveHttp
+) -> None:
+    await ensure_route(ctx, http, "live")
+    token = ctx.token("live")
+    operator = ctx.token("operator")
+    await cancel_all_active_jobs(http, operator)
+    expected_concurrency = 1 if ctx.runtime == "apptainer" else None
+    expected_behavior = "serialized" if ctx.runtime == "apptainer" else "parallel"
+
+    async def get_preview(body: dict) -> dict:
+        return require_ok(
+            await http.request(
+                "POST",
+                "/v1/targets/live/preview",
+                token=token,
+                json_body=body,
+            ),
+            "preview",
+        )
+
+    async def get_status_usage() -> dict:
+        payload = require_ok(
+            await http.request("GET", "/v1/targets/live", token=token),
+            "target status",
+        )
+        usage = payload.get("usage")
+        assert isinstance(usage, dict), payload
+        return usage
+
+    def assert_concurrency(
+        payload: dict, expected: int | None, behavior: str
+    ) -> None:
+        assert payload.get("writable_concurrency") == expected, payload
+        assert payload.get("queue_behavior") == behavior, payload
+        budgets = payload.get("budgets")
+        if isinstance(budgets, dict):
+            assert budgets.get("writable_concurrency") == expected, budgets
+            assert budgets.get("queue_behavior") == behavior, budgets
+
+    preview_private = await get_preview(
+        {"queue": "cpu", "environment": "ubuntu"}
+    )
+    assert_concurrency(preview_private, expected_concurrency, expected_behavior)
+    preview_shared = await get_preview({"kind": "shared"})
+    assert_concurrency(preview_shared, expected_concurrency, expected_behavior)
+    if ctx.runtime == "apptainer":
+        preview_clean = await get_preview(
+            {"queue": "cpu", "environment": "ubuntu-clean"}
+        )
+        assert_concurrency(preview_clean, None, "parallel")
+
+    usage = await get_status_usage()
+    target_usage = usage["target"]
+    queue_usage = usage["queues"]["cpu"]
+    assert target_usage["writable_concurrency"] == expected_concurrency, usage
+    assert queue_usage["writable_concurrency"] == expected_concurrency, usage
+    if expected_concurrency is None:
+        for entry in (target_usage, queue_usage):
+            assert entry["active_writers"] == 0, usage
+            assert entry["queued_writers"] == 0, usage
+
+    preview_usage = preview_private.get("usage")
+    assert isinstance(preview_usage, dict), preview_private
+    assert (
+        preview_usage["target"]["writable_concurrency"]
+        == expected_concurrency
+    ), preview_usage
+    assert (
+        preview_usage["queues"]["cpu"]["writable_concurrency"]
+        == expected_concurrency
+    ), preview_usage
+
+    if ctx.runtime != "apptainer":
+        return
+
+    active_job: str | None = None
+    queued_job: str | None = None
+    try:
+        submitted_active = require_ok(
+            await http.request(
+                "POST",
+                "/v1/targets/live/sbatch",
+                token=token,
+                json_body=submit_private_body(
+                    f"writer-active-{uuid.uuid4().hex}",
+                    overrides={"cpus-per-node": 1},
+                ),
+                timeout=540.0,
+            ),
+            "active writer submit",
+        )
+        active_job = _job_id(submitted_active)
+        ready = await wait_job_ready(http, token, active_job, timeout=540.0)
+        assert ready.get("state") == "ready", ready
+
+        submitted_queued = require_ok(
+            await http.request(
+                "POST",
+                "/v1/targets/live/sbatch",
+                token=token,
+                json_body={
+                    "queue": "cpu",
+                    "environment": "ubuntu",
+                    "request_id": f"writer-queued-{uuid.uuid4().hex}",
+                    "walltime": "00:05:00",
+                    "run_mode": "headless",
+                    "command": ["/bin/sh", "-c", "echo queued-writer-ok"],
+                    "cwd": "/computemcp/workspace",
+                    "workspace": {"scope": "shared", "mode": "rw"},
+                },
+                timeout=540.0,
+            ),
+            "queued writer submit",
+        )
+        queued_job = _job_id(submitted_queued)
+        deadline = time.monotonic() + 30.0
+        observed = None
+        while time.monotonic() < deadline:
+            live_usage = await get_status_usage()
+            live_target = live_usage.get("target") or {}
+            live_queue = (live_usage.get("queues") or {}).get("cpu") or {}
+            observed = (live_target, live_queue)
+            if (
+                live_target.get("active_writers", 0) >= 1
+                and live_target.get("queued_writers", 0) >= 1
+                and live_queue.get("active_writers", 0) >= 1
+                and live_queue.get("queued_writers", 0) >= 1
+                and live_queue.get("writable_concurrency") == 1
+            ):
+                break
+            await asyncio.sleep(0.5)
+        else:
+            raise AssertionError(
+                f"active/queued writer counts were not reported: {observed}"
+            )
+        preview_contended = await get_preview(
+            {"queue": "cpu", "environment": "ubuntu"}
+        )
+        contended_usage = preview_contended.get("usage") or {}
+        assert contended_usage["target"]["active_writers"] >= 1
+        assert contended_usage["target"]["queued_writers"] >= 1
+        assert contended_usage["queues"]["cpu"]["active_writers"] >= 1
+        assert contended_usage["queues"]["cpu"]["queued_writers"] >= 1
+        assert contended_usage["queues"]["cpu"]["writable_concurrency"] == 1
+    finally:
+        for job_id in (queued_job, active_job):
+            if job_id is None:
+                continue
+            with contextlib.suppress(Exception):
+                current = await job_status(http, operator, job_id)
+                if current.get("state") != "terminal":
+                    await cancel_job(http, operator, job_id)
+                await wait_job_terminal(
+                    http, operator, job_id, timeout=240.0
+                )
+        await cancel_all_active_jobs(http, operator)
