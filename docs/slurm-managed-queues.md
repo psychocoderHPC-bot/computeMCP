@@ -1133,8 +1133,8 @@ The generated fragment reuses compatible route, transport, bundle and runtime
 settings, uses a deterministic serializer, allocates distinct state/home/build
 paths, flags path collisions, and never copies tokens, private keys, client
 grants or raw shell hooks. Host/key references (`client_key`,
-`client_public_key`, `agent_path`, `known_hosts`, `host_key_sha256`,
-`route_host_key_sha256`) are redacted in agent-facing artifacts, and the draft
+`client_public_key`, `agent_path`, `client_key_sha256`, `known_hosts`,
+`host_key_sha256`, `route_host_key_sha256`) are redacted in agent-facing artifacts, and the draft
 is marked `incomplete` because redacted output is never deployable. The
 separate `acl_patch` is a proposed additive client grant snippet; it is never
 applied automatically. When the source has no reusable pool, a proposed pool

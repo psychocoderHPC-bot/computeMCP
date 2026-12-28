@@ -26,6 +26,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import fnmatch
+import functools
 import glob
 import inspect
 import logging
@@ -766,6 +767,34 @@ def _route_client_keys(target: TargetConfig, info: dict) -> list[str]:
     return keys
 
 
+def route_agent_key(target: TargetConfig, connection) -> asyncssh.SSHKey:
+    """The agent key that the login behind ``connection`` accepted.
+
+    Provisioning authorizes this key in the container and the container dial
+    selects it, so the two hops cannot use different identities.
+    """
+    key = connection.get_extra_info("agent_public_key") if connection else None
+    if key is None:
+        raise TunnelError(
+            f"target {target.name!r}: no login authenticated with an agent key; "
+            "reconnect the target"
+        )
+    return key
+
+
+def _authorize_route_key(
+    target: TargetConfig, connection, provision_env: dict[str, str] | None
+) -> dict[str, str] | None:
+    """Hand the accepted agent key of an agent-only login to the bundle."""
+    if target.bundle is None or not target.agent_only:
+        return provision_env
+    key = route_agent_key(target, connection)
+    return {
+        **(provision_env or {}),
+        "COMPUTEMCP_SSH_PUBLIC_KEY": key.export_public_key().decode().strip(),
+    }
+
+
 async def _close_connection(conn: asyncssh.SSHClientConnection | None) -> None:
     if conn is None:
         return
@@ -773,6 +802,15 @@ async def _close_connection(conn: asyncssh.SSHClientConnection | None) -> None:
         conn.close()
     with contextlib.suppress(Exception):
         await conn.wait_closed()
+
+
+# Host key types to ask for when a pinned route offers another key.  AsyncSSH
+# preferred RSA before 2.25 and prefers Ed25519 since.
+_HOST_KEY_TYPES = (
+    ("rsa-sha2-512", "rsa-sha2-256"),
+    ("ssh-ed25519",),
+    ("ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521"),
+)
 
 
 async def _dial_hop(
@@ -788,8 +826,13 @@ async def _dial_hop(
     passphrase: str | None = None,
     connect_timeout: float | None = None,
     agent_path: str | None = None,
+    agent_only: bool = False,
+    client_key_sha256: str | None = None,
 ) -> asyncssh.SSHClientConnection:
     """Dial one route hop, optionally through an already-open jump connection.
+
+    ``agent_only`` ignores the hop's own identity settings: only ``agent_path``
+    supplies keys.
 
     ``connect_timeout`` overrides ``ssh.connect_timeout`` for this dial; the
     short-lived route used during gateway shutdown passes a small value so a
@@ -803,7 +846,14 @@ async def _dial_hop(
     # asyncssh's "unset" sentinel is (), not None: passing None crashes in
     # saslprep.  An empty user lets the SSH config alias / local account decide.
     username = info["user"] or fallback_user or ()
-    if not info.get("pubkey", True):
+    if agent_only:
+        if not info.get("pubkey", True):
+            raise TunnelError(
+                f"alias {info.get('alias')!r} sets PubkeyAuthentication no, "
+                "which an agent-only target cannot use"
+            )
+        effective_agent_path = agent_path
+    elif not info.get("pubkey", True):
         # PubkeyAuthentication no: no key file and no agent key.  Select the
         # explicit "none" agent so connect_ssh yields client_keys=None and
         # also keeps ambient agent/default identities out of public-key auth.
@@ -815,24 +865,41 @@ async def _dial_hop(
             if agent_path is not None
             else None
         )
-    return await dial_route(
+    dial = functools.partial(
+        dial_route,
         name=name,
         host=host,
         port=port,
         username=username,
         client_keys=client_keys,
         agent_path=effective_agent_path,
+        agent_only=agent_only,
+        client_key_sha256=client_key_sha256,
         identities_only=info.get("identities_only", False),
         passphrase=passphrase,
         prompter=prompter,
         host_key_sha256=pin,
         known_hosts=None,
-        host_key_algorithms=(),
         tunnel=tunnel,
         connect_timeout=ssh_timeout,
         keepalive_interval=ssh.server_alive_interval,
         keepalive_count_max=ssh.server_alive_count_max,
     )
+    # The library's preferred key type differs between versions, but a pin names
+    # one key of any type.  Host keys are checked before a login, so a further
+    # attempt does not use up a second factor.
+    errors: list[SSHError] = []
+    for algorithms in ((), *(_HOST_KEY_TYPES if pin else ())):
+        try:
+            return await dial(host_key_algorithms=algorithms)
+        except SSHError as exc:
+            if not isinstance(
+                exc.__cause__,
+                (asyncssh.HostKeyNotVerifiable, asyncssh.KeyExchangeFailed),
+            ):
+                raise
+            errors.append(exc)
+    raise errors[0]
 
 
 def _probe_once(host: str, port: int) -> bool:
@@ -1909,6 +1976,8 @@ class TunnelManager:
                         target, hop if target.agent_path is not None else route_info,
                     ),
                     agent_path=target.agent_path,
+                    agent_only=target.agent_only,
+                    client_key_sha256=target.client_key_sha256,
                     prompter=prompter if is_final else None,
                     pin=pin if is_final else None,
                     ssh=self.ssh,
@@ -2232,6 +2301,8 @@ class TunnelManager:
                         target, hop if target.agent_path is not None else route_info,
                     ),
                     agent_path=target.agent_path,
+                    agent_only=target.agent_only,
+                    client_key_sha256=target.client_key_sha256,
                     prompter=prompter if is_final else None,
                     pin=pin if is_final else None,
                     ssh=self.ssh,
@@ -2391,7 +2462,9 @@ class TunnelManager:
             target, "provision", deploy_dir=resolved_dir
         )
         argv = " ".join(shlex.quote(p) for p in argv_tuple)
-        prefix = format_provision_env(provision_env)
+        prefix = format_provision_env(
+            _authorize_route_key(target, connection, provision_env)
+        )
         command = f"{prefix} {argv}" if prefix else argv
         log.info(
             "target %s: provisioning on route %s: %s",
@@ -2582,6 +2655,8 @@ class TunnelManager:
         ``connection`` (the route connection stored on the tunnel).  When it is
         missing the call is a logged no-op.
         """
+        if connection is not None:
+            provision_env = _authorize_route_key(target, connection, provision_env)
         await self._run_route_command(
             "connect_command",
             target.connect_command,

@@ -194,12 +194,15 @@ private keys automatically as a workaround.
 | Agent did not respond | Check agent responsiveness; this is not a target network timeout. |
 | No identities | Load/unlock the required key in that agent. |
 | No matching identity | Check `IdentityFile`/`IdentitiesOnly` or `client_public_key` against loaded keys. |
+| No public key identity matching `client_key_sha256` | Compare the fingerprint with `ssh-add -l` for this socket. |
+| Accepted the login without an agent key | The login host must accept a public key of this agent; a password or code alone is refused. |
 
 Inspect the **same socket the gateway uses** with
 `SSH_AUTH_SOCK=/path/to/agent.sock ssh-add -l`. Route `IdentityAgent` settings can
-override the target socket. A listed key can still refuse signing or be rejected
-by the server; these diagnostics do not claim every authentication failure is an
-empty agent. Agent forwarding remains disabled in opt-in agent mode.
+override the target socket, except on an
+[agent-only target](configuration.md#agent-only-targets). A listed key can still
+refuse signing or be rejected by the server; these diagnostics do not claim every
+authentication failure is an empty agent. Agent forwarding remains disabled in opt-in agent mode.
 
 References: [systemd service environments](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html#Environment),
 [environment.d](https://www.freedesktop.org/software/systemd/man/latest/environment.d.html),

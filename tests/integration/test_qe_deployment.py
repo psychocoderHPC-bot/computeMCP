@@ -15,9 +15,11 @@ from __future__ import annotations
 import asyncio
 import base64
 import copy
+import dataclasses
 import fcntl
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -25,6 +27,7 @@ import textwrap
 from pathlib import Path
 from types import SimpleNamespace
 
+import asyncssh
 import pytest
 
 import qe_helpers as Q
@@ -1914,6 +1917,66 @@ async def test_job_dial_target_explicit_environment_pin_wins_over_target_off(
             assert captured["pin"] == _norm_pin(B.PIN_A)
             assert captured["accept_any"] is False
             await env.gw.backend.disconnect_job(job_id)
+    finally:
+        await env.gw.stop()
+
+
+async def test_agent_only_job_keeps_the_key_its_submission_provisioned(tmp_path):
+    path, _cfg, _target, tokens = _fixture(tmp_path / "cfg", host_key_check="off")
+    text, count = re.subn(
+        r'^client_key = .*$', 'agent_path = "/run/agent.sock"',
+        path.read_text(encoding="utf-8"), count=1, flags=re.MULTILINE,
+    )
+    assert count == 1
+    path.write_text(text, encoding="utf-8")
+    env = await Q.open_qe_gateway(
+        tmp_path / "cfg", config_path=path, tokens_path=tokens, target="site",
+        transport=_BindingQETransport(),
+    )
+    submitted, later = (asyncssh.generate_private_key("ssh-ed25519") for _ in range(2))
+    login = {}
+    env.gw.runtimes["site"].tunnel.connection = SimpleNamespace(get_extra_info=login.get)
+
+    async def submit(client, request_id):
+        return await client.post(
+            "/v1/targets/site/sbatch",
+            headers=Q.auth("token-alpaka"),
+            json={"queue": "q1", "environment": "dev", "request_id": request_id},
+        )
+
+    try:
+        async with Q.running_client(env.gw) as client:
+            # No accepted key: nothing to authorize in the container.
+            refused = await submit(client, "no-key")
+            assert refused.status != 200
+            assert "managed_settings_invalid" in await refused.text()
+
+            login["agent_public_key"] = submitted
+            resp = await submit(client, "with-key")
+            assert resp.status == 200, await resp.text()
+            await env.gw.poll_jobs_once()
+            record = env.gw.job_store.load_record((await resp.json())["job_id"])
+            assert record.settings["COMPUTEMCP_SSH_PUBLIC_KEY"] == (
+                submitted.export_public_key().decode().strip()
+            )
+
+            login["agent_public_key"] = later
+            dial = await env.gw._job_dial_target(record)
+            assert dial.client_key_sha256 == submitted.get_fingerprint()
+
+            # A selected key that the job does not authorize is no fallback.
+            targets = env.gw.config.targets
+            env.gw.config = dataclasses.replace(
+                env.gw.config,
+                targets={
+                    **targets,
+                    "site": dataclasses.replace(
+                        targets["site"], client_key_sha256=later.get_fingerprint()
+                    ),
+                },
+            )
+            with pytest.raises(JobNotReady, match="identity_mismatch"):
+                await env.gw._job_dial_target(record)
     finally:
         await env.gw.stop()
 

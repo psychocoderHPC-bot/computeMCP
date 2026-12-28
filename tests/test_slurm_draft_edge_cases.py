@@ -232,6 +232,7 @@ def test_installer_rejects_group_or_world_writable_root_dir(tmp_path):
         ("client_key", "/home/operator/.ssh/rotated-key"),
         ("client_public_key", "/home/operator/.ssh/rotated-key.pub"),
         ("agent_path", "/tmp/rotated-agent.sock"),
+        ("client_key_sha256", "SHA256:" + "A" * 43),
         ("known_hosts", "/home/operator/.ssh/known_hosts_rotated"),
         ("host_key_sha256", d.PIN_A),
         ("route_host_key_sha256", d.PIN_B),
@@ -249,7 +250,11 @@ def test_installer_rejects_group_or_world_writable_root_dir(tmp_path):
 async def test_source_revision_digests_rendered_target_fields(
     tmp_path, field, value
 ):
-    env = d.make_v2_env(tmp_path / field, raw=d.raw_without_hooks())
+    raw = d.raw_without_hooks()
+    if field == "client_key_sha256":
+        del raw["targets"]["rosi"]["client_key"]
+        raw["targets"]["rosi"]["agent_path"] = "/run/agent.sock"
+    env = d.make_v2_env(tmp_path / field, raw=raw)
     draft = await env.service.create(
         env.snapshot,
         "alpaka",

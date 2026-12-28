@@ -67,6 +67,9 @@ semantic versioning.
 
 ### Added
 
+- Agent-only bundle targets: with `agent_path` and no key file, the key that the
+  login host accepts is also the one authorized and used in the container.
+  `client_key_sha256` optionally restricts a target to one agent key.
 - Operator-approved research-directory grants and explicit per-job data mounts
   for managed Slurm containers. Durable state under `<state-root>/data/` uses
   strict versioned Pydantic records (`schemas/data.py`: requests `dreq_`,
@@ -652,6 +655,9 @@ semantic versioning.
 
 ### Fixed
 
+- `route_host_key_sha256` accepts the pinned key whatever its type. AsyncSSH 2.25
+  asks a host for its Ed25519 key first, older versions for RSA, so a pinned RSA
+  key failed with `Host key is not trusted` after an update.
 - Live-stack test fixtures exclude plaintext bearer tokens from dataclass
   reprs, `run.sh` recursively redacts configured token values from
   `pytest.log`, `pytest.xml` and all collected diagnostics before upload, and

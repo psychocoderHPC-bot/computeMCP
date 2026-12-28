@@ -240,6 +240,7 @@ jobs:
         run: |
           python -m pytest -q \
             tests/test_accept_new.py \
+            tests/test_agent_only.py \
             tests/test_apptainer_stop.py \
             tests/test_bundle.py \
             tests/test_bundle_v2.py \

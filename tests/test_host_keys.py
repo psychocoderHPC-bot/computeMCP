@@ -87,3 +87,67 @@ async def test_off_policy_still_honors_known_hosts(tmp_path):
             else:
                 with pytest.raises(SSHError, match="Host key is not trusted"):
                     await SSHBackend()._dial(target, LOCALHOST, port)
+
+
+@pytest.mark.parametrize(
+    "pinned, matches",
+    [("ssh-rsa", True), ("ssh-ed25519", True), ("ecdsa-sha2-nistp256", True), ("ssh-rsa", False)],
+)
+async def test_route_pin_works_for_every_key_type_of_the_server(pinned, matches):
+    """The route pin does not depend on the key type the SSH library prefers."""
+    types = ("ssh-rsa", "ssh-ed25519", "ecdsa-sha2-nistp256")
+    keys = {name: asyncssh.generate_private_key(name) for name in types}
+    pin = keys[pinned] if matches else asyncssh.generate_private_key(pinned)
+    async with asyncssh.listen(
+        LOCALHOST, 0, server_factory=RouteServer, server_host_keys=list(keys.values()),
+    ) as server:
+
+        def dial():
+            return _dial_hop(
+                {"hostname": LOCALHOST, "port": server.get_port(), "user": "tester"},
+                tunnel=None, client_keys=[], prompter=None, pin=pin.get_fingerprint(),
+                ssh=SSHConfig(), name="test", fallback_user="tester",
+            )
+
+        if matches:
+            async with await dial() as conn:
+                assert conn.get_server_host_key() == pin.convert_to_public()
+        else:
+            with pytest.raises(SSHError, match="Host key is not trusted"):
+                await dial()
+
+
+async def test_route_pin_reports_the_wrong_key_when_other_types_are_missing():
+    """A server without the other key types still gives the host key error."""
+    key, other = (asyncssh.generate_private_key("ssh-ed25519") for _ in range(2))
+    async with asyncssh.listen(
+        LOCALHOST, 0, server_factory=RouteServer, server_host_keys=[key],
+    ) as server:
+        with pytest.raises(SSHError, match="Host key is not trusted"):
+            await _dial_hop(
+                {"hostname": LOCALHOST, "port": server.get_port(), "user": "tester"},
+                tunnel=None, client_keys=[], prompter=None, pin=other.get_fingerprint(),
+                ssh=SSHConfig(), name="test", fallback_user="tester",
+            )
+
+
+async def test_a_refused_login_is_not_repeated_with_other_key_types():
+    """Only a wrong host key leads to another attempt; a login may cost a factor."""
+    key = asyncssh.generate_private_key("ssh-ed25519")
+    logins = []
+
+    class RefusingServer(asyncssh.SSHServer):
+        def begin_auth(self, username):
+            logins.append(username)
+            return True
+
+    async with asyncssh.listen(
+        LOCALHOST, 0, server_factory=RefusingServer, server_host_keys=[key],
+    ) as server:
+        with pytest.raises(SSHError, match="Permission denied"):
+            await _dial_hop(
+                {"hostname": LOCALHOST, "port": server.get_port(), "user": "tester"},
+                tunnel=None, client_keys=[], prompter=None, pin=key.get_fingerprint(),
+                ssh=SSHConfig(), name="test", fallback_user="tester",
+            )
+    assert logins == ["tester"]

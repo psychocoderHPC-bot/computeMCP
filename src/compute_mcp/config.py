@@ -140,6 +140,7 @@ RESERVED_OPERATOR_CLIENT_ID = "operator"
 # ``root``.  ``root`` is a valid SSH login on many systems but the bundle refuses
 # to create a root login, so accepting it here would only defer the failure.
 CONTAINER_USER_RE = re.compile(r"^[a-z_][a-z0-9_-]*$")
+CLIENT_KEY_SHA256_RE = re.compile(r"SHA256:[A-Za-z0-9+/]{43}")
 
 VALID_STATES = ("disconnected", "connecting", "connected", "failed")
 
@@ -1869,6 +1870,8 @@ class TargetConfig:
     client_public_key: str | None = None
     # Omitted uses the default SSH authentication; a socket or SSH_AUTH_SOCK opts in.
     agent_path: str | None = None
+    # Fingerprint of the only agent identity this target may use.
+    client_key_sha256: str | None = None
     known_hosts: str | None = None
     host_key_sha256: str | None = None
     # Optional SHA256 pin for the LOGIN/ROUTE host key, distinct from
@@ -1989,6 +1992,18 @@ class TargetConfig:
         return self.login if self.login != self.name else None
 
     @property
+    def agent_only(self) -> bool:
+        """Whether ``agent_path`` supplies every client identity of this target.
+
+        No key file, SSH alias identity or ambient agent takes part.
+        """
+        return (
+            (self.bundle is not None or self.client_key_sha256 is not None)
+            and self.agent_path not in (None, "none")
+            and not (self.client_key or self.client_public_key)
+        )
+
+    @property
     def cluster_id(self) -> str | None:
         """Canonical cluster identity from the validated policy record."""
         policy = self.slurm_policy
@@ -2025,6 +2040,17 @@ class TargetConfig:
             value = getattr(self, name)
             if value is not None and (not isinstance(value, str) or not value.strip()):
                 raise ConfigError(f"target {self.name!r} {name} must be a non-empty string")
+        if self.client_key_sha256 is not None:
+            if not CLIENT_KEY_SHA256_RE.fullmatch(self.client_key_sha256):
+                raise ConfigError(
+                    f"target {self.name!r} client_key_sha256 must be an OpenSSH "
+                    "'SHA256:' fingerprint with 43 base64 characters"
+                )
+            if not self.agent_only:
+                raise ConfigError(
+                    f"target {self.name!r} client_key_sha256 requires an enabled "
+                    "agent_path without client_key or client_public_key"
+                )
         if type(self.native_access) is not bool:
             raise ConfigError(
                 f"target {self.name!r} native_access must be true or false"
@@ -2084,9 +2110,10 @@ class TargetConfig:
                         f"target {self.name!r} bundle needs 'deploy-dir' or a "
                         "container 'storage-root' to derive it from"
                     )
-            if not (self.client_key or self.client_public_key):
+            if not (self.client_key or self.client_public_key or self.agent_only):
                 raise ConfigError(
-                    f"target {self.name!r} bundle requires 'client_key' or 'client_public_key'"
+                    f"target {self.name!r} bundle requires 'client_key', "
+                    "'client_public_key' or an enabled 'agent_path'"
                 )
         if self.connect_command_mode not in ("on_failure", "always"):
             raise ConfigError(
@@ -2554,6 +2581,7 @@ _STRICT_TARGET_KEYS = frozenset(
         "client_key",
         "client_public_key",
         "agent_path",
+        "client_key_sha256",
         "known_hosts",
         "host_key_sha256",
         "route_host_key_sha256",
@@ -2643,6 +2671,7 @@ def _load_target_common_fields(name: str, value: Mapping[str, Any]) -> dict[str,
     agent_path = _optional_field_string(
         value, "agent_path", where, non_empty=True
     )
+    client_key_sha256 = _optional_field_string(value, "client_key_sha256", where)
     known_hosts = _optional_field_string(value, "known_hosts", where)
     host_key_sha256 = _optional_field_string(value, "host_key_sha256", where)
     route_host_key_sha256 = _optional_field_string(
@@ -2750,6 +2779,7 @@ def _load_target_common_fields(name: str, value: Mapping[str, Any]) -> dict[str,
         "client_key": client_key,
         "client_public_key": client_public_key,
         "agent_path": agent_path,
+        "client_key_sha256": client_key_sha256,
         "known_hosts": known_hosts,
         "host_key_sha256": host_key_sha256,
         "route_host_key_sha256": route_host_key_sha256,
