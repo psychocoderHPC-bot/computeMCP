@@ -12920,13 +12920,32 @@ class Gateway:
             raise PolicyError(
                 "invalid_request", "limit must be between 4 and 32768"
             )
+        if offset is None and limit is None:
+            record = self._authorized_log_job(client, job_id)
+            if getattr(record, "run_mode", None) != "headless":
+                raise PolicyError(
+                    "invalid_request",
+                    "job logs are available for headless jobs only",
+                )
+            return await self._job_logs_legacy(record, stream)
+        with self._ended_by_revocation(client):
+            return await self._job_logs_paged(
+                client, job_id, stream, offset, limit
+            )
+
+    async def _job_logs_paged(
+        self,
+        client: Client,
+        job_id: str,
+        stream: str,
+        offset: int | None,
+        limit: int | None,
+    ) -> dict[str, Any]:
         record = self._authorized_log_job(client, job_id)
         if getattr(record, "run_mode", None) != "headless":
             raise PolicyError(
                 "invalid_request", "job logs are available for headless jobs only"
             )
-        if offset is None and limit is None:
-            return await self._job_logs_legacy(record, stream)
         limit_value = (
             _JOB_LOG_PAGING_DEFAULT_LIMIT if limit is None else limit
         )
@@ -13122,6 +13141,28 @@ class Gateway:
         limit: int = _ARTIFACT_LIST_DEFAULT_LIMIT,
     ) -> dict[str, Any]:
         """List current directories/files under one recorded headless mount."""
+        with self._ended_by_revocation(client):
+            return await self._job_artifact_list(
+                client,
+                job_id,
+                mount=mount,
+                path=path,
+                recursive=recursive,
+                cursor=cursor,
+                limit=limit,
+            )
+
+    async def _job_artifact_list(
+        self,
+        client: Client,
+        job_id: str,
+        *,
+        mount: str,
+        path: str = "",
+        recursive: bool = False,
+        cursor: str | None = None,
+        limit: int = _ARTIFACT_LIST_DEFAULT_LIMIT,
+    ) -> dict[str, Any]:
         record = self._authorized_owned_headless_job(
             client, job_id, require_terminal=True
         )
@@ -13190,6 +13231,28 @@ class Gateway:
         version: str | None = None,
     ) -> dict[str, Any]:
         """Read one bounded page of current artifact bytes from a headless job."""
+        with self._ended_by_revocation(client):
+            return await self._job_artifact_read(
+                client,
+                job_id,
+                mount=mount,
+                path=path,
+                offset=offset,
+                limit=limit,
+                version=version,
+            )
+
+    async def _job_artifact_read(
+        self,
+        client: Client,
+        job_id: str,
+        *,
+        mount: str,
+        path: str,
+        offset: int = 0,
+        limit: int = _ARTIFACT_READ_DEFAULT_LIMIT,
+        version: str | None = None,
+    ) -> dict[str, Any]:
         record = self._authorized_owned_headless_job(
             client, job_id, require_terminal=True
         )

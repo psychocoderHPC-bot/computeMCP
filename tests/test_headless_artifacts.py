@@ -11,6 +11,7 @@ network or SSH connection is contacted.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import dataclasses
 import hashlib
@@ -25,6 +26,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from aiohttp import web
 
 from compute_mcp import jobs as jobcore
 from compute_mcp import schemas as schemas_pkg
@@ -3286,6 +3288,123 @@ async def test_artifact_missing_intermediate_path_returns_404(tmp_path):
             assert response.status == 404, (path, await response.text())
             assert (await response.json())["code"] == "artifact_not_found"
     finally:
+        await client.close()
+        await env.gw.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint", ["artifact_list", "artifact_read", "logs_paging"])
+async def test_retrieval_registers_and_cancels_on_client_revocation(
+    tmp_path, endpoint
+):
+    env, transport, client = await _artifact_gateway(tmp_path)
+    started = asyncio.Event()
+    release = asyncio.Event()
+    try:
+        record = await _submit_terminal_headless(env, client)
+        if endpoint in ("artifact_list", "artifact_read"):
+            async def slow_artifact(request):
+                started.set()
+                await release.wait()
+                return transport._default_artifact(request)
+
+            transport.artifact_handler = slow_artifact
+        else:
+            async def slow_logs(request):
+                started.set()
+                await release.wait()
+                return transport._default_logs(request)
+
+            transport.logs_handler = slow_logs
+        alpaka = env.gw.auth.authenticate_bearer("Bearer tok-alpaka")
+        if endpoint == "artifact_list":
+            coro = env.gw.job_artifact_list(
+                alpaka, record.job_id, mount="workspace", path=""
+            )
+        elif endpoint == "artifact_read":
+            coro = env.gw.job_artifact_read(
+                alpaka, record.job_id, mount="workspace", path="file.txt"
+            )
+        else:
+            coro = env.gw.job_logs(
+                alpaka, record.job_id, offset=0, limit=100
+            )
+        async with asyncio.timeout(5):
+            task = asyncio.create_task(coro)
+            await started.wait()
+            assert ("alpaka", task) in env.gw._client_operations
+            for _client_id, operation in list(env.gw._client_operations):
+                if operation is task:
+                    operation.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert task.cancelled()
+            assert all(
+                operation is not task
+                for _client_id, operation in env.gw._client_operations
+            )
+    finally:
+        release.set()
+        await client.close()
+        await env.gw.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint", ["artifact_list", "artifact_read", "logs_paging"])
+async def test_retrieval_rejects_client_absent_before_dispatch(
+    tmp_path, endpoint
+):
+    env, transport, client = await _artifact_gateway(tmp_path)
+    try:
+        record = await _submit_terminal_headless(env, client)
+        alpaka = env.gw.auth.authenticate_bearer("Bearer tok-alpaka")
+        del env.gw.config.clients["alpaka"]
+        with pytest.raises(web.HTTPUnauthorized):
+            if endpoint == "artifact_list":
+                await env.gw.job_artifact_list(
+                    alpaka, record.job_id, mount="workspace", path=""
+                )
+            elif endpoint == "artifact_read":
+                await env.gw.job_artifact_read(
+                    alpaka, record.job_id, mount="workspace", path="file.txt"
+                )
+            else:
+                await env.gw.job_logs(
+                    alpaka, record.job_id, offset=0, limit=100
+                )
+        assert transport.lifecycle_requests == []
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+
+@pytest.mark.asyncio
+async def test_legacy_logs_does_not_register_retrieval_cancellation(tmp_path):
+    env, transport, client = await _artifact_gateway(tmp_path)
+    started = asyncio.Event()
+    release = asyncio.Event()
+    try:
+        record = await _submit_terminal_headless(env, client)
+
+        async def slow_logs(request):
+            started.set()
+            await release.wait()
+            return transport._default_logs(request)
+
+        transport.logs_handler = slow_logs
+        alpaka = env.gw.auth.authenticate_bearer("Bearer tok-alpaka")
+        async with asyncio.timeout(5):
+            task = asyncio.create_task(
+                env.gw.job_logs(alpaka, record.job_id)
+            )
+            await started.wait()
+            assert env.gw._client_operations == []
+            release.set()
+            result = await task
+        assert result["available"] is True
+        assert result["stdout"] == "out\n"
+    finally:
+        release.set()
         await client.close()
         await env.gw.stop()
 

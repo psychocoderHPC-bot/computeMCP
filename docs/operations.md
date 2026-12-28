@@ -1698,10 +1698,10 @@ computeMCP-gatewayctl client-revoke --fingerprint sha256:0123456789ab worker
 
 `client-revoke` removes `[clients.worker]` from the entry configuration file and
 its hash from the token file, then reloads. The token stops working, the
-sessions of the client close, and its running commands and transfers end. The
-connection of an interrupted request is dropped; the remote process may need a
-moment to notice. A later reload that removes a client from the configuration
-has the same effect.
+sessions of the client close, and its running commands, transfers and in-flight
+headless artifact and paged-log retrieval requests end. The connection of an
+interrupted request is dropped; the remote process may need a moment to notice.
+A later reload that removes a client from the configuration has the same effect.
 
 The command changes nothing and reports an error when:
 
