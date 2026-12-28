@@ -46,10 +46,18 @@
 #     the versioned build manifest v2 together with the selected build-stage
 #     setup digest, helper revision, architecture and source identity; mutable
 #     OCI tags are recorded verified=false. Do not confuse it with the host pin.
-#   * fakeroot container SSH host identity lives outside writable layers in
-#     <image-dir>/identity/dropbear_ed25519_host_key (0700 dir, 0600 key), is
-#     bound read-only at /computemcp-identity, and fails closed if missing or
-#     unsafe. Sites that cannot protect that storage must disable fakeroot.
+#   * fakeroot container SSH host identity lives outside writable layers and
+#     rejects unsafe storage. Apptainer uses
+#     <image-dir>/identity/dropbear_ed25519_host_key (0700 dir, 0600 key),
+#     binds the identity directory read-only at /computemcp-identity (key at
+#     /computemcp-identity/dropbear_ed25519_host_key), and fails closed if the
+#     key is missing or unsafe. Docker uses
+#     <image-dir>/identity/ssh_host_ed25519_key (with .pub, 0700 dir, 0600
+#     key), creates or regenerates missing key files, fails closed on unsafe
+#     owner/mode/symlink/overlap storage, binds the identity directory
+#     read-only at /run/computemcp-identity, and stages a root-owned 0600 copy
+#     at /etc/ssh/ssh_host_ed25519_key. Sites that cannot protect that storage
+#     must disable fakeroot.
 config-version = 2
 
 [auth]
@@ -673,9 +681,13 @@ max-jobs = 1
 #   * Security boundary: queue-local environments cannot add permissions, quota,
 #     host shell code, scheduler parameters, credentials or a looser root mode;
 #     hidden and absent names return the same not-found error; drafts omit host
-#     pins, hooks and secrets; fakeroot Dropbear host identity lives outside
-#     writable layers in <image-dir>/identity/dropbear_ed25519_host_key (0700
-#     dir, 0600 key), bound read-only at /computemcp-identity. Draft installer
+#     pins, hooks and secrets; fakeroot container host identity lives outside
+#     writable layers and rejects unsafe storage: Apptainer uses
+#     <image-dir>/identity/dropbear_ed25519_host_key (0700 dir, 0600 key),
+#     bound read-only at /computemcp-identity; Docker uses
+#     <image-dir>/identity/ssh_host_ed25519_key (with .pub, 0700 dir, 0600
+#     key), bound read-only at /run/computemcp-identity, with a staged
+#     root-owned 0600 copy at /etc/ssh/ssh_host_ed25519_key. Draft installer
 #     preserves/checks config owner UID/GID, shares <config>.lock with other
 #     config writers, inserts includes TOML-aware and retains referenced
 #     fragments/backups on failed rollback; no temporary state root fallback.
