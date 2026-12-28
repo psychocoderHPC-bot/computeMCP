@@ -528,9 +528,9 @@ home base is the disjoint sibling
 `<storage-root>-homes/<deployment_id>`); with an explicit `home_base` it
 resolves once to
 `<home_base>/<target>/queues/<queue>/environments/<environment>` (no
-dotted-environment suffix).  A storage root `/` cannot derive a default home
-base and requires an explicit `home_base` (the policy fallback rejects storage
-root `/` without one).  Canonical layout separation applies to all v2
+dotted-environment suffix).  A bare storage root `/`, `$HOME` or `~` is rejected at config
+load and by setup (the policy fallback also rejects storage root `/` without
+an explicit `home_base`).  Canonical layout separation applies to all v2
 container/bundle targets, including non-Slurm/direct targets and dotted
 environments, not only Slurm.  The helper adds `agents/<client>`
 or `shared` below the base, mounts the resolved directory at
@@ -901,7 +901,7 @@ values.
 | `[targets.X.container]` key | Behavior |
 | --- | --- |
 | `runtime` | Selects the Apptainer or Docker code path |
-| `storage-root` | Base for the system state and sandbox directories; canonical Slurm targets require an absolute safe path, while direct/non-Slurm targets also accept exact `$HOME`/`~` prefixes expanded on the target host. All v2 container/bundle targets (Slurm or non-Slurm, including dotted environments) default homes to the disjoint sibling `<storage-root>-homes` (a root `/` or bare `$HOME`/`~` storage root requires an explicit home base; the policy fallback rejects it without one) |
+| `storage-root` | Base for the system state and sandbox directories; canonical Slurm targets require an absolute safe path, while direct/non-Slurm targets also accept `$HOME`/`~` prefixes for subdirectories expanded on the target host; a bare storage root `/`, `$HOME` or `~` is rejected at config load and by setup. All v2 container/bundle targets (Slurm or non-Slurm, including dotted environments) default homes to the disjoint sibling `<storage-root>-homes` (the policy fallback also rejects root `/` without an explicit home base) |
 | `image` | Base image; `docker://` for Apptainer, plain reference for Docker |
 | `gpus` | GPU vendors to expose; missing devices are reported and skipped |
 | `host-home` | Directory whose `.ssh/authorized_keys` the container trusts; all v2 container/bundle targets (including non-Slurm/direct and dotted environments) reject overlap with storage/environment/image/writable/state/deploy paths |
@@ -970,8 +970,8 @@ or, when `home_base` is unset, to the disjoint sibling
 direct v2 helper invocation without the value derives
 `<storage-root>-homes/<deployment_id>` (and exits 2 for a root `/` storage
 root). The helper adds `shared/` or `agents/<client>/` below that base. A
-storage root `/` cannot derive a default home base and requires an explicit
-`home_base`.
+a bare storage root `/`, `$HOME` or `~` is rejected at config load and by setup
+(the policy fallback also rejects root `/` without an explicit `home_base`).
 
 | Job | Host directory |
 | --- | --- |

@@ -586,7 +586,7 @@ or manual). Keys:
 | Key | Type | Notes |
 | --- | --- | --- |
 | `runtime` | `"apptainer"` or `"docker"` | Required when the block is present. |
-| `storage-root` | string | Base for state and sandbox directories; the default for `bundle.deploy-dir` derives from this. Canonical Slurm targets require an absolute safe path (no `$HOME`/`~`); direct/non-Slurm targets also accept exact `$HOME`/`~` prefixes expanded on the target host. All v2 container/bundle targets (Slurm or non-Slurm, including dotted environments) default homes to the disjoint sibling `<storage-root>-homes` (not inside this root); a root `/` (or bare `$HOME`/`~`) storage root cannot derive a default home (the policy fallback rejects it without an explicit `home_base`), and runtime helpers reject a state directory containing the storage root. |
+| `storage-root` | string | Base for state and sandbox directories; the default for `bundle.deploy-dir` derives from this. Canonical Slurm targets require an absolute safe path (no `$HOME`/`~`); direct/non-Slurm targets also accept `$HOME`/`~` prefixes for subdirectories expanded on the target host; a bare storage root `/`, `$HOME` or `~` is rejected at config load and by setup (use a subdirectory below `$HOME` or a dedicated absolute directory). All v2 container/bundle targets (Slurm or non-Slurm, including dotted environments) default homes to the disjoint sibling `<storage-root>-homes` (not inside this root); the policy fallback also rejects a root `/` storage root without an explicit `home_base`, and runtime helpers reject a state directory containing the storage root. |
 | `image` | string | Base image. `docker://<ref>` for Apptainer, plain reference for Docker. |
 | `gpus` | string array | Subset of `nvidia`, `amd`, `intel`. Missing device nodes are reported and skipped. |
 | `host-home` | string | Host directory carrying `.ssh/authorized_keys` that the container trusts. On all v2 container/bundle targets (Slurm or non-Slurm, including dotted environments) it must not equal or overlap (either direction) the storage root, environment/image/writable, state or bundle deploy paths. |
@@ -901,8 +901,9 @@ D/writable/<generation>/shared/sandbox/                shared job root
   resolves once to
   `<home_base>/<target>/queues/<queue>/environments/<environment>`. Below that
   base, shared jobs use `shared/` and private client X uses `agents/X/`.
-  A storage root `/` cannot derive a default home base and requires an explicit
-  `home_base` (the policy fallback rejects storage root `/` without one).
+  A bare storage root `/`, `$HOME` or `~` is rejected at config load and
+  by setup (the policy fallback also rejects storage root `/` without an
+  explicit `home_base`).
   Canonical layout separation applies to all v2 container/bundle targets,
   including non-Slurm/direct targets and dotted environments, not only Slurm.
   Resolved homes and `container.host_home` are rejected on equal
@@ -1159,8 +1160,8 @@ D/writable/<generation>/shared/sandbox/                shared job root
   layout and helper checks; canonical layout separation applies to all v2
   container/bundle targets including non-Slurm/direct and dotted environments.
   Unset `home_base` derives `<storage-root>-homes` (or
-  `<storage-root>-homes/<deployment_id>` in shell fallback) and a storage root
-  `/` requires an explicit home base. Runtime helpers validate explicit
+  `<storage-root>-homes/<deployment_id>` in shell fallback); a bare storage
+  root `/`, `$HOME` or `~` is rejected at config load. Runtime helpers validate explicit
   `COMPUTEMCP_STATE_DIR`/effective state against homes, `home_base`,
   `host_home`, deploy, environment, image and writable paths and reject a state
   directory containing the storage root. Deploy-dir must not overlap the target

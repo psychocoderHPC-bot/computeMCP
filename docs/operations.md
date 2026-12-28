@@ -2063,9 +2063,9 @@ shield:
   including non-Slurm/direct targets and dotted environments, not only Slurm.
   Unset `home_base` derives the disjoint sibling `<storage-root>-homes` (policy
   fallback `<storage-root>-homes/<target>/queues/<queue>/environments/<environment>`,
-  direct shell fallback `<storage-root>-homes/<deployment_id>`), a storage root
-  `/` requires an explicit home base, and setup/add-target default `home_base`
-  to `/scratch/USER/computemcp-homes`.
+  direct shell fallback `<storage-root>-homes/<deployment_id>`), a bare storage
+  root `/`, `$HOME` or `~` is rejected at config load, and setup/add-target
+  default `home_base` to `/scratch/USER/computemcp-homes`.
   Config load, bundle resolution (deploy-layout recheck), the deployment layout
   helper and the shell container/provision helpers reject this state/deploy
   overlap with configured homes/environments in either direction, and reject a

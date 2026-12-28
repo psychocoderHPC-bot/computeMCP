@@ -654,9 +654,9 @@ at config load, in bundle resolution (deploy-layout recheck), in the layout
 helper and by shell/container helpers in either direction. Unset `home_base`
 derives the disjoint sibling `<storage-root>-homes` (policy fallback
 `<storage-root>-homes/<target>/queues/<queue>/environments/<environment>`,
-direct shell fallback `<storage-root>-homes/<deployment_id>`), a storage root
-`/` requires an explicit home base, and setup/add-target default `home_base` to
-`/scratch/USER/computemcp-homes`. The deploy directory must not overlap the
+direct shell fallback `<storage-root>-homes/<deployment_id>`), a bare storage
+root `/`, `$HOME` or `~` is rejected at config load, and setup/add-target
+default `home_base` to `/scratch/USER/computemcp-homes`. The deploy directory must not overlap the
 target state path or equal root `/`, and root `/` overlaps every absolute path;
 the helpers also reject home overlap with storage, environment, image and
 writable paths. The runtime shell helpers validate explicit
@@ -723,8 +723,9 @@ Setup renders canonical quoted `"<MiB>M"` pool/partition/queue/test memory,
 positive client `resource_limits` memory as integer MiB, and zero
 pool-partition/client memory as `"0"`, rejects trailing
 slashes and non-canonical deployment paths while the loader normalizes one
-trailing slash, accepts exact `$HOME`/`~` prefixes for direct/non-Slurm
-`storage-root`/`home_base` (canonical Slurm requires concrete absolute paths)
+trailing slash, accepts `$HOME`/`~` prefixes for direct/non-Slurm
+`storage-root`/`home_base` subdirectories and rejects a bare storage root
+`/`/`$HOME`/`~` (canonical Slurm requires concrete absolute paths)
 and absolute or `$HOME`/`~` bundle deploy prefixes under the same canonical
 policy (rejecting `.`/`..`, `//`, root `/` and state overlap), quotes literal dotted identifiers, updates root `include` keys with a
 TOML-aware rewrite preserving comments/quoting and multiline forms, and rolls

@@ -5368,6 +5368,27 @@ def test_wizard_rejects_filesystem_root_storage_root(tmp_path):
         )
 
 
+@pytest.mark.parametrize("bad_root", ["$HOME", "~"])
+def test_setup_rejects_bare_home_storage_root(bad_root):
+    from compute_mcp.setup import _validate_storage_root
+
+    assert _validate_storage_root("$HOME/computemcp") is None
+    assert _validate_storage_root("~/computemcp") is None
+    assert _validate_storage_root("/scratch/u/computemcp") is None
+    for bare in ("$HOME", "~", "/"):
+        assert _validate_storage_root(bare) is not None
+    with pytest.raises(ConfigError, match="bare"):
+        render_target_block(
+            TargetAnswers(
+                name="bad",
+                transport="direct",
+                direct_host="10.0.0.5",
+                container_runtime="apptainer",
+                container_storage_root=bad_root,
+            )
+        )
+
+
 def test_v2_active_queue_and_client_comment_coverage(tmp_path):
     answers = _v2_target_answers(with_gpu_hidden=True)
     plain_answers = TargetAnswers(

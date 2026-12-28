@@ -92,16 +92,21 @@ Rules:
   at config load: paths longer than 1024 characters, relative paths,
   `$HOME`/`~`, control or disallowed characters, `.`/`..` components and
   repeated slashes fail, and the loader normalizes one trailing slash away.
-  Direct/non-Slurm v2 targets accept exact `$HOME`/`~` prefixes for
-  `storage-root` and `home_base` under the same canonical policy; the remote
-  shell helpers resolve them to the physical target home. The setup wizard
-  applies the canonical policy and rejects any trailing slash before writing;
-  setup and add-target default `home_base` to `/scratch/USER/computemcp-homes`. When `home_base` is unset, all v2
+  Direct/non-Slurm v2 targets accept `$HOME`/`~` prefixes for `storage-root`
+  and `home_base` subdirectories under the same canonical policy; the remote
+  shell helpers resolve them to the physical target home. A bare
+  `storage-root` of `/`, `$HOME` or `~` is rejected at config load and by the
+  setup wizard (it cannot derive a default `home_base` and overlaps every
+  explicit `home_base`); use a subdirectory below `$HOME` or a dedicated
+  absolute directory. The setup wizard applies the canonical policy and
+  rejects any trailing slash before writing; setup and add-target default
+  `home_base` to `/scratch/USER/computemcp-homes`. When `home_base` is unset, all v2
   container/bundle targets (Slurm or non-Slurm, including dotted environments)
   derive the disjoint sibling
   `<storage-root>-homes/<target>/queues/<queue>/environments/<environment>`
   (direct provision/container fallback `<storage-root>-homes/<deployment_id>`);
-  the policy fallback rejects storage root `/` without an explicit `home_base`.
+  the policy fallback also rejects storage root `/` without an explicit
+  `home_base`.
   Resolved homes and `container.host_home` reject equal or bidirectional
   ancestor/descendant overlap with storage-root, environment/image/writable,
   state and bundle deploy paths; canonical layout separation applies to all v2
@@ -1007,8 +1012,9 @@ is the disjoint sibling
 resolves once to
 `<home_base>/<target>/queues/<queue>/environments/<environment>`. Below that
 base, shared jobs use `shared/` and private client X uses `agents/X/`. A
-storage root `/` cannot derive a default home base and requires an explicit
-`home_base` (the policy resolver rejects storage root `/` without one).
+bare storage root `/`, `$HOME` or `~` is rejected at config load and by setup
+(the policy resolver also rejects storage root `/` without an explicit
+`home_base`).
 Permissions are enforced at the host filesystem boundary. Homes are keyed by authenticated
 client identity, not container username, persist across jobs and image
 generations, and are not copied or deleted by rebuilds. `clean_home` selects a
@@ -1023,7 +1029,7 @@ disjoint from every host home path mounted into the container (the resolved
 path may be equal, an ancestor or a descendant of the other, and root `/`
 overlaps every absolute path. Unset `home_base` derives the disjoint sibling
 `<storage-root>-homes` (shell fallback `<storage-root>-homes/<deployment_id>`);
-a storage root `/` requires an explicit home base. Canonical layout separation
+a bare storage root `/`, `$HOME` or `~` is rejected at config load. Canonical layout separation
 applies to all v2 container/bundle targets, including non-Slurm/direct targets
 and dotted environments, not only Slurm. Config load, bundle resolution
 (deploy-layout recheck), the bundle deployment-layout helper and the shell
@@ -2093,13 +2099,16 @@ Authoring checklist:
    deployment. A bundle-less stub still loads route metadata but cannot run
    live helper inspection.
    Canonical Slurm `storage-root` and `home_base` must be absolute safe paths;
-   direct/non-Slurm targets also accept exact `$HOME`/`~` prefixes expanded on
-   the target host (the loader normalizes one trailing slash away, while the
-   setup wizard rejects any trailing slash); unset `home_base` derives the disjoint sibling
+   direct/non-Slurm targets also accept `$HOME`/`~` prefixes for subdirectories
+   expanded on the target host, while a bare storage root `/`, `$HOME` or `~`
+   is rejected at config load and by setup (use a subdirectory below `$HOME`
+   or a dedicated absolute directory; the loader normalizes one trailing slash
+   away, while the setup wizard rejects any trailing slash); unset `home_base`
+   derives the disjoint sibling
    `<storage-root>-homes/<target>/queues/<queue>/environments/<environment>`
-   (`<storage-root>-homes/<deployment_id>` in direct shell fallback), a storage
-   root `/` requires an explicit home base (the policy fallback rejects it
-   without one), resolved homes/`host_home` reject bidirectional overlap with
+   (`<storage-root>-homes/<deployment_id>` in direct shell fallback; the policy
+   fallback also rejects root `/` without an explicit `home_base`), resolved
+   homes/`host_home` reject bidirectional overlap with
    storage/environment/image/writable/state/deploy paths, and setup/add-target
    default `home_base` to `/scratch/USER/computemcp-homes`. Canonical layout
    separation applies to all v2 container/bundle targets including

@@ -4769,6 +4769,24 @@ def _layout_paths_overlap_fail_closed(first: str, second: str) -> bool:
     return _symbolic_layout_parts_may_overlap(symbolic_parts, absolute_parts)
 
 
+def _reject_bare_storage_root(value: str, where: str) -> None:
+    """Reject a storage root that is the filesystem or user-home root.
+
+    Canonical layout separation treats a storage root of ``/`` or a bare
+    ``$HOME``/``~`` root as overlapping every explicit ``home_base`` and has no
+    disjoint default to derive, so such a value can never produce a loadable
+    container/bundle target.  Reject it at validation time instead of failing
+    later with an impossible explicit-``home_base`` remedy.
+    """
+    normalized = _normalize_layout_compare_path(value)
+    if normalized in ("/", "$HOME"):
+        raise ConfigError(
+            f"{where} must not be the filesystem root '/' or a bare "
+            "$HOME/~ root; use a subdirectory below $HOME or a dedicated "
+            "absolute directory"
+        )
+
+
 def _derived_default_home_base(storage_root: str, *, target: str) -> str:
     """Return the safe fallback home base used when ``home_base`` is unset.
 
@@ -4782,14 +4800,14 @@ def _derived_default_home_base(storage_root: str, *, target: str) -> str:
     if normalized_root == "/":
         raise ConfigError(
             f"target {target!r}: cannot derive a default home_base from "
-            "container.storage-root '/'; set home_base explicitly outside "
-            "the storage root"
+            "container.storage-root '/'; use a subdirectory below $HOME or a "
+            "dedicated absolute directory"
         )
     if normalized_root == "$HOME":
         raise ConfigError(
             f"target {target!r}: cannot derive a default home_base from "
-            "container.storage-root '$HOME'; set home_base explicitly or use "
-            "a subdirectory below $HOME"
+            "container.storage-root '$HOME'; use a subdirectory below $HOME "
+            "or a dedicated absolute directory"
         )
     derived = normalized_root + "-homes"
     try:
@@ -5022,6 +5040,10 @@ def _load_target_v2_canonical(
                     container.storage_root,
                     f"targets.{name}.container storage-root",
                 )
+                _reject_bare_storage_root(
+                    normalized_root,
+                    f"targets.{name}.container storage-root",
+                )
                 container = replace(container, storage_root=normalized_root)
             if container.host_home is not None:
                 normalized_host_home = _validate_canonical_host_home(
@@ -5164,6 +5186,10 @@ def _validate_v2_non_slurm_layout(name: str, target: TargetConfig) -> TargetConf
         storage_root = container.storage_root
         if storage_root is not None:
             storage_root = _validate_canonical_host_home(
+                storage_root,
+                f"targets.{name}.container storage-root",
+            )
+            _reject_bare_storage_root(
                 storage_root,
                 f"targets.{name}.container storage-root",
             )
