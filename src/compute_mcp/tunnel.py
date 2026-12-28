@@ -2161,6 +2161,7 @@ class TunnelManager:
         prompter: FactorPrompter | None = None,
         provision: bool = True,
         provision_env: dict[str, str] | None = None,
+        force_route: bool = False,
     ) -> RouteTunnel:
         """Open a route connection and forward ``local_port`` to the endpoint.
 
@@ -2175,7 +2176,9 @@ class TunnelManager:
         contract (see gateway).  When set, shell-quoted ``export NAME='value';``
         statements are prepended to the provision command string, before the
         trusted argv.  The argv itself is unchanged; SSH ``AcceptEnv`` is never
-        relied on.
+        relied on.  ``force_route`` bypasses a live shared login and dials
+        ``route`` on a fresh connection; :meth:`connect` uses it when failing
+        over to a configured alias different from the live login's route.
         """
         transport = transport or target.transport
 
@@ -2190,10 +2193,16 @@ class TunnelManager:
                 target=target, route=None, local_port=transport.remote_port
             )
 
-        if target.login:
+        if target.login and not force_route:
             return await self._open_on_login(
                 target, route, local_port, transport, factor, prompter,
                 provision, provision_env,
+            )
+
+        if target.login and target.interactive_auth and not (factor or prompter):
+            raise TunnelError(
+                f"target {target.name!r}: the shared login is on another route; "
+                "a new login requires a second factor"
             )
 
         route_info = await _resolve_route(route, self.ssh)
@@ -2664,15 +2673,35 @@ class TunnelManager:
             return tunnel
 
         last_error: Exception | None = None
-        login = self._live_login(target)
-        for route in (login.route,) if login else target.transport.ssh_targets:
+        attempted: set[str] = set()
+        while True:
+            # Prefer a live shared login's route, but never drop the remaining
+            # configured ssh_targets when that route fails.
+            candidates: list[str] = []
+            login = self._live_login(target)
+            if login is not None:
+                candidates.append(login.route)
+            for candidate in target.transport.ssh_targets:
+                if candidate not in candidates:
+                    candidates.append(candidate)
+            route = next(
+                (candidate for candidate in candidates if candidate not in attempted),
+                None,
+            )
+            if route is None:
+                break
+            attempted.add(route)
+            # A live shared login can stay open when a sibling still holds it.
+            # Do not re-lease that login for a different fallback alias; dial
+            # the configured alias on its own connection instead.
+            force_route = login is not None and route != login.route
             local_port = allocate_loopback_port(self.ssh, self._reserved)
             connected = False
             try:
                 tunnel = await self.open_for_route(
                     target, route, local_port, transport,
                     factor=factor, prompter=prompter, provision=not override,
-                    **env_kwargs,
+                    force_route=force_route, **env_kwargs,
                 )
                 log.info("target %s connected via route %s on 127.0.0.1:%d",
                          target.name, route, local_port)

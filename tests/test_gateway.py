@@ -2959,7 +2959,7 @@ async def test_tunnel_connect_provision_flag_depends_on_override(monkeypatch):
 
     async def fake_open_for_route(
         self, target, route, local_port, transport=None, *, factor=None,
-        prompter=None, provision=True
+        prompter=None, provision=True, force_route=False
     ):
         flags.append(provision)
         return _FakeTunnel(target, route=route, local_port=local_port)
