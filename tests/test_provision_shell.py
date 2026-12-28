@@ -6249,6 +6249,40 @@ def test_apptainer_prerequisites_reject_without_fakeroot_capability(tmp_path):
     assert "user namespaces" in result.stderr, result.stderr
 
 
+def test_apptainer_prerequisites_reject_prepare_run_legacy_version(tmp_path):
+    """prepare-run runs the prerequisite probe before any build or configure."""
+    env = _apptainer_probe_env(tmp_path, "0.9.9")
+    result = subprocess.run(
+        ["bash", str(CONTAINER), "prepare-run"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=env,
+        cwd=tmp_path,
+    )
+    assert result.returncode != 0, (result.returncode, result.stderr)
+    assert "1.x or newer is required" in result.stderr, result.stderr
+    assert "Missing sandbox" not in result.stderr, result.stderr
+
+
+def test_apptainer_prerequisites_reject_prepare_run_without_fakeroot(tmp_path):
+    """prepare-run fails closed when no fakeroot capability is available."""
+    env = _apptainer_probe_env(
+        tmp_path, "1.3.3", exec_rc=1, userns_probe="false"
+    )
+    result = subprocess.run(
+        ["bash", str(CONTAINER), "prepare-run"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=env,
+        cwd=tmp_path,
+    )
+    assert result.returncode != 0, (result.returncode, result.stderr)
+    assert "fakeroot is unavailable" in result.stderr, result.stderr
+    assert "Missing sandbox" not in result.stderr, result.stderr
+
+
 def test_apptainer_prerequisites_probe_override_is_honored(tmp_path):
     """``COMPUTEMCP_APPTAINER_PROBE`` decides the functional probe for stubs."""
     env = _apptainer_probe_env(
