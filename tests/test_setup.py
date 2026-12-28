@@ -420,6 +420,7 @@ def test_docker_container_commented_resource_limits():
     assert '# memory = "20G"' in block
     assert '# shm-size = "4G"' in block
     assert '# memory-swap = "20G"' in block
+    assert "oom-score-adj" not in block
     # Apptainer rejects Docker-only limits; do not emit them there.
     apptainer = render_target_block(
         TargetAnswers(
@@ -648,6 +649,8 @@ def _exhaustive_targets():
             container_storage_root="/scratch/u/computemcp",
             bundle=True,
         ),
+        # (c2) tunnel + podman container + bundle
+        _container_host_target(),
         # (d) direct
         TargetAnswers(
             name="dial",
@@ -3669,11 +3672,11 @@ def _active_table_commented_options(text):
 
 def _container_host_target():
     return TargetAnswers(
-        name="dock",
-        ssh_targets=("dock",),
+        name="containerhost",
+        ssh_targets=("containerhost",),
         user="agent",
         client_key="/k",
-        container_runtime="docker",
+        container_runtime="podman",
         container_storage_root="/srv/computemcp",
         bundle=True,
     )
@@ -5109,6 +5112,7 @@ def test_v2_example_commented_blocks_load_with_real_loader(tmp_path):
         if start_marker == "# [targets.nativeHost]":
             assert cfg.targets["nativeHost"].native_access is True
             container = cfg.targets["containerHost"].container
+            assert container.runtime == "podman"
             assert container.memory_swap_mib == container.memory_mib == 65536
         if start_marker == "# [clients.operator]":
             assert cfg.clients["operator"].admin is True

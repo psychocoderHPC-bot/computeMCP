@@ -1582,13 +1582,10 @@ def test_container_requires_runtime():
 
 def test_container_runtime_enum():
     with pytest.raises(ConfigError, match="apptainer"):
-        parse_config(base_raw(container={"runtime": "podman"}))
-    assert (
-        parse_config(base_raw(container={"runtime": "docker"}))
-        .targets["hal"]
-        .container.runtime
-        == "docker"
-    )
+        parse_config(base_raw(container={"runtime": "containerd"}))
+    for runtime in ("docker", "podman"):
+        target = parse_config(base_raw(container={"runtime": runtime})).targets["hal"]
+        assert target.container.runtime == runtime
 
 
 def test_container_gpu_vendor_enum():

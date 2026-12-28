@@ -5,9 +5,9 @@
 #
 # Provision the GitHub-hosted live computeMCP stack:
 #   localhost route sshd, real single-node CPU-only Slurm (CPUs=2),
-#   real Docker or Apptainer runtime, runtime-only config v2 and gateway.
+#   real Docker, Podman or Apptainer runtime, runtime-only config v2 and gateway.
 #
-# Usage: provision.sh [docker|apptainer]
+# Usage: provision.sh [docker|podman|apptainer]
 
 set -euo pipefail
 
@@ -18,12 +18,12 @@ source "${SCRIPT_DIR}/common.sh"
 RUNTIME="${1:-${COMPUTEMCP_LIVE_RUNTIME:-}}"
 HOST_KEY_MODE="${2:-${COMPUTEMCP_LIVE_HOST_KEY_MODE:-off}}"
 case "$RUNTIME" in
-    docker|apptainer) ;;
-    *) die "usage: provision.sh <docker|apptainer> <off|secured> (got '${RUNTIME:-}')" ;;
+    docker|podman|apptainer) ;;
+    *) die "usage: provision.sh <docker|podman|apptainer> <off|secured> (got '${RUNTIME:-}')" ;;
 esac
 case "$HOST_KEY_MODE" in
     off|secured) ;;
-    *) die "usage: provision.sh <docker|apptainer> <off|secured> (got host-key mode '${HOST_KEY_MODE}')" ;;
+    *) die "usage: provision.sh <docker|podman|apptainer> <off|secured> (got host-key mode '${HOST_KEY_MODE}')" ;;
 esac
 
 log "provisioning live stack with runtime=${RUNTIME} host-key-mode=${HOST_KEY_MODE}"
@@ -125,6 +125,16 @@ if [ "$RUNTIME" = "docker" ]; then
     log "pre-pulling ubuntu:24.04 for Docker"
     sudo docker pull ubuntu:24.04
     sudo docker image inspect ubuntu:24.04 >/dev/null
+elif [ "$RUNTIME" = "podman" ]; then
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y podman uidmap
+    grep -q "^${ROUTE_USER}:" /etc/subuid && grep -q "^${ROUTE_USER}:" /etc/subgid \
+        || sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 "$ROUTE_USER"
+    # The limits of a rootless container need the systemd instance of the account.
+    sudo loginctl enable-linger "$ROUTE_USER"
+    wait_for_socket "/run/user/$(id -u "$ROUTE_USER")/bus" 30 \
+        || die "no systemd user instance for ${ROUTE_USER}"
+    log "pre-pulling ubuntu:24.04 for Podman"
+    as_route_user "$ROUTE_USER" podman pull docker.io/library/ubuntu:24.04
 else
     bash "${SCRIPT_DIR}/install-apptainer.sh" "$LIVE_DEBS"
 fi
@@ -618,6 +628,11 @@ if [ "$RUNTIME" = "docker" ]; then
         die "Docker runtime probe failed for route user ${ROUTE_USER}"
     }
     printf '%s\n' "$docker_probe" | grep -q 'docker-runtime-ok' || die "unexpected Docker probe output: ${docker_probe}"
+elif [ "$RUNTIME" = "podman" ]; then
+    podman_probe="$(as_route_user "$ROUTE_USER" podman run --rm --memory 256m \
+        docker.io/library/ubuntu:24.04 /bin/sh -c 'cat /sys/fs/cgroup/memory.max' 2>&1)" \
+        || die "Podman runtime probe failed for route user ${ROUTE_USER}: ${podman_probe}"
+    printf '%s\n' "$podman_probe" | grep -qx 268435456 || die "Podman does not apply limits: ${podman_probe}"
 else
     apptainer_probe="$(as_route_user "$ROUTE_USER" timeout 600 \
         apptainer exec --fakeroot --containall \
@@ -638,6 +653,7 @@ log "container runtime probe passed"
     printf 'runtime=%s\n' "$RUNTIME"
     ssh -V 2>&1 || true
     docker --version 2>&1 || true
+    podman --version 2>&1 || true
     apptainer --version 2>&1 || true
     munge -V 2>&1 || true
     sinfo --version 2>&1 || true
@@ -849,10 +865,10 @@ settings.update(
     }
 )
 runtime = settings.get("COMPUTEMCP_CONTAINER_RUNTIME")
-if runtime not in ("docker", "apptainer"):
+if runtime not in ("docker", "podman", "apptainer"):
     raise SystemExit(f"unsupported container runtime: {runtime!r}")
 image_dir = Path(settings["COMPUTEMCP_IMAGE_DIR"])
-if runtime == "docker":
+if runtime != "apptainer":
     writable = settings.get("COMPUTEMCP_WRITABLE_SANDBOX_DIR")
     print(
         helper._ensure_docker_host_key(

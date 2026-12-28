@@ -366,6 +366,20 @@ def _render_live_config(
     return command, config_file
 
 
+@pytest.mark.parametrize("runtime", ["docker", "podman"])
+def test_render_config_gives_limits_only_without_slurm(tmp_path, runtime):
+    from compute_mcp.config import load_config
+
+    command, config_file = _render_live_config(
+        tmp_path, host_key_mode="off", runtime=runtime
+    )
+    subprocess.run(command, check=True, capture_output=True, timeout=30)
+    targets = load_config(config_file).targets
+    assert {targets[name].container.runtime for name in targets} == {runtime}
+    limits = {name: targets[name].container.memory_swap_mib for name in targets}
+    assert limits == {"live": None, "live_direct": None, "direct": 2048}
+
+
 def test_render_config_pins_live_direct_environment_only_when_secured(tmp_path):
     import tomllib
 

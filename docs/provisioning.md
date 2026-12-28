@@ -52,7 +52,7 @@ source = "computemcp-container"
 # provision-env = ["source /etc/profile.d/modules.sh", "module load apptainer"] # site init first; one shell line per entry
 
 [targets.example.container]
-runtime = "apptainer"                       # or "docker"
+runtime = "apptainer"                       # or "docker", "podman"
 storage-root = "/scratch/USER/computemcp"
 image = "docker://ubuntu:24.04"
 gpus = ["nvidia"]                           # subset of nvidia, amd, intel
@@ -431,6 +431,59 @@ builds or reuses the container on the route (login) node, starts it there, and
 prints `ENDPOINT 127.0.0.1:<relay-port>` through the relay.
 See [`../examples/non-slurm-docker-host.toml`](../examples/non-slurm-docker-host.toml).
 
+### 1.9 Podman hosts
+
+`runtime = "podman"` runs the container with rootless Podman, as the route
+account and without a daemon. On a host without Slurm:
+
+```toml
+[targets.myTargetHost.container]
+runtime = "podman"
+storage-root = "/srv/computemcp"
+image = "docker.io/library/ubuntu:24.04"
+gpus = ["nvidia"]
+memory = "64G"
+memory-swap = "64G"      # memory plus swap; equal to memory means no swap
+oom-score-adj = 500      # killed first when the host runs out of memory
+```
+
+The container is built, started, stopped and reached like a Docker container.
+These points differ:
+
+- The oldest tested version is Podman 4.9.
+- The route account needs a range in `/etc/subuid` and `/etc/subgid`. Run
+  `loginctl enable-linger <account>` on the host; otherwise the container can
+  stop when the account's last SSH session ends.
+- Name the registry in `image`. Podman may ask which registry to use for a
+  short name such as `ubuntu:24.04`, and nobody can answer here.
+- Files in the container's home belong to the route account on the host. The
+  home gets a private SELinux label, so no other container can use it.
+- `gpus` accepts only `nvidia`. The devices come from the CDI specification of
+  the NVIDIA Container Toolkit (`nvidia-ctk cdi generate`), and the container
+  runs without SELinux separation, which would deny access to them.
+- Changing `cpus`, `memory` or `memory-swap` of an existing container needs
+  Podman 5.4 or later. Earlier versions lose the change at the next start or
+  reset other limits.
+- `shm-size` and `oom-score-adj` apply only to a new container.
+
+On a Slurm target the container of a job differs in these points:
+
+- It runs in the cgroup of the job, so Slurm can end it with the job. The
+  limits are those of the allocation, as far as the cluster enforces them:
+  `cpus` and `memory` do not apply, and `shm-size`, `memory-swap` and
+  `oom-score-adj` are load errors.
+- It runs without SELinux separation, because jobs share their mounts.
+- Podman keeps images and containers in the storage of the route account on one
+  node. Set `build-location = "compute"` unless the login node is also the
+  compute node.
+- The homes and `storage-root` may be on a network file system, but not the
+  storage of Podman, which is in the account's home by default. Set
+  `rootless_storage_path` in `/etc/containers/storage.conf` to a local disk.
+- The compute nodes also need the ranges in `/etc/subuid` and `/etc/subgid`.
+
+A host where `sbatch` and `srun` are found refuses Podman for a target without
+Slurm queues.
+
 ---
 
 ## 2. Workflow B: existing or custom environment
@@ -515,7 +568,7 @@ source of `502 Bad Gateway`:
 | `container_user` | The account the gateway dials **inside** the container. Default `ubuntu`. |
 | (host user) | The OS user on the route host that actually runs the provision script. The gateway does not dial this user directly; the connection is already established through `user`. |
 
-Docker **creates** the `container_user` account inside the image when it is
+Docker and Podman **create** the `container_user` account inside the image when it is
 absent (the entrypoint runs `useradd`, or reuses an existing account already at
 the host home owner's UID). When the image already defines `container_user`
 with a different UID/GID, the entrypoint moves that account to the host home
@@ -591,15 +644,16 @@ or manual). Keys:
 
 | Key | Type | Notes |
 | --- | --- | --- |
-| `runtime` | `"apptainer"` or `"docker"` | Required when the block is present. |
+| `runtime` | `"apptainer"`, `"docker"` or `"podman"` | Required when the block is present. `"podman"` is rootless (see [section 1.9](#19-podman-hosts)). |
 | `storage-root` | string | Base for state and sandbox directories; the default for `bundle.deploy-dir` derives from this. Canonical Slurm targets require an absolute safe path (no `$HOME`/`~`); direct/non-Slurm targets also accept `$HOME`/`~` prefixes for subdirectories expanded on the target host; a bare storage root `/`, `$HOME` or `~` is rejected at config load and by setup (use a subdirectory below `$HOME` or a dedicated absolute directory). All v2 container/bundle targets (Slurm or non-Slurm, including dotted environments) default homes to the disjoint sibling `<storage-root>-homes` (not inside this root); the policy fallback also rejects a root `/` storage root without an explicit `home_base`, and runtime helpers reject a state directory containing the storage root. |
-| `image` | string | Base image. `docker://<ref>` for Apptainer, plain reference for Docker. |
-| `gpus` | string array | Subset of `nvidia`, `amd`, `intel`. Missing device nodes are reported and skipped. |
+| `image` | string | Base image. `docker://<ref>` for Apptainer, plain reference for Docker and Podman. |
+| `gpus` | string array | Subset of `nvidia`, `amd`, `intel`; only `nvidia` with Podman. Missing device nodes are reported and skipped. |
 | `host-home` | string | Host directory carrying `.ssh/authorized_keys` that the container trusts. On all v2 container/bundle targets (Slurm or non-Slurm, including dotted environments) it must not equal or overlap (either direction) the storage root, environment/image/writable, state or bundle deploy paths. |
 | `sandbox` | boolean | Informational flag; the helper reads the actual sandbox path. |
 | `build-location` | `"login"` or `"compute"` | Where the sandbox is built (see [section 1.7](#17-build-location)). |
-| `shm-size` | string or integer | Size of `/dev/shm` in a new Docker container, e.g. `"4G"`; non-Slurm targets only. |
-| `memory-swap` | string or integer | Total of memory and swap of a Docker container; equal to `memory` means no swap. Non-Slurm targets only. |
+| `shm-size` | string or integer | Size of `/dev/shm` in a new Docker or Podman container, e.g. `"4G"`; non-Slurm targets only. |
+| `memory-swap` | string or integer | Total of memory and swap of a Docker or Podman container; equal to `memory` means no swap. Non-Slurm targets only. |
+| `oom-score-adj` | integer | OOM score adjustment (`0`..`1000`) of a new Podman container; non-Slurm targets only. |
 
 A `[container]` block alone is enough to build the `COMPUTEMCP_*` transport
 contract even on a manual target (see [section 3](#3-environment-transport-contract)).
@@ -726,7 +780,7 @@ array.
 
 | Variable | Value |
 | --- | --- |
-| `COMPUTEMCP_CONTAINER_RUNTIME` | `apptainer` or `docker`, from `container.runtime`. |
+| `COMPUTEMCP_CONTAINER_RUNTIME` | `apptainer`, `docker` or `podman`, from `container.runtime`. |
 | `COMPUTEMCP_STORAGE_ROOT` | `container.storage-root`. |
 | `COMPUTEMCP_IMAGE` | `container.image`. |
 | `COMPUTEMCP_GPU_VENDORS` | Comma-joined `container.gpus`. |
@@ -735,10 +789,11 @@ array.
 | `COMPUTEMCP_BUILD_LOCATION` | `container.build-location` or literal `login`. |
 | `COMPUTEMCP_CONTAINER_CPUS` | `container.cpus`; `0` for no limit, empty when not set or on a Slurm target. |
 | `COMPUTEMCP_CONTAINER_MEMORY_MIB` | `container.memory` in MiB; `0` for no limit, empty when not set or on a Slurm target. |
-| `COMPUTEMCP_CONTAINER_SHM_SIZE_MIB` | `container.shm-size` in MiB, passed as `--shm-size` to `docker create`. Emitted only when set. |
+| `COMPUTEMCP_CONTAINER_SHM_SIZE_MIB` | `container.shm-size` in MiB, passed as `--shm-size` when the container is created. Emitted only when set. |
 | `COMPUTEMCP_CONTAINER_MEMORY_SWAP_MIB` | `container.memory-swap` in MiB, passed as `--memory-swap`. Emitted only when set. |
+| `COMPUTEMCP_CONTAINER_OOM_SCORE_ADJ` | `container.oom-score-adj`, passed as `--oom-score-adj` when the container is created. Emitted only when set. |
 
-A Docker container is created without `--cpus` when neither `container.cpus`
+A Docker or Podman container is created without `--cpus` when neither `container.cpus`
 nor a Slurm allocation sets a CPU count, so it can use all host cores. An
 existing container with an older cap is reconciled at its next start; a Slurm
 job with no rendered plan CPU value falls back to its scheduler allocation

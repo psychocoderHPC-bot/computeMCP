@@ -266,6 +266,7 @@ jobs:
             tests/test_mux_helper.py \
             tests/test_mux_maxsessions_bootstrap.py \
             tests/test_mux_protocol.py \
+            tests/test_podman.py \
             tests/test_provision_e2e.py \
             tests/test_provision_shell.py \
             tests/test_relay.py \

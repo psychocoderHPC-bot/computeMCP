@@ -329,7 +329,7 @@ STATE_DIR="${DOCKER_STUB_STATE:?}"
 LOG="${DOCKER_STUB_LOG:-/dev/null}"
 BANNER_BIN="$BANNER_SERVER"
 mkdir -p "$STATE_DIR"
-printf 'docker %s\n' "$*" >> "$LOG"
+printf '%s %s\n' "${0##*/}" "$*" >> "$LOG"
 
 CMD="${1:-}"
 shift || true
@@ -615,6 +615,7 @@ class _Stubs:
         _write_stub(self.banner, BANNER_SERVER, executable=False)
         _write_stub(self.bridge, CONNECT_BRIDGE, executable=False)
         _write_stub(base / "docker", DOCKER_STUB)
+        _write_stub(base / "podman", DOCKER_STUB)
         _write_stub(base / "squeue", SQUEUE)
         _write_stub(base / "scancel", SCANCEL)
         _write_stub(base / "sbatch", SBATCH)

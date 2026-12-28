@@ -1077,22 +1077,23 @@ option allowlist) apply to every queue stage.
 ## 12. `[targets.<name>.container]`
 
 Describes the development-container runtime the gateway provisions. Present
-when the gateway manages a container (apptainer or docker) on the login
+when the gateway manages a container (apptainer, docker or podman) on the login
 or compute node. `runtime` is the only required key.
 
 | Keyword | Required / optional | Type | Description | Allowed values / example | Default |
 |---|---|---|---|---|---|
-| `runtime` | required (when this block is present) | string | Container runtime used to provision the development environment. | `"apptainer"` / `"docker"` | required |
+| `runtime` | required (when this block is present) | string | Container runtime used to provision the development environment. `"podman"` is rootless; see [Podman hosts](provisioning.md#19-podman-hosts). | `"apptainer"` / `"docker"` / `"podman"` | required |
 | `storage-root` | optional | string | Storage root visible to both login and compute nodes where apptainer pulls or caches its container. Non-empty. On config v2 container/bundle targets (Slurm or non-Slurm, including dotted environments) it must be a canonical safe path validated at load (at most 1024 characters, no control or disallowed characters, no `.`/`..` components or repeated slashes). Direct/non-Slurm targets also accept a leading `$HOME`/`~` prefix for subdirectories (expanded on the target host); canonical Slurm targets reject `$HOME`/`~` and require concrete absolute paths. A bare storage root `/`, `$HOME` or `~` is rejected at config load and by the setup wizard (it cannot derive a default `home_base` and overlaps every explicit `home_base`); use a subdirectory below `$HOME` or a dedicated absolute directory. The loader normalizes one trailing slash away, while the setup wizard rejects any trailing slash before writing. Unset `home_base` derives a sibling `<storage-root>-homes` outside this root. Runtime helpers reject a state directory containing the storage root. | e.g. `"/scratch/aaa/computemcp"` | not set (no default; pass-through) |
 | `image` | optional | string | Container image reference to pull/use. Non-empty. | e.g. `"nvcr.io/nvidia/apptainer:2310"` | not set (no default; pass-through) |
-| `gpus` | optional | array of strings | GPU vendors the container can expose. Must be a subset of `nvidia`, `amd`, `intel`; duplicates are deduplicated first-seen. Empty means no GPU passthrough. | e.g. `["nvidia"]`, `["nvidia", "amd"]` | `()` (no GPU passthrough) |
+| `gpus` | optional | array of strings | GPU vendors the container can expose. Must be a subset of `nvidia`, `amd`, `intel`; duplicates are deduplicated first-seen. Podman accepts only `nvidia`. Empty means no GPU passthrough. | e.g. `["nvidia"]`, `["nvidia", "amd"]` | `()` (no GPU passthrough) |
 | `host-home` | optional | string | Host path to bind-mount into the container as `$HOME`. Non-empty. On config v2 container/bundle targets (Slurm or non-Slurm, including dotted environments) it must not equal or overlap (ancestor/descendant either direction) the storage root, environment/image/writable sandbox, target state or bundle deploy paths. | e.g. `"/home/alice"` | not set (no default; pass-through) |
 | `sandbox` | optional | bool | Enable sandbox mode (a writable image layer instead of a read-only run). | `true` / `false` | `false` |
 | `build-location` | optional | string | Where the apptainer sandbox is built: `"login"` (default) builds and configures on the login/head node before submitting the allocation; `"compute"` skips the login build and builds on the first allocated compute node (required on an architecture-mismatched partition and requires Slurm). When Slurm is absent, `"compute"` warns and falls back to building on the login/route node. | `"login"` / `"compute"` | `"login"` |
-| `cpus` | optional | integer | Cores a Docker container may use. `0` means no limit. Docker only, and ignored in Slurm jobs, where the allocation decides. | e.g. `16`, `0` | not set → no limit (all host cores) |
-| `memory` | optional | string or integer | Memory a Docker container may use, using the same memory units as `node.memory`; unlike `node.memory`, a bare integer is interpreted as MiB. `"0"` or integer `0` means no limit. Same scope as `cpus`. Must convert exactly to whole MiB; fractional or sub-MiB values, non-finite numbers and integer overflow are rejected at load. | e.g. `"64G"`, `1024`, `"0"` | not set → 20 GiB |
-| `shm-size` | optional | string or integer | Size of `/dev/shm` in a Docker container, in the units of `memory`; must be positive. MPI and PyTorch workloads often need more than Docker's default. Docker only, and a load error on a Slurm target. Applied when the container is created: remove an existing container to change it. | e.g. `"4G"`, `512` | not set → Docker's default (64 MiB) |
-| `memory-swap` | optional | string or integer | Total of memory and swap a Docker container may use, in the units of `memory`. Requires a `memory` limit and must not be below it; equal to `memory` means no swap. Same scope as `shm-size`. | e.g. `"64G"` | not set → Docker's default (twice `memory`) |
+| `cpus` | optional | integer | Cores a Docker or Podman container may use. `0` means no limit. Not for Apptainer, and ignored in Slurm jobs, where the allocation decides. | e.g. `16`, `0` | not set → no limit (all host cores) |
+| `memory` | optional | string or integer | Memory a Docker or Podman container may use, using the same memory units as `node.memory`; unlike `node.memory`, a bare integer is interpreted as MiB. `"0"` or integer `0` means no limit. Same scope as `cpus`. Must convert exactly to whole MiB; fractional or sub-MiB values, non-finite numbers and integer overflow are rejected at load. | e.g. `"64G"`, `1024`, `"0"` | not set → 20 GiB |
+| `shm-size` | optional | string or integer | Size of `/dev/shm` in a Docker or Podman container, in the units of `memory`; must be positive. MPI and PyTorch workloads often need more than the default. Not for Apptainer, and a load error on a Slurm target. Applied when the container is created: remove an existing container to change it. | e.g. `"4G"`, `512` | not set → the runtime's default (64 MiB) |
+| `memory-swap` | optional | string or integer | Total of memory and swap a Docker or Podman container may use, in the units of `memory`. Requires a `memory` limit and must not be below it; equal to `memory` means no swap. Same scope as `shm-size`. | e.g. `"64G"` | not set → the runtime's default (twice `memory`) |
+| `oom-score-adj` | optional | integer | OOM score adjustment of a Podman container, `0`..`1000`: when the host runs out of memory, the kernel kills processes with a higher score first. Podman only, and a load error on a Slurm target. Rootless Podman cannot go below the score of the account's own processes. Applied when the container is created: remove an existing container to change it. | e.g. `500` | not set → Podman's default |
 
 A changed `cpus`, `memory` or `memory-swap` reaches an existing container at its
 next start. When the runtime refuses the change, the container starts with its
@@ -1134,7 +1135,7 @@ selectors described in [config-v2.md](config-v2.md).
 
 | Keyword | Type | Description | Default |
 |---|---|---|---|
-| `image`, `gpus`, `sandbox`, `build-location`, `cpus`, `memory`, `shm-size`, `memory-swap` | as in `[container]` | Override the target's container. | the target's value |
+| `image`, `gpus`, `sandbox`, `build-location`, `cpus`, `memory`, `shm-size`, `memory-swap`, `oom-score-adj` | as in `[container]` | Override the target's container. | the target's value |
 | `host-home` | string | Host path mounted as the home. | not set; for a non-Slurm environment the helper's system-directory home default applies. Config v2 container/bundle targets (including non-Slurm/direct and dotted environments) enforce canonical layout separation: unset `home_base` derives the sibling `<storage-root>-homes` outside the storage root, and homes/`host_home` must not overlap storage/environment/image/writable/state/deploy paths. |
 | `host_key_sha256` | string | Key pin of this environment's container. With the target's `host_key_check = "accept-new"`, the first key is saved here. | not set |
 | `node_info` | array of strings | Operator hints. | the target's value |
@@ -1613,10 +1614,11 @@ The contract, with the condition under which each variable is emitted:
 | `COMPUTEMCP_GPU_VENDORS` | `container.gpus` joined by `,`, or `""`. |
 | `COMPUTEMCP_HOST_HOME` | `container.host_home`, or `""`. |
 | `COMPUTEMCP_SANDBOX` | `"true"` iff a container exists and `sandbox` is true; else `"false"`. |
-| `COMPUTEMCP_CONTAINER_CPUS` | `container.cpus`; `0` for no limit, `""` when not set or on a Slurm target. An empty value sends no Docker `--cpus` cap. |
+| `COMPUTEMCP_CONTAINER_CPUS` | `container.cpus`; `0` for no limit, `""` when not set or on a Slurm target. An empty value sends no `--cpus` cap. |
 | `COMPUTEMCP_CONTAINER_MEMORY_MIB` | `container.memory` in MiB; `0` for no limit, `""` when not set or on a Slurm target. |
 | `COMPUTEMCP_CONTAINER_SHM_SIZE_MIB` | `container.shm-size` in MiB. Emitted **only** when set. |
 | `COMPUTEMCP_CONTAINER_MEMORY_SWAP_MIB` | `container.memory-swap` in MiB. Emitted **only** when set. |
+| `COMPUTEMCP_CONTAINER_OOM_SCORE_ADJ` | `container.oom-score-adj`. Emitted **only** when set. |
 | `COMPUTEMCP_BUILD_LOCATION` | `container.build_location` (normalised: `login`/`compute`), or `"login"`. |
 | `COMPUTEMCP_SSH_USER` | `container_login_user(target)` - the resolved container dial account. Emitted **only** when a container or bundle block is present. |
 | `COMPUTEMCP_SSH_PUBLIC_KEY` | Public key from `client_public_key`, derived from `client_key`, or accepted by the login of an agent-only target. Emitted **only** when a bundle block is present **and** the public key is non-empty. |

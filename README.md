@@ -109,7 +109,8 @@ preceding answer excludes them:
    (`/scratch/USER/computemcp`; canonical absolute path; direct/non-Slurm
    targets also accept a `$HOME`/`~` prefix, while canonical Slurm targets
    require concrete absolute paths), `Base image` (`docker://ubuntu:24.04`
-   for Apptainer, `ubuntu:24.04` for Docker), `GPU vendors` (blank for
+   for Apptainer, `ubuntu:24.04` for Docker,
+   `docker.io/library/ubuntu:24.04` for Podman), `GPU vendors` (blank for
    CPU-only).
 7. **Bundle**: `Should the gateway build and start this container?` (**Yes**
    when tunnel transport and a public identity are available). The bundle

@@ -535,13 +535,14 @@ max-jobs = 1
 # [targets.containerHost.bundle]
 # source = "computemcp-container"
 # [targets.containerHost.container]
-# runtime = "docker"
+# runtime = "podman"  # rootless; or "docker"
 # storage-root = "/srv/computemcp"
-# image = "ubuntu:24.04"
+# image = "docker.io/library/ubuntu:24.04"
 # cpus = 16  # 0 means no limit
 # memory = "64G"  # 0 means no limit
 # memory-swap = "64G"  # memory plus swap; equal to memory means no swap
 # shm-size = "4G"  # /dev/shm of a new container, e.g. for MPI
+# oom-score-adj = 500  # Podman only; a higher score is killed first
 # [clients.alpaka.access.containerHost]
 # max-jobs = 1
 #
