@@ -344,6 +344,44 @@ async def test_legacy_route_target_without_identity_files_uses_ambient_agent(
             assert not conn.is_closed()
 
 
+async def test_legacy_route_with_identities_only_excludes_ambient_agent(
+    agent, tmp_path, monkeypatch
+):
+    """Legacy route with IdentitiesOnly yes offers only the configured identity."""
+    from compute_mcp.tunnel import TunnelManager
+
+    _, add, _ = agent
+    ambient_key, _ = add("ambient")
+    key, private = _key_file(tmp_path, "container")
+    async with offer_recording_server(key) as (port, pin, offered):
+        async def fake_ssh_g(alias, ssh):
+            return "\n".join(
+                [
+                    f"hostname {LOCALHOST}",
+                    "user tester",
+                    f"port {port}",
+                    f"identityfile {private}",
+                    "identitiesonly yes",
+                ]
+            )
+
+        monkeypatch.setattr("compute_mcp.tunnel._ssh_g", fake_ssh_g)
+        target = TargetConfig(
+            name="test",
+            user="tester",
+            route_host_key_sha256=pin,
+            transport=TransportConfig(kind="tunnel", ssh_targets=("login",)),
+        )
+        manager = TunnelManager(SSHConfig())
+        conn = await manager.open_route_connection(
+            target, "login", connection_timeout=TIMEOUT
+        )
+        async with conn:
+            assert not conn.is_closed()
+    assert offered and set(offered) == {key.public_data}
+    assert ambient_key.public_data not in offered
+
+
 def _add_encrypted_identity(agent_path, tmp_path, passphrase):
     """Create a passphrase-protected key, add it to the isolated agent."""
     if not shutil.which("ssh-keygen"):

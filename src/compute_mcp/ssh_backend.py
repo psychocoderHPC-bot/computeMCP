@@ -170,7 +170,9 @@ async def connect_ssh(
 
     ``ambient_agent=False`` keeps asyncssh from adding the agent of
     SSH_AUTH_SOCK (or an ssh_config ``IdentityAgent``) to ``client_keys`` and
-    from forwarding it, also when ``agent_path`` is not set.
+    from forwarding it, also when ``agent_path`` is not set.  ``identities_only``
+    likewise disables the ambient agent so configured identities are not
+    preceded by unrelated agent keys.
     """
     try:
         async with authentication_keys(
@@ -182,17 +184,15 @@ async def connect_ssh(
             interactive=interactive,
             ambient_agent=ambient_agent,
         ) as keys:
+            if agent_path is not None or not ambient_agent or identities_only:
+                kwargs.setdefault("agent_forwarding", False)
+                kwargs["agent_path"] = None
             return await asyncssh.connect(
                 host,
                 port=port,
                 client_keys=keys,
                 passphrase=passphrase,
                 connect_timeout=connect_timeout,
-                **(
-                    {"agent_path": None, "agent_forwarding": False}
-                    if agent_path is not None or not ambient_agent
-                    else {}
-                ),
                 **kwargs,
             )
     except AgentError as exc:
