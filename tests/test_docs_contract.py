@@ -17,7 +17,9 @@ from __future__ import annotations
 import argparse
 import importlib.resources
 import json
+import os
 import re
+import subprocess
 import tomllib
 from pathlib import Path
 
@@ -2075,3 +2077,42 @@ def test_isc_license_metadata_is_consistent():
             assert all(identifier == "ISC" for identifier in identifiers), rel
         else:
             assert is_annotated(rel), f"{rel} lacks ISC SPDX metadata"
+
+
+def test_documented_bash_receiver_treats_empty_stage_as_empty_argv(tmp_path):
+    text = (REPO / "docs" / "provisioning.md").read_text()
+    match = re.search(
+        r"Minimal Bash receiver pattern:.*?```bash\n(.*?)```", text, re.DOTALL
+    )
+    assert match is not None, "docs/provisioning.md omits the Bash receiver example"
+    snippet = match.group(1)
+
+    (tmp_path / "batch.sh").write_text("#!/bin/sh\nexit 0\n")
+    fakebin = tmp_path / "bin"
+    fakebin.mkdir()
+    record = tmp_path / "sbatch-argv.json"
+    sbatch = fakebin / "sbatch"
+    sbatch.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        f"open({str(record)!r}, 'w').write(json.dumps(sys.argv[1:]))\n"
+    )
+    sbatch.chmod(0o755)
+    base_env = {
+        **os.environ,
+        "PATH": f"{fakebin}:{os.environ['PATH']}",
+        "COMPUTEMCP_SRUN_ARGS": "",
+    }
+
+    def run_receiver(sbatch_args: str) -> list[str]:
+        env = {**base_env, "COMPUTEMCP_SBATCH_ARGS": sbatch_args}
+        subprocess.run(["bash", "-c", snippet], cwd=tmp_path, env=env, check=True)
+        return json.loads(record.read_text())
+
+    assert run_receiver("") == ["--parsable", "batch.sh"]
+    assert run_receiver("--cpus-per-task=2\n--mem=4G") == [
+        "--parsable",
+        "--cpus-per-task=2",
+        "--mem=4G",
+        "batch.sh",
+    ]

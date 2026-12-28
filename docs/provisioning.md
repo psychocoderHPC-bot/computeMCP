@@ -748,8 +748,14 @@ starts take no Docker CPU argument and inherit the host or Slurm cgroup.
 Minimal Bash receiver pattern:
 
 ```bash
-mapfile -t SBATCH_ARGS <<< "$COMPUTEMCP_SBATCH_ARGS"   # from shorter string
-mapfile -t SRUN_ARGS   <<< "$COMPUTEMCP_SRUN_ARGS"
+SBATCH_ARGS=()
+if [ -n "${COMPUTEMCP_SBATCH_ARGS:-}" ]; then
+    mapfile -t SBATCH_ARGS <<< "$COMPUTEMCP_SBATCH_ARGS"   # from shorter string
+fi
+SRUN_ARGS=()
+if [ -n "${COMPUTEMCP_SRUN_ARGS:-}" ]; then
+    mapfile -t SRUN_ARGS <<< "$COMPUTEMCP_SRUN_ARGS"
+fi
 
 # GPU submission: pass only SBATCH_ARGS to sbatch.
 sbatch --parsable "${SBATCH_ARGS[@]}" batch.sh
