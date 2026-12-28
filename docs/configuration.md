@@ -409,8 +409,10 @@ targets (stale gateway), the note suggests `computeMCP-gatewayctl reload`.
 
 **Enrollment.** Human operator approval requires an explicit `access` tree (and
 optional `resource_limits`); the unauthenticated request cannot request `admin`
-or grants. `computeMCP-gatewayctl enrollments` lists live PENDING/APPROVED
-requests with a STATUS column plus bounded terminal history and prints two
+or grants. `computeMCP-gatewayctl enrollments` lists only live PENDING/APPROVED
+requests with a STATUS column (terminal DENIED/CONSUMED/EXPIRED history is not
+listed and is retained only for requester polling of
+`GET /v1/enroll/{request}`) and prints two
 suggested commands for each pending request from its target names: shorthand
 `computeMCP-gatewayctl approve <request-id> --access-target hal,rosi` (or the
 `'<target>'` placeholder when it named none or `*`) plus explicit defaults
@@ -1406,8 +1408,10 @@ reject unknown dimensions, non-literal pool names, pool-maximum overruns and
 out-of-range counts. A value of `0` disables private submissions at that scope.
 Grants are never widened by token rotation or reload. A concurrent claim or
 approval of the same request returns 409 `EnrollmentBusy`; the `enrollments`
-command lists live PENDING/APPROVED requests with STATUS plus bounded terminal
-history and prints two suggested commands for each pending request from its
+command lists only live PENDING/APPROVED requests with STATUS (terminal
+DENIED/CONSUMED/EXPIRED history is not listed and is retained only for
+requester polling of `GET /v1/enroll/{request}`) and prints two suggested
+commands for each pending request from its
 target names: shorthand `--access-target TARGET[,TARGET...]` (or the `'<target>'`
 placeholder when none or `*`) and explicit defaults repeating
 `--access-target TARGET=max-jobs=1` per target. The console `approve` prints the

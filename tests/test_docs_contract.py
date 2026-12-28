@@ -1483,6 +1483,41 @@ def test_connect_refresh_set_overrides_qualified_to_legacy_targets():
             assert phrase in text, f"{rel} omits {phrase!r}"
 
 
+def test_docs_describe_enrollment_listings_as_live_only():
+    operations = _normalized_lower(REPO / "docs" / "operations.md")
+    assert "retained only for requester polling of `get /v1/enroll/{request}`" in operations
+    assert (
+        "live pending/approved enrollment requests with a status column"
+        in operations
+    )
+    assert "live pending/approved only with status" in operations
+    assert "returns only live pending/approved requests with status" in operations
+    assert operations.count(
+        "retained only for requester polling of `get /v1/enroll/{request}`"
+    ) >= 4
+    for name in ("configuration.md", "config-v2.md", "troubleshooting.md"):
+        normalized = _normalized_lower(REPO / "docs" / name)
+        assert (
+            "retained only for requester polling of `get /v1/enroll/{request}`"
+            in normalized
+        ), name
+    for path in _markdown_files():
+        if not path.is_file():
+            continue
+        normalized = _normalized_lower(path)
+        for phrase in (
+            "status + bounded terminal history",
+            "status plus bounded terminal history",
+            "status and bounded terminal history",
+            "column plus bounded terminal history",
+            "plus bounded terminal history",
+            "and bounded terminal history",
+        ):
+            assert phrase not in normalized, (
+                f"{path.name} overstates enrollment listings: {phrase}"
+            )
+
+
 def test_exec_timeout_contract_documented_in_skill_and_readme():
     from compute_mcp.config import ServerConfig
     from compute_mcp.mcp_server import EXEC_TIMEOUT_PADDING

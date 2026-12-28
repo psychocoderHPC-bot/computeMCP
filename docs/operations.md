@@ -1535,7 +1535,7 @@ plaintext token in the tokens file).
 | `draft-export <draft_id>` | Local operator-only full artifact export from the draft store; `--revision`, `--owner`, `--state-dir`, `--output-dir`; uses `--state-dir`/`COMPUTEMCP_STATE_DIR` or the configured gateway state root with no temporary fallback, and rechecks the current source revision (`stale_policy`) |
 | `installer-preview` / `installer-apply` | Local offline preview/apply of a reviewed draft target fragment; apply needs non-empty `--expected-revision` (`expected_revision_required` when absent) and `--confirm-digest`, shares `<config>.lock`, validates/preserves config owner UID/GID, uses TOML-aware include insertion, and retains referenced fragments/backups on failed rollback |
 | `reload` | Re-read the full config + token graph (admin) |
-| `enrollments` | List live PENDING/APPROVED enrollment requests with a STATUS column plus bounded terminal history (admin) |
+| `enrollments` | List only live PENDING/APPROVED enrollment requests with a STATUS column (admin); terminal DENIED/CONSUMED/EXPIRED history is not listed and is retained only for requester polling of `GET /v1/enroll/{request}` |
 | `approve <request-id>` | Approve an enrollment with an explicit access tree (admin): shorthand `--access-target TARGET` or comma-separated `TARGET,TARGET` (defaults `max-jobs=1`, no queues or environments), `--access-target TARGET=OPTIONS`, other `--access-*` tree flags, or `--access-json`/`--access` for complex trees, plus optional `--resource-limit` (whole-MiB memory strings accepted; unknown dimensions, non-literal pool names, pool-maximum overruns and out-of-range counts rejected); approval requires a human operator and never sets `admin` |
 | `deny <request-id>` | Deny an enrollment (admin) |
 | `data-requests` | List data access requests (admin sees all; default `pending`); filters `--status all`, `--target`, `--for-client`/`--client-regex`, `--path`/`--path-regex`, `--approved-by`, `--cursor`, `--limit` (1..200). Pending output prints suggested `data-approve ID` commands |
@@ -1746,8 +1746,10 @@ computeMCP-handshake <client> --port 2222      computeMCP-gatewayctl enrollments
   --port 2222 --system myTargetHost`. The client id names the new
   `[clients.<id>]` entry once approved.
 - **Approval on the host**: a human operator action only. `computeMCP-gatewayctl
-  enrollments` lists live PENDING and APPROVED requests with a STATUS column plus
-  bounded terminal history and prints two suggested commands for each pending
+  enrollments` lists only live PENDING and APPROVED requests with a STATUS column
+  (terminal DENIED/CONSUMED/EXPIRED history is not listed and is retained only
+  for requester polling of `GET /v1/enroll/{request}` with the poll secret) and
+  prints two suggested commands for each pending
   request from its requested target names: shorthand
   `computeMCP-gatewayctl approve <request-id> --access-target hal,rosi` (or the
   `'<target>'` placeholder when none or `*`) and explicit defaults repeating
@@ -1801,7 +1803,9 @@ always preferring live requests. A slot is released when a request is consumed,
 denied, or expires while PENDING; pending requests expire to EXPIRED and clear
 their token, while approved requests no longer expire, retain their token and
 access tree, and stay collectible or deniable until consumed or denied; bounded
-terminal history is retained for polling. A client id already queued as PENDING/APPROVED is rejected as a duplicate. Requested resource-limit entries are
+terminal history is retained only for requester polling of
+`GET /v1/enroll/{request}` and is never included in enrollment listings. A
+client id already queued as PENDING/APPROVED is rejected as a duplicate. Requested resource-limit entries are
 validated before any token or configuration mutation: pool names must be
 literal identifiers, only the five resource dimensions are accepted, memory
 strings normalize exactly to whole MiB and integer counts are bounded by the
@@ -2127,7 +2131,7 @@ GET    /v1/files/stat|list|read ; PUT /v1/files/write|upload|upload-tar
 POST   /v1/files/mkdir|remove|rename|chmod
 POST   /v1/enroll                          # unauthenticated: queue a request
 GET    /v1/enroll/{request}                 # poll (X-Enroll-Secret header)
-GET    /v1/enroll-requests                   # admin: live PENDING/APPROVED with STATUS + bounded terminal history
+GET    /v1/enroll-requests                   # admin: live PENDING/APPROVED only with STATUS (no terminal history)
 POST   /v1/enroll-requests/{request}/approve # admin: explicit access tree, 409 busy
 POST   /v1/enroll-requests/{request}/deny    # admin
 ```
@@ -2343,8 +2347,10 @@ structured
 JSON `operation_denied` with HTTP 403; hidden or absent objects return
 identical `not_found` 404. The
 unauthenticated `POST /v1/enroll` endpoint returns one uniform unknown-target
-error and never enumerates targets. `GET /v1/enroll-requests` includes live
-PENDING/APPROVED requests with STATUS and bounded terminal history; concurrent
+error and never enumerates targets. `GET /v1/enroll-requests` returns only live
+PENDING/APPROVED requests with STATUS (terminal DENIED/CONSUMED/EXPIRED history
+is not included and is retained only for requester polling of
+`GET /v1/enroll/{request}`); concurrent
 approval claims return 409 `EnrollmentBusy`. `GET /v1/sessions` lists only the caller's sessions; admins
 may add `?all=true` or `?client=<name>`. Admin-only endpoints never return
 token values, only a short `sha256:` fingerprint.
