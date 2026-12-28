@@ -786,16 +786,18 @@ Semantic rule (**mandatory**):
 | --- | --- |
 | Explicit operator stop (`target-stop`, `client-stop`, console `stop`, `stop-all`) | **Yes** |
 | Gateway shutdown | **Yes** |
-| Refresh (`target-refresh`, `client-refresh`, console `refresh`: requires a live connection; releases the old allocation before the new `provision_command` starts) | **Yes** |
+| Refresh (`target-refresh`, `client-refresh`, console `refresh`: normally requires a live connection and releases the old allocation before the new `provision_command` starts; `target-refresh` may also redial after a reload route/config change or stale tunnel when no interactive factor is needed) | **Yes** |
 | Config reload that **removes** a target | **No** |
 | Config reload that **modifies** an existing target | **No** (active changed targets are marked `needs_refresh`; a container-only change inherited by a never-connected or stopped environment only updates its applied config; release happens on the next refresh / stop) |
 
-Recovery rule: refresh only runs while the target connection is live. After
-route loss, use `target-open` (multi-job) or `target-connect` to
-establish a connection; a half-dead target with no tracked job just calls
-`provision_command` again (the job is no longer resolvable by name and an
-orphaned Slurm allocation typically times out or is picked up by the
-site's cleanup job).
+Recovery rule: refresh normally runs only while the target connection is live,
+except that `target-refresh` may redial after a reload route/config change or
+stale tunnel when the target needs no interactive factor. After any other route
+loss (or when an interactive factor is required), use `target-open` (multi-job)
+or `target-connect` to establish a connection; a half-dead target with no
+tracked job just calls `provision_command` again (the job is no longer
+resolvable by name and an orphaned Slurm allocation typically times out or is
+picked up by the site's cleanup job).
 
 Behavior notes:
 

@@ -1317,9 +1317,12 @@ gateway state root under `<state-root>/data/`, and helper capability
   missing, expired or replayed factor opens no listener, forward, channel or
   provisioning. The token is not accepted on the command line. A dry-run never
   prompts. These two commands establish the connection. `target-refresh`,
-  `target-shared`, and `target-sbatch` have no `--2fa`: they run on an existing
-  live connection and refuse without one. Use `target-open` or `target-connect`
-  first.
+  `target-shared`, and `target-sbatch` have no `--2fa`: `target-shared` and
+  `target-sbatch` run only on an existing live connection. `target-refresh`
+  normally reuses a live connection but may redial a reloaded target after a
+  route/config change or stale tunnel when it needs no interactive factor; when
+  it needs one, refresh refuses. Use `target-open` or `target-connect` first
+  when there is no live connection and refresh cannot redial.
 
 `target-connect`, `target-open`, `target-refresh`, `target-shared`, and
 `target-sbatch` also accept:

@@ -82,7 +82,7 @@ These symptoms apply to a target with both `[targets.X.slurm]` and
 | `target-open` succeeds but an exec or file call returns `job not found` or `job ... is not ready` | The route is open. `job not found` means no shared job exists. `is not ready` means the shared job is pending, starting, stopping, or terminal. Route state and job state are independent | Start or reuse the shared job with `target-shared <t>`, or submit a private job and address it by `job_id`. Then `job-list` and `job-wait` |
 | `target-connect` returns `pending` and container SSH is not yet available | On a multi-job Slurm target, connect means open the route and get or create the shared job. A queued Slurm job can stay pending for hours | Keep the `job_id` and call `job-wait <job_id>`. Do not submit again or repeat connect in a loop |
 | `job-wait` times out | The timeout is a wait bound, not a job failure. The Slurm job stays intact | Call `job-wait` again, or `job-status`, with the same `job_id` |
-| `target-stop` or `target-refresh` did not cancel a job | `target-stop` detaches the route; `target-refresh` reuses the live route and reattaches ready jobs. Cancellation is a separate job operation | Call `job-stop <job_id>` |
+| `target-stop` or `target-refresh` did not cancel a job | `target-stop` detaches the route; `target-refresh` normally reuses the live route and reattaches ready jobs. Cancellation is a separate job operation | Call `job-stop <job_id>` |
 | A running job is unreachable after the route connection dropped and was reopened | The login-node relay may have stopped or moved its loopback port with the old route | Reopen the route with `target-open <t>` (with `--2fa` when required). The gateway re-runs the job's attach stage, updates the endpoint/generation on the existing record, and keeps the original owner and quota slot |
 | A private submit is rejected with a quota error | The client reached its per-target/queue/environment private-job limit. Pending and uncertain jobs count. `admin = true` bypasses client-level slot and resource-limit ceilings, but site/pool-level caps still apply | Wait for a job to finish, stop one with `job-stop`, or ask the operator to raise the access-tree `max-jobs` cap. The shared job consumes no private slot |
 | `target-shared` returns the existing `job_id` with `settings_conflict`, or managed `/shared` returns 409 `shared_profile_conflict` | The active shared job has different settings, its persisted login/compute provision-env hooks differ from recomputed current config, or its frozen deployment identity digest (host pin, `home_base`, `container.storage-root`, `container.host_home` or target `clean_home`) differs from the requested plan, or a prior frozen identity lacks the new fields and fails closed. The gateway never replaces it automatically | Use the existing shared job, or wait for it to terminate and start a new one with a fresh `target-shared`/shared request; rotation creates a new plan after the old job terminates |
@@ -115,10 +115,13 @@ a second factor. Real in-process SSH-server tests cover positive password/OTP,
 wrong password/OTP, expired OTP, multi-prompt rejection, bad key passphrase,
 missing factor, single-use replay/failover, mux/helper failure and
 listener/channel non-opening. A dry-run never prompts. `target-refresh`,
-`target-shared`, and `target-sbatch` have no `--2fa`; they only work on an
-existing live connection and never start a new login. If the connection is
-gone, use `target-open` (multi-job route) or `target-connect`,
-with `--2fa` when required. Job commands fail with
+`target-shared`, and `target-sbatch` have no `--2fa`. `target-shared` and
+`target-sbatch` require an existing live connection and never start a new login.
+`target-refresh` normally reuses a live connection but may redial a reloaded
+target after a route/config change or stale tunnel when it needs no interactive
+factor; when it needs one, refresh refuses and requires `target-open --2fa`. If
+the connection is gone and refresh cannot redial, use `target-open` (multi-job
+route) or `target-connect`, with `--2fa` when required. Job commands fail with
 `requires a live route connection; run 'target-open <target> first'` until
 the route is open. Canonical config v2 `target-shared` and `target-sbatch`
 requests check for a live route first and fail closed with `route_closed`
@@ -259,7 +262,9 @@ Troubleshooting a dynamic target:
   ephemeral host port. On the single-allocation path, `target-refresh
   <t>` re-runs provisioning, follows the new node/port, and refreshes the
   recorded endpoint while the connection is live. On a multi-job target,
-  refresh reattaches ready jobs over the existing route; if the route is gone,
+  refresh reattaches ready jobs over the existing route; a reload route/config
+  change or stale tunnel may redial a target that needs no interactive factor.
+  If the route is gone otherwise (or the target needs an interactive factor),
   use `target-open` first, then `job-status`/`job-stop`, and submit again if
   the job itself is gone. On a recreate, also fix the stale `host_key_sha256`.
 - **Relayed port moved**: the shipped bundle persists the concrete relay port;
