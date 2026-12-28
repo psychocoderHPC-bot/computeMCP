@@ -6457,6 +6457,7 @@ def test_job_artifacts_manifest_and_capabilities_contract():
 
 def test_artifact_relative_path_and_canonical_cursor_validation():
     module = _load_helper_module()
+    assert module.ARTIFACT_CURSOR_MAX_CHARS == 4096
     long_valid = "/".join(["a" * 255] * 4)
     assert len(long_valid) == 1023
     for value in (
@@ -6566,6 +6567,68 @@ def test_artifact_relative_path_and_canonical_cursor_validation():
         with pytest.raises(module.RequestRejected) as excinfo:
             module._artifact_cursor_decode(cursor)
         assert excinfo.value.code == "invalid_cursor", cursor
+
+
+def test_artifact_list_quote_heavy_path_cursor_within_4096_bound(tmp_path):
+    module = _load_helper_module()
+    fixture = _retrieval_fixture(
+        module, tmp_path, job_id="job-quote-cursor"
+    )
+    workspace = fixture["workspace_dir"]
+    components = ['"' * 100] * 10
+    long_path = "/".join(components)
+    assert len(long_path.encode("utf-8")) == 1009
+    parent = workspace
+    for component in components[:-1]:
+        parent = parent / component
+        parent.mkdir()
+    (parent / components[-1]).write_text("x", encoding="utf-8")
+    (parent / "z").write_text("y", encoding="utf-8")
+    parent_path = "/".join(components[:-1])
+    first = _run_helper_request(
+        module,
+        _retrieval_request(
+            fixture,
+            artifact_op="list",
+            artifact_mount="workspace",
+            artifact_path=parent_path,
+            artifact_recursive=False,
+            artifact_entry_limit=1,
+        ),
+    )
+    assert first["status"] == "ok", first
+    first_record = first["records"][0]
+    assert [
+        item["path"] for item in first_record["entries"]
+    ] == [long_path]
+    cursor = first_record["next_cursor"]
+    assert cursor is not None
+    assert len(cursor) > 2048
+    assert len(cursor) <= 4096
+    assert len(cursor) <= module.ARTIFACT_CURSOR_MAX_CHARS
+    assert module._artifact_cursor_decode(cursor) == long_path
+    assert first_record["complete"] is False
+    assert first_record["truncated"] is False
+    second = _run_helper_request(
+        module,
+        _retrieval_request(
+            fixture,
+            artifact_op="list",
+            artifact_mount="workspace",
+            artifact_path=parent_path,
+            artifact_recursive=False,
+            artifact_entry_limit=1,
+            artifact_cursor=cursor,
+        ),
+    )
+    assert second["status"] == "ok", second
+    second_record = second["records"][0]
+    assert [
+        item["path"] for item in second_record["entries"]
+    ] == [parent_path + "/z"]
+    assert second_record["next_cursor"] is None
+    assert second_record["complete"] is True
+    assert second_record["truncated"] is False
 
 
 def test_artifact_list_recursive_global_sort_pagination_and_skips(tmp_path):
@@ -7733,6 +7796,91 @@ def test_artifact_and_paging_guarded_result_versus_legacy(
     assert module._read_log_result(str(state_dir)) is None
 
 
+def test_guarded_result_rejects_malformed_json_and_types(tmp_path):
+    module = _load_helper_module()
+    fixture = _retrieval_fixture(
+        module, tmp_path, job_id="job-result-bad"
+    )
+    state_dir = fixture["state_dir"]
+    workspace = fixture["workspace_dir"]
+    (workspace / "file.txt").write_text("ok", encoding="utf-8")
+    (state_dir / "slurm-42.out").write_bytes(b"hello\n")
+    result_path = state_dir / "result.json"
+    base = (
+        b'{"version":1,"job_id":"job-result-bad",'
+        b'"slurm_job_id":"42","exit_code":3,'
+    )
+    malformed_payloads = [
+        base + b'"state":"failed","finished_at":NaN}',
+        base + b'"state":"failed","finished_at":Infinity}',
+        base + b'"state":"\\ud800","finished_at":123.5}',
+        (
+            base
+            + b'"state":"failed","state":"completed","finished_at":123.5}'
+        ),
+        (
+            b'{"version":"1","job_id":"job-result-bad",'
+            b'"slurm_job_id":"42","exit_code":true,"state":123,'
+            b'"finished_at":false}'
+        ),
+        (
+            b'{"version":1,"job_id":"job-result-bad",'
+            b'"slurm_job_id":"42","exit_code":3,"state":["failed"],'
+            b'"finished_at":123.5}'
+        ),
+    ]
+
+    def reject_constant(value):
+        raise ValueError(value)
+
+    for raw in malformed_payloads:
+        result_path.write_bytes(raw)
+        assert (
+            module._read_guarded_result(
+                str(state_dir), fixture["job_id"], "42"
+            )
+            is None
+        ), raw
+        listed = _run_helper_request(
+            module,
+            _retrieval_request(
+                fixture,
+                artifact_op="list",
+                artifact_mount="workspace",
+                artifact_path="",
+            ),
+        )
+        assert listed["status"] == "ok", (raw, listed)
+        assert listed["records"][0]["result"] is None, raw
+        read = _run_helper_request(
+            module,
+            _retrieval_request(
+                fixture,
+                artifact_op="read",
+                artifact_mount="workspace",
+                artifact_path="file.txt",
+            ),
+        )
+        assert read["status"] == "ok", (raw, read)
+        assert read["records"][0]["result"] is None, raw
+        paged = _run_helper_request(
+            module,
+            _retrieval_request(
+                fixture,
+                include_logs=True,
+                log_offset=0,
+                log_limit=4,
+            ),
+        )
+        assert paged["status"] == "ok", (raw, paged)
+        assert paged["records"][0]["result"] is None, raw
+        encoded = module._encode_result(paged)
+        json.loads(
+            encoded.decode("utf-8"),
+            parse_constant=reject_constant,
+        )
+
+
 def test_log_paging_reconstruction_and_eof_boundaries(tmp_path):
     module = _load_helper_module()
     fixture = _retrieval_fixture(module, tmp_path, job_id="job-logs")
@@ -7922,6 +8070,129 @@ def test_log_paging_reconstruction_and_eof_boundaries(tmp_path):
         ),
         "settings_missing",
     )
+
+
+def test_log_paging_retries_transient_empty_pread(tmp_path, monkeypatch):
+    module = _load_helper_module()
+    fixture = _retrieval_fixture(
+        module, tmp_path, job_id="job-pread-retry"
+    )
+    payload = b"hello world\n"
+    (fixture["state_dir"] / "slurm-42.out").write_bytes(payload)
+    real_pread = module._pread_log_bytes
+    calls = []
+
+    def flaky_pread(fd, offset, count):
+        calls.append((offset, count))
+        if len(calls) == 1:
+            return b""
+        return real_pread(fd, offset, count)
+
+    monkeypatch.setattr(module, "_pread_log_bytes", flaky_pread)
+    first = _run_helper_request(
+        module,
+        _retrieval_request(
+            fixture,
+            include_logs=True,
+            log_offset=0,
+            log_limit=4,
+        ),
+    )
+    assert first["status"] == "ok", first
+    assert len(calls) == 2
+    first_record = first["records"][0]
+    assert first_record["stdout"] == "hell"
+    assert first_record["stdout_offset"] == 0
+    assert first_record["stdout_next_offset"] == 4
+    assert first_record["stdout_size"] == len(payload)
+    assert first_record["stdout_eof"] is False
+    assert first_record["stdout_complete"] is False
+    assert first_record["stdout_truncated"] is True
+    second = _run_helper_request(
+        module,
+        _retrieval_request(
+            fixture,
+            include_logs=True,
+            log_offset=4,
+            log_limit=4,
+        ),
+    )
+    assert second["status"] == "ok", second
+    second_record = second["records"][0]
+    assert second_record["stdout"] == "o wo"
+    assert second_record["stdout_next_offset"] == 8
+    assert second_record["stdout_complete"] is False
+
+
+def test_log_paging_rejects_persistent_empty_pread(tmp_path, monkeypatch):
+    module = _load_helper_module()
+    fixture = _retrieval_fixture(
+        module, tmp_path, job_id="job-pread-stuck"
+    )
+    (fixture["state_dir"] / "slurm-42.out").write_bytes(b"abcdefghij")
+    calls = []
+
+    def empty_pread(fd, offset, count):
+        calls.append((offset, count))
+        return b""
+
+    monkeypatch.setattr(module, "_pread_log_bytes", empty_pread)
+    result = _run_helper_request(
+        module,
+        _retrieval_request(
+            fixture,
+            include_logs=True,
+            log_offset=0,
+            log_limit=4,
+        ),
+    )
+    assert result["status"] == "rejected", result
+    assert result["code"] == "logs_unavailable", result
+    assert result["records"] == []
+    assert len(calls) == 2
+
+
+def test_log_paging_truncation_at_or_below_offset_is_eof(
+    tmp_path, monkeypatch
+):
+    module = _load_helper_module()
+    fixture = _retrieval_fixture(
+        module, tmp_path, job_id="job-pread-truncate"
+    )
+    out_path = fixture["state_dir"] / "slurm-42.out"
+    payload = b"x" * 100
+    for new_size in (50, 20):
+        out_path.write_bytes(payload)
+        calls = []
+
+        def truncating_pread(
+            fd, offset, count, target=new_size, path=out_path
+        ):
+            calls.append((offset, count))
+            os.truncate(str(path), target)
+            return b""
+
+        with monkeypatch.context() as patch:
+            patch.setattr(module, "_pread_log_bytes", truncating_pread)
+            result = _run_helper_request(
+                module,
+                _retrieval_request(
+                    fixture,
+                    include_logs=True,
+                    log_offset=50,
+                    log_limit=4,
+                ),
+            )
+        assert result["status"] == "ok", result
+        assert len(calls) == 1
+        record = result["records"][0]
+        assert record["stdout"] == ""
+        assert record["stdout_offset"] == 50
+        assert record["stdout_size"] == new_size
+        assert record["stdout_next_offset"] == new_size
+        assert record["stdout_eof"] is True
+        assert record["stdout_complete"] is True
+        assert record["stdout_truncated"] is False
 
 
 def test_log_paging_wire_validation_and_legacy_tail_unchanged(tmp_path):

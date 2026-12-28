@@ -4490,7 +4490,7 @@ ARTIFACT_PATH_MAX_BYTES = 1024
 ARTIFACT_PATH_COMPONENT_MAX_BYTES = 255
 ARTIFACT_MAX_DEPTH = 8
 ARTIFACT_MAX_SCAN_ENTRIES = 5000
-ARTIFACT_CURSOR_MAX_CHARS = 2048
+ARTIFACT_CURSOR_MAX_CHARS = 4096
 ARTIFACT_LIST_PARSER_VERSION = "computemcp-slurm-artifact-list-v1"
 ARTIFACT_READ_PARSER_VERSION = "computemcp-slurm-artifact-read-v1"
 _ARTIFACT_MOUNT_RE = re.compile(r"^(workspace|data_[A-Za-z0-9_-]{16,64})$")
@@ -4955,22 +4955,47 @@ def _validate_log_state_dir(settings_path, managed_job_id):
 
 
 def _summarize_result_payload(payload):
-    if not isinstance(payload, dict):
+    try:
+        if not isinstance(payload, dict):
+            return None
+        result = {}
+        for key in (
+            "version",
+            "job_id",
+            "slurm_job_id",
+            "exit_code",
+            "state",
+            "finished_at",
+        ):
+            if key not in payload:
+                continue
+            value = payload[key]
+            if key in ("version", "exit_code"):
+                if type(value) is not int:
+                    return None
+                result[key] = value
+            elif key == "finished_at":
+                if type(value) is int:
+                    result[key] = value
+                elif type(value) is float:
+                    if not math.isfinite(value):
+                        return None
+                    result[key] = value
+                else:
+                    return None
+            elif type(value) is str:
+                if len(value) > 256:
+                    continue
+                try:
+                    value.encode("utf-8")
+                except UnicodeEncodeError:
+                    return None
+                result[key] = value
+            else:
+                return None
+        return result or None
+    except Exception:
         return None
-    result = {}
-    for key in ("version", "job_id", "slurm_job_id", "exit_code", "state", "finished_at"):
-        if key not in payload:
-            continue
-        value = payload[key]
-        if key in ("version", "exit_code"):
-            if isinstance(value, int) and not isinstance(value, bool):
-                result[key] = value
-        elif key == "finished_at":
-            if isinstance(value, (int, float)) and not isinstance(value, bool):
-                result[key] = value
-        elif isinstance(value, str) and len(value) <= 256:
-            result[key] = value
-    return result or None
 
 
 def _read_log_result(state_dir):
@@ -4992,25 +5017,26 @@ def _read_guarded_result(state_dir, expected_job_id, expected_scheduler_id):
         raw, _truncated = _read_bounded_log_file(
             os.path.join(state_dir, "result.json"), _LOG_RESULT_BYTES
         )
-    except (RequestRejected, OSError):
-        return None
-    if raw is None:
-        return None
-    try:
-        payload = json.loads(raw.decode("utf-8"))
+        if raw is None:
+            return None
+        payload = _load_strict_json_object(raw)
+        if payload is None:
+            return None
+        if "job_id" in payload and payload.get("job_id") != expected_job_id:
+            return None
+        if (
+            expected_scheduler_id is not None
+            and "slurm_job_id" in payload
+            and payload.get("slurm_job_id") != expected_scheduler_id
+        ):
+            return None
+        summary = _summarize_result_payload(payload)
+        if summary is None:
+            return None
+        _encode_result(summary)
+        return summary
     except Exception:
         return None
-    if not isinstance(payload, dict):
-        return None
-    if "job_id" in payload and payload.get("job_id") != expected_job_id:
-        return None
-    if (
-        expected_scheduler_id is not None
-        and "slurm_job_id" in payload
-        and payload.get("slurm_job_id") != expected_scheduler_id
-    ):
-        return None
-    return _summarize_result_payload(payload)
 
 
 def _validate_retrieval_state_dir(settings_path, managed_job_id):
@@ -5072,7 +5098,11 @@ def _verify_settings_file_retrieval(settings_path, managed_job_id):
         raise RequestRejected("settings_insecure")
     if st.st_size <= 0 or st.st_size > MAX_SETTINGS_BYTES:
         raise RequestRejected("settings_invalid")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
     try:
         fd = os.open(path, flags)
     except FileNotFoundError:
@@ -5131,7 +5161,11 @@ def _load_retrieval_data_plan(state_dir, expected_data_plan_digest):
         or st.st_size > _DATA_PLAN_MAX_BYTES
     ):
         raise RequestRejected("data_plan_invalid")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
     try:
         fd = os.open(path, flags)
     except FileNotFoundError:
@@ -5352,18 +5386,43 @@ def _paginate_log_stream(state_dir, scheduler_id, suffix, offset, limit):
             next_offset = size
         else:
             remaining = size - offset
-            if remaining <= limit:
-                raw_page = _pread_log_bytes(fd, offset, remaining)
-                if not raw_page:
-                    next_offset = size
-                else:
-                    next_offset = offset + len(raw_page)
-            else:
-                window_length = min(remaining, limit + LOG_ANSI_CSI_MAX_BYTES)
-                window = _pread_log_bytes(fd, offset, window_length)
-                if not window:
+            read_count = (
+                remaining
+                if remaining <= limit
+                else min(remaining, limit + LOG_ANSI_CSI_MAX_BYTES)
+            )
+            window = _pread_log_bytes(fd, offset, read_count)
+            if not window:
+                try:
+                    fst = os.fstat(fd)
+                except OSError:
+                    raise RequestRejected("logs_unavailable")
+                new_size = fst.st_size
+                if new_size <= offset:
+                    size = new_size
                     raw_page = b""
-                    next_offset = size
+                    next_offset = new_size
+                else:
+                    size = new_size
+                    remaining = size - offset
+                    read_count = (
+                        remaining
+                        if remaining <= limit
+                        else min(
+                            remaining, limit + LOG_ANSI_CSI_MAX_BYTES
+                        )
+                    )
+                    window = _pread_log_bytes(fd, offset, read_count)
+                    if not window:
+                        raise RequestRejected("logs_unavailable")
+                    raw_page = None
+            else:
+                raw_page = None
+            if raw_page is None:
+                remaining = size - offset
+                if remaining <= limit:
+                    raw_page = window
+                    next_offset = offset + len(raw_page)
                 else:
                     cut = _log_page_safe_cut(window, limit)
                     if cut < 1:
