@@ -52,7 +52,7 @@ _DATA_HANDLE_RE = re.compile(r"^data_[A-Za-z0-9_-]{16,64}$")
 ARTIFACT_MOUNT_RE: Final = re.compile(
     r"^(workspace|data_[A-Za-z0-9_-]{16,64})$"
 )
-ARTIFACT_CURSOR_MAX_CHARS: Final[int] = 2048
+ARTIFACT_CURSOR_MAX_CHARS: Final[int] = 4096
 ARTIFACT_PATH_MAX_BYTES: Final[int] = 1024
 ARTIFACT_PATH_COMPONENT_MAX_BYTES: Final[int] = 255
 ARTIFACT_LIST_DEFAULT_LIMIT: Final[int] = 50

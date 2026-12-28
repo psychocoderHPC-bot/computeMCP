@@ -283,7 +283,7 @@ root-mode coverage where the provisioned environment supports it):
 | Permissive and foreign-owned sources | Real approval, proactive grant, and a data-mounted job accept final directories owned by another user and sources under non-setgid group/world-writable or symlinked ancestors (canonical path stored and mounted); readable-but-not-writable final directories accept `ro` while `rw` requires actual write access; rw write/persistence works; ownership alone never restricts access. |
 | Conflict and failure | File source, managed-home/system/workspace collision, unsafe path/delimiter, protected path and unknown/foreign handle are rejected before submission; missing source at runtime startup fails without creating an empty host directory; unreadable/noncanonical final sources and nested mountpoints fail closed while permissive/foreign-owned/symlinked ancestors are accepted. |
 | Headless | Real headless command reads input, writes output, runs with `cwd` under a selected output mount destination, returns correct logs/exit status and writes no SSH endpoint requirement; coexist with existing workspace selection. |
-| Headless retrieval | Completed headless job artifacts from workspace and selected data handle list/download with exact current bytes and `sha256`, including large files and mutations after completion; traversal/absolute/symlink rejection; logs over 32 KiB reconstructed by raw-offset paging with nonzero exit/result; foreign/unrecorded/revoked grants and shared-workspace revocation fail closed; expired/missing state and closed route return safe codes; owner-only no administrator bypass; old manifest capability gate; no second job allocation; Docker/Apptainer × host-key `off`/`secured` cells and both direct/mux transports. |
+| Headless retrieval | Completed headless job artifacts from recorded workspace and selected data handle list/download with exact current bytes and `sha256`, including large files and mutations after completion; list/cursor pagination; traversal/absolute/symlink rejection; logs over 32 KiB reconstructed by raw-offset paging with nonzero exit/result; MCP stdio list/download/log paging; foreign-client 404, unrecorded mount, revoked grants and shared-workspace revocation fail closed; expired/missing state and closed route return safe codes; old manifest capability gate; no second job allocation; runs on the provisioned `live` target in each Docker/Apptainer × host-key `off`/`secured` stack cell. This scenario does not send an administrator token or exercise a direct-transport target; owner-only administrator-bypass denial is covered by the offline unit suite. |
 | Shared | Grant the same input to all eligible shared clients; start via MCP and reuse via CLI with identical handles; empty/different selection conflicts; missing grant and later policy audience change deny access, including jobless operations; per-client attach ledger is enforced. |
 | Cancellation and revocation | Cancel pending request; deny another; revoke approved grant; approved request remains historical; new submits fail. Running private job retains its frozen mount until explicit cancellation, with affected queued/in-flight/running IDs reported; shared revocation closes affected gateway sessions and reports running-process caveat. |
 | Queued revocation | Hold/saturate a real Slurm job, revoke before activation, release capacity; startup is refused and the user marker file is never written. Do not fake this solely by calling a validator. |
@@ -291,15 +291,20 @@ root-mode coverage where the provisioned environment supports it):
 | CLI/MCP parity | Invoke actual `computeMCP-gatewayctl` repeatable `--data-handle` flags and MCP stdio tools; compare preview/start metadata and observed filesystem behavior; exercise both private/shared start kinds, both dry-run paths and preset-alias private start. |
 
 Headless artifact/log retrieval live coverage (`tests_live/test_headless_artifacts.py`)
-runs on the same Docker/Apptainer × host-key `off`/`secured` matrix and
-checks recorded workspace and data-handle exact bytes/sha256, list bounds and
-pagination, current-bytes mutations after completion, >32 KiB stdout/stderr
-paging and nonzero/result metadata, traversal/absolute/symlink fixtures,
-foreign/unrecorded/revoked/shared-workspace revocation, expired/missing-state
-and closed-route safe codes, old deployed manifest capability gating, MCP
-stdio tools and unchanged `job_list`/Slurm ids. Diagnostics capture sanitized
-retrieval metadata without copying artifact bytes, research contents or
-secrets.
+runs on the provisioned `live` target in each Docker/Apptainer × host-key
+`off`/`secured` stack cell and checks recorded workspace and data-handle exact
+bytes/sha256, list/cursor pagination, current-bytes mutations after completion,
+>32 KiB stdout/stderr paging and nonzero/result metadata,
+traversal/absolute/symlink fixtures, foreign-client 404, unrecorded mount,
+revoked-grant/shared-workspace revocation, expired/missing-state and
+closed-route safe codes, old deployed manifest capability gating, MCP stdio
+list/download/log-paging tools and unchanged `job_list`/Slurm ids. This file
+uses only the `live` target and does not exercise a direct-transport target or
+an administrator token; owner-only administrator-bypass denial is asserted in
+the offline unit suite. Diagnostics in `scripts/ci/live_stack/run.sh` capture
+gateway/target state, data activation artifacts and Slurm job logs without
+copying artifact bytes or research contents; there is no dedicated
+retrieval-metadata capture.
 
 Diagnostics capture activation artifacts (plan/request/decision metadata and
 sanitized helper output) without copying research contents or secrets; fixture

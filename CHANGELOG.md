@@ -101,7 +101,7 @@ semantic versioning.
   gateway cleanup; changed, added or removed files after completion are
   visible, and mid-read or between-page mutation returns `artifact_changed`.
   Artifact listing is bounded to 5000 entries and depth 8 with canonical
-  base64url cursors <= 2048 chars, page size 1..100; artifact read pages are
+  base64url cursors <= 4096 chars, page size 1..100; artifact read pages are
   1..65536 bytes; log paging cuts only at valid UTF-8 scalar boundaries or
   bounded ANSI CSI sequences (1024-byte cap, raw page at most `limit + 1024`
   only to complete a CSI starting at the page offset), reconstructs full

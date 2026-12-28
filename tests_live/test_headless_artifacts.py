@@ -17,6 +17,7 @@ import importlib.util
 import json
 import os
 import shlex
+import shutil
 import sys
 import tempfile
 import tomllib
@@ -815,8 +816,15 @@ exit 7
         )
         first_version = first_page["artifact_version"]
         assert first_page["next_offset"] == 65536
+        # Advance mtime explicitly so the size/dev/ino/mtime/ctime version
+        # token differs even on coarse timestamp filesystems.
+        original_data_large_stat = data_large.stat()
         data_large.unlink()
         data_large.write_bytes(b"Z" * 131072)
+        mutated_mtime = original_data_large_stat.st_mtime_ns + 10_000_000_000
+        os.utime(data_large, ns=(mutated_mtime, mutated_mtime))
+        assert data_large.stat().st_size == original_data_large_stat.st_size
+        assert data_large.stat().st_mtime_ns != original_data_large_stat.st_mtime_ns
         changed_page = await _artifact_request(
             http,
             live,
@@ -1009,7 +1017,7 @@ async def test_headless_artifacts_expired_state_route_closed_and_old_manifest(
         assert state_dir.is_dir(), state_dir
         backup = state_dir.with_name(f"{state_dir.name}-artifact-backup")
         if backup.exists():
-            backup.rename(state_dir)
+            shutil.rmtree(backup)
         state_dir.rename(backup)
         try:
             expired = await _artifact_request(
@@ -1017,7 +1025,10 @@ async def test_headless_artifacts_expired_state_route_closed_and_old_manifest(
             )
             _assert_http_error(expired, 409, {"job_expired"})
         finally:
-            backup.rename(state_dir)
+            if backup.exists():
+                if state_dir.exists():
+                    shutil.rmtree(state_dir)
+                backup.rename(state_dir)
 
         # Route closed pre-dispatch -> structured 503 job_unavailable.
         await _stop_live_route(http, operator)

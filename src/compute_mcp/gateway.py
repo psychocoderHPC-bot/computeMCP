@@ -237,7 +237,7 @@ JOB_WAIT_MAX_TIMEOUT = 86400.0
 _ARTIFACT_MOUNT_RE = re.compile(r"^(workspace|data_[A-Za-z0-9_-]{16,64})$")
 _ARTIFACT_PATH_MAX_BYTES = 1024
 _ARTIFACT_PATH_COMPONENT_MAX_BYTES = 255
-_ARTIFACT_CURSOR_MAX_CHARS = 2048
+_ARTIFACT_CURSOR_MAX_CHARS = 4096
 _ARTIFACT_BASE64URL_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _ARTIFACT_LIST_DEFAULT_LIMIT = 50
 _ARTIFACT_LIST_MIN_LIMIT = 1
@@ -554,7 +554,9 @@ def _decode_artifact_cursor(value: object) -> str | None:
     return after
 
 
-def _query_value_single(request: web.Request, name: str) -> str | None:
+def _query_value_single(
+    request: web.Request, name: str, *, allow_empty: bool = False
+) -> str | None:
     query = request.query
     getall = getattr(query, "getall", None)
     if callable(getall):
@@ -570,7 +572,7 @@ def _query_value_single(request: web.Request, name: str) -> str | None:
             "invalid_request", f"'{name}' query parameter must occur once"
         )
     value = values[0]
-    if not isinstance(value, str) or value == "":
+    if not isinstance(value, str) or (value == "" and not allow_empty):
         raise PolicyError(
             "invalid_request", f"'{name}' query parameter is invalid"
         )
@@ -644,7 +646,7 @@ def _parse_job_artifacts_query(request: web.Request) -> dict[str, Any]:
     if path is None:
         raise PolicyError("invalid_request", "path is invalid")
     recursive = _query_strict_bool(request, "recursive", default=False)
-    cursor = _query_value_single(request, "cursor")
+    cursor = _query_value_single(request, "cursor", allow_empty=True)
     if cursor is not None and _decode_artifact_cursor(cursor) is None:
         raise PolicyError("invalid_cursor", "cursor is invalid")
     limit = _query_decimal_int(
@@ -750,10 +752,26 @@ def _clean_retrieval_result(
         "state",
         "finished_at",
     ):
+        if key not in raw_result:
+            continue
         value = raw_result.get(key)
-        if isinstance(value, (str, int, float)) and not isinstance(value, bool):
-            if isinstance(value, str) and len(value) > 256:
-                continue
+        if key in ("version", "exit_code"):
+            if type(value) is not int:
+                return None
+            clean[key] = value
+        elif key == "finished_at":
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                return None
+            if isinstance(value, float) and not math.isfinite(value):
+                return None
+            clean[key] = value
+        else:
+            if not isinstance(value, str) or len(value) > 256:
+                return None
+            try:
+                value.encode("utf-8")
+            except UnicodeEncodeError:
+                return None
             clean[key] = value
     return clean or None
 
@@ -913,6 +931,8 @@ def _validate_artifact_read_record(
             raise _RetrievalMalformed()
         if offset < size and bytes_read == 0:
             raise _RetrievalMalformed()
+    if next_offset > size:
+        raise _RetrievalMalformed()
     if offset >= size:
         if bytes_read != 0 or next_offset != size:
             raise _RetrievalMalformed()
@@ -1142,6 +1162,8 @@ def _operation_from_path(path: str) -> str | None:
         parts = path.strip("/").split("/")
         if len(parts) == 4 and parts[3] == "artifacts":
             return "job_artifacts"
+        if len(parts) == 4 and parts[3] == "logs":
+            return "job_logs"
         if (
             len(parts) == 5
             and parts[3] == "artifacts"
@@ -15299,9 +15321,10 @@ class Gateway:
         return web.json_response({"jobs": self.list_jobs(client, target)})
 
     async def h_job_logs(self, request: web.Request) -> web.Response:
+        self._begin_audit(request, None, None, "job_logs")
         client = self._auth(request)
+        request["audit_context"]["principal"] = client.client_id
         job_id = request.match_info["job_id"]
-        self._begin_audit(request, client, None, "job_logs")
         stream = request.query.get("stream", "both")
         try:
             record = self._authorized_log_job(client, job_id)

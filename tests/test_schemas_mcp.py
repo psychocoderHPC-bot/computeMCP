@@ -939,7 +939,7 @@ def test_artifact_request_boundaries() -> None:
     )
     _invalid(
         JobArtifactsRequest,
-        {"job_id": "J7", "mount": "workspace", "cursor": "x" * 2049},
+        {"job_id": "J7", "mount": "workspace", "cursor": "x" * 4097},
     )
     _invalid(
         JobArtifactsRequest,
@@ -1045,7 +1045,7 @@ def test_defaults_and_explicit_field_values_match_handler_contract() -> None:
     )
     assert download.path == "a.txt"
     assert ARTIFACT_READ_DEFAULT_LIMIT == 65536
-    assert ARTIFACT_CURSOR_MAX_CHARS == 2048
+    assert ARTIFACT_CURSOR_MAX_CHARS == 4096
     wait = JobWaitRequest.model_validate({"job_id": "J7"})
     assert wait.timeout == 30.0
     session = SessionCreateRequest.model_validate({"target": "rosi"})

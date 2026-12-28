@@ -506,7 +506,7 @@ def test_helper_list_long_path_cursor_exceeds_512_chars(tmp_path):
     cursor = first["next_cursor"]
     assert cursor is not None
     assert len(cursor) > 512
-    assert len(cursor) <= 2048
+    assert len(cursor) <= 4096
     assert _decode_cursor(cursor) == {"v": 1, "after": relative_long}
 
     second = _record_of(
@@ -520,6 +520,49 @@ def test_helper_list_long_path_cursor_exceeds_512_chars(tmp_path):
     assert [entry["path"] for entry in second["entries"]] == [
         f"{relative_parent}/z.txt"
     ]
+
+
+def test_helper_list_quote_heavy_path_cursor_exceeds_2048_chars(tmp_path):
+    info = _make_helper_job(tmp_path)
+    base_components = ['"' * 21 for _ in range(45)]
+    base = "/".join(base_components)
+    base_dir = info.workspace
+    for component in base_components:
+        base_dir = base_dir / component
+        base_dir.mkdir()
+    quote_name = '"' * 21
+    quote_path = f"{base}/{quote_name}"
+    assert len(quote_path.encode("utf-8")) == 1011
+    assert len(quote_path.encode("utf-8")) <= 1024
+    (base_dir / quote_name).write_bytes(b"x")
+    (base_dir / "z.txt").write_bytes(b"z")
+
+    first = _record_of(
+        _helper_list(
+            info,
+            path=base,
+            artifact_entry_limit=1,
+        )
+    )
+    assert [entry["path"] for entry in first["entries"]] == [quote_path]
+    assert first["complete"] is False
+    cursor = first["next_cursor"]
+    assert cursor is not None
+    assert len(cursor) > 2048
+    assert len(cursor) <= 4096
+    assert _decode_cursor(cursor) == {"v": 1, "after": quote_path}
+
+    second = _record_of(
+        _helper_list(
+            info,
+            path=base,
+            artifact_entry_limit=1,
+            artifact_cursor=cursor,
+        )
+    )
+    assert [entry["path"] for entry in second["entries"]] == [f"{base}/z.txt"]
+    assert second["next_cursor"] is None
+    assert second["complete"] is True
 
 
 def test_helper_list_depth_and_scan_caps_mark_truncated(tmp_path):
@@ -2018,11 +2061,15 @@ async def test_artifact_list_query_validation_and_response_shape(tmp_path):
             ),
             ({"mount": "workspace", "path": "", "limit": ""}, "invalid_request"),
             (
+                {"mount": "workspace", "path": "", "cursor": ""},
+                "invalid_cursor",
+            ),
+            (
                 {"mount": "workspace", "path": "", "cursor": "bad*cursor"},
                 "invalid_cursor",
             ),
             (
-                {"mount": "workspace", "path": "", "cursor": "a" * 2049},
+                {"mount": "workspace", "path": "", "cursor": "a" * 4097},
                 "invalid_cursor",
             ),
             (
@@ -2085,6 +2132,90 @@ async def test_artifact_list_query_validation_and_response_shape(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_artifact_quote_heavy_cursor_http_and_mcp_bound(tmp_path):
+    env, transport, client = await _artifact_gateway(tmp_path)
+    try:
+        record = await _submit_terminal_headless(env, client)
+        quote_path = "/".join(['"' * 250 for _ in range(4)])
+        assert len(quote_path.encode("utf-8")) == 1003
+        quote_cursor = _canonical_cursor(quote_path)
+        assert 2048 < len(quote_cursor) <= 4096
+        seen_cursors: list[str] = []
+
+        def handler(request):
+            outcome = transport._default_artifact(request)
+            record_obj = outcome.records[0]
+            cursor = getattr(request, "artifact_cursor", None)
+            if cursor is None:
+                record_obj["entries"] = [
+                    {"path": quote_path, "type": "file", "size": 1}
+                ]
+                record_obj["next_cursor"] = quote_cursor
+                record_obj["truncated"] = False
+                record_obj["complete"] = False
+            else:
+                seen_cursors.append(cursor)
+                record_obj["entries"] = [
+                    {"path": "zz.txt", "type": "file", "size": 1}
+                ]
+                record_obj["next_cursor"] = None
+                record_obj["truncated"] = False
+                record_obj["complete"] = True
+            return outcome
+
+        transport.artifact_handler = handler
+        first = await _get(
+            client,
+            record.job_id,
+            "tok-alpaka",
+            "/artifacts",
+            {"mount": "workspace", "path": "", "limit": "1"},
+        )
+        assert first.status == 200, await first.text()
+        first_body = await first.json()
+        assert first_body["next_cursor"] == quote_cursor
+        assert first_body["complete"] is False
+        second = await _get(
+            client,
+            record.job_id,
+            "tok-alpaka",
+            "/artifacts",
+            {
+                "mount": "workspace",
+                "path": "",
+                "limit": "1",
+                "cursor": quote_cursor,
+            },
+        )
+        assert second.status == 200, await second.text()
+        second_body = await second.json()
+        assert second_body["entries"] == [
+            {"path": "zz.txt", "type": "file", "size": 1}
+        ]
+        assert second_body["next_cursor"] is None
+        assert second_body["complete"] is True
+        assert seen_cursors == [quote_cursor]
+        transport.artifact_handler = None
+
+        recording = _RecordingClient()
+        server = build_server(recording)
+        await server.call_tool(
+            "computeMCP_job_artifacts",
+            {
+                "job_id": record.job_id,
+                "mount": "workspace",
+                "cursor": quote_cursor,
+            },
+        )
+        _method, path, _body, params, _timeout = recording.calls[-1]
+        assert path == f"/v1/jobs/{record.job_id}/artifacts"
+        assert params["cursor"] == quote_cursor
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+
+@pytest.mark.asyncio
 async def test_artifact_list_result_cleaning_and_malformed_records(tmp_path):
     env, transport, client = await _artifact_gateway(tmp_path)
     try:
@@ -2134,6 +2265,73 @@ async def test_artifact_list_result_cleaning_and_malformed_records(tmp_path):
             assert response.status == 503, await response.text()
             assert (await response.json())["code"] == "job_unavailable"
         transport.artifact_handler = None
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+
+@pytest.mark.asyncio
+async def test_retrieval_result_cleaning_rejects_nonfinite_and_surrogates(
+    tmp_path,
+):
+    env, transport, client = await _artifact_gateway(tmp_path)
+    try:
+        record = await _submit_terminal_headless(env, client)
+
+        def base_result(**overrides):
+            value = {
+                "version": 1,
+                "job_id": record.job_id,
+                "slurm_job_id": record.slurm_job_id,
+                "exit_code": 0,
+                "state": "completed",
+                "finished_at": 1.0,
+            }
+            value.update(overrides)
+            return value
+
+        bad_results = [
+            base_result(finished_at=float("nan")),
+            base_result(finished_at=float("inf")),
+            base_result(finished_at=float("-inf")),
+            base_result(state="bad\ud800value"),
+            base_result(state="bad\udcffvalue"),
+            base_result(exit_code="0"),
+            base_result(version=True),
+            base_result(finished_at=True),
+            base_result(state=["completed"]),
+            base_result(state="s" * 257),
+            [base_result()],
+        ]
+        endpoints = (
+            ("/artifacts", {"mount": "workspace", "path": ""}),
+            ("/artifacts/read", {"mount": "workspace", "path": "file.txt"}),
+            ("/logs", {"offset": "0", "limit": "100"}),
+        )
+        for bad in bad_results:
+            transport.result_override = bad
+            for path, params in endpoints:
+                response = await _get(
+                    client, record.job_id, "tok-alpaka", path, params
+                )
+                text = await response.text()
+                assert response.status == 200, (path, bad, text)
+                body = json.loads(text)
+                assert body["result"] is None, (path, bad, body)
+
+        # Unknown extra keys with non-JSON values are not propagated.
+        transport.result_override = base_result(extra=float("nan"))
+        response = await _get(
+            client,
+            record.job_id,
+            "tok-alpaka",
+            "/artifacts",
+            {"mount": "workspace", "path": ""},
+        )
+        assert response.status == 200, await response.text()
+        body = await response.json()
+        assert body["result"] == base_result()
+        transport.result_override = None
     finally:
         await client.close()
         await env.gw.stop()
@@ -2319,6 +2517,48 @@ async def test_artifact_read_malformed_and_helper_outcome_mapping(tmp_path):
             "tok-alpaka",
             "/artifacts",
             {"mount": "workspace", "path": ""},
+        )
+        assert response.status == 503, await response.text()
+        assert (await response.json())["code"] == "job_unavailable"
+        transport.artifact_handler = None
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+
+@pytest.mark.asyncio
+async def test_artifact_read_rejects_next_offset_beyond_size(tmp_path):
+    env, transport, client = await _artifact_gateway(tmp_path)
+    try:
+        record = await _submit_terminal_headless(env, client)
+        page = b"hello?"
+
+        def handler(request):
+            outcome = transport._default_artifact(request)
+            record_obj = outcome.records[0]
+            record_obj["size"] = 5
+            record_obj["offset"] = 0
+            record_obj["next_offset"] = len(page)
+            record_obj["bytes_read"] = len(page)
+            record_obj["data_b64"] = base64.b64encode(page).decode("ascii")
+            record_obj["sha256"] = hashlib.sha256(page).hexdigest()
+            record_obj["eof"] = True
+            record_obj["complete"] = True
+            record_obj["truncated"] = False
+            return outcome
+
+        transport.artifact_handler = handler
+        response = await _get(
+            client,
+            record.job_id,
+            "tok-alpaka",
+            "/artifacts/read",
+            {
+                "mount": "workspace",
+                "path": "file.txt",
+                "offset": "0",
+                "limit": "10",
+            },
         )
         assert response.status == 503, await response.text()
         assert (await response.json())["code"] == "job_unavailable"
@@ -2600,6 +2840,45 @@ async def test_logs_paging_validation_and_outcome_status_mapping(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_logs_paging_data_handle_expected_digest_binding(tmp_path):
+    env, transport, client = await _artifact_gateway(tmp_path)
+    try:
+        base = await _submit_terminal_headless(env, client)
+        data_record = _with_data_selection(base)
+        env.gw._ensure_jobs().store.save_record(data_record)
+        response = await _get(
+            client,
+            data_record.job_id,
+            "tok-alpaka",
+            "/logs",
+            {"offset": "0", "limit": "100"},
+        )
+        assert response.status == 200, await response.text()
+        body = await response.json()
+        assert body["available"] is True
+        request_obj = transport.lifecycle_requests[-1]
+        expected_hex = data_record.data_plan_digest.split(":", 1)[1]
+        assert getattr(request_obj, "expected_data_plan_digest", None) == expected_hex
+
+        before = len(transport.lifecycle_requests)
+        transport.data_mounts_v1 = False
+        missing_capability = await _get(
+            client,
+            data_record.job_id,
+            "tok-alpaka",
+            "/logs",
+            {"offset": "0", "limit": "100"},
+        )
+        assert missing_capability.status == 409, await missing_capability.text()
+        assert (await missing_capability.json())["code"] == "unsupported_capability"
+        assert len(transport.lifecycle_requests) == before
+        transport.data_mounts_v1 = True
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+
+@pytest.mark.asyncio
 async def test_legacy_logs_preserved_parser_result_and_error_compatibility(tmp_path):
     env, transport, client = await _artifact_gateway(tmp_path)
     try:
@@ -2701,6 +2980,7 @@ def test_operation_from_path_maps_artifact_routes():
         _operation_from_path("/v1/jobs/job-abc/artifacts/read")
         == "job_artifact_read"
     )
+    assert _operation_from_path("/v1/jobs/job-abc/logs") == "job_logs"
     assert _operation_from_path("/v1/exec") == "exec"
     assert _operation_from_path("/v1/sessions") == "sessions"
 
@@ -2801,6 +3081,47 @@ async def test_audit_records_operations_without_paths_or_bytes(tmp_path, caplog)
             assert record.workspace_dir not in text
             assert "SUPER-SECRET-FILE-BYTES" not in text
         transport.artifact_handler = None
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+
+@pytest.mark.asyncio
+async def test_audit_logs_early_auth_failure_records_job_logs_without_data(
+    tmp_path, caplog
+):
+    env, transport, client = await _artifact_gateway(tmp_path)
+    try:
+        record = await _submit_terminal_headless(env, client)
+        transport.read_bytes = b"SUPER-SECRET-LOG-BYTES"
+        caplog.set_level(logging.INFO, logger="compute_mcp.gateway")
+        caplog.clear()
+        url = f"/v1/jobs/{record.job_id}/logs"
+        for params in (None, {"offset": "0", "limit": "100"}):
+            missing = await client.get(url, params=params or {})
+            assert missing.status == 401, await missing.text()
+            bad = await client.get(
+                url, headers=auth("bad-token"), params=params or {}
+            )
+            assert bad.status == 401, await bad.text()
+
+        audits = []
+        for log_record in caplog.records:
+            message = log_record.getMessage()
+            if message.startswith("slurm_audit "):
+                audits.append(json.loads(message[len("slurm_audit ") :]))
+        assert len(audits) >= 4
+        assert all(payload.get("operation") == "job_logs" for payload in audits)
+        assert all(payload.get("principal") is None for payload in audits)
+        assert all(payload.get("code") == "unauthorized" for payload in audits)
+        assert all(payload.get("http_status") == 401 for payload in audits)
+        for payload in audits:
+            text = json.dumps(payload, sort_keys=True)
+            assert "SUPER-SECRET-LOG-BYTES" not in text
+            assert record.job_id not in text
+            assert "path" not in payload
+            assert "bytes" not in payload
+            assert "job_id" not in payload
     finally:
         await client.close()
         await env.gw.stop()
@@ -3012,7 +3333,7 @@ async def test_mcp_models_constants_closed_schemas_and_tool_registration():
 
     for bad_cursor in (
         "",
-        "a" * 2049,
+        "a" * 4097,
         "abc=",
         "abc+/",
         "abc\n",
@@ -3025,9 +3346,9 @@ async def test_mcp_models_constants_closed_schemas_and_tool_registration():
             )
     assert (
         ArtifactsRequest(
-            job_id="job-1", mount="workspace", cursor="A" * 2048
+            job_id="job-1", mount="workspace", cursor="A" * 4096
         ).cursor
-        == "A" * 2048
+        == "A" * 4096
     )
     for bad_limit in (0, 101, True, 1.0, "5"):
         with pytest.raises(ValidationError):
@@ -3488,6 +3809,63 @@ async def test_mcp_download_tool_failures_leave_destination_and_no_temp(
         assert error.get("code") == "job_unavailable", error
     assert destination.read_bytes() == b"keep-me"
     assert stat.S_IMODE(destination.stat().st_mode) == 0o600
+    assert list(tmp_path.glob(".*.part")) == []
+
+
+@pytest.mark.asyncio
+async def test_mcp_download_tool_result_metadata_and_malformed_offset_page(
+    tmp_path,
+):
+    data = bytes(index % 251 for index in range(70000))
+    result_meta = {
+        "version": 1,
+        "job_id": "job-download1",
+        "slurm_job_id": "42",
+        "exit_code": 7,
+        "state": "failed",
+        "finished_at": 2.5,
+    }
+
+    def with_result(record, offset, query):
+        record["result"] = dict(result_meta)
+
+    client = _PageClient(data, override=with_result)
+    server = build_server(client)
+    destination = tmp_path / "result.bin"
+    payload = _tool_json(
+        await server.call_tool(
+            "computeMCP_job_artifact_download",
+            {
+                "job_id": "job-download1",
+                "mount": "workspace",
+                "path": "file.bin",
+                "local_path": str(destination),
+            },
+        )
+    )
+    assert destination.read_bytes() == data
+    assert payload["result"] == result_meta
+
+    def bad_offset(record, offset, query):
+        if offset > 0:
+            record["offset"] = offset - 1
+
+    bad_client = _PageClient(data, override=bad_offset)
+    bad_server = build_server(bad_client)
+    keep = tmp_path / "keep.bin"
+    keep.write_bytes(b"keep-me")
+    error = await _tool_error(
+        bad_server,
+        "computeMCP_job_artifact_download",
+        {
+            "job_id": "job-download1",
+            "mount": "workspace",
+            "path": "file.bin",
+            "local_path": str(keep),
+        },
+    )
+    assert error.get("code") == "job_unavailable", error
+    assert keep.read_bytes() == b"keep-me"
     assert list(tmp_path.glob(".*.part")) == []
 
 
