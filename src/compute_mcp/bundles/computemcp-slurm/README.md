@@ -457,6 +457,22 @@ gateway observes the request through `OBSERVE` and answers through the typed
 uses the typed `DATA_CREATE_SOURCE` helper operation over the same route when
 `data_source_create_v1` is advertised.
 
+**Active-mount verification.** Before any interactive container endpoint/ready
+publication (after Apptainer instance start or Docker start, before the SSH
+banner) and before a headless user command runs, each expected data mount is
+verified in the runtime namespace: `/proc/self/mountinfo` must contain exactly
+one exact mountpoint entry for the destination with matching `ro`/`rw` options,
+and `stat -Lc '%d:%i'` on the destination must equal the validated host source
+directory's device/inode. Missing/duplicate mountpoints, sandbox-local inode
+mismatches, access-mode mismatches, unreadable mountinfo/stat, or a missing
+headless working directory fail closed (`mount_not_active`,
+`mount_access_mismatch`, `mount_verify_unavailable`,
+`headless_cwd_unavailable`) before ready or user execution; data-enabled
+headless Apptainer runs start with `--pwd /` and verify before changing to the
+requested cwd. Docker headless runs receive a bounded 0600 verification spec
+mount at `/run/computemcp-mount-spec` and check it in the wrapper before `cd`
+or `exec`.
+
 **Source checks on the compute node.** After gateway approval canonicalizes
 a target root symlink and stores the canonical path, every source must exist,
 be a real directory, have `realpath` equal to the planned native path, be
@@ -499,17 +515,28 @@ not overlap `/root`, `/home/<container_user>`, `/computemcp`,
 destinations are rejected, as are selected sources overlapping each other or
 the home/workspace binds in contradictory modes (a read-only mount is not
 weakened by an overlapping read-write bind). A destination that already exists
-as a symlink, file, symlink ancestor or non-empty directory in the image or
-sandbox fails closed with `mount_path_conflict`. Docker images are inspected
-with a bounded `docker run --rm --network none --entrypoint /bin/sh` check;
-Apptainer sandbox trees are checked directly and clean SIFs with a bounded
-`apptainer exec` check. The helper never auto-relocates a conflicting
-destination. After validation, a writable Apptainer sandbox (`--writable`,
-which uses Apptainer's default layer without an overlay) gets only missing
-empty mountpoint directories created (including missing parents) through
-directory file descriptors with `O_NOFOLLOW`; existing empty directories are
-accepted and existing non-empty directories, files and symlinks remain
-`mount_path_conflict`. Created directories are recorded in a container-owned
+as a symlink, symlink ancestor or special file fails closed with
+`mount_path_conflict`; Docker images and clean SIFs also fail closed on any
+existing file, symlink or non-empty directory. Apptainer sandbox trees are
+checked directly and clean SIFs with a bounded `apptainer exec` check. For a
+persistent writable Apptainer sandbox (`--writable`, default layer without an
+overlay), a non-empty real directory or regular-file leaf at a data destination
+is treated as sandbox-local residue after all plan/source/destination/security
+validation passes: under the shared tracking lock it is atomically renamed
+(never copied or deleted) into `<sandbox-parent>/data-mount-quarantine/q-<UTC
+timestamp>-<owner>-<random>/payload`, with a strict 0600 `manifest.json`
+recording destination, job/deployment/sandbox identity and payload inode/dev.
+A new empty 0755 directory is then tracked and mounted; a structured
+`data mount warning [destination_quarantined]` reports the preserved path.
+Recovery reconciles interrupted manifest transactions idempotently and fails
+closed with `quarantine_state_invalid` on ambiguous or tampered state; symlink
+components, non-directory ancestors, nested filesystem boundaries, special
+files, cross-device bases and live tracking owners fail closed without moving
+content. Quarantine directories are never auto-deleted. The helper never
+auto-relocates a conflicting destination. After validation, a writable
+Apptainer sandbox gets missing empty mountpoint directories created (including
+missing parents) through directory file descriptors with `O_NOFOLLOW`;
+existing empty directories are accepted. Created directories are recorded in a container-owned
 sibling tracking file (`<sandbox>.data-mount-dirs.json`, mode 0600) bound to
 the sandbox path, deployment identity and generation, with strictly validated
 relative paths, owner/mode/size/shape checks and directory-fd `O_NOFOLLOW`

@@ -6,6 +6,20 @@ semantic versioning.
 
 ## [Unreleased]
 
+### Added
+
+- Persistent writable Apptainer sandbox data-mount conflicts now atomically
+  quarantine pre-existing sandbox-local directory/file leaves into
+  `<sandbox-parent>/data-mount-quarantine/q-*/payload` with a strict 0600
+  manifest, structured `destination_quarantined` warning, idempotent recovery
+  and fail-closed symlink/special-file/live-owner/cross-device/tamper checks;
+  clean SIF and Docker image content stays fail-closed. Every expected data
+  mount is verified active in the runtime namespace (`/proc/self/mountinfo`
+  mountpoint and ro/rw options plus destination source dev/inode) before
+  interactive ready/endpoint publication or headless user execution, with
+  data-enabled headless Apptainer runs entering the requested cwd only after
+  verification and Docker headless wrappers checking a read-only mount spec.
+
 ### Changed
 
 - Documented `computeMCP_exec` timeout and long-running command semantics in

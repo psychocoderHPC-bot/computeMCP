@@ -1161,6 +1161,26 @@ mounts.
 
 Validation and runtime enforcement:
 
+- Persistent writable Apptainer sandboxes automatically quarantine pre-existing
+  sandbox-local residue at a data destination leaf (directory or regular file)
+  by atomic same-filesystem rename into
+  `<sandbox-parent>/data-mount-quarantine/q-*/payload` with a strict 0600
+  `manifest.json` recording destination, identity and inode/dev metadata, then
+  create and track an empty 0755 mountpoint. Content is preserved, never
+  copied or deleted, and a structured `destination_quarantined` warning names
+  the manifest; interrupted quarantine transactions recover idempotently and
+  tampered/ambiguous state, symlinks, special files, live owners, cross-device
+  bases and clean-SIF/Docker existing content fail closed. Operators inspect
+  and clean quarantine directories manually; nothing is auto-deleted.
+- Before container ready/endpoint publication or headless user execution,
+  every expected data mount is verified active inside the runtime namespace:
+  exact `/proc/self/mountinfo` mountpoint plus `ro`/`rw` match and destination
+  inode/dev equal to the validated host source directory (`mount_not_active`,
+  `mount_access_mismatch`, `mount_verify_unavailable`). Data-enabled headless
+  Apptainer runs use `--pwd /` and change to the requested cwd only after
+  verification; Docker headless wrappers verify `/run/computemcp-mount-spec`
+  before `cd`/exec.
+
 - Sources must be existing absolute canonical directories that are readable
   and searchable (`R_OK`/`X_OK`) by the actual remote account; `rw` approval and
   grants additionally require actual final-directory write access (`W_OK`/`X_OK`),

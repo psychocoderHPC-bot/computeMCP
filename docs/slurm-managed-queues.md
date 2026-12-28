@@ -2430,6 +2430,30 @@ already-authorized visible mount (per-grant symlink confinement is not
 promised). A destination symlinked to an unapproved path or writable alias is a
 conflict.
 
+For persistent writable Apptainer sandboxes, a non-empty real directory or
+regular-file destination leaf is quarantined instead of rejected: after full
+plan/source/security validation, an atomic same-filesystem rename moves it to
+`<sandbox-parent>/data-mount-quarantine/q-<UTC>-<owner>-<random>/payload` with a
+bounded strict 0600 `manifest.json` (destination, job/deployment/sandbox
+identity, payload inode/dev, removed tracking paths), a structured
+`data mount warning [destination_quarantined]` report, and a fresh tracked
+0755 empty mountpoint. Recovery reconciles prepared/aborted/complete manifests
+idempotently; symlinks, non-directory ancestors, special files, filesystem
+boundaries, live tracking owners, tampered quarantine state and all clean-SIF
+or Docker existing content remain fail-closed `mount_path_conflict` or
+`quarantine_state_invalid`/`quarantine_failed` without deleting or copying
+content. Quarantine directories require manual operator inspection/cleanup.
+Before any interactive endpoint/ready publication or headless user command,
+each data destination is verified active in the runtime namespace: exact
+`/proc/self/mountinfo` mountpoint match, matching `ro`/`rw` options, and
+destination `stat -Lc '%d:%i'` equal to the validated host source directory;
+failures (`mount_not_active`, `mount_access_mismatch`,
+`mount_verify_unavailable`, `headless_cwd_unavailable`) stop the instance/container
+or fail the headless job before ready or user execution. Data-enabled headless
+Apptainer runs use `--pwd /` and verify before entering the requested cwd;
+Docker headless wrappers verify a read-only `/run/computemcp-mount-spec` mount
+before `cd`/exec.
+
 #### Shared jobs: audience intersection, frozen plan and attach ledger
 
 A shared job can be used by several clients, so private creator mounts are not

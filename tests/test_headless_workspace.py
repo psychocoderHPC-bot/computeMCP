@@ -47,6 +47,28 @@ BUNDLE_DIR = (
 HELPER = BUNDLE_DIR / "computemcp-slurm-ops.py"
 
 
+def _wrapper_source(container_text: str) -> str:
+    def segment(tag: str) -> str:
+        marker = "cat <<'%s'\n" % tag
+        start = container_text.index(marker) + len(marker)
+        end = container_text.index("\n%s\n" % tag, start)
+        return container_text[start:end]
+
+    verify_marker = "cat <<'DATA_VERIFY_SH'\n"
+    vstart = container_text.index(verify_marker) + len(verify_marker)
+    vend = container_text.index("\nDATA_VERIFY_SH\n", vstart)
+    verify = container_text[vstart:vend]
+    return (
+        segment("WRAPPER")
+        + "\n"
+        + verify
+        + "\n"
+        + segment("WRAPPER_MIDDLE")
+        + "\n"
+        + segment("WRAPPER_TAIL")
+    )
+
+
 def _headless_input(
     *,
     queue: str = "q1",
@@ -1033,11 +1055,7 @@ def test_headless_script_paths_skip_interactive_container_and_preserve_signal_rc
     assert "exit $?" in headless_block
     assert "headless-wrapper" in docker_run
     assert "docker_headless_wrapper_content" in container
-    wrapper_marker = "cat <<'WRAPPER'\n"
-    wrapper_start = container.index(wrapper_marker) + len(wrapper_marker)
-    wrapper = container[
-        wrapper_start : container.index("\nWRAPPER\n", wrapper_start)
-    ]
+    wrapper = _wrapper_source(container)
     assert "id -u" in wrapper
     assert "/run/computemcp-run.env" in wrapper
     assert "/run/computemcp-heartbeat" in wrapper
@@ -1869,14 +1887,11 @@ def test_headless_exec_wrapper_applies_staged_env_as_user(tmp_path):
     container = (
         BUNDLE_DIR / "computemcp-container.sh"
     ).read_text(encoding="utf-8")
-    marker = "cat <<'WRAPPER'\n"
-    start = container.index(marker) + len(marker)
-    end = container.index("\nWRAPPER\n", start)
     env_file = tmp_path / "run.env"
     env_file.write_bytes(b"FOO=bar\0PATH=/usr/bin:/bin\0")
     wrapper = tmp_path / "computemcp-headless-exec"
     wrapper.write_text(
-        container[start:end].replace(
+        _wrapper_source(container).replace(
             "/run/computemcp-run.env", str(env_file)
         )
         + "\n",
@@ -2109,6 +2124,10 @@ DATA_MOUNT_PATHS=()
 DATA_MOUNT_SOURCES=()
 DATA_MOUNT_ACCESS=()
 load_run_spec() {{ RUN_ARGV=(/bin/true); RUN_CWD=/home/ubuntu; }}
+apptainer_headless_pwd_and_cmd() {{
+    APPTAINER_PWD_ARGS=(--pwd "$1")
+    APPTAINER_EXEC_CMD=("${{USER_CMD_ENV[@]}}" "${{RUN_ARGV[@]}}")
+}}
 validate_workspace_mount() {{ :; }}
 setup_gpu_args() {{ GPU_ARGS=(); }}
 build_run_env_args() {{ RUN_ENV_ARGS=("HOME=/home/ubuntu"); }}
@@ -2159,10 +2178,7 @@ def _headless_wrapper_script(tmp_path):
     container = (
         BUNDLE_DIR / "computemcp-container.sh"
     ).read_text(encoding="utf-8")
-    marker = "cat <<'WRAPPER'\n"
-    start = container.index(marker) + len(marker)
-    end = container.index("\nWRAPPER\n", start)
-    wrapper_text = container[start:end]
+    wrapper_text = _wrapper_source(container)
     env_file = tmp_path / "run.env"
     heartbeat = tmp_path / "heartbeat"
     lock = tmp_path / "job.lock"

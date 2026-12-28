@@ -908,8 +908,14 @@ Data-directory access is a separate explicit flow from job/queue policy:
    variables for data-enabled starts. Protected destinations, managed
    home/workspace overlaps, duplicate/overlapping destinations and
    contradictory overlapping source modes are rejected (`mount_path_conflict`)
-   without auto-relocation. Headless `cwd` may be under selected mount
-   destinations.
+   without auto-relocation. Persistent writable Apptainer sandbox residue at a
+   destination leaf is atomically quarantined with a manifest (preserved, not
+   deleted) and a fresh empty tracked directory; Docker and clean SIF content
+   stay fail-closed. Before ready/endpoint or headless execution, each expected
+   mount is verified active in the namespace via `/proc/self/mountinfo`
+   mountpoint/access options and destination source inode/dev equality, so a
+   missing bind cannot silently use the sandbox-local path. Headless `cwd` may
+   be under selected mount destinations and is entered only after verification.
 5. Revocation/release is idempotent and reports affected `queued`,
    `in_flight` and `running` jobs separately. It blocks future submissions and
    pre-activation queued startup, denies new shared attaches and closes

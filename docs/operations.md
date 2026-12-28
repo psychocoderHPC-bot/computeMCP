@@ -608,6 +608,24 @@ data mounts use the MCP/HTTP paths; no extra CLI headless mount flags are
 invented. The target route must be open for approval source probes and for
 submission; `computeMCP-slurm` remains read-only and rejects native submission.
 
+### Quarantine of sandbox-local data destinations
+
+Persistent writable Apptainer sandboxes atomically move pre-existing
+sandbox-local data-destination content into
+`<sandbox-parent>/data-mount-quarantine/q-<timestamp>-<owner>-<random>/` and
+preserve it at `payload` with a `manifest.json` (destination, sandbox/job
+identity, inode/dev metadata, removed tracking paths). The job log carries a
+structured `data mount warning [destination_quarantined]` line naming the
+quarantine directory and manifest. Nothing is copied or deleted, and quarantine
+directories are never auto-removed: inspect the manifest to recover files,
+then remove the `q-*` directory manually when retention is no longer needed
+and account for disk usage under the client sandbox parent. Interrupted
+transactions are reconciled on the next prepare; ambiguous or tampered
+quarantine state, symlinks, special files and live owners fail closed without
+touching content. Before ready/endpoint or headless execution, every data
+destination must verify as an active bind mount with matching access mode and
+host source device/inode; failures stop the container before user code runs.
+
 ## Environments
 
 The environments of a target (see
