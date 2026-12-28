@@ -469,3 +469,71 @@ def test_job_script_recovers_home_and_user_before_compute_hook(tmp_path):
     assert marker.read_text(encoding="utf-8").splitlines() == [
         f"{entry.pw_dir}|{entry.pw_name}|load apptainer"
     ]
+
+
+def test_managed_fakeroot_login_prepare_deferred_and_compute_wait_serializes(
+    tmp_path,
+):
+    path, config, target = D._load(tmp_path)
+    plan = D._plan(config, queue="q1")
+    tools = D._make_tools(tmp_path)
+    layout = D.environment_deployment_layout(
+        target, "q1", "dev", principal="alpaka"
+    )
+    writable = Path(layout.private_sandbox)
+    writable.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = Path(str(writable) + ".lock")
+    home = Path(layout.private_home)
+    with lock_path.open("a+") as held:
+        fcntl.flock(held.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for index in range(3):
+            job_id = f"managed-wait-{index}"
+            env, _settings, state = D._env_for(
+                target,
+                plan,
+                tmp_path,
+                tools,
+                job_id=job_id,
+                extra={"COMPUTEMCP_DEFER_APPTAINER_WRITABLE": "1"},
+            )
+            prepared = D._prepare(env, tmp_path, job_id)
+            assert prepared.returncode == 0, prepared.stderr
+            assert (state / "writable-deferred").is_file()
+            assert not writable.exists(), "login prepare mutated writable sandbox"
+            assert not home.exists(), "login prepare mutated host home"
+        fcntl.flock(held.fileno(), fcntl.LOCK_UN)
+
+    writable.mkdir(parents=True, exist_ok=True)
+    counter = tmp_path / "writer-counter"
+    counter.write_text("0 0", encoding="utf-8")
+    events = tmp_path / "writer-events.log"
+    procs = []
+    for index in range(3):
+        root = tmp_path / f"compute-{index}"
+        root.mkdir()
+        env = D._writer_contention_env(
+            root,
+            job_id=f"compute-{index}",
+            writable=writable,
+            counter=counter,
+            events=events,
+        )
+        procs.append(
+            subprocess.Popen(
+                ["bash", str(D.JOB)],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+        )
+    results = [proc.communicate(timeout=30) for proc in procs]
+    assert [proc.returncode for proc in procs] == [0, 0, 0], results
+    assert all("remained busy" not in stderr for _out, stderr in results)
+    assert any(
+        "Writable sandbox" in stderr and "waiting" in stderr
+        for _out, stderr in results
+    )
+    cur, peak = map(int, counter.read_text(encoding="utf-8").split())
+    assert cur == 0
+    assert peak == 1

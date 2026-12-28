@@ -2708,3 +2708,196 @@ def test_container_v2_layout_rejects_revision_generation_mismatch_and_newlines(
         assert result.returncode == 2, (label, result.stdout, result.stderr)
         assert expected in result.stderr, (label, result.stderr)
         assert not storage.exists(), label
+
+
+def _writer_contention_env(
+    root: Path,
+    *,
+    job_id: str,
+    writable: Path,
+    counter: Path,
+    events: Path,
+    wait_seconds: str = "20",
+) -> dict[str, str]:
+    bundle = root / "bundle"
+    bundle.mkdir()
+    container = bundle / "computemcp-container.sh"
+    container.write_text(
+        textwrap.dedent(
+            """\
+            #!/usr/bin/env bash
+            set -euo pipefail
+            case "$1" in
+              prepare-run|configure|stop) exit 0 ;;
+              run)
+                python3 - "$COUNTER_FILE" "$EVENT_FILE" "$JOB_TAG" inc <<'PY'
+            import fcntl, os, sys, time
+            path, events, tag, action = sys.argv[1:5]
+            with open(path, "a+", encoding="utf-8") as handle:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+                handle.seek(0)
+                raw = handle.read().strip()
+                cur, peak = (map(int, raw.split()) if raw else (0, 0))
+                cur += 1 if action == "inc" else -1
+                peak = max(peak, cur)
+                handle.seek(0)
+                handle.truncate()
+                handle.write("%d %d" % (cur, peak))
+                handle.flush()
+                os.fsync(handle.fileno())
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            with open(events, "a", encoding="utf-8") as log:
+                log.write("%s %s %.6f\\n" % (action, tag, time.time()))
+            PY
+                sleep 0.5
+                python3 - "$COUNTER_FILE" "$EVENT_FILE" "$JOB_TAG" dec <<'PY'
+            import fcntl, os, sys, time
+            path, events, tag, action = sys.argv[1:5]
+            with open(path, "a+", encoding="utf-8") as handle:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+                handle.seek(0)
+                raw = handle.read().strip()
+                cur, peak = (map(int, raw.split()) if raw else (0, 0))
+                cur += 1 if action == "inc" else -1
+                peak = max(peak, cur)
+                handle.seek(0)
+                handle.truncate()
+                handle.write("%d %d" % (cur, peak))
+                handle.flush()
+                os.fsync(handle.fileno())
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            with open(events, "a", encoding="utf-8") as log:
+                log.write("%s %s %.6f\\n" % (action, tag, time.time()))
+            PY
+                exit 0 ;;
+              *) exit 2 ;;
+            esac
+            """
+        ),
+        encoding="utf-8",
+    )
+    container.chmod(0o755)
+    state = root / "state"
+    state.mkdir(mode=0o700)
+    payload = base64.b64encode(
+        json.dumps(
+            {
+                "version": 1,
+                "argv": ["/bin/true"],
+                "env": {},
+                "cwd": "/home/ubuntu",
+            }
+        ).encode("utf-8")
+    ).decode("ascii")
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith(("COMPUTEMCP_", "SLURM_"))
+    }
+    env.update(
+        {
+            "PATH": "/usr/bin:/bin",
+            "HOME": str(root),
+            "USER": "agent",
+            "LOGNAME": "agent",
+            "SLURM_JOB_ID": "7777",
+            "COMPUTEMCP_STATE_DIR": str(state),
+            "COMPUTEMCP_BUNDLE_DIR": str(bundle),
+            "COMPUTEMCP_JOB_ID": job_id,
+            "COMPUTEMCP_SYSTEM": "site",
+            "COMPUTEMCP_RUN_MODE": "headless",
+            "COMPUTEMCP_RUN_PAYLOAD": payload,
+            "COMPUTEMCP_JOB_KIND": "private",
+            "COMPUTEMCP_CONTAINER_RUNTIME": "apptainer",
+            "COMPUTEMCP_DEPLOYMENT_ID": "site/queues/q1/environments/dev",
+            "COMPUTEMCP_ROOT_MODE": "fakeroot",
+            "COMPUTEMCP_WRITABLE_SANDBOX_DIR": str(writable),
+            "COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS": wait_seconds,
+            "COUNTER_FILE": str(counter),
+            "EVENT_FILE": str(events),
+            "JOB_TAG": job_id,
+        }
+    )
+    return env
+
+
+def test_three_managed_fakeroot_jobs_wait_and_run_serially(tmp_path):
+    writable = tmp_path / "writable-a" / "sandbox"
+    writable.mkdir(parents=True)
+    counter = tmp_path / "counter"
+    counter.write_text("0 0", encoding="utf-8")
+    events = tmp_path / "events.log"
+    procs = []
+    for index in range(3):
+        root = tmp_path / f"job-{index}"
+        root.mkdir()
+        env = _writer_contention_env(
+            root,
+            job_id=f"serial-{index}",
+            writable=writable,
+            counter=counter,
+            events=events,
+        )
+        procs.append(
+            subprocess.Popen(
+                ["bash", str(JOB)],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+        )
+    results = [proc.communicate(timeout=30) for proc in procs]
+    assert [proc.returncode for proc in procs] == [0, 0, 0], results
+    assert all("remained busy" not in stderr for _out, stderr in results)
+    assert any(
+        "Writable sandbox" in stderr and "waiting" in stderr
+        for _out, stderr in results
+    )
+    for index in range(3):
+        payload = json.loads(
+            (tmp_path / f"job-{index}" / "state" / "result.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        assert payload["exit_code"] == 0
+    cur, peak = map(int, counter.read_text(encoding="utf-8").split())
+    assert cur == 0
+    assert peak == 1
+    lines = events.read_text(encoding="utf-8").splitlines()
+    starts = [line for line in lines if line.startswith("inc ")]
+    ends = [line for line in lines if line.startswith("dec ")]
+    assert len(starts) == 3 and len(ends) == 3
+
+
+def test_distinct_client_writable_sandboxes_run_concurrently(tmp_path):
+    counter = tmp_path / "counter"
+    counter.write_text("0 0", encoding="utf-8")
+    events = tmp_path / "events.log"
+    procs = []
+    for label in ("client-a", "client-b"):
+        root = tmp_path / label
+        root.mkdir()
+        writable = root / "writable" / "sandbox"
+        writable.mkdir(parents=True)
+        env = _writer_contention_env(
+            root,
+            job_id=label,
+            writable=writable,
+            counter=counter,
+            events=events,
+        )
+        procs.append(
+            subprocess.Popen(
+                ["bash", str(JOB)],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+        )
+    results = [proc.communicate(timeout=30) for proc in procs]
+    assert [proc.returncode for proc in procs] == [0, 0], results
+    cur, peak = map(int, counter.read_text(encoding="utf-8").split())
+    assert cur == 0
+    assert peak == 2

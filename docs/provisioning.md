@@ -1352,9 +1352,11 @@ cluster scoping, unscoped `sinfo -a`/`squeue --all` discovery, the `Cluster`
 column and recovery conflict handling, `container.host_home` and target `clean_home`
 deployment identity rotation with shared-reuse conflict and fail-closed prior
 identities,
-writable-sandbox locks during login prepare and configure plus the detached
-holder for direct container starts, filesystem flock support with token/inode
-fencing and live-local-pid lease authority, hidden partition/state visibility
+writable-sandbox locks during login prepare and configure plus bounded managed
+Apptainer fakeroot wait/queue serialization (deferred compute configure,
+timeout exit 75) and the detached holder for direct container starts, clean-mode
+parallelism, and additive usage/preview `writable_concurrency` reporting,
+filesystem flock support with token/inode fencing and live-local-pid lease authority, hidden partition/state visibility
 and array/step fail-closed handling, known-ID exact accounting versus no-ID
 lookback recovery, OBSERVE/CANCEL 905 s client deadline, container
 POST-start cleanup and minimal-`PATH`

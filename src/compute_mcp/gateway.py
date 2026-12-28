@@ -202,6 +202,7 @@ from .slurm_policy import (
     shared_use_granted,
     slurm_config_enables_managed_submit,
     verify_rendered_plan as slurm_verify_rendered_plan,
+    writable_concurrency_for_plan,
 )
 from .ssh_backend import (
     FactorPrompter,
@@ -9213,7 +9214,10 @@ class Gateway:
         self.tunnels.release_local_port(local_port)
 
     def _preview_budgets(
-        self, remaining: Mapping[str, Any], preset_entry: Any
+        self,
+        remaining: Mapping[str, Any],
+        preset_entry: Any,
+        writable_concurrency: int | None = None,
     ) -> dict[str, Any]:
         return {
             "target": remaining.get("job_slots"),
@@ -9222,6 +9226,10 @@ class Gateway:
             "preset": preset_entry,
             "preset_slots": preset_entry,
             "pool": remaining.get("pool"),
+            "writable_concurrency": writable_concurrency,
+            "queue_behavior": (
+                "serialized" if writable_concurrency == 1 else "parallel"
+            ),
         }
 
     def _preview_managed_target(
@@ -9339,6 +9347,9 @@ class Gateway:
                 }
             )
         effective_root = plan.root_mode or target.root_mode
+        preview_writable_concurrency = writable_concurrency_for_plan(
+            snapshot, plan
+        )
         if kind == "shared":
             home = None
         else:
@@ -9471,7 +9482,15 @@ class Gateway:
             "settings_conflict": conflict,
             "quota_available": quota_available,
             "quota_remaining": remaining,
-            "budgets": self._preview_budgets(remaining, preset_entry),
+            "budgets": self._preview_budgets(
+                remaining, preset_entry, preview_writable_concurrency
+            ),
+            "writable_concurrency": preview_writable_concurrency,
+            "queue_behavior": (
+                "serialized"
+                if preview_writable_concurrency == 1
+                else "parallel"
+            ),
             "would_emit": {
                 "sbatch": sbatch_args,
                 "srun": srun_args,

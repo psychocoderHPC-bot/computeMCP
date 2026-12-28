@@ -1641,10 +1641,17 @@ and detach return `headless_no_endpoint`. The job result is written to
 `state`, `job_id`, `slurm_job_id` and `finished_at`. Operators keep the normal
 quota, pool and cancellation rules. Apptainer fakeroot headless jobs still
 acquire the persistent writable-sandbox lock shared with interactive jobs for
-the same client and environment, so a concurrent job exits 75 before starting.
-Headless Docker runs skip that persistent-sandbox lock and may run
-concurrently. Clean root mode uses disposable tmpfs writes and can run
-concurrently.
+the same client and environment, waiting with a bounded interruptible deadline
+(`SLURM_JOB_END_TIME` minus margin and/or
+`COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS`) so concurrent managed submissions run
+serially instead of failing fast (deadline expiry exits 75). Login prepare for
+every managed Apptainer fakeroot job defers writable/home configuration to the
+compute node via the per-job `writable-deferred` marker. Headless Docker runs
+skip that persistent-sandbox lock and may run concurrently. Clean root mode
+uses disposable tmpfs writes, has no persistent writable sandbox, and can run
+concurrently; preview/usage report additive `writable_concurrency` (1 for
+Apptainer fakeroot, null otherwise) and active/queued writer counts without
+changing max-jobs admission.
 
 The additive request fields are available on private managed
 `computeMCP_job_preview`, `computeMCP_job_start` and HTTP `/preview`/`/sbatch`:
@@ -3327,9 +3334,15 @@ a denied managed request.
   closed on a key in a writable layer, unsafe modes/ownership, symlinks,
   overlap with writable roots or unprotected storage. Login prepare and
   configure acquire the writable-sandbox lock before generation, build,
-  configure or home writes (honoring an inherited held-lock descriptor), so a
-  concurrent writer exits 75 and leaves writable, home and template files
-  unchanged. A direct v2 container start holds the writable lock through a
+  configure or home writes (honoring an inherited held-lock descriptor);
+  managed Apptainer fakeroot jobs defer login-side writable/home mutation
+  (`writable-deferred` marker) and wait with a bounded interruptible deadline
+  on the compute node so concurrent managed jobs serialize (timeout exits 75),
+  while manual/direct contention still exits 75 and leaves files unchanged.
+  Clean root mode and non-Apptainer runtimes have no persistent writable
+  sandbox and run concurrently. Additive usage/preview `writable_concurrency`
+  and active/queued writer fields report serialization without lowering
+  max_jobs. A direct v2 container start holds the writable lock through a
   detached lock holder that inherits the open descriptor for the container
   lifetime and exits when the instance ends or `stop` runs. Clean mode uses the
   operator-prepared immutable SIF identity. Module hooks run in minimal

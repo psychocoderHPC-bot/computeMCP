@@ -1683,6 +1683,35 @@ def _legacy_unprofiled_gateway() -> Gateway:
     return Gateway(cfg, state_root=None)
 
 
+async def test_preview_reports_fakeroot_writable_serialization_without_admission_change(
+    tmp_path,
+):
+    env = await open_gateway(tmp_path)
+    client = await http_client(env.gw, env.gw.create_app())
+    try:
+        resp = await client.post(
+            "/v1/targets/rosi/preview",
+            headers=auth("tok-alpaka"),
+            json={"queue": "q-v100", "environment": "development"},
+        )
+        assert resp.status == 200, await resp.text()
+        body = await resp.json()
+        assert body["root_mode"] == "fakeroot"
+        assert body["environment"] == "development"
+        assert body["writable_concurrency"] == 1
+        assert body["queue_behavior"] == "serialized"
+        assert body["budgets"]["writable_concurrency"] == 1
+        assert body["budgets"]["queue_behavior"] == "serialized"
+        # max_jobs admission stays the in-flight quota (2 here); concurrency
+        # reporting is additive and does not reject the second job.
+        assert body["usage"]["target"]["max_jobs"] == 2
+        assert body["quota_remaining"]["job_slots"] == 2
+        assert body["quota_available"] is True
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+
 async def test_legacy_gateway_preview_unknown_fields_and_environment_selector(
     tmp_path,
 ):

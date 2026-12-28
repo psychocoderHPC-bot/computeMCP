@@ -875,6 +875,9 @@ def test_usage_report_private_counts_and_hidden_queues(tmp_path):
         "effective_max_jobs": 2,
         "used": 2,
         "remaining": 0,
+        "writable_concurrency": 1,
+        "active_writers": 1,
+        "queued_writers": 0,
     }
     assert set(report["queues"]) == {"short", "long"}
     assert report["queues"]["short"]["max_jobs"] == 5

@@ -4579,6 +4579,424 @@ def _slurm_env(tmp_path, stubs, system, container_port, forward_port=None):
     return workdir, storage, state_dir, env
 
 
+@contextlib.contextmanager
+def _simple_ssh_banner(port: int):
+    import threading
+
+    sock = socket.socket()
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind(("127.0.0.1", port))
+    sock.listen(4)
+    sock.settimeout(0.2)
+    stop = threading.Event()
+
+    def serve():
+        while not stop.is_set():
+            try:
+                conn, _addr = sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            with conn:
+                with contextlib.suppress(OSError):
+                    conn.sendall(b"SSH-2.0-computemcp-test\r\n")
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        sock.close()
+        thread.join(timeout=2)
+
+
+def _writable_job_settings(
+    tmp_path,
+    *,
+    state,
+    bundle,
+    writable,
+    port,
+    extra=(),
+):
+    settings = tmp_path / "writable-wait.settings"
+    lines = [
+        f"export COMPUTEMCP_STATE_DIR={state}",
+        f"export COMPUTEMCP_BUNDLE_DIR={bundle}",
+        f"export COMPUTEMCP_CONTAINER_PORT={port}",
+        "export COMPUTEMCP_SSH_WAIT_SECONDS=5",
+        "export COMPUTEMCP_DEPLOYMENT_ID=wait-dep",
+        f"export COMPUTEMCP_WRITABLE_SANDBOX_DIR={writable}",
+        "export COMPUTEMCP_ROOT_MODE=fakeroot",
+        *extra,
+    ]
+    settings.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return settings
+
+
+def _lock_is_free(path: Path) -> bool:
+    with path.open("a+") as lock:
+        try:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        else:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+            return True
+
+
+def _write_writable_stub_bundle(tmp_path, port, log):
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    _write_stub(
+        bundle / "computemcp-container.sh",
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f"printf '%s\\n' \"$1\" >> '{log}'\n"
+        'case "$1" in\n'
+        f"    start) printf '%s\\n' '{port}' > \"$COMPUTEMCP_STATE_DIR/container.port\" ;;\n"
+        "    stop) exit 0 ;;\n"
+        "    configure) exit 0 ;;\n"
+        "esac\n",
+    )
+    return bundle
+
+
+def test_job_sh_waits_for_writable_lock_then_starts(tmp_path):
+    port = _free_port()
+    log = tmp_path / "container.log"
+    bundle = _write_writable_stub_bundle(tmp_path, port, log)
+    state = tmp_path / "state"
+    state.mkdir()
+    writable = tmp_path / "writable" / "sandbox"
+    writable.mkdir(parents=True)
+    lock_path = Path(str(writable) + ".lock")
+    stderr_file = tmp_path / "stderr.log"
+    settings = _writable_job_settings(
+        tmp_path,
+        state=state,
+        bundle=bundle,
+        writable=writable,
+        port=port,
+        extra=("export COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS=5",),
+    )
+    with _simple_ssh_banner(port):
+        assert _wait_port(port, timeout=10)
+        with lock_path.open("a+") as held:
+            fcntl.flock(held.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with stderr_file.open("w", encoding="utf-8") as err:
+                proc = subprocess.Popen(
+                    ["/bin/bash", str(JOB), str(settings)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=err,
+                    env={"SLURM_JOB_ID": "1001", "PATH": "/usr/bin:/bin"},
+                    cwd=tmp_path,
+                    start_new_session=True,
+                )
+                try:
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline:
+                        if "waiting" in stderr_file.read_text(encoding="utf-8"):
+                            break
+                        if proc.poll() is not None:
+                            break
+                        time.sleep(0.05)
+                    assert proc.poll() is None, stderr_file.read_text(encoding="utf-8")
+                    assert "Writable sandbox" in stderr_file.read_text(encoding="utf-8")
+                    assert "waiting" in stderr_file.read_text(encoding="utf-8")
+                    assert not log.exists(), "container started while lock was held"
+                    time.sleep(0.3)
+                    assert proc.poll() is None
+                    fcntl.flock(held.fileno(), fcntl.LOCK_UN)
+                    deadline = time.monotonic() + 10
+                    while time.monotonic() < deadline:
+                        if (state / "ready").is_file() and log.exists():
+                            break
+                        if proc.poll() is not None:
+                            break
+                        time.sleep(0.05)
+                    assert (state / "ready").is_file(), stderr_file.read_text(encoding="utf-8")
+                    assert "Acquired writable sandbox lock" in stderr_file.read_text(encoding="utf-8")
+                    os.kill(proc.pid, signal.SIGTERM)
+                    proc.wait(timeout=10)
+                finally:
+                    with contextlib.suppress(OSError):
+                        os.killpg(proc.pid, signal.SIGTERM)
+                    with contextlib.suppress(Exception):
+                        proc.wait(timeout=5)
+            assert log.read_text(encoding="utf-8").splitlines() == ["start", "stop"]
+            assert _lock_is_free(lock_path)
+
+def test_job_sh_writable_lock_wait_timeout_exits_75(tmp_path):
+    port = _free_port()
+    log = tmp_path / "container.log"
+    bundle = _write_writable_stub_bundle(tmp_path, port, log)
+    state = tmp_path / "state"
+    state.mkdir()
+    writable = tmp_path / "writable" / "sandbox"
+    writable.mkdir(parents=True)
+    lock_path = Path(str(writable) + ".lock")
+    settings = _writable_job_settings(
+        tmp_path,
+        state=state,
+        bundle=bundle,
+        writable=writable,
+        port=port,
+        extra=("export COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS=0.5",),
+    )
+    with lock_path.open("a+") as held:
+        fcntl.flock(held.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        started = time.monotonic()
+        result = subprocess.run(
+            ["/bin/bash", str(JOB), str(settings)],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            env={"SLURM_JOB_ID": "1002", "PATH": "/usr/bin:/bin"},
+            cwd=tmp_path,
+        )
+        elapsed = time.monotonic() - started
+    assert result.returncode == 75, (result.returncode, result.stderr)
+    assert str(writable) in result.stderr
+    assert "remained busy" in result.stderr and "timed out" in result.stderr
+    assert elapsed < 5
+    assert not log.exists()
+    assert lock_path.is_file()
+    assert _lock_is_free(lock_path)
+
+
+def test_job_sh_writable_lock_wait_invalid_and_slurm_end_time(tmp_path):
+    port = _free_port()
+    log = tmp_path / "container.log"
+    bundle = _write_writable_stub_bundle(tmp_path, port, log)
+    state = tmp_path / "state"
+    state.mkdir()
+    writable = tmp_path / "writable" / "sandbox"
+    writable.mkdir(parents=True)
+    lock_path = Path(str(writable) + ".lock")
+    base_settings = _writable_job_settings(
+        tmp_path,
+        state=state,
+        bundle=bundle,
+        writable=writable,
+        port=port,
+    )
+    for extra in (
+        ("export COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS=bogus",),
+        ("export SLURM_JOB_END_TIME=not-a-number",),
+    ):
+        settings = tmp_path / "invalid.settings"
+        settings.write_text(
+            base_settings.read_text(encoding="utf-8")
+            + "\n".join(extra)
+            + "\n",
+            encoding="utf-8",
+        )
+        result = subprocess.run(
+            ["/bin/bash", str(JOB), str(settings)],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            env={"SLURM_JOB_ID": "1006", "PATH": "/usr/bin:/bin"},
+            cwd=tmp_path,
+        )
+        assert result.returncode == 2, (extra, result.returncode, result.stderr)
+        assert "Invalid writable-sandbox lock wait configuration" in result.stderr
+        assert not log.exists()
+    # A Slurm job end within the 30 s margin forces an immediate timeout (75)
+    # when the lock is held, without starting the container.
+    with lock_path.open("a+") as held:
+        fcntl.flock(held.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        end_env = {
+            "SLURM_JOB_ID": "1007",
+            "PATH": "/usr/bin:/bin",
+            "SLURM_JOB_END_TIME": str(int(time.time()) + 1),
+        }
+        result = subprocess.run(
+            ["/bin/bash", str(JOB), str(base_settings)],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            env=end_env,
+            cwd=tmp_path,
+        )
+    assert result.returncode == 75, (result.returncode, result.stderr)
+    assert "remained busy" in result.stderr
+    assert not log.exists()
+
+
+def test_job_sh_wait_cancel_releases_without_start(tmp_path):
+    port = _free_port()
+    log = tmp_path / "container.log"
+    bundle = _write_writable_stub_bundle(tmp_path, port, log)
+    state = tmp_path / "state"
+    state.mkdir()
+    writable = tmp_path / "writable" / "sandbox"
+    writable.mkdir(parents=True)
+    lock_path = Path(str(writable) + ".lock")
+    stderr_file = tmp_path / "stderr.log"
+    settings = _writable_job_settings(
+        tmp_path,
+        state=state,
+        bundle=bundle,
+        writable=writable,
+        port=port,
+        extra=("export COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS=30",),
+    )
+    with lock_path.open("a+") as held:
+        fcntl.flock(held.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with stderr_file.open("w", encoding="utf-8") as err:
+            proc = subprocess.Popen(
+                ["/bin/bash", str(JOB), str(settings)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=err,
+                env={"SLURM_JOB_ID": "1003", "PATH": "/usr/bin:/bin"},
+                cwd=tmp_path,
+                start_new_session=True,
+            )
+            try:
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    if "waiting" in stderr_file.read_text(encoding="utf-8"):
+                        break
+                    if proc.poll() is not None:
+                        break
+                    time.sleep(0.05)
+                assert proc.poll() is None
+                started = time.monotonic()
+                os.kill(proc.pid, signal.SIGTERM)
+                proc.wait(timeout=5)
+                assert time.monotonic() - started < 3
+            finally:
+                with contextlib.suppress(OSError):
+                    os.killpg(proc.pid, signal.SIGTERM)
+                with contextlib.suppress(Exception):
+                    proc.wait(timeout=5)
+        assert proc.returncode == 0
+        assert not log.exists(), "container started during cancelled wait"
+        assert not (state / "ready").exists()
+    assert _lock_is_free(lock_path)
+
+
+def test_job_sh_deferred_writable_configure_runs_under_lock(tmp_path):
+    port = _free_port()
+    log = tmp_path / "container.log"
+    bundle = _write_writable_stub_bundle(tmp_path, port, log)
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "writable-deferred").write_text("", encoding="utf-8")
+    writable = tmp_path / "writable" / "sandbox"
+    writable.mkdir(parents=True)
+    settings = _writable_job_settings(
+        tmp_path,
+        state=state,
+        bundle=bundle,
+        writable=writable,
+        port=port,
+        extra=("export COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS=5",),
+    )
+    with _simple_ssh_banner(port):
+        assert _wait_port(port, timeout=10)
+        proc = subprocess.Popen(
+            ["/bin/bash", str(JOB), str(settings)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env={"SLURM_JOB_ID": "1004", "PATH": "/usr/bin:/bin"},
+            cwd=tmp_path,
+            start_new_session=True,
+        )
+        try:
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                if (state / "ready").is_file() and log.exists():
+                    break
+                if proc.poll() is not None:
+                    break
+                time.sleep(0.05)
+            assert (state / "ready").is_file(), (
+                proc.poll(),
+                proc.stderr.read(2000) if proc.poll() is not None else "",
+            )
+            os.kill(proc.pid, signal.SIGTERM)
+            proc.wait(timeout=10)
+        finally:
+            with contextlib.suppress(OSError):
+                os.killpg(proc.pid, signal.SIGTERM)
+            with contextlib.suppress(Exception):
+                proc.wait(timeout=5)
+    assert log.read_text(encoding="utf-8").splitlines() == [
+        "configure",
+        "start",
+        "stop",
+    ]
+
+    # Clean root and non-Apptainer runtime skip the deferred configure call.
+    for label, runtime, root_mode in (
+        ("clean", "apptainer", "clean"),
+        ("docker", "docker", "fakeroot"),
+    ):
+        case = tmp_path / label
+        case.mkdir()
+        port = _free_port()
+        case_log = case / "container.log"
+        bundle = _write_writable_stub_bundle(case, port, case_log)
+        state = case / "state"
+        state.mkdir()
+        (state / "writable-deferred").write_text("", encoding="utf-8")
+        writable = case / "writable" / "sandbox"
+        writable.mkdir(parents=True)
+        settings = _writable_job_settings(
+            case,
+            state=state,
+            bundle=bundle,
+            writable=writable,
+            port=port,
+            extra=(
+                f"export COMPUTEMCP_CONTAINER_RUNTIME={runtime}",
+                f"export COMPUTEMCP_ROOT_MODE={root_mode}",
+            ),
+        )
+        with _simple_ssh_banner(port):
+            assert _wait_port(port, timeout=10)
+            proc = subprocess.Popen(
+                ["/bin/bash", str(JOB), str(settings)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env={"SLURM_JOB_ID": f"1005-{label}", "PATH": "/usr/bin:/bin"},
+                cwd=case,
+                start_new_session=True,
+            )
+            try:
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    if (state / "ready").is_file() and case_log.exists():
+                        break
+                    if proc.poll() is not None:
+                        break
+                    time.sleep(0.05)
+                assert (state / "ready").is_file(), (
+                    label,
+                    proc.poll(),
+                    proc.stderr.read(2000) if proc.poll() is not None else "",
+                )
+                os.kill(proc.pid, signal.SIGTERM)
+                proc.wait(timeout=10)
+            finally:
+                with contextlib.suppress(OSError):
+                    os.killpg(proc.pid, signal.SIGTERM)
+                with contextlib.suppress(Exception):
+                    proc.wait(timeout=5)
+        assert "configure" not in case_log.read_text(encoding="utf-8").splitlines(), label
+
+
 def _raw_run_provision(env, workdir, *args):
     return subprocess.run(
         ["bash", str(PROVISION), *args],
@@ -7611,6 +8029,7 @@ def test_job_sh_term_releases_writable_lock_immediately(
     state = tmp_path / "state"
     state.mkdir()
     writable = tmp_path / "writable" / "sandbox"
+    writable.mkdir(parents=True)
     lock_path = Path(str(writable) + ".lock")
     settings = tmp_path / "lock.settings"
     settings.write_text(
@@ -9704,10 +10123,10 @@ def test_headless_data_prepare_defers_apptainer_writable_mutation(
             deferred_env, workdir, "prepare", "v2defer-deferred"
         )
         assert deferred.returncode == 0, deferred.stderr
-        settings = _job_dir(storage, system, "v2defer-deferred") / (
-            f"srun-{system}.settings"
-        )
+        deferred_job_dir = _job_dir(storage, system, "v2defer-deferred")
+        settings = deferred_job_dir / f"srun-{system}.settings"
         assert settings.is_file()
+        assert (deferred_job_dir / "writable-deferred").is_file()
         assert not fresh_home.exists(), list(home_base.rglob("*"))
         assert {
             rel: (writable / rel).read_bytes() for rel in snapshot
@@ -9739,10 +10158,9 @@ def test_headless_data_prepare_defers_apptainer_writable_mutation(
             interactive_env, workdir, "prepare", "v2defer-interactive"
         )
         assert interactive.returncode == 0, interactive.stderr
-        assert (
-            _job_dir(storage, system, "v2defer-interactive")
-            / f"srun-{system}.settings"
-        ).is_file()
+        interactive_job_dir = _job_dir(storage, system, "v2defer-interactive")
+        assert (interactive_job_dir / f"srun-{system}.settings").is_file()
+        assert (interactive_job_dir / "writable-deferred").is_file()
         interactive_home = (
             home_base / "agents" / "alpaka" / "deferred-interactive"
         )

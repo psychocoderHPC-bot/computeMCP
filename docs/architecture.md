@@ -747,8 +747,12 @@ for running jobs, and capability `build_manifest_v2` gates new builds. The
 shipped bundle enforces manifest/clean-SIF verification, protected templates,
 per-client writable copies and lifetime write locks, including the
 writable-sandbox lock acquired by login prepare and configure before generation,
-build, configure and home writes and a detached lock holder that retains the
-descriptor for direct container starts until stop/exit, protected fakeroot host
+build, configure and home writes, bounded managed wait/queue serialization
+(deferred login writable/home configure for every Apptainer fakeroot job,
+timeout exit 75) and a detached lock holder that retains the descriptor for
+direct container starts until stop/exit; clean root mode stays parallel and
+additive `writable_concurrency`/active/queued writer fields report effective
+fakeroot capacity without changing max_jobs, protected fakeroot host
 identity outside writable layers (bound read-only at `/computemcp-identity`,
 fail-closed if unsafe), login/compute hook separation with explicit module
 initialization preflight and once-per-process attach/shell application,

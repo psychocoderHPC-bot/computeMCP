@@ -1709,6 +1709,126 @@ def test_job_sh_headless_docker_skips_writable_sandbox_lock(tmp_path, runtime):
         os.close(fd)
 
 
+def test_job_sh_headless_apptainer_waits_for_writable_lock_then_runs(tmp_path):
+    import contextlib
+    import fcntl
+    import os
+    import signal
+    import subprocess
+    import time
+
+    (tmp_path / "success").mkdir()
+    env, state, log = _fake_headless_bundle(tmp_path / "success")
+    writable = tmp_path / "success" / "writable"
+    writable.mkdir()
+    lock_path = Path(str(writable) + ".lock")
+    env.update(
+        {
+            "COMPUTEMCP_CONTAINER_RUNTIME": "apptainer",
+            "COMPUTEMCP_DEPLOYMENT_ID": "dep-headless-wait",
+            "COMPUTEMCP_ROOT_MODE": "fakeroot",
+            "COMPUTEMCP_WRITABLE_SANDBOX_DIR": str(writable),
+            "COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS": "5",
+        }
+    )
+    stderr_file = tmp_path / "success.stderr"
+    with lock_path.open("a+") as held:
+        fcntl.flock(held.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with stderr_file.open("w", encoding="utf-8") as err:
+            proc = subprocess.Popen(
+                ["bash", str(BUNDLE_DIR / "computemcp-job.sh")],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=err,
+                env=env,
+                start_new_session=True,
+            )
+            try:
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    if "waiting" in stderr_file.read_text(encoding="utf-8"):
+                        break
+                    if proc.poll() is not None:
+                        break
+                    time.sleep(0.05)
+                assert proc.poll() is None, stderr_file.read_text(encoding="utf-8")
+                assert not log.exists()
+                fcntl.flock(held.fileno(), fcntl.LOCK_UN)
+                proc.wait(timeout=15)
+            finally:
+                with contextlib.suppress(OSError):
+                    os.killpg(proc.pid, signal.SIGTERM)
+                with contextlib.suppress(Exception):
+                    proc.wait(timeout=5)
+    assert proc.returncode == 0, stderr_file.read_text(encoding="utf-8")
+    payload = json.loads((state / "result.json").read_text(encoding="utf-8"))
+    assert payload["exit_code"] == 0
+    assert "Acquired writable sandbox lock" in stderr_file.read_text(encoding="utf-8")
+    calls = log.read_text(encoding="utf-8").splitlines()
+    assert any(line.startswith("prepare-run ") for line in calls)
+    assert any(line.startswith("run ") for line in calls)
+
+
+def test_job_sh_headless_apptainer_wait_cancel_writes_143(tmp_path):
+    import contextlib
+    import fcntl
+    import os
+    import signal
+    import subprocess
+    import time
+
+    (tmp_path / "cancel").mkdir()
+    env, state, log = _fake_headless_bundle(tmp_path / "cancel")
+    writable = tmp_path / "cancel" / "writable"
+    writable.mkdir()
+    lock_path = Path(str(writable) + ".lock")
+    env.update(
+        {
+            "COMPUTEMCP_CONTAINER_RUNTIME": "apptainer",
+            "COMPUTEMCP_DEPLOYMENT_ID": "dep-headless-cancel",
+            "COMPUTEMCP_ROOT_MODE": "fakeroot",
+            "COMPUTEMCP_WRITABLE_SANDBOX_DIR": str(writable),
+            "COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS": "30",
+        }
+    )
+    stderr_file = tmp_path / "cancel.stderr"
+    with lock_path.open("a+") as held:
+        fcntl.flock(held.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with stderr_file.open("w", encoding="utf-8") as err:
+            proc = subprocess.Popen(
+                ["bash", str(BUNDLE_DIR / "computemcp-job.sh")],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=err,
+                env=env,
+                start_new_session=True,
+            )
+            try:
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    if "waiting" in stderr_file.read_text(encoding="utf-8"):
+                        break
+                    if proc.poll() is not None:
+                        break
+                    time.sleep(0.05)
+                assert proc.poll() is None, stderr_file.read_text(encoding="utf-8")
+                os.kill(proc.pid, signal.SIGTERM)
+                proc.wait(timeout=5)
+            finally:
+                with contextlib.suppress(OSError):
+                    os.killpg(proc.pid, signal.SIGTERM)
+                with contextlib.suppress(Exception):
+                    proc.wait(timeout=5)
+    assert proc.returncode == 143
+    payload = json.loads((state / "result.json").read_text(encoding="utf-8"))
+    assert payload["exit_code"] == 143
+    assert payload["state"] == "failed"
+    assert not log.exists(), "headless container ran after cancelled lock wait"
+    with lock_path.open("a+") as check:
+        fcntl.flock(check.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(check.fileno(), fcntl.LOCK_UN)
+
+
 def test_job_sh_headless_hook_failure_writes_result(tmp_path):
     import subprocess
 

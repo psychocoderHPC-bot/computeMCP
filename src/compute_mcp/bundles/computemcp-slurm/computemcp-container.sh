@@ -8497,6 +8497,41 @@ v2_ensure_manifest() {
     fi
 }
 
+write_writable_deferred_marker() {
+    python3 - "$STATE" "$STATE/writable-deferred" <<'PYDEFER'
+import os
+import stat
+import sys
+
+state, path = sys.argv[1:3]
+try:
+    st = os.lstat(state)
+except OSError as exc:
+    raise SystemExit("cannot inspect job state directory for deferred configure: %s" % exc)
+if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+    raise SystemExit("deferred configuration state path is not a real directory")
+if st.st_uid != os.getuid():
+    raise SystemExit("deferred configuration state directory is not owned by the container user")
+try:
+    current = os.lstat(path)
+except FileNotFoundError:
+    current = None
+except OSError as exc:
+    raise SystemExit("cannot inspect writable-deferred marker: %s" % exc)
+if current is not None and (stat.S_ISLNK(current.st_mode) or not stat.S_ISREG(current.st_mode)):
+    raise SystemExit("writable-deferred marker is not a regular non-symlink file")
+try:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+except OSError as exc:
+    raise SystemExit("cannot write writable-deferred marker: %s" % exc)
+try:
+    os.fchmod(fd, 0o600)
+    os.fsync(fd)
+finally:
+    os.close(fd)
+PYDEFER
+}
+
 v2_fakeroot_prepare() {
     local MODE="$1"
     [ -n "$IMAGE" ] || { echo 'COMPUTEMCP_IMAGE is required.' >&2; exit 1; }
@@ -8612,7 +8647,9 @@ v2_fakeroot_prepare() {
     fi
     if [ "$DEFER_WRITABLE" = 1 ]; then
         # Immutable template is verified/built; the compute node configures the
-        # shared writable sandbox and host home only after the activation gate.
+        # shared writable sandbox and host home after acquiring the writable
+        # sandbox lock (and after the data activation gate for data jobs).
+        write_writable_deferred_marker || exit 1
         return 0
     fi
     local WRITABLE_PARENT="${WRITABLE_SANDBOX%/*}"
@@ -8639,6 +8676,7 @@ v2_fakeroot_prepare() {
     chmod 700 "$WRITABLE_SANDBOX"
     SANDBOX="$WRITABLE_SANDBOX" apptainer_configure
     chmod 700 "$HOST_HOME"
+    rm -f -- "$STATE/writable-deferred" 2>/dev/null || true
 }
 
 v2_clean_verify_account() {

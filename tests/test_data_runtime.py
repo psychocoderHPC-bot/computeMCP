@@ -3132,6 +3132,9 @@ def test_readme_documents_data_mounts_and_activation():
         "mount_not_active",
         "mount_access_mismatch",
         "Active-mount verification",
+        "writable_concurrency",
+        "writable-deferred",
+        "COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS",
     ):
         assert needle in text or needle in flat, needle
 

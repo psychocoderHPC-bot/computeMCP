@@ -3331,6 +3331,83 @@ def _exceeds_usage(
             return name
     return None
 
+def _record_sandbox_generation(record: JobRecord) -> str | None:
+    identity = getattr(record, "deployment_identity", None)
+    if isinstance(identity, Mapping):
+        generation = identity.get("generation")
+        if isinstance(generation, str) and generation:
+            return generation[7:] if generation.startswith("sha256:") else generation
+    revision = getattr(record, "recipe_build_revision", None)
+    if isinstance(revision, str) and revision:
+        return revision[7:] if revision.startswith("sha256:") else revision
+    return None
+
+
+def _writer_counts(
+    snapshot: Any,
+    records: list[JobRecord],
+    principal: str,
+    target: str,
+    *,
+    queue: str | None,
+    environment: str | None,
+    writable_concurrency: int | None,
+) -> dict[str, int]:
+    """Conservative active/queued writer counts for persistent sandboxes.
+
+    Counts active records sharing a private client/environment/generation
+    sandbox (legacy records without generation are conservatively grouped
+    together) and shared sandboxes globally across clients.  The visible
+    report uses the busiest sandbox key.  Clean/non-Apptainer modes have no
+    persistent sandbox writer and report zero.
+    """
+    if writable_concurrency is None:
+        return {"active_writers": 0, "queued_writers": 0}
+    scopes: dict[tuple[str, str | None, str | None, str | None], list[JobRecord]] = {}
+    for record in records:
+        if record.state == TERMINAL or record.target != target:
+            continue
+        if queue is not None and getattr(record, "queue", None) != queue:
+            continue
+        if environment is not None and getattr(record, "environment", None) != environment:
+            continue
+        if record.kind == "private":
+            if record.owner_client_id != principal:
+                continue
+            scope: tuple[str, str | None, str | None, str | None] = (
+                "private",
+                principal,
+                getattr(record, "queue", None),
+                getattr(record, "environment", None),
+            )
+        elif record.kind == "shared":
+            scope = (
+                "shared",
+                None,
+                getattr(record, "queue", None),
+                getattr(record, "environment", None),
+            )
+        else:
+            continue
+        scopes.setdefault(scope, []).append(record)
+    active = 0
+    for items in scopes.values():
+        generations = [_record_sandbox_generation(item) for item in items]
+        if any(generation is None for generation in generations):
+            count = len(items)
+        else:
+            groups: dict[str, int] = {}
+            for generation in generations:
+                assert generation is not None
+                groups[generation] = groups.get(generation, 0) + 1
+            count = max(groups.values(), default=0)
+        active = max(active, count)
+    return {
+        "active_writers": active,
+        "queued_writers": max(0, active - int(writable_concurrency)),
+    }
+
+
 def _active_private_records(
     records: Iterable[JobRecord], principal: str, target: str
 ) -> list[JobRecord]:
@@ -3357,15 +3434,25 @@ def usage_report(
     Return shape::
 
         {
-          "target": {"max_jobs", "effective_max_jobs", "used", "remaining"},
+          "target": {"max_jobs", "effective_max_jobs", "used", "remaining",
+                     "writable_concurrency", "active_writers",
+                     "queued_writers"},
           "queues": {alias: {"max_jobs", "effective_max_jobs", "used",
-                             "remaining", "runnable", "reasons"}},
-          "environments": {name: {"limit", "used", "remaining"}},
+                             "remaining", "runnable", "reasons",
+                             "writable_concurrency", "active_writers",
+                             "queued_writers"}},
+          "environments": {name: {"limit", "used", "remaining",
+                                  "writable_concurrency", "active_writers",
+                                  "queued_writers"}},
         }
 
     Only private active records (pending/running/cancelling/uncertain) are
-    counted; shared jobs count once in physical pool accounting and never in
-    the displayed private counters.  Hidden queue and environment names are
+    counted in max_jobs usage; shared jobs count once in physical pool
+    accounting and never in the displayed private counters.  Additive
+    ``writable_concurrency`` is 1 for Apptainer fakeroot persistent sandboxes
+    and null for clean/non-Apptainer modes; ``active_writers`` and
+    ``queued_writers`` report the busiest shared/private sandbox key without
+    changing max_jobs admission.  Hidden queue and environment names are
     never returned and no pins, protected paths or credentials are exposed.
     """
     from .slurm_policy import (
@@ -3377,6 +3464,7 @@ def usage_report(
         queue_access,
         queue_runnable_reasons,
         queue_visible,
+        writable_concurrency_for,
     )
 
     if isinstance(records, JobStoreSnapshot):
@@ -3497,6 +3585,30 @@ def usage_report(
                 reasons = queue_runnable_reasons(
                     target_policy, client_policy, target, queue_name, client_cfg
                 )
+                queue_concurrency = None
+                if isinstance(profile, QueueProfile):
+                    for env_candidate in sorted(profile.environments):
+                        if (
+                            env_candidate in entry.environments
+                            and writable_concurrency_for(
+                                snapshot,
+                                target,
+                                queue_name,
+                                env_candidate,
+                            )
+                            == 1
+                        ):
+                            queue_concurrency = 1
+                            break
+                queue_writers = _writer_counts(
+                    snapshot,
+                    records_list,
+                    principal,
+                    target,
+                    queue=queue_name,
+                    environment=None,
+                    writable_concurrency=queue_concurrency,
+                )
                 queues_report[queue_name] = {
                     "max_jobs": entry.max_jobs,
                     "effective_max_jobs": queue_effective,
@@ -3506,6 +3618,9 @@ def usage_report(
                         reason in blocking_reasons for reason in reasons
                     ),
                     "reasons": list(reasons),
+                    "writable_concurrency": queue_concurrency,
+                    "active_writers": queue_writers["active_writers"],
+                    "queued_writers": queue_writers["queued_writers"],
                 }
                 if isinstance(profile, QueueProfile):
                     usable_envs.update(
@@ -3523,17 +3638,63 @@ def usage_report(
                 for record in private_active
                 if record.environment == env_name
             )
+            env_concurrency = None
+            if target_policy is not None:
+                for queue_name in sorted(target_policy.queues):
+                    profile = target_policy.queues[queue_name]
+                    if (
+                        isinstance(profile, QueueProfile)
+                        and env_name in profile.environments
+                        and writable_concurrency_for(
+                            snapshot, target, queue_name, env_name
+                        )
+                        == 1
+                    ):
+                        env_concurrency = 1
+                        break
+            env_writers = _writer_counts(
+                snapshot,
+                records_list,
+                principal,
+                target,
+                queue=None,
+                environment=env_name,
+                writable_concurrency=env_concurrency,
+            )
             environments_report[env_name] = {
                 "limit": int(limit),
                 "used": env_used,
                 "remaining": max(0, int(limit) - env_used),
+                "writable_concurrency": env_concurrency,
+                "active_writers": env_writers["active_writers"],
+                "queued_writers": env_writers["queued_writers"],
             }
+        target_concurrency = (
+            1
+            if any(
+                item.get("writable_concurrency") == 1
+                for item in queues_report.values()
+            )
+            else None
+        )
+        target_writers = _writer_counts(
+            snapshot,
+            records_list,
+            principal,
+            target,
+            queue=None,
+            environment=None,
+            writable_concurrency=target_concurrency,
+        )
         report = {
             "target": {
                 "max_jobs": int(access.max_jobs),
                 "effective_max_jobs": int(effective),
                 "used": target_used,
                 "remaining": max(0, int(effective) - target_used),
+                "writable_concurrency": target_concurrency,
+                "active_writers": target_writers["active_writers"],
+                "queued_writers": target_writers["queued_writers"],
             },
             "queues": queues_report,
             "environments": environments_report,
@@ -3544,12 +3705,27 @@ def usage_report(
     # Legacy non-policy target report: base upstream job limit only; queue
     # grants and queue limits are config v2 access-tree features.
     max_jobs = int(client_cfg.job_limit(target))
+    legacy_concurrency = writable_concurrency_for(
+        snapshot, target, None, None
+    )
+    legacy_writers = _writer_counts(
+        snapshot,
+        records_list,
+        principal,
+        target,
+        queue=None,
+        environment=None,
+        writable_concurrency=legacy_concurrency,
+    )
     report = {
         "target": {
             "max_jobs": max_jobs,
             "effective_max_jobs": max_jobs,
             "used": target_used,
             "remaining": max(0, max_jobs - target_used),
+            "writable_concurrency": legacy_concurrency,
+            "active_writers": legacy_writers["active_writers"],
+            "queued_writers": legacy_writers["queued_writers"],
         },
         "queues": {},
         "environments": {},

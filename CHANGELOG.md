@@ -22,6 +22,19 @@ semantic versioning.
 
 ### Changed
 
+- Managed Apptainer fakeroot jobs now defer login-side writable-sandbox/home
+  configuration for interactive and headless jobs alike (freshly writing a
+  per-job `writable-deferred` marker) and wait for the persistent writable
+  sandbox lock on the compute node with a bounded, interruptible deadline
+  honoring `SLURM_JOB_END_TIME` and `COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS`.
+  Concurrent submissions queue and run serially instead of exiting 75, while
+  deadline expiry still exits 75 with a timeout message and SIGTERM/INT
+  releases without starting a container. Clean root mode and headless
+  Docker/Podman remain parallel; direct/manual start/configure contention keeps
+  exit 75. Usage reports and preview now advertise additive
+  `writable_concurrency` (1 for Apptainer fakeroot, null for clean or other
+  runtimes), `active_writers`/`queued_writers`, and preview `queue_behavior`
+  (`serialized`/`parallel`) without changing max-jobs admission.
 - Documented `computeMCP_exec` timeout and long-running command semantics in
   the tool description, schema description, agent skill and README: the call
   is synchronous, the omitted timeout uses gateway `server.exec_timeout`

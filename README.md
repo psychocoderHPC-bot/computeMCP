@@ -641,7 +641,10 @@ computeMCP-gatewayctl job-stop job-<id>              # explicit cancel
   the container lifetime and releases it on stop (or when the instance/runtime
   pid disappears), failing closed when the runtime is not observable; the
   container start path also cleans up a started runtime object after
-  post-start banner failure.
+  post-start banner failure. Managed Apptainer fakeroot jobs wait/queue on the
+  writable-sandbox lock with a bounded interruptible deadline instead of
+  failing fast; clean root mode remains concurrent, and preview/usage expose
+  `writable_concurrency` and active/queued writer counts alongside max_jobs.
 
 Agent tools: `computeMCP_job_start`, `computeMCP_job_list`,
 `computeMCP_job_status`, `computeMCP_job_wait`, `computeMCP_job_stop`,
@@ -986,8 +989,13 @@ computeMCP-slurm --target rosi sacct --job-id job-example
   `state_corrupt`, `state_inconsistent`, `stale_policy`) retain quota and never
   fall back to a less restricted path. Fakeroot login prepare and configure
   acquire the writable-sandbox lock before generation, build, configure and
-  home writes so a concurrent writer exits 75 and leaves writable/home/template
-  files unchanged.
+  home writes; managed Apptainer fakeroot jobs defer login writable/home
+  configuration and wait with a bounded interruptible deadline on the compute
+  node so concurrent submissions run serially (timeout exits 75), while
+  manual/direct contention exits 75 and leaves files unchanged. Clean root
+  mode runs concurrently. Usage/preview report additive `writable_concurrency`
+  (1 for Apptainer fakeroot, null for clean/non-Apptainer) and active/queued
+  writer counts without lowering max-jobs admission.
 - Config v2 is the only schema and uses strict closed-schema validation.
   `config-version = 2` is required in the entry file only; versionless and
   version 1 configs fail load, and there is no migration tool. Targets without

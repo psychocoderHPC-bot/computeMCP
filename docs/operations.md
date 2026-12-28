@@ -2256,9 +2256,13 @@ shield:
   already-submitted pinless job requires the operator-only one-time
   `adopt_pending_job_host_key` flow (enrollment alone does not bind it). Clean images
   require an operator-verified SIF and SHA-256; fakeroot templates are protected
-  from per-client writable copies; concurrent writers are serialized or
-  rejected. `clean` is not a strictly read-only filesystem and never downgrades
-  fakeroot or builds a writable sandbox.
+  from per-client writable copies; managed concurrent writers wait and serialize
+  on the writable-sandbox lock with a bounded interruptible deadline (timeout
+  exits 75), while manual/direct contention is refused. `clean` is not a
+  strictly read-only filesystem, runs concurrently without a persistent
+  writable sandbox, and never downgrades fakeroot or builds a writable sandbox;
+  preview/usage expose additive `writable_concurrency` and active/queued writer
+  counts without changing max-jobs admission.
 - Isolation is site-verified: untrusted containers must not authenticate
   directly to Slurm, reach privileged scheduler sockets, modify trusted helpers
   or host-executed state. A PATH shim is not enforcement. Keep the

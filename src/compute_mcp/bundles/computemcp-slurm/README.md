@@ -408,9 +408,20 @@ creates or mutates `HOST_HOME` even when the template is built from scratch.
 The compute node configures the private/shared writable sandbox, host home and
 authorized key after the activation gate and before `start` (interactive) or
 through `prepare-run` (headless); login submission therefore does not contend
-with a live job holding that writable-sandbox lock. Non-data jobs keep the
-existing login-side writable lock and configure behavior; clean root mode is
-unchanged (no writable sandbox). `COMPUTEMCP_DEPLOYMENT_GENERATION` and
+with a live job holding that writable-sandbox lock. The same deferral applies
+to every managed Apptainer fakeroot job (interactive or headless, data or no
+data): login `prepare` verifies/builds the immutable template and writes the
+per-job `writable-deferred` marker; the compute job configures the writable
+sandbox and home under the acquired writable-sandbox lock. Managed jobs wait
+for that lock with a bounded, interruptible deadline (`SLURM_JOB_END_TIME`
+minus a 30 s margin and/or `COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS`, empty/0
+unlimited) and serialize instead of failing fast; a bounded deadline expiry
+still exits 75 with a clear timeout message. Clean root mode keeps disposable
+per-job writes and remains parallel without the lock, and Docker/Podman
+headless skips the persistent sandbox lock. `usage` and preview report
+additive `writable_concurrency` (1 for Apptainer fakeroot, null otherwise) and
+active/queued writer counts while `max_jobs` remains the in-flight admission
+quota. `COMPUTEMCP_DEPLOYMENT_GENERATION` and
 `COMPUTEMCP_DATA_ACTIVATION_TIMEOUT` are validated and carried through the
 per-job settings file when present.
 
@@ -714,16 +725,24 @@ the frozen identity keys are mandatory and there is no legacy layout fallback.
   closed on an incomplete or incompatible generation rather than reusing it.
   Writable copies are created per client (private) or one shared copy and are
   never shared across clients.  Login configure and the compute-node
-  build/start use the same selected paths; the batch job holds an exclusive
-  non-blocking lock on its writable sandbox for the allocation lifetime, and
-  login `prepare`/`configure` acquire that same writable-sandbox lock before
-  generation, build, configure or writable/home writes (honoring an inherited
-  `COMPUTEMCP_WRITABLE_LOCK_HELD=1` descriptor).  A concurrent writer exits 75
-  with a busy message and leaves writable, home and template files unchanged.
-  For every Apptainer data job the login-side `prepare` acquires only the
-  generation lock and verifies/builds the immutable template without touching
-  `HOST_HOME`; the writable copy, host home and authorized key are configured
-  on the compute node after the activation gate and before start/run.
+  build/start use the same selected paths; the managed batch job holds an
+  exclusive lock on its writable sandbox for the allocation lifetime, waiting
+  with a bounded interruptible deadline instead of failing fast on capacity
+  contention (three concurrent submissions are accepted and run serially; a
+  deadline expiry still exits 75 with a timeout message).  Login
+  `prepare`/`configure` and direct starts acquire that same writable-sandbox
+  lock before generation, build, configure or writable/home writes (honoring
+  an inherited `COMPUTEMCP_WRITABLE_LOCK_HELD=1` descriptor); manual/direct
+  contention still exits 75 with a busy message and leaves writable, home and
+  template files unchanged.  Every managed Apptainer fakeroot job defers
+  login-side writable/home mutation: login `prepare` acquires only the
+  generation lock, verifies/builds the immutable template without touching
+  `HOST_HOME`, and writes the `writable-deferred` marker; the compute node
+  configures the writable copy, host home and authorized key under the
+  acquired writable-sandbox lock after the activation gate (for data jobs)
+  and before start/run.  Clean root mode runs concurrently without the lock;
+  preview/usage expose additive `writable_concurrency` and active/queued
+  writer counts without lowering max-jobs admission.
   Direct-v2 `stop` keeps a live detached holder's writable-sandbox lock during
   mountpoint cleanup via a PID-checked stop-hold marker (stale markers from a
   dead stop process are ignored), avoiding a cleanup/start race without
