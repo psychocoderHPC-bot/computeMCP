@@ -1331,7 +1331,8 @@ Subcommands: `target-add` (local target addition; accepts `--minimal`),
 `draft-export <draft_id>`,
 `installer-preview`/`installer-apply` (local operator commands),
 `client-connect <name> [target]`, `client-refresh <name> [target]`,
-`client-stop <name> [target]`, `client-kill <name> [target]`. The subcommand is
+`client-stop <name> [target]`, `client-kill <name> [target]`,
+`client-revoke --fingerprint <token fp> <name>`. The subcommand is
 optional at parse time; `main` errors if neither a command nor `--add-target`
 is given. The new managed commands and their flags are documented in section 23
 and [slurm-managed-queues.md](slurm-managed-queues.md#71-computemcp-gatewayctl).

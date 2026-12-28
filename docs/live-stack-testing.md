@@ -215,6 +215,8 @@ drives the public HTTP API and asserts:
   of direct pin);
 - `target-disable` on the direct target ends a running command and refuses new
   work; `target-enable` makes it usable again;
+- `client-revoke` ends a running command of the client and its token is refused,
+  while another client keeps its access;
 - a headless private-job shared-workspace workflow: one job writes a status
   file under `/computemcp/workspace` (`scope = "shared"`, `mode = "rw"`), a
   second job reads and verifies it (`mode = "ro"`), both return bounded logs

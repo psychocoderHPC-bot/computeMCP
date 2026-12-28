@@ -59,6 +59,7 @@ from .bundle import (
 from .config import (
     ALLOCATION_MODES,
     DEFAULT_ACCOUNTING_LOOKBACK_SECONDS,
+    ClientConfig,
     ConfigError,
     GatewayConfig,
     TargetConfig,
@@ -69,11 +70,13 @@ from .config import (
     default_token_path,
     format_duration_minutes,
     load_config,
+    parse_config,
     pin_host_key,
     pin_queue_environment_host_key as _pin_queue_environment_host_key,
     strict_int,
     validate_target_name,
     write_target_enabled,
+    _load_toml_files,
 )
 from .enrollment import (
     APPROVED,
@@ -150,6 +153,7 @@ from .schemas.data import (
     normalize_handles,
 )
 from .schemas.gateway import (
+    ClientRevokeRequest,
     DraftConfirmRequest,
     DraftRevokeRequest,
     ExecRequest,
@@ -446,6 +450,8 @@ def _operation_from_path(path: str) -> str | None:
         return "exec"
     if path == "/v1/reload":
         return "reload"
+    if path.startswith("/v1/clients/") and path.endswith("/revoke"):
+        return "client-revoke"
     if path.startswith("/v1/sessions"):
         return "sessions"
     if path.startswith("/v1/files"):
@@ -832,6 +838,66 @@ def _remove_token_entry(path: Path, client_id: str) -> bool:
         mode = path.stat().st_mode & 0o777
         _atomic_write(path, updated, mode=mode)
         return True
+
+
+def _token_fingerprint(client: ClientConfig) -> str:
+    """Short hash prefix that identifies a token without revealing it."""
+    return "sha256:" + client.token_sha256.split(":", 1)[-1][:12]
+
+
+def _revocation_obstacle(
+    config: GatewayConfig, name: str, sources: Mapping[tuple[str, ...], Path]
+) -> PolicyError | None:
+    """Why client ``name`` cannot be revoked, or ``None`` if it can.
+
+    A revocation edits what an enrollment writes: the client block in the entry
+    file and the hash in the token file.
+    """
+    if config.clients[name].admin:
+        return PolicyError(
+            "operation_denied",
+            f"client {name!r} is an administrator; remove it from the "
+            "configuration by hand",
+        )
+    entry = Path(config.config_path or "").resolve()
+    if {"token", "token_hash"} & config.raw["clients"][name].keys() or any(
+        source.resolve() != entry
+        for leaf, source in sources.items()
+        if leaf[:2] == ("clients", name)
+    ):
+        return PolicyError(
+            "unsupported",
+            f"client {name!r} has an inline token or settings in an included "
+            "file; remove it from the configuration by hand",
+        )
+    return None
+
+
+def _require_revocable(config: GatewayConfig, name: str) -> Path:
+    """Check a revocation against the files; return the entry file to edit.
+
+    A configuration that the reload would refuse keeps the client active, so
+    the result is validated before anything is written.
+    """
+    if not config.config_path:
+        raise ConfigError("no config path recorded; cannot revoke a client")
+    entry = Path(config.config_path)
+    raw, _, sources = _load_toml_files(entry)
+    if raw != config.raw:
+        raise ConfigError(
+            "the configuration files changed since they were loaded; reload and retry"
+        )
+    obstacle = _revocation_obstacle(config, name, sources)
+    if obstacle is not None:
+        raise obstacle
+    del raw["clients"][name]
+    parse_config(
+        raw,
+        config_path=config.config_path,
+        token_file=config.token_file,
+        include_paths=config.include_paths,
+    )
+    return entry
 
 
 def _policy_status(code: str | None) -> int:
@@ -1848,6 +1914,8 @@ class Gateway:
         # operation if a reload revoked that client meanwhile (even if a later
         # reload re-added the same client id before the backend await resumed).
         self._client_grant_epochs: dict[str, int] = {}
+        # Requests running a command or transfer; removing the client ends them.
+        self._client_operations: list[tuple[str, asyncio.Task]] = []
         self.backend = SSHBackend()
         self.tunnels = TunnelManager(
             config.ssh,
@@ -7049,21 +7117,37 @@ class Gateway:
         return record.job_id
 
     async def _run_file_op(self, client: Client, job_id: str, op):
-        token = self._file_client.set(client)
-        try:
-            return await op(job_id)
-        except JobAccessError:
-            raise web.HTTPNotFound(text=JOB_ACCESS_DENIED_MESSAGE) from None
-        finally:
-            self._file_client.reset(token)
+        async with self._file_client_context(client):
+            try:
+                return await op(job_id)
+            except JobAccessError:
+                raise web.HTTPNotFound(text=JOB_ACCESS_DENIED_MESSAGE) from None
 
     @contextlib.asynccontextmanager
     async def _file_client_context(self, client: Client):
         token = self._file_client.set(client)
         try:
-            yield
+            with self._ended_by_revocation(client):
+                yield
         finally:
             self._file_client.reset(token)
+
+    @contextlib.contextmanager
+    def _ended_by_revocation(self, client: Client | None):
+        """Cancel the current request when a reload removes ``client``."""
+        if client is None:
+            yield
+            return
+        if client.client_id not in self.config.clients:
+            raise web.HTTPUnauthorized(text="the client was revoked")
+        task = asyncio.current_task()
+        assert task is not None
+        operation = (client.client_id, task)
+        self._client_operations.append(operation)
+        try:
+            yield
+        finally:
+            self._client_operations.remove(operation)
 
     def _file_job_id(self, client: Client, request: web.Request, body=None) -> str | None:
         """Resolve the per-request job id, or ``None`` for a legacy target.
@@ -8989,7 +9073,8 @@ class Gateway:
         assert task is not None
         runtime.operations.add(task)
         try:
-            yield
+            with self._ended_by_revocation(self._operation_client.get()):
+                yield
         finally:
             runtime.operations.discard(task)
             runtime.active_requests -= 1
@@ -10283,6 +10368,61 @@ class Gateway:
                 log.info("target %s: %s", name, "resumed" if enabled else "suspended")
             return self.public_status(name, client=client)
 
+    async def revoke_client(
+        self, name: str, fingerprint: str, *, client: Client | None = None
+    ) -> int:
+        """Undo the approval of a client; return the number of sessions closed.
+
+        The client block goes first: a token hash without it grants nothing, so
+        a failure in between leaves no usable credential.  The reload closes
+        the sessions of the client and ends its commands and transfers.
+        """
+        async with self._enrollment_lock:
+            self._require_live_admin(client)
+            revoked = self.config.clients.get(name)
+            if revoked is None:
+                raise PolicyError("not_found", "the requested object is not available")
+            if fingerprint != _token_fingerprint(revoked):
+                raise PolicyError(
+                    "conflict",
+                    f"client {name!r} has another token than the reviewed one; "
+                    "list the clients again",
+                )
+            entry = _require_revocable(self.config, name)
+            token_path = Path(self.config.token_file or entry.parent / "tokens.toml")
+            closed = self.sessions.count_for_client(name)
+            try:
+                _remove_appended_client(entry, name)
+            except ConfigError as exc:
+                raise PolicyError(
+                    "unsupported",
+                    f"cannot remove client {name!r} from the configuration: {exc}",
+                ) from exc
+            except OSError as exc:
+                raise PolicyError(
+                    "state_write_failed",
+                    f"cannot write the configuration: {exc.strerror}",
+                ) from exc
+            token_error: Exception | None = None
+            try:
+                _remove_token_entry(token_path, name)
+            except (ConfigError, OSError) as exc:
+                token_error = exc
+            await self._reload_saved_change(f"the revocation of client {name!r}")
+            for pending in self.enrollments.list_pending():
+                if pending.client_id == name and pending.status == APPROVED:
+                    # Nobody collected its token, which is void now.
+                    with contextlib.suppress(EnrollmentBusy):
+                        self.enrollments.deny(pending.request_id)
+            log.info("revoked client %r", name)
+            if token_error is not None:
+                raise PolicyError(
+                    "apply_failed",
+                    f"client {name!r} is revoked, but its unused token hash is "
+                    "still in the token file; remove it by hand",
+                ) from token_error
+            return closed
+
     async def apply_config(self, new_config: GatewayConfig) -> dict:
         """Atomically swap in a validated configuration.
 
@@ -10412,6 +10552,9 @@ class Gateway:
             # before any await: a sequential teardown must not leave another
             # revoked client able to read/write its still-mapped PTY.
             revoked_detached = self.sessions.detach_clients(revoked_clients)
+            for client_id, operation in self._client_operations:
+                if client_id not in prepared.clients:
+                    operation.cancel()
             if self.rate_limiter is not None:
                 self.rate_limiter.set_snapshot(snapshot)
             elif self.job_store is not None:
@@ -14440,14 +14583,32 @@ class Gateway:
         """
         client = self._auth(request)
         client.require_admin()
-        clients = []
-        for cfg in self.config.clients.values():
-            item = self._client_public(cfg)
-            digest = cfg.token_sha256.split(":", 1)[-1]
-            item["token_fingerprint"] = "sha256:" + digest[:12]
-            item["sessions"] = self.sessions.list(client_id=cfg.client_id)
-            clients.append(item)
+        sources = self._config_sources()
+        clients = [
+            self._client_details(cfg, sources) for cfg in self.config.clients.values()
+        ]
         return web.json_response({"clients": clients})
+
+    def _config_sources(self) -> dict[tuple[str, ...], Path] | None:
+        """The file declaring each setting, or ``None`` if they are unreadable."""
+        if not self.config.config_path:
+            return None
+        try:
+            return _load_toml_files(Path(self.config.config_path))[2]
+        except (ConfigError, OSError):
+            return None
+
+    def _client_details(
+        self, cfg: ClientConfig, sources: Mapping[tuple[str, ...], Path] | None
+    ) -> dict:
+        item = self._client_public(cfg)
+        item["token_fingerprint"] = _token_fingerprint(cfg)
+        item["can_revoke"] = (
+            sources is not None
+            and _revocation_obstacle(self.config, cfg.client_id, sources) is None
+        )
+        item["sessions"] = self.sessions.list(client_id=cfg.client_id)
+        return item
 
     async def h_get_client(self, request: web.Request) -> web.Response:
         client = self._auth(request)
@@ -14456,11 +14617,7 @@ class Gateway:
         cfg = self.config.clients.get(name)
         if cfg is None:
             raise web.HTTPNotFound(text="unknown client")
-        item = self._client_public(cfg)
-        digest = cfg.token_sha256.split(":", 1)[-1]
-        item["token_fingerprint"] = "sha256:" + digest[:12]
-        item["sessions"] = self.sessions.list(client_id=cfg.client_id)
-        return web.json_response(item)
+        return web.json_response(self._client_details(cfg, self._config_sources()))
 
     async def h_client_sessions(self, request: web.Request) -> web.Response:
         client = self._auth(request)
@@ -14479,6 +14636,16 @@ class Gateway:
             raise web.HTTPNotFound(text="unknown client")
         closed = await self.sessions.close_all_for_client(name, reason="admin closed")
         return web.json_response({"client": name, "closed": closed})
+
+    async def h_client_revoke(self, request: web.Request) -> web.Response:
+        client = self._auth(request)
+        client.require_admin()
+        name = request.match_info["client"]
+        body = _parse_gateway_body(
+            ClientRevokeRequest, await _read_closed_json(request), "client.revoke"
+        )
+        closed = await self.revoke_client(name, body.token_fingerprint, client=client)
+        return web.json_response({"client": name, "revoked": True, "closed": closed})
 
     async def h_reload(self, request: web.Request) -> web.Response:
         client = self._auth(request)
@@ -15989,6 +16156,7 @@ class Gateway:
         router.add_get("/v1/clients/{client}", self.h_get_client)
         router.add_get("/v1/clients/{client}/sessions", self.h_client_sessions)
         router.add_delete("/v1/clients/{client}/sessions", self.h_client_sessions_close)
+        router.add_post("/v1/clients/{client}/revoke", self.h_client_revoke)
         router.add_post("/v1/enroll", self.h_enroll_create)
         router.add_get("/v1/enroll/{request}", self.h_enroll_poll)
         router.add_get("/v1/enroll-requests", self.h_enroll_list)
@@ -16453,6 +16621,8 @@ def _is_new_structured_route(request: web.Request) -> bool:
     if not isinstance(path, str):
         return False
     if path.startswith("/v1/data/"):
+        return True
+    if path.startswith("/v1/clients/") and path.endswith("/revoke"):
         return True
     if path.startswith("/v1/targets/"):
         parts = path.strip("/").split("/")

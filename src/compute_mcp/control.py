@@ -19,6 +19,7 @@ Examples::
     computeMCP-gatewayctl client-connect alpaka
     computeMCP-gatewayctl client-stop alpaka
     computeMCP-gatewayctl client-kill alpaka
+    computeMCP-gatewayctl client-revoke --fingerprint sha256:0123456789ab alpaka
     computeMCP-gatewayctl reload
 """
 
@@ -1631,6 +1632,17 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("name")
         p.add_argument("target", nargs="?", help="limit to one target")
 
+    p = sub.add_parser(
+        "client-revoke",
+        help="undo the approval of a client: remove its grant and token, and "
+        "close its sessions (admin)",
+    )
+    p.add_argument("name")
+    p.add_argument(
+        "--fingerprint", required=True, metavar="sha256:HEX",
+        help="token fingerprint shown by 'client NAME'; another token is refused",
+    )
+
     return parser
 
 
@@ -2717,6 +2729,17 @@ async def _run(args: argparse.Namespace) -> int:
                 control, "GET", f"/v1/data/grants?{query}"
             )
             _emit(args, body, _render_data_grants)
+        elif cmd == "client-revoke":
+            body = await control.request(
+                "POST",
+                f"/v1/clients/{_quote_path(args.name)}/revoke",
+                {"token_fingerprint": args.fingerprint},
+            )
+            _emit(
+                args,
+                body,
+                lambda b: f"revoked {b['client']}; closed {b['closed']} session(s)",
+            )
         elif cmd.startswith("client-"):
             await _client_action(args, control, config, cmd[len("client-"):])
         else:

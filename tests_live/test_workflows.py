@@ -14,6 +14,7 @@ import asyncio
 import base64
 import contextlib
 import json
+import secrets
 import subprocess
 import time
 import tomllib
@@ -23,6 +24,7 @@ from pathlib import Path
 import aiohttp
 import pytest
 
+from compute_mcp.config import append_client, append_token_hash
 from live_helpers import (
     LiveHttp,
     LiveStack,
@@ -742,6 +744,56 @@ async def test_suspended_target_ends_and_refuses_work_until_resumed(
         with contextlib.suppress(Exception):
             await http.request(
                 "POST", "/v1/targets/direct/stop", token=token, json_body={}
+            )
+
+
+async def test_revoked_client_loses_access_at_once(
+    ctx: LiveStack, http: LiveHttp
+) -> None:
+    name, token = "leaving", "tok_" + secrets.token_urlsafe(32)
+    ctx.tokens[name] = token  # The audit log test knows the principals by this table.
+    config = tomllib.loads(ctx.config_file.read_text(encoding="utf-8"))
+    tokens_file = Path(config["auth"]["token_file"])
+    originals = {path: path.read_text("utf-8") for path in (ctx.config_file, tokens_file)}
+    try:
+        # What the approval of an enrollment writes.
+        append_token_hash(tokens_file, name, token)
+        append_client(
+            ctx.config_file, name,
+            access={"direct": {"max-jobs": 1}}, token_file=tokens_file,
+        )
+        await gatewayctl_ok(ctx, "operator", ["reload"])
+        await connect_target(ctx, http, name, "direct")
+        command = await _begin_long_command(ctx, http, token)
+
+        listed = require_ok(
+            await http.request("GET", "/v1/clients", token=ctx.token("operator")),
+            "client list",
+        )
+        (row,) = (item for item in listed["clients"] if item["name"] == name)
+        revoked = await gatewayctl_ok(
+            ctx, "operator",
+            ["client-revoke", "--fingerprint", row["token_fingerprint"], name],
+        )
+        assert revoked["revoked"] is True
+        await _assert_cut_off(command)
+
+        denied = await http.request("GET", "/v1/targets", token=token)
+        assert denied.status == 401, denied.text
+        for path in originals:
+            assert name not in path.read_text("utf-8")
+        require_ok(
+            await http.request("GET", "/v1/targets", token=ctx.token("live")),
+            "targets of a client that stays",
+        )
+    finally:
+        for path, text in originals.items():
+            path.write_text(text, "utf-8")
+        with contextlib.suppress(Exception):
+            await gatewayctl_ok(ctx, "operator", ["reload"])
+        with contextlib.suppress(Exception):
+            await http.request(
+                "POST", "/v1/targets/direct/stop", token=ctx.token("live"), json_body={}
             )
 
 

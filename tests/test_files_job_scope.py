@@ -313,6 +313,7 @@ async def test_gateway_resolver_http_not_found_response_matches_job_miss():
     from aiohttp import web
 
     gw = _legacy_gateway_for_sftp()
+    client = gw._current_session_client("alpaka")
 
     async def authorize(job_id):
         return job_id == "vanished"
@@ -325,13 +326,13 @@ async def test_gateway_resolver_http_not_found_response_matches_job_miss():
 
     with pytest.raises(web.HTTPNotFound) as vanished:
         await gw._run_file_op(
-            object(),
+            client,
             "vanished",
             lambda job_id: gw.files.stat(job_id, "/f"),
         )
     with pytest.raises(web.HTTPNotFound) as missed:
         await gw._run_file_op(
-            object(),
+            client,
             "missing",
             lambda job_id: gw.files.stat(job_id, "/f"),
         )
