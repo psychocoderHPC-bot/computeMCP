@@ -1,0 +1,21 @@
+# SPDX-FileCopyrightText: 2026 Jiri Vyskocil
+# SPDX-License-Identifier: ISC
+[Unit]
+Description=Terok vault SSH signer for computeMCP
+# Stops and restarts with the gateway, which starts it through its drop-in.
+PartOf=compute-mcp-gateway.service
+StopWhenUnneeded=yes
+
+[Service]
+# Terok reports readiness when all sockets accept connections.
+Type=notify
+# Terok's panic action stops every signer in this slice.
+Slice=terok-vault.slice
+ExecStart=%h/.local/bin/computeMCP-vault-signer --terok %h/.local/bin/terok --socket-dir %t/computeMCP-vault
+RuntimeDirectory=computeMCP-vault
+RuntimeDirectoryMode=0700
+UMask=0077
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=5s
+NoNewPrivileges=true

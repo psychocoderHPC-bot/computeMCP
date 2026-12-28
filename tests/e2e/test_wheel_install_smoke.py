@@ -94,13 +94,14 @@ def test_t04_clean_venv_install_built_wheel_entry_points_help_packaged_helpers_r
     )
     assert install.returncode == 0, install.stdout + install.stderr
 
-    # All five console scripts exist and the documented help surfaces work.
+    # All console scripts exist and the documented help surfaces work.
     for script in (
         "computeMCP-gateway",
         "computeMCP-mcp",
         "computeMCP-gatewayctl",
         "computeMCP-handshake",
         "computeMCP-slurm",
+        "computeMCP-vault-signer",
     ):
         assert (vbin / script).is_file(), script
     slurm_help = _run([vbin / "computeMCP-slurm", "--help"])
@@ -152,6 +153,7 @@ def test_t04_clean_venv_install_built_wheel_entry_points_help_packaged_helpers_r
         "computeMCP-handshake",
         "computeMCP-mcp",
         "computeMCP-slurm",
+        "computeMCP-vault-signer",
     ]
     bundle_dir = Path(info["file"]).parent / "bundles" / "computemcp-slurm"
     manifest = json.loads(

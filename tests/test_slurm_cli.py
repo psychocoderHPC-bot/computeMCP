@@ -891,6 +891,7 @@ def test_t04_wheel_entry_points_manifest_package_data_and_help(tmp_path):
         "computeMCP-gatewayctl = compute_mcp.control:main",
         "computeMCP-handshake = compute_mcp.handshake:main",
         "computeMCP-slurm = compute_mcp.slurm_cli:main",
+        "computeMCP-vault-signer = compute_mcp.vault_signer:main",
     ):
         assert entry in entry_points, entry
     assert manifest["helper"] == "computemcp-slurm-ops.py"
@@ -912,6 +913,7 @@ def test_t04_console_scripts_help_non_empty():
         "computeMCP-gatewayctl": "compute_mcp.control",
         "computeMCP-handshake": "compute_mcp.handshake",
         "computeMCP-slurm": "compute_mcp.slurm_cli",
+        "computeMCP-vault-signer": "compute_mcp.vault_signer",
     }
     bin_dir = Path(sys.executable).parent
     env = dict(os.environ)

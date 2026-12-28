@@ -70,6 +70,8 @@ semantic versioning.
 - Agent-only bundle targets: with `agent_path` and no key file, the key that the
   login host accepts is also the one authorized and used in the container.
   `client_key_sha256` optionally restricts a target to one agent key.
+- `computeMCP-vault-signer` and a systemd user unit serve the SSH keys of a Terok
+  vault to the gateway, with one agent socket for each target.
 - Operator-approved research-directory grants and explicit per-job data mounts
   for managed Slurm containers. Durable state under `<state-root>/data/` uses
   strict versioned Pydantic records (`schemas/data.py`: requests `dreq_`,
