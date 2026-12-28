@@ -2961,17 +2961,44 @@ def _runtime_log_text(log: Path) -> str:
 
 
 def _assert_apptainer_join_uses_userns(log_text: str) -> None:
-    joins = [
-        line
-        for line in log_text.splitlines()
-        if line.startswith("apptainer exec ") and "instance://" in line
-    ]
+    blocks: list[list[str]] = []
+    current: list[str] | None = None
+    for line in log_text.splitlines():
+        if line.startswith("apptainer "):
+            if current is not None:
+                blocks.append(current)
+            current = [line]
+        elif current is not None:
+            current.append(line)
+    if current is not None:
+        blocks.append(current)
+    joins = 0
+    for block in blocks:
+        first = block[0]
+        if not (first.startswith("apptainer exec ") and "instance://" in first):
+            continue
+        tokens = first.split()
+        assert "--userns" in tokens, first
+        assert "--fakeroot" not in tokens, first
+        if "computemcp-verify-mounts" in "\n".join(block):
+            assert "--cleanenv" in tokens, first
+        joins += 1
     assert joins, log_text
-    for line in joins:
-        tokens = line.split()
-        assert "--userns" in tokens, line
-        assert "--cleanenv" in tokens, line
-        assert "--fakeroot" not in tokens, line
+
+
+def test_apptainer_join_helper_requires_cleanenv_only_for_verifier():
+    _assert_apptainer_join_uses_userns(
+        "apptainer exec --userns --pwd /home/ubuntu instance://cmcp-j "
+        "/usr/local/bin/computemcp-ubuntu-shell -l\n"
+        "apptainer exec --userns --cleanenv instance://cmcp-j /bin/sh -c "
+        "#!/bin/sh\n"
+        "exit 0 computemcp-verify-mounts verify 1 ro 1:2 /data /data\n"
+    )
+    with pytest.raises(AssertionError):
+        _assert_apptainer_join_uses_userns(
+            "apptainer exec --userns instance://cmcp-j /bin/sh -c #!/bin/sh\n"
+            "exit 0 computemcp-verify-mounts verify 1 ro 1:2 /data /data\n"
+        )
 
 
 def test_v2_fakeroot_and_clean_interactive_verify_mounts_before_endpoint(

@@ -17,9 +17,9 @@ semantic versioning.
   by `write_settings`).
   Concurrent submissions queue and run serially instead of exiting 75, while
   deadline expiry still exits 75 with a timeout message and SIGTERM/INT
-  releases without starting a container. Clean root mode and headless
-  Docker/Podman remain parallel; direct/manual start/configure contention keeps
-  exit 75. Usage reports and preview now advertise additive
+  releases without starting a container. Docker/Podman (interactive and
+  headless) and clean root mode remain parallel; direct/manual start/configure
+  contention keeps exit 75. Usage reports and preview now advertise additive
   `writable_concurrency` (1 for Apptainer fakeroot, null for clean or other
   runtimes), `active_writers`/`queued_writers`, and preview `queue_behavior`
   (`serialized`/`parallel`) without changing max-jobs admission.

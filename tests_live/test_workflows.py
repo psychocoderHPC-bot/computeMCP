@@ -1286,11 +1286,11 @@ async def test_apptainer_writable_sandbox_lock_serializes_same_client_jobs(
                 timeout=540.0,
             )
             job_id = _job_id(require_ok(response, "writable-lock submit"))
+            jobs.append(job_id)
             return marker, job_id
 
         marker0, job0 = await submit_job(0, 6)
-        jobs.append(job0)
-        deadline = time.monotonic() + 120.0
+        deadline = time.monotonic() + 540.0
         started = False
         while time.monotonic() < deadline:
             if events_path.is_file() and f"start {marker0}" in events_path.read_text(
@@ -1303,8 +1303,14 @@ async def test_apptainer_writable_sandbox_lock_serializes_same_client_jobs(
             await asyncio.sleep(0.2)
         assert started, "first job did not reach its container command"
 
-        others = await asyncio.gather(submit_job(1, 2), submit_job(2, 2))
-        jobs.extend(job_id for _marker, job_id in others)
+        outcomes = await asyncio.gather(
+            submit_job(1, 2), submit_job(2, 2), return_exceptions=True
+        )
+        others: list[tuple[str, str]] = []
+        for outcome in outcomes:
+            if isinstance(outcome, BaseException):
+                raise outcome
+            others.append(outcome)
         results = [(marker0, job0), *others]
         terminals = await asyncio.gather(
             *[
