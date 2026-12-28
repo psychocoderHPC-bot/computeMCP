@@ -1142,7 +1142,7 @@ semantics, exact managed binding/identity, per-job dial accounts, serialized
 transitions, pending-trust adoption, snapshot unavailable reporting,
 stdout/stderr separation and build manifest v2/protected host identity.
 Headless retrieval suites cover owner-only artifact list/download and log
-paging over workspace and data handles, `job_artifacts_v1`/bundle revision 4
+paging over workspace and data handles, `job_artifacts_v1` and bundle revision 4
 compatibility, current-bytes mutation detection, bounded ANSI CSI/UTF-8 log
 paging, traversal/symlink rejection, grant and shared-workspace rechecks,
 route-closed/expired unavailable codes and absence of extra job allocation.

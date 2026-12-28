@@ -688,7 +688,7 @@ same 404. Data-mount retrieval requires a valid recorded plan digest and
 rechecks current grants before and after the helper call; a shared workspace
 rechecks current shared-use before and after; private workspace requires the
 recorded workspace selection. Retrieval requires a live target route and the
-deployed `job_artifacts_v1` capability (bundle revision 4), allocates no
+deployed `job_artifacts_v1` capability (introduced in bundle revision 3), allocates no
 second job, changes no scheduler id, opens no endpoint/container and mutates no
 job state or files. Legacy log tails keep their existing output and codes and
 do not require `job_artifacts_v1`. Upgrade the gateway before deploying the
