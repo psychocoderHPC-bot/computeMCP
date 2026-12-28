@@ -2392,6 +2392,8 @@ class DataAccessService:
         existing: _ActivationState,
         req: DataActivationRequest,
         now: float,
+        *,
+        allow_expired: bool = False,
     ) -> DataActivationDecision | None:
         if existing.request.nonce == req.nonce:
             if existing.request != req:
@@ -2401,6 +2403,13 @@ class DataAccessService:
                     409,
                 )
             if now >= existing.decision.expires_at:
+                if allow_expired:
+                    # Only an expired allowed one-use decision is dead and
+                    # replaceable from current authorization. A persisted
+                    # denial is never upgraded.
+                    if existing.decision.allowed:
+                        return None
+                    return existing.decision
                 raise DataAccessError(
                     "data_activation_timeout",
                     "activation decision has expired",
@@ -2427,14 +2436,18 @@ class DataAccessService:
         now = self._now()
         superseded: tuple[str, ...] = ()
         if existing is not None:
-            replayed = self._replayed_activation_locked(existing, req, now)
+            replayed = self._replayed_activation_locked(
+                existing, req, now, allow_expired=True
+            )
             if replayed is not None:
                 return replayed.allowed, replayed
-            # Keep the full history; truncating it would make an old
-            # superseded nonce indistinguishable from a fresh attempt.
-            superseded = tuple(
-                dict.fromkeys((*existing.superseded_nonces, existing.request.nonce))
-            )
+            superseded = existing.superseded_nonces
+            if existing.request.nonce != req.nonce:
+                # Keep the full history; truncating it would make an old
+                # superseded nonce indistinguishable from a fresh attempt.
+                superseded = tuple(
+                    dict.fromkeys((*superseded, existing.request.nonce))
+                )
         if allowed:
             reason = None
         else:
@@ -2480,7 +2493,9 @@ class DataAccessService:
             now = self._now()
             same_request = False
             if existing is not None:
-                replayed = self._replayed_activation_locked(existing, req, now)
+                replayed = self._replayed_activation_locked(
+                    existing, req, now, allow_expired=True
+                )
                 if replayed is not None:
                     same_request = existing.request.nonce == req.nonce
                     if not same_request:  # pragma: no cover - replay is same nonce
