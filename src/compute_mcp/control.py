@@ -2363,10 +2363,17 @@ async def _run(args: argparse.Namespace) -> int:
             if args.dry_run:
                 # Strictly offline: only the read-only preview endpoint is
                 # called; no route open, scheduler RPC or config mutation.
-                # Alias previews use the structured error path so a
-                # preset_locked conflict surfaces its code/path; non-alias
-                # calls keep their historical error text.
-                if alias_target or data_handles is not None:
+                # Alias previews and managed queue selectors use the
+                # structured error path so a preset_locked conflict or
+                # selector rejection surfaces its code/path; legacy calls
+                # keep their historical error text.
+                if (
+                    alias_target
+                    or data_handles is not None
+                    or args.queue is not None
+                    or getattr(args, "environment", None) is not None
+                    or args.walltime is not None
+                ):
                     body = await _structured_request(control,
                         "POST", f"/v1/targets/{_quote_path(target)}/preview",
                         json_body=payload,
