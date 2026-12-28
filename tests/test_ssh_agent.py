@@ -405,6 +405,39 @@ async def test_agent_unlocks_encrypted_identity_without_using_factor_as_passphra
             assert not conn.is_closed()
 
 
+@pytest.mark.parametrize("identity_files", [[], "public"])
+async def test_legacy_identities_only_disables_ambient_agent(tmp_path, identity_files):
+    """Legacy mode without local identities must not enable the ambient agent."""
+    if identity_files == "public":
+        _, private = _key_file(tmp_path, "container")
+        identity_files = [private + ".pub"]
+    async with authentication_keys(
+        identity_files, agent_path=None, identities_only=True
+    ) as keys:
+        assert keys is None
+
+
+async def test_legacy_identities_only_does_not_offer_ambient_agent_keys(agent):
+    """IdentitiesOnly yes keeps a legacy route from offering ambient agent keys."""
+    _, add, _ = agent
+    key, _ = add("ambient")
+    async with offer_recording_server(key) as (port, pin, offered):
+        try:
+            conn = await route_connection(
+                port,
+                agent_path=None,
+                identities_only=True,
+                host_key_sha256=pin,
+            )
+        except SSHError as exc:
+            assert "Permission denied" in str(exc)
+        else:
+            conn.close()
+            await conn.wait_closed()
+            pytest.fail("ambient agent key was offered despite IdentitiesOnly")
+    assert offered == []
+
+
 async def test_unselected_agent_identity_is_not_offered(agent):
     _, add, _ = agent
     accepted, _ = add("accepted")

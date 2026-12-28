@@ -87,7 +87,7 @@ async def authentication_keys(
         local = _local_identity_files(paths)
         if local:
             yield local
-        elif ambient_agent:
+        elif ambient_agent and not identities_only:
             # An explicit empty list keeps AsyncSSH ambient/default identity
             # loading enabled instead of disabling public-key authentication.
             yield []
