@@ -6053,9 +6053,15 @@ docker_create_container() {
     if [ -n "$CPUS" ] && [ "$CPUS" != 0 ]; then
         ARGS+=(--cpus "$CPUS")
     fi
-    if has_vendor nvidia; then ARGS+=(--gpus all); fi
     local DEVICE GID
     local -A DEVICE_GROUPS=()
+    if has_vendor nvidia; then
+        ARGS+=(--gpus all)
+        for DEVICE in /dev/nvidia*; do
+            [ -c "$DEVICE" ] || continue
+            DEVICE_GROUPS["$(stat -c %g "$DEVICE")"]=1
+        done
+    fi
     if has_vendor amd; then
         if [ -c /dev/kfd ]; then
             ARGS+=(--device /dev/kfd --security-opt seccomp=unconfined)
