@@ -84,6 +84,7 @@ class DataFakeTransport:
                 "headless_jobs_v1": False,
                 "target_workspace_v1": False,
                 "data_mounts_v1": False,
+                "job_artifacts_v1": False,
                 "parser_versions": {},
             }
         return {
@@ -112,6 +113,7 @@ class DataFakeTransport:
             "headless_jobs_v1": True,
             "target_workspace_v1": True,
             "data_mounts_v1": self.data_mounts_v1,
+            "job_artifacts_v1": True,
             "parser_versions": {"squeue_binding": "squeue-binding-v4"},
         }
 

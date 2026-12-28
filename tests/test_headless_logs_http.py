@@ -35,11 +35,57 @@ class _LogsTransport(FakeTransport):
         caps = super().capabilities(target)
         caps["headless_jobs_v1"] = self.workspace_capable
         caps["target_workspace_v1"] = self.workspace_capable
+        caps["job_artifacts_v1"] = self.workspace_capable
         return caps
 
     async def lifecycle(self, target, request, *, timeout=None):
         self.logs_calls.append(request)
         if getattr(request, "include_logs", False):
+            log_offset = getattr(request, "log_offset", None)
+            if log_offset is not None:
+                limit = getattr(request, "log_limit", None) or 32768
+                stdout = b"hello\n"
+                stderr = b"warn\n"
+                stdout_next = log_offset + (len(stdout) if log_offset == 0 else 0)
+                stderr_next = log_offset + (len(stderr) if log_offset == 0 else 0)
+                return SimpleNamespace(
+                    status="ok",
+                    code="ok",
+                    parser_version="computemcp-slurm-logs-v1",
+                    records=[
+                        {
+                            "managed_job_id": request.managed_job_id,
+                            "scheduler_id": request.scheduler_id,
+                            "paging": True,
+                            "log_offset": log_offset,
+                            "log_limit": limit,
+                            "stdout": stdout.decode() if log_offset == 0 else "",
+                            "stderr": stderr.decode() if log_offset == 0 else "",
+                            "stdout_present": True,
+                            "stderr_present": True,
+                            "stdout_offset": log_offset,
+                            "stderr_offset": log_offset,
+                            "stdout_next_offset": stdout_next,
+                            "stderr_next_offset": stderr_next,
+                            "stdout_size": len(stdout),
+                            "stderr_size": len(stderr),
+                            "stdout_eof": stdout_next >= len(stdout),
+                            "stderr_eof": stderr_next >= len(stderr),
+                            "stdout_complete": stdout_next >= len(stdout),
+                            "stderr_complete": stderr_next >= len(stderr),
+                            "stdout_truncated": False,
+                            "stderr_truncated": False,
+                            "result": {
+                                "version": 1,
+                                "job_id": request.managed_job_id,
+                                "slurm_job_id": request.scheduler_id,
+                                "exit_code": 0,
+                                "state": "completed",
+                                "finished_at": 1.0,
+                            },
+                        }
+                    ],
+                )
             return SimpleNamespace(
                 status="ok",
                 code="ok",
@@ -124,6 +170,12 @@ async def test_http_job_logs_authorization_non_headless_and_pending(tmp_path):
         env.gw._ensure_jobs().store.save_record(pending)
         pending_url = f"/v1/jobs/{pending.job_id}/logs"
 
+        admin_headless = await client.get(
+            pending_url, headers=auth("tok-admin")
+        )
+        assert admin_headless.status == 404, await admin_headless.text()
+        assert (await admin_headless.json())["code"] == "not_found"
+
         invalid = await client.get(
             pending_url + "?stream=bogus", headers=auth("tok-alpaka")
         )
@@ -178,12 +230,48 @@ async def test_http_job_logs_reads_bounded_logs_and_refuses_old_helper(tmp_path)
         assert payload["result"]["exit_code"] == 0
         assert transport.logs_calls
 
+        paged = await client.get(
+            f"/v1/jobs/{job_id}/logs?offset=0&limit=64",
+            headers=auth("tok-alpaka"),
+        )
+        assert paged.status == 200, await paged.text()
+        paged_body = await paged.json()
+        assert paged_body["paging"] is True
+        assert paged_body["available"] is True
+        assert paged_body["offset"] == 0
+        assert paged_body["limit"] == 64
+        assert paged_body["stdout"] == "hello\n"
+        assert paged_body["stdout_next_offset"] == 6
+        assert len(transport.logs_calls) == 2
+        assert transport.logs_calls[-1].log_offset == 0
+        assert transport.logs_calls[-1].log_limit == 64
+
+        no_offset = await client.get(
+            f"/v1/jobs/{job_id}/logs?limit=64",
+            headers=auth("tok-alpaka"),
+        )
+        assert no_offset.status == 400, await no_offset.text()
+        assert (await no_offset.json())["code"] == "invalid_request"
+
+        bad_offset = await client.get(
+            f"/v1/jobs/{job_id}/logs?offset=-1",
+            headers=auth("tok-alpaka"),
+        )
+        assert bad_offset.status == 400, await bad_offset.text()
+        assert (await bad_offset.json())["code"] == "invalid_request"
+
         transport.workspace_capable = False
         refused = await client.get(
             f"/v1/jobs/{job_id}/logs", headers=auth("tok-alpaka")
         )
         assert refused.status in (403, 409, 422), await refused.text()
         assert (await refused.json())["code"] == "unsupported_capability"
+        refused_paged = await client.get(
+            f"/v1/jobs/{job_id}/logs?offset=0",
+            headers=auth("tok-alpaka"),
+        )
+        assert refused_paged.status == 409, await refused_paged.text()
+        assert (await refused_paged.json())["code"] == "unsupported_capability"
 
         shared_preview = await client.post(
             "/v1/targets/rosi/preview",

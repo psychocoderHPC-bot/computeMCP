@@ -1782,7 +1782,7 @@ def test_build_manifest_v2_example_and_helper_capabilities(tmp_path):
     )
 
     manifest = json.loads((BUNDLE / "bundle-manifest.json").read_text())
-    assert manifest["bundle_revision"] == 2
+    assert manifest["bundle_revision"] == 3
     assert manifest["helper_protocol"] == 1
     assert manifest["renderer_revision"] == "computemcp-slurm-renderer-v2"
     assert manifest["parser_version"] == "computemcp-slurm-ops-parser-v5"
@@ -1792,6 +1792,10 @@ def test_build_manifest_v2_example_and_helper_capabilities(tmp_path):
         "stdout_stderr_separated",
         "test_only_estimate",
         "build_manifest_v2",
+        "headless_jobs_v1",
+        "target_workspace_v1",
+        "data_mounts_v1",
+        "job_artifacts_v1",
     ):
         assert manifest[capability] is True, capability
     assert manifest["parser_versions"] == {
@@ -1809,6 +1813,7 @@ def test_build_manifest_v2_example_and_helper_capabilities(tmp_path):
         "stdout_stderr_separated",
         "test_only_estimate",
         "build_manifest_v2",
+        "job_artifacts_v1",
         '"TZ": "UTC"',
         "computemcp-slurm-ops-parser-v5",
     ):

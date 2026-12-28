@@ -1622,6 +1622,7 @@ def test_wire_manifest_requires_current_capabilities_and_rejects_legacy_fields()
         "job_name_binding_v1",
         "stdout_stderr_separated",
         "test_only_estimate",
+        "job_artifacts_v1",
         "parser_versions",
     ):
         old_raw = dict(raw)
@@ -1650,17 +1651,20 @@ def test_wire_manifest_requires_current_capabilities_and_rejects_legacy_fields()
         job_name_binding_v1=manifest.job_name_binding_v1,
         stdout_stderr_separated=manifest.stdout_stderr_separated,
         test_only_estimate=manifest.test_only_estimate,
+        job_artifacts_v1=manifest.job_artifacts_v1,
         parser_versions=manifest.parser_versions,
     )
     payload = caps.to_dict()
     assert payload["job_name_binding_v1"] is True
     assert payload["stdout_stderr_separated"] is True
     assert payload["test_only_estimate"] is True
+    assert payload["job_artifacts_v1"] is True
     assert payload["parser_versions"]["sacct_binding"] == "sacct-binding-v4"
     defaults = CapabilitySet(target="site").to_dict()
     assert defaults["job_name_binding_v1"] is False
     assert defaults["stdout_stderr_separated"] is False
     assert defaults["test_only_estimate"] is False
+    assert defaults["job_artifacts_v1"] is False
     assert defaults["parser_versions"] == {}
 
 

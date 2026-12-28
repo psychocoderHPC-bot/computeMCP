@@ -164,6 +164,20 @@ GATEWAY_ERROR_CODES: frozenset[str] = frozenset(
         "route_required",
         "invalid_regex",
         "invalid_cursor",
+        "job_not_started",
+        "job_expired",
+        "job_unavailable",
+        "mount_not_selected",
+        "artifact_not_found",
+        "artifact_changed",
+        "incomplete_binding",
+        "target_mismatch",
+        "unsupported_capability",
+        "path_invalid",
+        "mount_unavailable",
+        "logs_unavailable",
+        "logs_not_created",
+        "malformed_logs_response",
         # Middleware/parser fallbacks observed in gateway.py/mcp_server.py.
         "unauthorized",
         "transport_error",
@@ -633,3 +647,103 @@ class FileListEntry(_ResponseModel):
 class FileListResponse(_ResponseModel):
     path: str | None = None
     entries: list[FileListEntry]
+
+
+# ---------------------------------------------------------------------------
+# Headless job artifact and log retrieval payloads
+# ---------------------------------------------------------------------------
+
+
+class JobArtifactEntryView(_ResponseModel):
+    path: str
+    type: str
+    size: int | None = None
+
+
+def _empty_artifact_entries() -> list[JobArtifactEntryView]:
+    return []
+
+
+class JobArtifactsView(_ResponseModel):
+    job_id: str
+    target: str
+    run_mode: str
+    mount: str
+    path: str
+    recursive: bool
+    entries: list[JobArtifactEntryView] = Field(
+        default_factory=_empty_artifact_entries
+    )
+    next_cursor: str | None = None
+    truncated: bool
+    complete: bool
+    result: JsonObject | None = None
+
+
+class JobArtifactReadView(_ResponseModel):
+    job_id: str
+    target: str
+    run_mode: str
+    mount: str
+    path: str
+    size: int
+    offset: int
+    next_offset: int
+    eof: bool
+    complete: bool
+    truncated: bool
+    bytes_read: int
+    sha256: str
+    data_base64: str
+    artifact_version: str
+    result: JsonObject | None = None
+
+
+class JobArtifactDownloadView(_ResponseModel):
+    job_id: str
+    target: str
+    mount: str
+    path: str
+    local_path: str
+    size: int
+    bytes_written: int
+    sha256: str
+    complete: bool
+    truncated: bool
+    pages: int
+    result: JsonObject | None = None
+
+
+class JobLogsView(_ResponseModel):
+    job_id: str
+    target: str
+    run_mode: str
+    state: str | None = None
+    scheduler_state: str | None = None
+    terminal_reason: str | None = None
+    slurm_job_id: str | None = None
+    available: bool = False
+    code: str = ""
+    stdout: str | None = None
+    stderr: str | None = None
+    stdout_present: bool | None = None
+    stderr_present: bool | None = None
+    stdout_truncated: bool | None = None
+    stderr_truncated: bool | None = None
+    result: JsonObject | None = None
+
+
+class JobLogsPageView(JobLogsView):
+    paging: bool | None = None
+    offset: int | None = None
+    limit: int | None = None
+    stdout_offset: int | None = None
+    stdout_next_offset: int | None = None
+    stdout_size: int | None = None
+    stdout_eof: bool | None = None
+    stdout_complete: bool | None = None
+    stderr_offset: int | None = None
+    stderr_next_offset: int | None = None
+    stderr_size: int | None = None
+    stderr_eof: bool | None = None
+    stderr_complete: bool | None = None

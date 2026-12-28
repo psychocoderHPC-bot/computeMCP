@@ -30,7 +30,13 @@ from compute_mcp.schemas.responses import (
     FileStatEntry,
     GATEWAY_ERROR_CODES,
     GatewayErrorEnvelope,
+    JobArtifactDownloadView,
+    JobArtifactEntryView,
+    JobArtifactReadView,
+    JobArtifactsView,
     JobListResponse,
+    JobLogsPageView,
+    JobLogsView,
     JobView,
     SacctJobRow,
     SacctmgrAssociationRow,
@@ -1228,6 +1234,119 @@ def test_error_envelope_malformed_and_stable_codes() -> None:
     assert "preset_locked" in GATEWAY_ERROR_CODES
     assert "route_not_connected" in GATEWAY_ERROR_CODES
     assert is_known_error_code("route_not_connected")
+
+
+def test_artifact_and_log_retrieval_views_parse() -> None:
+    artifacts = parse_response(
+        JobArtifactsView,
+        {
+            "job_id": _JOB_ID,
+            "target": "rosi",
+            "run_mode": "headless",
+            "mount": "workspace",
+            "path": "",
+            "recursive": False,
+            "entries": [
+                {"path": "a.txt", "type": "file", "size": 3},
+                {"path": "dir", "type": "directory", "size": None},
+            ],
+            "next_cursor": None,
+            "truncated": False,
+            "complete": True,
+            "result": {"exit_code": 0},
+        },
+    )
+    assert artifacts.entries[0].path == "a.txt"
+    assert artifacts.entries[1].size is None
+    assert isinstance(artifacts.entries[0], JobArtifactEntryView)
+    page = parse_response(
+        JobArtifactReadView,
+        {
+            "job_id": _JOB_ID,
+            "target": "rosi",
+            "run_mode": "headless",
+            "mount": "workspace",
+            "path": "a.txt",
+            "size": 3,
+            "offset": 0,
+            "next_offset": 3,
+            "eof": True,
+            "complete": True,
+            "truncated": False,
+            "bytes_read": 3,
+            "sha256": "b" * 64,
+            "data_base64": "YWJj",
+            "artifact_version": "c" * 64,
+            "result": None,
+        },
+    )
+    assert page.data_base64 == "YWJj"
+    downloaded = parse_response(
+        JobArtifactDownloadView,
+        {
+            "job_id": _JOB_ID,
+            "target": "rosi",
+            "mount": "workspace",
+            "path": "a.txt",
+            "local_path": "/tmp/a.txt",
+            "size": 3,
+            "bytes_written": 3,
+            "sha256": "b" * 64,
+            "complete": True,
+            "truncated": False,
+            "pages": 1,
+            "result": None,
+        },
+    )
+    assert downloaded.pages == 1
+    legacy_logs = parse_response(
+        JobLogsView,
+        {
+            "job_id": _JOB_ID,
+            "target": "rosi",
+            "run_mode": "headless",
+            "available": True,
+            "code": "",
+            "stdout": "ok\n",
+            "stderr": "",
+            "result": None,
+        },
+    )
+    assert legacy_logs.stdout == "ok\n"
+    paged_logs = parse_response(
+        JobLogsPageView,
+        {
+            "job_id": _JOB_ID,
+            "target": "rosi",
+            "run_mode": "headless",
+            "available": True,
+            "code": "",
+            "paging": True,
+            "offset": 0,
+            "limit": 32768,
+            "stdout": "ok\n",
+            "stdout_offset": 0,
+            "stdout_next_offset": 3,
+            "stdout_size": 3,
+            "stdout_eof": True,
+            "stdout_complete": True,
+            "stdout_truncated": False,
+            "result": None,
+        },
+    )
+    assert paged_logs.paging is True
+    for code in (
+        "job_not_started",
+        "job_expired",
+        "job_unavailable",
+        "mount_not_selected",
+        "artifact_not_found",
+        "artifact_changed",
+        "incomplete_binding",
+        "target_mismatch",
+        "unsupported_capability",
+    ):
+        assert code in GATEWAY_ERROR_CODES
 
 
 def test_minimal_target_response_contract() -> None:

@@ -17,7 +17,9 @@ from compute_mcp import jobs
 from compute_mcp.bundle import (
     MAX_HELPER_RESPONSE_BYTES,
     BundleError,
+    LifecycleRequest,
     SlurmOpsTransport,
+    TransportClient,
     load_bundle,
     read_deployed_manifest,
 )
@@ -581,6 +583,105 @@ async def test_deployed_manifest_accepts_awaitable_callable_and_reader(
     assert reader_caps.available is True
     assert reader_caps.job_name_binding_v1 is True
     assert reader_conn.commands == []
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda raw: raw.pop("job_artifacts_v1"),
+        lambda raw: raw.__setitem__("job_artifacts_v1", False),
+    ],
+)
+async def test_old_deployed_manifest_blocks_job_artifacts_gate(
+    tmp_path, mutate
+):
+    deploy_dir = _deploy_dir(tmp_path, mutate)
+    cfg = _target_config(tmp_path, deploy_dir)
+    target = cfg.targets["rosi"]
+    transport = SlurmOpsTransport(
+        target, helper_runner=_noop_runner, deploy_dir=str(deploy_dir)
+    )
+    deployed = await transport.deployed_capabilities(target)
+    assert deployed.job_artifacts_v1 is False
+    gw = Gateway(
+        cfg, state_root=tmp_path / "state", slurm_transport=transport
+    )
+    try:
+        with pytest.raises(PolicyError) as excinfo:
+            await gw._require_job_retrieval_capability(
+                target, requires_data_mount=False, mode="artifact"
+            )
+        assert excinfo.value.code == "unsupported_capability"
+    finally:
+        await gw.stop()
+
+
+async def test_direct_lifecycle_sends_artifact_fields_and_surfaces_unknown_field(
+    tmp_path,
+):
+    deploy_dir = _deploy_dir(tmp_path)
+    cfg = _target_config(tmp_path, deploy_dir)
+    target = cfg.targets["rosi"]
+    captured: list[bytes] = []
+
+    async def old_helper_runner(
+        connection,
+        helper_argv,
+        *,
+        stdin,
+        timeout,
+        env,
+        max_output_bytes,
+    ):
+        captured.append(bytes(stdin))
+        return SimpleNamespace(
+            exit_status=0,
+            stdout=json.dumps(
+                {
+                    "status": "rejected",
+                    "code": "unknown_field",
+                    "records": [],
+                    "observed_at": None,
+                    "parser_version": "transport",
+                    "remote_cost": 0,
+                }
+            ).encode("utf-8"),
+            stderr=b"",
+        )
+
+    client = TransportClient(
+        target,
+        helper_runner=old_helper_runner,
+        deploy_dir=str(deploy_dir),
+    )
+    result = await client.lifecycle(
+        target,
+        LifecycleRequest(
+            request_id="artifact-direct-1",
+            op="OBSERVE",
+            plan_digest="sha256:" + "a" * 64,
+            managed_job_id="job-" + "a" * 32,
+            scheduler_id="42",
+            settings_path=(
+                "/scratch/operator/computemcp/rosi/state/jobs/"
+                "job-" + "a" * 32 + "/srun-rosi.settings"
+            ),
+            artifact_op="list",
+            artifact_mount="workspace",
+            artifact_path="",
+            artifact_recursive=False,
+            artifact_entry_limit=50,
+        ),
+    )
+    assert result.status == "rejected"
+    assert result.code == "unknown_field"
+    payload = json.loads(captured[-1].decode("utf-8"))
+    assert payload["artifact_op"] == "list"
+    assert payload["artifact_mount"] == "workspace"
+    assert payload["artifact_path"] == ""
+    assert payload["artifact_recursive"] is False
+    assert payload["artifact_entry_limit"] == 50
+    assert "job_artifacts_v1" not in payload
 
 
 async def test_capability_helpers_fail_closed_after_target_removed_reload(tmp_path):

@@ -574,6 +574,12 @@ async def test_gateway_job_logs_uses_bounded_helper_read():
         def _active_target(self, name):
             return self.config.targets[name]
 
+        def _authorized_log_job(self, client, job_id):
+            assert job_id == record.job_id
+            return record
+
+        _job_logs_legacy = Gateway._job_logs_legacy
+
         def _record_is_managed(self, rec):
             return True
 
@@ -869,6 +875,7 @@ def test_bundle_manifest_advertises_headless_workspace_capabilities():
     )
     assert manifest["headless_jobs_v1"] is True
     assert manifest["target_workspace_v1"] is True
+    assert manifest["job_artifacts_v1"] is True
 
 
 def test_old_deployed_manifest_defaults_new_capabilities_false():
@@ -880,13 +887,18 @@ def test_old_deployed_manifest_defaults_new_capabilities_false():
     old = {
         key: value
         for key, value in raw.items()
-        if key not in ("headless_jobs_v1", "target_workspace_v1")
+        if key not in (
+            "headless_jobs_v1",
+            "target_workspace_v1",
+            "job_artifacts_v1",
+        )
     }
     parsed = bundle_module._parse_deployed_manifest(
         "deployed-old", json.dumps(old).encode("utf-8")
     )
     assert parsed.headless_jobs_v1 is False
     assert parsed.target_workspace_v1 is False
+    assert parsed.job_artifacts_v1 is False
     with pytest.raises(bundle_module.BundleError):
         bundle_module._parse_manifest(
             "shipped-old",

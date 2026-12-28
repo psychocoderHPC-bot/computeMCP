@@ -14,6 +14,7 @@ import argparse
 import asyncio
 import base64
 import fnmatch
+import hashlib
 import json as _json
 import math
 import os
@@ -22,6 +23,7 @@ import re
 import stat
 import sys
 import urllib.parse
+from collections.abc import Mapping
 from contextvars import ContextVar
 from typing import Any, IO, Literal, TypeVar
 
@@ -80,6 +82,8 @@ MCP_TOOL_NAMES: tuple[str, ...] = (
     "computeMCP_job_list",
     "computeMCP_job_status",
     "computeMCP_job_logs",
+    "computeMCP_job_artifacts",
+    "computeMCP_job_artifact_download",
     "computeMCP_job_wait",
     "computeMCP_job_stop",
     "computeMCP_session_create",
@@ -128,6 +132,10 @@ _TOOL_REQUEST_MODELS: dict[str, type[BaseModel]] = {
     "computeMCP_job_list": _request_models.JobListRequest,
     "computeMCP_job_status": _request_models.JobStatusRequest,
     "computeMCP_job_logs": _request_models.JobLogsRequest,
+    "computeMCP_job_artifacts": _request_models.JobArtifactsRequest,
+    "computeMCP_job_artifact_download": (
+        _request_models.JobArtifactDownloadRequest
+    ),
     "computeMCP_job_wait": _request_models.JobWaitRequest,
     "computeMCP_job_stop": _request_models.JobStopRequest,
     "computeMCP_session_create": _request_models.SessionCreateRequest,
@@ -495,8 +503,26 @@ class GatewayClient:
                 method, path, json=json, params=params, timeout=timeout
             )
         except RuntimeError as exc:
-            if "failed with 404" in str(exc):
-                raise RuntimeError(JOB_NOT_FOUND_TEXT) from None
+            status: int | None = None
+            text = ""
+            if isinstance(exc, GatewayRequestError):
+                status = exc.status
+                text = exc.text
+            else:
+                matched = re.search(r"failed with (\d+):\s*(.*)", str(exc), re.S)
+                if matched:
+                    status = int(matched.group(1))
+                    text = matched.group(2)
+            if status == 404:
+                payload = parse_gateway_error_payload(status, text)
+                code = payload.get("code")
+                if (
+                    not isinstance(code, str)
+                    or not code
+                    or code in ("not_found", "job_not_found", "http_404")
+                ):
+                    raise RuntimeError(JOB_NOT_FOUND_TEXT) from None
+                raise
             raise
 
     async def upload(
@@ -853,6 +879,235 @@ async def _download_to_path(
                 pass
 
 
+_ARTIFACT_PAGE_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_ARTIFACT_PAGE_LIMIT = 65536
+
+
+def _malformed_artifact_page() -> GatewayToolError:
+    return GatewayToolError("job_unavailable", "job artifact page is malformed")
+
+
+async def _download_job_artifact_to_path(
+    client: GatewayClient,
+    request: "_request_models.JobArtifactDownloadRequest",
+) -> dict:
+    destination = os.path.abspath(request.local_path)
+    if os.path.islink(destination):
+        raise GatewayToolError(
+            "invalid_request", "local destination is a symlink"
+        )
+    if os.path.isdir(destination):
+        raise GatewayToolError(
+            "invalid_request", "local destination is a directory"
+        )
+    try:
+        mode: int | None = stat.S_IMODE(os.stat(destination).st_mode)
+    except FileNotFoundError:
+        mode = None
+    directory = os.path.dirname(destination)
+    os.makedirs(directory, exist_ok=True)
+    temp_path: str | None = None
+    try:
+        prefix = f".{os.path.basename(destination)}."
+        fd = -1
+        for _ in range(100):
+            candidate = os.path.join(
+                directory, prefix + os.urandom(8).hex() + ".part"
+            )
+            try:
+                fd = os.open(
+                    candidate,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                    0o666,
+                )
+            except FileExistsError:
+                continue
+            temp_path = candidate
+            break
+        if temp_path is None:
+            raise FileExistsError(
+                "could not create a temporary download file"
+            )
+        try:
+            handle = os.fdopen(fd, "wb")
+        except BaseException:
+            os.close(fd)
+            raise
+        hasher = hashlib.sha256()
+        bytes_written = 0
+        pages = 0
+        offset = 0
+        expected_size: int | None = None
+        previous_version: str | None = None
+        target_name: str | None = None
+        last_result: dict[str, Any] | None = None
+        segment = urllib.parse.quote(request.job_id, safe="")
+        path = f"/v1/jobs/{segment}/artifacts/read"
+        with handle:
+            while True:
+                params: dict[str, object] = {
+                    "mount": request.mount,
+                    "path": request.path,
+                    "offset": offset,
+                    "limit": _ARTIFACT_PAGE_LIMIT,
+                }
+                if previous_version is not None:
+                    params["version"] = previous_version
+                page = await _job_request_structured(
+                    client, "GET", path, params=params
+                )
+                if not isinstance(page, Mapping):
+                    raise _malformed_artifact_page()
+                if page.get("job_id") != request.job_id:
+                    raise _malformed_artifact_page()
+                page_target = page.get("target")
+                if not isinstance(page_target, str) or not page_target:
+                    raise _malformed_artifact_page()
+                if target_name is None:
+                    target_name = page_target
+                elif page_target != target_name:
+                    raise _malformed_artifact_page()
+                if (
+                    page.get("mount") != request.mount
+                    or page.get("path") != request.path
+                ):
+                    raise _malformed_artifact_page()
+                page_size = page.get("size")
+                if type(page_size) is not int or page_size < 0:
+                    raise _malformed_artifact_page()
+                if expected_size is None:
+                    expected_size = page_size
+                elif page_size != expected_size:
+                    raise GatewayToolError(
+                        "artifact_changed",
+                        "artifact changed during download",
+                    )
+                page_offset = page.get("offset")
+                if type(page_offset) is not int or page_offset != offset:
+                    raise _malformed_artifact_page()
+                next_offset = page.get("next_offset")
+                if type(next_offset) is not int or next_offset < 0:
+                    raise _malformed_artifact_page()
+                if next_offset > expected_size:
+                    raise _malformed_artifact_page()
+                bytes_read = page.get("bytes_read")
+                if (
+                    type(bytes_read) is not int
+                    or bytes_read < 0
+                    or bytes_read > _ARTIFACT_PAGE_LIMIT
+                ):
+                    raise _malformed_artifact_page()
+                eof = page.get("eof")
+                complete = page.get("complete")
+                truncated = page.get("truncated")
+                if (
+                    type(eof) is not bool
+                    or type(complete) is not bool
+                    or type(truncated) is not bool
+                ):
+                    raise _malformed_artifact_page()
+                sha256 = page.get("sha256")
+                if (
+                    not isinstance(sha256, str)
+                    or _ARTIFACT_PAGE_HEX64_RE.fullmatch(sha256) is None
+                ):
+                    raise _malformed_artifact_page()
+                version = page.get("artifact_version")
+                if (
+                    not isinstance(version, str)
+                    or _ARTIFACT_PAGE_HEX64_RE.fullmatch(version) is None
+                ):
+                    raise _malformed_artifact_page()
+                data_base64 = page.get("data_base64")
+                if not isinstance(data_base64, str):
+                    raise _malformed_artifact_page()
+                try:
+                    decoded = base64.b64decode(
+                        data_base64.encode("ascii"), validate=True
+                    )
+                except (ValueError, UnicodeEncodeError):
+                    raise _malformed_artifact_page() from None
+                if (
+                    base64.b64encode(decoded).decode("ascii") != data_base64
+                ):
+                    raise _malformed_artifact_page()
+                if len(decoded) != bytes_read:
+                    raise _malformed_artifact_page()
+                if hashlib.sha256(decoded).hexdigest() != sha256:
+                    raise _malformed_artifact_page()
+                if next_offset != offset + bytes_read:
+                    raise _malformed_artifact_page()
+                if offset >= expected_size:
+                    if bytes_read != 0 or next_offset != expected_size:
+                        raise _malformed_artifact_page()
+                if eof is not (next_offset >= expected_size):
+                    raise _malformed_artifact_page()
+                if complete is not eof:
+                    raise _malformed_artifact_page()
+                if truncated is not (next_offset < expected_size):
+                    raise _malformed_artifact_page()
+                if not eof and next_offset <= offset:
+                    raise GatewayToolError(
+                        "artifact_changed",
+                        "artifact download did not advance",
+                    )
+                if (
+                    previous_version is not None
+                    and version != previous_version
+                ):
+                    raise GatewayToolError(
+                        "artifact_changed",
+                        "artifact changed during download",
+                    )
+                previous_version = version
+                if decoded:
+                    handle.write(decoded)
+                    hasher.update(decoded)
+                    bytes_written += len(decoded)
+                pages += 1
+                raw_result = page.get("result")
+                if raw_result is not None and not isinstance(raw_result, Mapping):
+                    raise _malformed_artifact_page()
+                last_result = (
+                    dict(raw_result)
+                    if isinstance(raw_result, Mapping)
+                    else None
+                )
+                if eof:
+                    if bytes_written != expected_size:
+                        raise GatewayToolError(
+                            "artifact_changed",
+                            "artifact changed during download",
+                        )
+                    break
+                offset = next_offset
+            handle.flush()
+        if mode is not None and temp_path is not None:
+            os.chmod(temp_path, mode)
+        os.replace(temp_path, destination)
+        temp_path = None
+        return {
+            "job_id": request.job_id,
+            "target": target_name or "",
+            "mount": request.mount,
+            "path": request.path,
+            "local_path": request.local_path,
+            "size": expected_size if expected_size is not None else 0,
+            "bytes_written": bytes_written,
+            "sha256": hasher.hexdigest(),
+            "complete": True,
+            "truncated": False,
+            "pages": pages,
+            "result": last_result,
+        }
+    finally:
+        if temp_path is not None:
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
+
+
 async def _download_tree(
     client: GatewayClient,
     target: str,
@@ -1050,6 +1305,8 @@ _TOOL_SEMANTICS: dict[str, tuple[bool, bool]] = {
     "computeMCP_job_list": (True, False),
     "computeMCP_job_status": (True, False),
     "computeMCP_job_logs": (True, False),
+    "computeMCP_job_artifacts": (True, False),
+    "computeMCP_job_artifact_download": (True, False),
     "computeMCP_job_wait": (True, False),
     "computeMCP_job_stop": (False, True),
     "computeMCP_session_create": (False, False),
@@ -2105,16 +2362,26 @@ def build_server(client: GatewayClient) -> MCPServer:
         )
 
     @mcp.tool()
-    async def computeMCP_job_logs(job_id: str, stream: str = "both") -> dict:
+    async def computeMCP_job_logs(
+        job_id: str,
+        stream: str = "both",
+        offset: int | None = None,
+        limit: int | None = None,
+    ) -> dict:
         """Return bounded Slurm stdout/stderr and result metadata for a headless job.
 
-        `stream` is `both`, `stdout` or `stderr`. The gateway reads only the
-        protected per-job state directory over the existing login route and
-        returns at most 32 KiB per selected stream, plus the exit-code
-        `result.json` summary when present. Missing logs or a pending job are
-        reported with `available: false` and a safe `code`; a foreign or
-        unknown job id returns the same `job not found` error. This tool never
-        attaches to a container or exposes unbounded scheduler output.
+        `stream` is `both`, `stdout` or `stderr`. Without `offset` the gateway
+        returns the legacy bounded tail (at most 32 KiB per selected stream)
+        plus the exit-code `result.json` summary when present. With `offset`
+        (raw log-file byte offset; `limit` defaults to 32768) it returns one
+        page per selected stream with `offset`/`next_offset`/`size`/`eof`/
+        `complete`/`truncated` fields; `limit` requires `offset`. Logs are
+        sanitized text without a checksum, and paging may extend a page by up
+        to 1024 raw bytes to finish a bounded ANSI CSI sequence. Missing logs
+        or a pending job are reported with `available: false` and a safe
+        `code`; a foreign or unknown job id returns the same `job not found`
+        error. This tool never attaches to a container or exposes unbounded
+        scheduler output.
         """
         request = _parse_tool_request(
             _request_models.JobLogsRequest,
@@ -2122,12 +2389,88 @@ def build_server(client: GatewayClient) -> MCPServer:
             "computeMCP_job_logs",
         )
         segment = urllib.parse.quote(request.job_id, safe="")
+        params: dict[str, object] = {"stream": request.stream}
+        if request.offset is not None:
+            params["offset"] = request.offset
+        if request.limit is not None:
+            params["limit"] = request.limit
         return await _job_request_structured(
             client,
             "GET",
             f"/v1/jobs/{segment}/logs",
-            params={"stream": request.stream},
+            params=params,
         )
+
+    @mcp.tool()
+    async def computeMCP_job_artifacts(
+        job_id: str,
+        mount: str,
+        path: str = "",
+        recursive: bool = False,
+        cursor: str | None = None,
+        limit: int = 50,
+    ) -> dict:
+        """List directories/files under a completed headless job mount.
+
+        `mount` is `workspace` or one recorded data handle; `path` is a
+        relative directory path inside that mount. Results are current bytes
+        from the cluster-side helper (no snapshot), include path/type/size for
+        each entry, and use an opaque canonical `cursor` for pagination.
+        `truncated: true` reports the bounded scan/depth cap. Only the job
+        owner may list; foreign or unknown jobs return `job not found`.
+        """
+        request = _parse_tool_request(
+            _request_models.JobArtifactsRequest,
+            _take_call_arguments(),
+            "computeMCP_job_artifacts",
+        )
+        segment = urllib.parse.quote(request.job_id, safe="")
+        params: dict[str, str] = {
+            "mount": request.mount,
+            "path": request.path,
+            "recursive": "true" if request.recursive else "false",
+            "limit": str(request.limit),
+        }
+        if request.cursor is not None:
+            params["cursor"] = request.cursor
+        return await _job_request_structured(
+            client,
+            "GET",
+            f"/v1/jobs/{segment}/artifacts",
+            params=params,
+        )
+
+    @mcp.tool()
+    async def computeMCP_job_artifact_download(
+        job_id: str,
+        mount: str,
+        path: str,
+        local_path: str,
+    ) -> dict:
+        """Download one recorded headless job artifact file atomically.
+
+        `mount` is `workspace` or one recorded data handle; `path` is a
+        relative file path. The gateway reads current bytes in bounded pages
+        with per-page SHA-256 and an artifact version token; this tool writes
+        to a temporary file next to `local_path`, verifies offsets, size,
+        version and checksum, and replaces `local_path` only after the whole
+        file is written. A symlink or directory destination is refused and
+        failed downloads leave the destination untouched. Only the job owner
+        may download; foreign or unknown jobs return `job not found`.
+        """
+        request = _parse_tool_request(
+            _request_models.JobArtifactDownloadRequest,
+            _take_call_arguments(),
+            "computeMCP_job_artifact_download",
+        )
+        try:
+            return await _download_job_artifact_to_path(client, request)
+        except GatewayToolError:
+            raise
+        except RuntimeError as exc:
+            raise _gateway_tool_error_from_exception(exc) from None
+        except (OSError, ValueError) as exc:
+            raise _local_tool_error(exc) from None
 
     @mcp.tool()
     async def computeMCP_job_wait(job_id: str, timeout: float = 30.0) -> dict:
@@ -2774,6 +3117,8 @@ def build_server(client: GatewayClient) -> MCPServer:
             "computeMCP_job_test",
             "computeMCP_job_diagnose",
             "computeMCP_job_logs",
+            "computeMCP_job_artifacts",
+            "computeMCP_job_artifact_download",
         ),
     )
     _install_presence_tracking(mcp, MCP_TOOL_NAMES)

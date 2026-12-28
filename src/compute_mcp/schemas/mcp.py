@@ -20,6 +20,7 @@ root wrapper returns the flat wire object.
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections.abc import Mapping
 from typing import Annotated, Final, Literal, Self, TypeAlias, TypeGuard
 
@@ -48,6 +49,23 @@ JOB_WAIT_MAX_TIMEOUT: Final[float] = 86400.0
 _PATH_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}$")
 _DRAFT_ID_RE = re.compile(r"^draft-[A-Za-z0-9_-]{16,96}$")
 _DATA_HANDLE_RE = re.compile(r"^data_[A-Za-z0-9_-]{16,64}$")
+ARTIFACT_MOUNT_RE: Final = re.compile(
+    r"^(workspace|data_[A-Za-z0-9_-]{16,64})$"
+)
+ARTIFACT_CURSOR_MAX_CHARS: Final[int] = 2048
+ARTIFACT_PATH_MAX_BYTES: Final[int] = 1024
+ARTIFACT_PATH_COMPONENT_MAX_BYTES: Final[int] = 255
+ARTIFACT_LIST_DEFAULT_LIMIT: Final[int] = 50
+ARTIFACT_LIST_MIN_LIMIT: Final[int] = 1
+ARTIFACT_LIST_MAX_LIMIT: Final[int] = 100
+ARTIFACT_READ_DEFAULT_LIMIT: Final[int] = 65536
+ARTIFACT_READ_MIN_LIMIT: Final[int] = 1
+ARTIFACT_READ_MAX_LIMIT: Final[int] = 65536
+JOB_LOG_PAGING_DEFAULT_LIMIT: Final[int] = 32768
+JOB_LOG_PAGING_MIN_LIMIT: Final[int] = 4
+JOB_LOG_PAGING_MAX_LIMIT: Final[int] = 32768
+LOG_ANSI_CSI_MAX_BYTES: Final[int] = 1024
+_ARTIFACT_BASE64URL_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _DATA_REQUEST_ID_RE = re.compile(r"^dreq_[A-Za-z0-9_-]{16,64}$")
 _DATA_GRANT_ID_RE = re.compile(r"^dgrant_[A-Za-z0-9_-]{16,64}$")
 _MAX_DATA_HANDLES: Final[int] = 32
@@ -152,6 +170,68 @@ def _validate_data_cursor(value: str) -> str:
     return _validate_data_text(value, "cursor", _MAX_DATA_CURSOR_LENGTH)
 
 
+def _validate_artifact_mount(value: str) -> str:
+    if ARTIFACT_MOUNT_RE.fullmatch(value) is None:
+        raise ValueError("mount must be 'workspace' or a recorded data handle")
+    return value
+
+
+def _validate_artifact_relative_path(
+    value: str, *, allow_empty: bool
+) -> str:
+    try:
+        encoded = value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError("path must be valid UTF-8") from None
+    if len(encoded) > ARTIFACT_PATH_MAX_BYTES:
+        raise ValueError(
+            f"path must be at most {ARTIFACT_PATH_MAX_BYTES} UTF-8 bytes"
+        )
+    for ch in value:
+        code = ord(ch)
+        if code == 0x5C:
+            raise ValueError("path must not contain backslashes")
+        if code < 0x20 or code == 0x7F:
+            raise ValueError("path contains control characters")
+        if unicodedata.category(ch) in ("Cs", "Cc", "Cf"):
+            raise ValueError("path contains disallowed characters")
+    if value == "":
+        if allow_empty:
+            return value
+        raise ValueError("path must not be empty")
+    if value.startswith("/") or value.endswith("/") or "//" in value:
+        raise ValueError("path must be a canonical relative path")
+    for part in value.split("/"):
+        if part in ("", ".", ".."):
+            raise ValueError("path contains an invalid component")
+        if len(part.encode("utf-8")) > ARTIFACT_PATH_COMPONENT_MAX_BYTES:
+            raise ValueError(
+                "path component must be at most "
+                f"{ARTIFACT_PATH_COMPONENT_MAX_BYTES} UTF-8 bytes"
+            )
+    return value
+
+
+def _validate_artifact_path_allow_empty(value: str) -> str:
+    return _validate_artifact_relative_path(value, allow_empty=True)
+
+
+def _validate_artifact_path_non_empty(value: str) -> str:
+    return _validate_artifact_relative_path(value, allow_empty=False)
+
+
+def _validate_artifact_cursor(value: str) -> str:
+    if (
+        not value
+        or len(value) > ARTIFACT_CURSOR_MAX_CHARS
+        or _ARTIFACT_BASE64URL_RE.fullmatch(value) is None
+    ):
+        raise ValueError(
+            f"cursor must be 1..{ARTIFACT_CURSOR_MAX_CHARS} base64url characters"
+        )
+    return value
+
+
 def _validate_data_request_id(value: str) -> str:
     if not value:
         raise ValueError("request_id must be a non-empty string")
@@ -244,6 +324,18 @@ DataGrantId: TypeAlias = Annotated[
     str, AfterValidator(_validate_data_grant_id)
 ]
 DataLimit: TypeAlias = Annotated[int, Field(ge=1, le=200)]
+ArtifactMount: TypeAlias = Annotated[
+    str, AfterValidator(_validate_artifact_mount)
+]
+ArtifactRelativePath: TypeAlias = Annotated[
+    str, AfterValidator(_validate_artifact_path_allow_empty)
+]
+ArtifactRelativePathNonEmpty: TypeAlias = Annotated[
+    str, AfterValidator(_validate_artifact_path_non_empty)
+]
+ArtifactCursor: TypeAlias = Annotated[
+    str, AfterValidator(_validate_artifact_cursor)
+]
 DataHandles: TypeAlias = Annotated[
     list[str] | None, BeforeValidator(_validate_data_handles_field)
 ]
@@ -1668,6 +1760,50 @@ class JobStatusRequest(ClosedRequest):
     )
 
 
+class JobArtifactsRequest(ClosedRequest):
+    """List directories/files under a recorded headless job mount."""
+
+    job_id: PathSegment = Field(
+        description="Completed managed headless job identifier."
+    )
+    mount: ArtifactMount = Field(
+        description="Recorded mount selector: 'workspace' or a data handle."
+    )
+    path: ArtifactRelativePath = Field(
+        default="",
+        description="Relative directory path inside the mount; empty is the root.",
+    )
+    recursive: bool = Field(
+        default=False,
+        description="Recursively list subdirectories up to the depth bound.",
+    )
+    cursor: ArtifactCursor | None = Field(
+        default=None,
+        description="Opaque pagination cursor returned by the previous page.",
+    )
+    limit: Annotated[
+        int,
+        Field(ge=ARTIFACT_LIST_MIN_LIMIT, le=ARTIFACT_LIST_MAX_LIMIT),
+    ] = ARTIFACT_LIST_DEFAULT_LIMIT
+
+
+class JobArtifactDownloadRequest(ClosedRequest):
+    """Download one recorded headless job artifact file to a local path."""
+
+    job_id: PathSegment = Field(
+        description="Completed managed headless job identifier."
+    )
+    mount: ArtifactMount = Field(
+        description="Recorded mount selector: 'workspace' or a data handle."
+    )
+    path: ArtifactRelativePathNonEmpty = Field(
+        description="Relative file path inside the mount.",
+    )
+    local_path: NonEmptyStr = Field(
+        description="Local destination path in this Terok container."
+    )
+
+
 class JobLogsRequest(ClosedRequest):
     """Return bounded Slurm stdout/stderr and result metadata for a headless job."""
 
@@ -1678,6 +1814,26 @@ class JobLogsRequest(ClosedRequest):
         default="both",
         description="Selected output stream.",
     )
+    offset: Annotated[int, Field(ge=0)] | None = Field(
+        default=None,
+        description="Raw log-file byte offset for paging mode.",
+    )
+    limit: Annotated[
+        int,
+        Field(
+            ge=JOB_LOG_PAGING_MIN_LIMIT,
+            le=JOB_LOG_PAGING_MAX_LIMIT,
+        ),
+    ] | None = Field(
+        default=None,
+        description="Raw-byte page bound per selected stream in paging mode.",
+    )
+
+    @model_validator(mode="after")
+    def _require_offset_for_limit(self) -> Self:
+        if self.limit is not None and self.offset is None:
+            raise ValueError("limit requires offset")
+        return self
 
 
 class JobWaitRequest(ClosedRequest):
@@ -2031,6 +2187,24 @@ class FileChmodRequest(ClosedRequest):
 
 
 __all__ = [
+    "ARTIFACT_CURSOR_MAX_CHARS",
+    "ARTIFACT_LIST_DEFAULT_LIMIT",
+    "ARTIFACT_LIST_MAX_LIMIT",
+    "ARTIFACT_LIST_MIN_LIMIT",
+    "ARTIFACT_MOUNT_RE",
+    "ARTIFACT_PATH_COMPONENT_MAX_BYTES",
+    "ARTIFACT_PATH_MAX_BYTES",
+    "ARTIFACT_READ_DEFAULT_LIMIT",
+    "ARTIFACT_READ_MAX_LIMIT",
+    "ARTIFACT_READ_MIN_LIMIT",
+    "JOB_LOG_PAGING_DEFAULT_LIMIT",
+    "JOB_LOG_PAGING_MAX_LIMIT",
+    "JOB_LOG_PAGING_MIN_LIMIT",
+    "LOG_ANSI_CSI_MAX_BYTES",
+    "ArtifactCursor",
+    "ArtifactMount",
+    "ArtifactRelativePath",
+    "ArtifactRelativePathNonEmpty",
     "AssociationSelector",
     "DataGrantId",
     "DataHandles",
@@ -2063,6 +2237,8 @@ __all__ = [
     "FileUploadTarRequest",
     "FileUploadTreeRequest",
     "FileWriteRequest",
+    "JobArtifactDownloadRequest",
+    "JobArtifactsRequest",
     "JobDiagnoseRequest",
     "JobListRequest",
     "JobLogsRequest",

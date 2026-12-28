@@ -102,6 +102,21 @@ TYPED_HELPER_OPERATIONS = (
 )
 #: Additive manifest/helper capability flag for structured data-directory mounts.
 DATA_MOUNTS_CAPABILITY = "data_mounts_v1"
+#: Additive manifest/helper capability flag for read-only headless job
+#: artifact retrieval and log paging over OBSERVE.
+JOB_ARTIFACTS_CAPABILITY = "job_artifacts_v1"
+ARTIFACT_MOUNT_RE = re.compile(r"^(workspace|data_[A-Za-z0-9_-]{16,64})$")
+_ARTIFACT_PATH_MAX_BYTES = 1024
+_ARTIFACT_PATH_COMPONENT_MAX_BYTES = 255
+_ARTIFACT_CURSOR_MAX_CHARS = 2048
+_ARTIFACT_ENTRY_LIMIT_MIN = 1
+_ARTIFACT_ENTRY_LIMIT_MAX = 100
+_ARTIFACT_BYTE_LIMIT_MIN = 1
+_ARTIFACT_BYTE_LIMIT_MAX = 65536
+_LOG_PAGING_MIN_LIMIT = 4
+_LOG_PAGING_MAX_LIMIT = 32768
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_BASE64URL_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 HELPER_PROTOCOL_VERSION = 1
 #: Hard bounds applied before buffering/sending one helper JSON frame.
 MAX_HELPER_REQUEST_BYTES = 65536
@@ -1482,6 +1497,7 @@ class BundleManifest:
     headless_jobs_v1: bool = False
     target_workspace_v1: bool = False
     data_mounts_v1: bool = False
+    job_artifacts_v1: bool = False
     parser_versions: Mapping[str, str] = field(default_factory=dict)
 
 
@@ -1709,6 +1725,7 @@ def _parse_manifest_mapping(
     headless_jobs_v1 = _optional_deployed_bool("headless_jobs_v1")
     target_workspace_v1 = _optional_deployed_bool("target_workspace_v1")
     data_mounts_v1 = _optional_deployed_bool(DATA_MOUNTS_CAPABILITY)
+    job_artifacts_v1 = _optional_deployed_bool(JOB_ARTIFACTS_CAPABILITY)
     if "parser_versions" not in raw:
         raise BundleError(
             f"bundle {source!r} manifest is missing 'parser_versions'"
@@ -1751,6 +1768,7 @@ def _parse_manifest_mapping(
         "headless_jobs_v1",
         "target_workspace_v1",
         DATA_MOUNTS_CAPABILITY,
+        JOB_ARTIFACTS_CAPABILITY,
         "parser_versions",
     }
     unknown_manifest_keys = sorted(set(raw) - known_manifest_keys)
@@ -1780,6 +1798,7 @@ def _parse_manifest_mapping(
         headless_jobs_v1=headless_jobs_v1,
         target_workspace_v1=target_workspace_v1,
         data_mounts_v1=data_mounts_v1,
+        job_artifacts_v1=job_artifacts_v1,
         parser_versions=parser_versions,
     )
 
@@ -2765,6 +2784,20 @@ class LifecycleRequest:
     include_data_activation: bool = False
     # Additive SUBMIT structured data-mount plan (only with data_mounts_v1).
     data_mounts: Mapping[str, object] | None = None
+    # Additive read-only retrieval request fields on OBSERVE (job_artifacts_v1):
+    # log paging, artifact list/read, and the record data-plan digest binding.
+    log_offset: int | None = None
+    log_limit: int | None = None
+    artifact_op: str | None = None
+    artifact_mount: str | None = None
+    artifact_path: str | None = None
+    artifact_recursive: bool | None = None
+    artifact_cursor: str | None = None
+    artifact_entry_limit: int | None = None
+    artifact_offset: int | None = None
+    artifact_byte_limit: int | None = None
+    artifact_version: str | None = None
+    expected_data_plan_digest: str | None = None
 
 
 @dataclass(frozen=True)
@@ -2843,6 +2876,7 @@ class CapabilitySet:
     headless_jobs_v1: bool = False
     target_workspace_v1: bool = False
     data_mounts_v1: bool = False
+    job_artifacts_v1: bool = False
     parser_versions: Mapping[str, str] = field(default_factory=dict)
 
     @property
@@ -2881,6 +2915,7 @@ class CapabilitySet:
             "headless_jobs_v1": self.headless_jobs_v1,
             "target_workspace_v1": self.target_workspace_v1,
             "data_mounts_v1": self.data_mounts_v1,
+            "job_artifacts_v1": self.job_artifacts_v1,
             "parser_versions": {
                 str(key): str(value)
                 for key, value in sorted(self.parser_versions.items())
@@ -3683,6 +3718,95 @@ def _build_data_activate_payload(
     }
 
 
+def _validate_artifact_relative_path_bundle(
+    value: object, *, allow_empty: bool
+) -> str:
+    if not isinstance(value, str):
+        raise _RequestRejected("invalid_path")
+    try:
+        encoded = value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise _RequestRejected("invalid_path") from None
+    if len(encoded) > _ARTIFACT_PATH_MAX_BYTES:
+        raise _RequestRejected("invalid_path")
+    for ch in value:
+        code = ord(ch)
+        if code == 0x5C or code < 0x20 or code == 0x7F:
+            raise _RequestRejected("invalid_path")
+        if unicodedata.category(ch) in ("Cs", "Cc", "Cf"):
+            raise _RequestRejected("invalid_path")
+    if value == "":
+        if allow_empty:
+            return value
+        raise _RequestRejected("invalid_path")
+    if value.startswith("/") or value.endswith("/") or "//" in value:
+        raise _RequestRejected("invalid_path")
+    for part in value.split("/"):
+        if part in ("", ".", ".."):
+            raise _RequestRejected("invalid_path")
+        if len(part.encode("utf-8")) > _ARTIFACT_PATH_COMPONENT_MAX_BYTES:
+            raise _RequestRejected("invalid_path")
+    return value
+
+
+def _validate_artifact_cursor_bundle(value: object) -> str:
+    if (
+        not isinstance(value, str)
+        or not value
+        or len(value) > _ARTIFACT_CURSOR_MAX_CHARS
+        or _BASE64URL_RE.fullmatch(value) is None
+    ):
+        raise _RequestRejected("invalid_cursor")
+    padded = value + "=" * ((4 - len(value) % 4) % 4)
+    try:
+        raw = base64.urlsafe_b64decode(padded.encode("ascii"))
+        doc = json.loads(raw.decode("utf-8"))
+    except (ValueError, binascii.Error, UnicodeError):
+        raise _RequestRejected("invalid_cursor") from None
+    if not isinstance(doc, dict) or set(doc) != {"v", "after"}:
+        raise _RequestRejected("invalid_cursor")
+    if type(doc.get("v")) is not int or doc.get("v") != 1:
+        raise _RequestRejected("invalid_cursor")
+    after = doc.get("after")
+    try:
+        _validate_artifact_relative_path_bundle(after, allow_empty=False)
+    except _RequestRejected:
+        raise _RequestRejected("invalid_cursor") from None
+    canonical = json.dumps(
+        doc,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    reencoded = base64.urlsafe_b64encode(canonical).decode("ascii").rstrip("=")
+    if reencoded != value:
+        raise _RequestRejected("invalid_cursor")
+    return value
+
+
+def _validate_int_range_bundle(
+    value: object,
+    *,
+    minimum: int,
+    maximum: int | None = None,
+) -> int:
+    if (
+        type(value) is not int
+        or value < minimum
+        or (maximum is not None and value > maximum)
+    ):
+        raise _RequestRejected("invalid_request")
+    return value
+
+
+def _validate_optional_hex64_bundle(value: object) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or _HEX64_RE.fullmatch(value) is None:
+        raise _RequestRejected("invalid_request")
+    return value
+
+
 def _build_lifecycle_payload(
     request: "LifecycleRequest", manifest: BundleManifest
 ) -> dict[str, object]:
@@ -3731,6 +3855,38 @@ def _build_lifecycle_payload(
         raise _RequestRejected("unknown_field")
     if include_data_activation and op != "OBSERVE":
         raise _RequestRejected("unknown_field")
+    artifact_op = request.artifact_op
+    artifact_op_present = artifact_op is not None
+    artifact_subfields_present = any(
+        value is not None
+        for value in (
+            request.artifact_mount,
+            request.artifact_path,
+            request.artifact_recursive,
+            request.artifact_cursor,
+            request.artifact_entry_limit,
+            request.artifact_offset,
+            request.artifact_byte_limit,
+            request.artifact_version,
+        )
+    )
+    log_offset = request.log_offset
+    log_limit = request.log_limit
+    expected_data_plan_digest = request.expected_data_plan_digest
+    retrieval_fields_present = (
+        artifact_op_present
+        or artifact_subfields_present
+        or log_offset is not None
+        or log_limit is not None
+        or expected_data_plan_digest is not None
+    )
+    if op != "OBSERVE" and retrieval_fields_present:
+        raise _RequestRejected("unknown_field")
+    if op == "OBSERVE" and artifact_op_present and (
+        not isinstance(artifact_op, str)
+        or artifact_op not in ("list", "read")
+    ):
+        raise _RequestRejected("invalid_request")
     timeout_s = _validate_lifecycle_timeout(request.timeout_s)
     if op in ("OBSERVE", "CANCEL"):
         if (
@@ -3740,7 +3896,11 @@ def _build_lifecycle_payload(
             or timeout_s is not None
         ):
             raise _RequestRejected("unknown_field")
-        if include_logs or include_data_activation:
+        if not artifact_op_present and artifact_subfields_present:
+            raise _RequestRejected("unknown_field")
+        if artifact_op_present and (include_logs or include_data_activation):
+            raise _RequestRejected("invalid_request")
+        if include_logs or include_data_activation or artifact_op_present:
             if op != "OBSERVE":
                 raise _RequestRejected("unknown_field")
             if request.settings_path is None or managed_job_id is None:
@@ -3757,6 +3917,96 @@ def _build_lifecycle_payload(
                 # scheduler id only when the managed job id (which derives the
                 # canonical job-name token) is supplied.
                 raise _RequestRejected("missing_required_filter")
+            if log_offset is not None or log_limit is not None:
+                if not include_logs:
+                    raise _RequestRejected("unknown_field")
+                if log_offset is not None:
+                    log_offset = _validate_int_range_bundle(
+                        log_offset, minimum=0
+                    )
+                if log_limit is not None:
+                    log_limit = _validate_int_range_bundle(
+                        log_limit,
+                        minimum=_LOG_PAGING_MIN_LIMIT,
+                        maximum=_LOG_PAGING_MAX_LIMIT,
+                    )
+                    if log_offset is None:
+                        raise _RequestRejected("invalid_request")
+            artifact_mount: str | None = None
+            artifact_path: str | None = None
+            artifact_recursive: bool | None = None
+            artifact_cursor: str | None = None
+            artifact_entry_limit: int | None = None
+            artifact_offset: int | None = None
+            artifact_byte_limit: int | None = None
+            artifact_version: str | None = None
+            if artifact_op_present:
+                if not isinstance(artifact_op, str) or artifact_op not in (
+                    "list",
+                    "read",
+                ):
+                    raise _RequestRejected("invalid_request")
+                if request.artifact_mount is None or request.artifact_path is None:
+                    raise _RequestRejected("missing_required_filter")
+                if not isinstance(request.artifact_mount, str) or (
+                    ARTIFACT_MOUNT_RE.fullmatch(request.artifact_mount) is None
+                ):
+                    raise _RequestRejected("invalid_data_mounts")
+                artifact_mount = request.artifact_mount
+                artifact_path = _validate_artifact_relative_path_bundle(
+                    request.artifact_path,
+                    allow_empty=artifact_op == "list",
+                )
+                if artifact_op == "list":
+                    if (
+                        request.artifact_offset is not None
+                        or request.artifact_byte_limit is not None
+                        or request.artifact_version is not None
+                    ):
+                        raise _RequestRejected("unknown_field")
+                    if request.artifact_recursive is not None:
+                        if type(request.artifact_recursive) is not bool:
+                            raise _RequestRejected("invalid_request")
+                        artifact_recursive = request.artifact_recursive
+                    if request.artifact_cursor is not None:
+                        artifact_cursor = _validate_artifact_cursor_bundle(
+                            request.artifact_cursor
+                        )
+                    if request.artifact_entry_limit is not None:
+                        artifact_entry_limit = _validate_int_range_bundle(
+                            request.artifact_entry_limit,
+                            minimum=_ARTIFACT_ENTRY_LIMIT_MIN,
+                            maximum=_ARTIFACT_ENTRY_LIMIT_MAX,
+                        )
+                else:
+                    if (
+                        request.artifact_recursive is not None
+                        or request.artifact_cursor is not None
+                        or request.artifact_entry_limit is not None
+                    ):
+                        raise _RequestRejected("unknown_field")
+                    if request.artifact_offset is not None:
+                        artifact_offset = _validate_int_range_bundle(
+                            request.artifact_offset, minimum=0
+                        )
+                    if request.artifact_byte_limit is not None:
+                        artifact_byte_limit = _validate_int_range_bundle(
+                            request.artifact_byte_limit,
+                            minimum=_ARTIFACT_BYTE_LIMIT_MIN,
+                            maximum=_ARTIFACT_BYTE_LIMIT_MAX,
+                        )
+                    if request.artifact_version is not None:
+                        artifact_version = _validate_optional_hex64_bundle(
+                            request.artifact_version
+                        )
+            if expected_data_plan_digest is not None:
+                if not artifact_op_present and not (
+                    include_logs and log_offset is not None
+                ):
+                    raise _RequestRejected("unknown_field")
+                expected_data_plan_digest = _validate_optional_hex64_bundle(
+                    expected_data_plan_digest
+                )
         elif scheduler_id is None:
             raise _RequestRejected("missing_required_filter")
         payload = {
@@ -3772,7 +4022,7 @@ def _build_lifecycle_payload(
             "site_user": site_user_extra,
             "accounting_lookback_seconds": accounting_lookback_seconds,
         }
-        if include_logs or include_data_activation:
+        if include_logs or include_data_activation or artifact_op_present:
             settings_path = _validate_managed_path_bundle(
                 request.settings_path, "invalid_settings_path"
             )
@@ -3781,6 +4031,35 @@ def _build_lifecycle_payload(
             payload["include_logs"] = True
         if include_data_activation:
             payload["include_data_activation"] = True
+        if op == "OBSERVE":
+            if log_offset is not None:
+                payload["log_offset"] = log_offset
+            if log_limit is not None:
+                payload["log_limit"] = log_limit
+            if artifact_op_present:
+                assert isinstance(artifact_op, str)
+                assert artifact_mount is not None and artifact_path is not None
+                payload["artifact_op"] = artifact_op
+                payload["artifact_mount"] = artifact_mount
+                payload["artifact_path"] = artifact_path
+                if artifact_op == "list":
+                    if artifact_recursive is not None:
+                        payload["artifact_recursive"] = artifact_recursive
+                    if artifact_cursor is not None:
+                        payload["artifact_cursor"] = artifact_cursor
+                    if artifact_entry_limit is not None:
+                        payload["artifact_entry_limit"] = artifact_entry_limit
+                else:
+                    if artifact_offset is not None:
+                        payload["artifact_offset"] = artifact_offset
+                    if artifact_byte_limit is not None:
+                        payload["artifact_byte_limit"] = artifact_byte_limit
+                    if artifact_version is not None:
+                        payload["artifact_version"] = artifact_version
+            if expected_data_plan_digest is not None:
+                payload["expected_data_plan_digest"] = (
+                    expected_data_plan_digest
+                )
         return payload
     if request.sbatch_argv is not None or request.sbatch_script is not None:
         if op != "SUBMIT":
@@ -4409,6 +4688,7 @@ class TransportClient:
             headless_jobs_v1=manifest.headless_jobs_v1,
             target_workspace_v1=manifest.target_workspace_v1,
             data_mounts_v1=manifest.data_mounts_v1,
+            job_artifacts_v1=manifest.job_artifacts_v1,
             parser_versions=dict(manifest.parser_versions),
         )
         session = self._resolve_session(target)
@@ -4778,6 +5058,7 @@ class TransportClient:
                 headless_jobs_v1=view.headless_jobs_v1,
                 target_workspace_v1=view.target_workspace_v1,
                 data_mounts_v1=view.data_mounts_v1,
+                job_artifacts_v1=view.job_artifacts_v1,
                 parser_versions=dict(view.parser_versions),
             )
         return view
@@ -5063,6 +5344,18 @@ class TransportClient:
                 "include_logs",
                 "include_data_activation",
                 "data_mounts",
+                "log_offset",
+                "log_limit",
+                "artifact_op",
+                "artifact_mount",
+                "artifact_path",
+                "artifact_recursive",
+                "artifact_cursor",
+                "artifact_entry_limit",
+                "artifact_offset",
+                "artifact_byte_limit",
+                "artifact_version",
+                "expected_data_plan_digest",
             }
             unknown_fields = sorted(
                 str(key)
@@ -5096,6 +5389,20 @@ class TransportClient:
                     "include_data_activation", False
                 ),
                 data_mounts=request.get("data_mounts"),
+                log_offset=request.get("log_offset"),
+                log_limit=request.get("log_limit"),
+                artifact_op=request.get("artifact_op"),
+                artifact_mount=request.get("artifact_mount"),
+                artifact_path=request.get("artifact_path"),
+                artifact_recursive=request.get("artifact_recursive"),
+                artifact_cursor=request.get("artifact_cursor"),
+                artifact_entry_limit=request.get("artifact_entry_limit"),
+                artifact_offset=request.get("artifact_offset"),
+                artifact_byte_limit=request.get("artifact_byte_limit"),
+                artifact_version=request.get("artifact_version"),
+                expected_data_plan_digest=request.get(
+                    "expected_data_plan_digest"
+                ),
             )
         if not isinstance(request, LifecycleRequest):
             raise TypeError("lifecycle() requires a LifecycleRequest")

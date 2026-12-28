@@ -220,9 +220,10 @@ def _activation_request(settings_path, **overrides):
 def test_manifest_advertises_data_mounts_capability_and_operations():
     manifest = load_bundle_manifest("computemcp-container")
     assert manifest.data_mounts_v1 is True
+    assert manifest.job_artifacts_v1 is True
     assert set(manifest.operations) == set(TYPED_HELPER_OPERATIONS)
     assert {"DATA_PROBE", "DATA_ACTIVATE"} <= set(manifest.operations)
-    assert manifest.bundle_revision == 2
+    assert manifest.bundle_revision == 3
 
     caps = CapabilitySet(
         target="site",
@@ -235,9 +236,20 @@ def test_manifest_advertises_data_mounts_capability_and_operations():
     assert old.data_mounts_v1 is False
     assert old.to_dict()[DATA_MOUNTS_CAPABILITY] is False
 
+    caps_artifacts = CapabilitySet(
+        target="site",
+        operations=frozenset(manifest.operations),
+        job_artifacts_v1=True,
+    )
+    assert caps_artifacts.job_artifacts_v1 is True
+    assert caps_artifacts.to_dict()["job_artifacts_v1"] is True
+    assert CapabilitySet(target="site").job_artifacts_v1 is False
+    assert CapabilitySet(target="site").to_dict()["job_artifacts_v1"] is False
+
     helper_caps = _helper().capabilities_payload()
     assert helper_caps["operations"] == list(manifest.operations)
     assert helper_caps["data_mounts_v1"] is True
+    assert helper_caps["job_artifacts_v1"] is True
 
     raw = json.loads((BUNDLE_DIR / "bundle-manifest.json").read_text())
     old_raw = dict(raw)
@@ -260,11 +272,41 @@ def test_manifest_advertises_data_mounts_capability_and_operations():
         bundle_module._parse_deployed_manifest(
             "deployed", json.dumps(bad).encode("utf-8")
         )
+    old_artifacts = dict(raw)
+    old_artifacts.pop("job_artifacts_v1")
+    assert (
+        bundle_module._parse_deployed_manifest(
+            "deployed", json.dumps(old_artifacts).encode("utf-8")
+        ).job_artifacts_v1
+        is False
+    )
+    false_artifacts = dict(raw)
+    false_artifacts["job_artifacts_v1"] = False
+    assert (
+        bundle_module._parse_deployed_manifest(
+            "deployed", json.dumps(false_artifacts).encode("utf-8")
+        ).job_artifacts_v1
+        is False
+    )
+    bad_artifacts = dict(raw)
+    bad_artifacts["job_artifacts_v1"] = "yes"
+    with pytest.raises(BundleError):
+        bundle_module._parse_deployed_manifest(
+            "deployed", json.dumps(bad_artifacts).encode("utf-8")
+        )
     names, data = bundle_module._read_bundle_files("computemcp-container")
     old_data = dict(data)
     old_data["bundle-manifest.json"] = json.dumps(old_raw).encode("utf-8")
     with pytest.raises(BundleError):
         bundle_module._parse_manifest("computemcp-container", names, old_data)
+    old_artifacts_data = dict(data)
+    old_artifacts_data["bundle-manifest.json"] = json.dumps(
+        old_artifacts
+    ).encode("utf-8")
+    with pytest.raises(BundleError):
+        bundle_module._parse_manifest(
+            "computemcp-container", names, old_artifacts_data
+        )
 
 
 def test_helper_rejects_unknown_operation_and_invalid_payload_shapes(tmp_path):
