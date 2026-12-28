@@ -607,7 +607,7 @@ are recorded or refreshed only when the cost fits both the effective pool limit
 and the fair-share principal limit; requests above either limit are denied
 without waiting or reserving capacity, and dynamic lower limits prune
 now-unservable waiters. Servable denials persist across window boundaries with
-3-window/180 s TTL, bounded 128 per pool per bucket with oldest-tier protection
+3-window/180 s TTL, bounded 128 per pool per bucket (overflow evicts the oldest excess waiting principals first and retains the current newest principal)
 and served removal; older waiters retain priority and simultaneous denials
 share the oldest tier, and a lone principal uses the full limit when nobody
 else is active or waiting. Corrupt-state scope uses surviving target/pool metadata, stale
@@ -924,7 +924,7 @@ waiting entries store their request cost and are recorded/refreshed only when it
 fits the effective pool and fair-share principal limits, oversized requests are
 denied without waiting or reserving capacity, and dynamic lower limits prune
 unservable waiters; servable waiters survive window boundaries with
-3-window/180 s TTL, bounded 128 per pool per bucket, oldest-tier protection and
+3-window/180 s TTL, bounded 128 per pool per bucket (overflow evicts the oldest excess waiting principals first and retains the current newest principal),
 served removal, with simultaneous denials sharing the oldest tier) with each
 decision (including both draft TEST_ONLY consume paths) bound to its explicit
 policy snapshot. Draft store keeps an advisory per-principal index (list reconciles

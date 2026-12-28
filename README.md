@@ -1395,7 +1395,7 @@ partition.
   above either limit are denied without waiting or reserving capacity, and
   dynamic lower limits prune unservable waiters. Servable waiting entries
   persist across rolling window boundaries with 3-window/180 s TTL, bounded 128
-  per pool per bucket with oldest-tier protection and removal when served;
+  per pool per bucket (overflow evicts the oldest excess waiting principals first and retains the current newest principal) and removal when served;
   simultaneous denials share the oldest tier. Rate decisions (including both
   draft TEST_ONLY consume paths) bind the explicit locked policy snapshot. Corrupt state is scoped by surviving target/pool
   metadata, stale `.tmp-*` job dirs older than 1 h are pruned, and parsed
