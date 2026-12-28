@@ -1053,9 +1053,11 @@ async def test_create_session_without_cwd_uses_bootstrap_not_none():
         # the larger case also exceeds the direct-quoted fallback budget.
         ("'" * 1000, 24, False),
         ("'" * 4096, 24, False),
-        # Production token lengths plus oversized tokens stay within the bound.
+        # Production token lengths stay integrated; longer tokens stay within
+        # the bound and take the non-integrated fallback once the readonly
+        # hook probe pushes the encoded wrapper past the budget.
         ("/home/ubuntu", 64, True),
-        ("/home/ubuntu", 1024, True),
+        ("/home/ubuntu", 1024, False),
         ("/home/ubuntu", 2048, False),
     ],
 )
