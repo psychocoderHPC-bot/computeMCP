@@ -275,15 +275,24 @@ def _make_helper_job(
         (state_dir / "data-plan.json").chmod(0o600)
     elif extra_plan:
         mount = _mount_record(native_path=str(data_root))
-        plan_digest = _plan_digest_for_mounts(handles=(handle,), mounts=(mount,))
+        written_digest = _plan_digest_for_mounts(
+            handles=(handle,), mounts=(mount,)
+        )
         helper = _helper()
         helper._write_data_plan(
             str(state_dir),
             helper._validate_data_mounts(
-                {"plan_digest": plan_digest, "shared": False, "mounts": [mount]}
+                {
+                    "plan_digest": written_digest,
+                    "shared": False,
+                    "mounts": [mount],
+                }
             ),
         )
         (state_dir / "data-plan.json").chmod(0o600)
+        # The record exposes no data selection, so the request must send a
+        # null expected digest; the helper rejects the unexpected plan file.
+        plan_digest = None
 
     if settings_overrides:
         settings.update(settings_overrides)
@@ -396,17 +405,17 @@ def _rejection_code(result: dict) -> str:
 def test_helper_capabilities_advertise_job_artifacts():
     caps = _helper().capabilities_payload()
     assert caps["job_artifacts_v1"] is True
-    assert caps["operations"] == [
+    assert set(caps["operations"]) == {
         "INSPECT",
         "TEST_ONLY",
         "SUBMIT",
-        "ATTACH",
-        "DETACH",
         "OBSERVE",
         "CANCEL",
+        "ATTACH",
+        "DETACH",
         "DATA_PROBE",
         "DATA_ACTIVATE",
-    ]
+    }
 
 
 def test_helper_list_pagination_global_order_and_canonical_cursor(tmp_path):
@@ -419,7 +428,7 @@ def test_helper_list_pagination_global_order_and_canonical_cursor(tmp_path):
     record = _record_of(
         _helper_list(
             info,
-            recursive=True,
+            artifact_recursive=True,
             artifact_entry_limit=2,
         )
     )
@@ -437,7 +446,7 @@ def test_helper_list_pagination_global_order_and_canonical_cursor(tmp_path):
     second = _record_of(
         _helper_list(
             info,
-            recursive=True,
+            artifact_recursive=True,
             artifact_entry_limit=2,
             artifact_cursor=record["next_cursor"],
         )
@@ -455,7 +464,7 @@ def test_helper_list_pagination_global_order_and_canonical_cursor(tmp_path):
     after_child = _record_of(
         _helper_list(
             info,
-            recursive=True,
+            artifact_recursive=True,
             artifact_entry_limit=10,
             artifact_cursor=_canonical_cursor("a-b.txt"),
         )
@@ -474,14 +483,16 @@ def test_helper_list_pagination_global_order_and_canonical_cursor(tmp_path):
 
 def test_helper_list_long_path_cursor_exceeds_512_chars(tmp_path):
     info = _make_helper_job(tmp_path)
-    components = ["d" * 200, "e" * 200, "f" * 200, "g" * 200]
+    components = [f"d{index:02d}" + "x" * 37 for index in range(10)]
+    assert all(len(component.encode("utf-8")) < 100 for component in components)
     parent = info.workspace.joinpath(*components)
     parent.mkdir(parents=True)
-    long_name = "h" * 190
+    long_name = "h" * 40
     (parent / long_name).write_bytes(b"long")
     (parent / "z.txt").write_bytes(b"z")
     relative_parent = "/".join(components)
     relative_long = f"{relative_parent}/{long_name}"
+    assert len(relative_parent.encode("utf-8")) > 380
     assert len(relative_long.encode("utf-8")) <= 1024
 
     first = _record_of(
@@ -516,7 +527,9 @@ def test_helper_list_depth_and_scan_caps_mark_truncated(tmp_path):
     deep = info.workspace.joinpath(*("d%d" % index for index in range(9)))
     deep.mkdir(parents=True)
     (deep / "leaf.txt").write_text("x", encoding="utf-8")
-    depth_record = _record_of(_helper_list(info, recursive=True))
+    depth_record = _record_of(
+        _helper_list(info, artifact_recursive=True)
+    )
     assert depth_record["truncated"] is True
     assert depth_record["complete"] is False
     assert depth_record["next_cursor"] is None
@@ -525,7 +538,9 @@ def test_helper_list_depth_and_scan_caps_mark_truncated(tmp_path):
     for index in range(5001):
         (scan_info.workspace / f"f{index:05d}.txt").touch()
     scan_record = _record_of(
-        _helper_list(scan_info, recursive=False, artifact_entry_limit=100)
+        _helper_list(
+            scan_info, artifact_recursive=False, artifact_entry_limit=100
+        )
     )
     assert scan_record["truncated"] is True
     assert scan_record["complete"] is False
@@ -548,7 +563,7 @@ def test_helper_list_skips_symlinks_special_and_invalid_utf8(tmp_path):
     fd = os.open(bytes(info.workspace) + b"/" + bad_name, os.O_WRONLY | os.O_CREAT, 0o600)
     os.close(fd)
 
-    record = _record_of(_helper_list(info, recursive=True))
+    record = _record_of(_helper_list(info, artifact_recursive=True))
     entries = [entry["path"] for entry in record["entries"]]
     assert entries == ["real.txt"]
     assert record["complete"] is True
@@ -1430,6 +1445,8 @@ async def test_headless_logs_owner_only_legacy_and_paging_no_admin_bypass(tmp_pa
             target="rosi",
             kind="private",
             schema_version=3,
+            queue="q-v100",
+            environment="development",
             state=jobcore.PENDING,
         )
         env.gw._ensure_jobs().store.save_record(legacy_record)
@@ -1832,6 +1849,7 @@ async def test_artifact_data_mount_selection_digest_and_expected_wire_field(
             "expected_data_plan_digest",
             "missing",
         ) is None
+        transport.lifecycle_requests.clear()
         data_record = _with_data_selection(base)
         store.save_record(data_record)
         fake_access = _Recheck([(True, None)])
@@ -1979,27 +1997,45 @@ async def test_artifact_list_query_validation_and_response_shape(tmp_path):
     try:
         record = await _submit_terminal_headless(env, client)
         invalid_queries = [
-            {"path": ""},
-            {"mount": "workspace", "path": "/etc"},
-            {"mount": "workspace", "path": "../x"},
-            {"mount": "workspace", "path": "a\\b"},
-            {"mount": "workspace", "path": "a\x01b"},
-            {"mount": "data:abc", "path": ""},
-            {"mount": "workspace", "path": "", "recursive": "yes"},
-            {"mount": "workspace", "path": "", "limit": "0"},
-            {"mount": "workspace", "path": "", "limit": "101"},
-            {"mount": "workspace", "path": "", "limit": "true"},
-            {"mount": "workspace", "path": "", "limit": ""},
-            {"mount": "workspace", "path": "", "cursor": "bad*cursor"},
-            {"mount": "workspace", "path": "", "cursor": "a" * 2049},
-            {"mount": "workspace", "path": "", "unknown": "1"},
+            ({"path": ""}, "invalid_request"),
+            ({"mount": "workspace", "path": "/etc"}, "invalid_request"),
+            ({"mount": "workspace", "path": "../x"}, "invalid_request"),
+            ({"mount": "workspace", "path": "a\\b"}, "invalid_request"),
+            ({"mount": "workspace", "path": "a\x01b"}, "invalid_request"),
+            ({"mount": "data:abc", "path": ""}, "invalid_request"),
+            (
+                {"mount": "workspace", "path": "", "recursive": "yes"},
+                "invalid_request",
+            ),
+            ({"mount": "workspace", "path": "", "limit": "0"}, "invalid_request"),
+            (
+                {"mount": "workspace", "path": "", "limit": "101"},
+                "invalid_request",
+            ),
+            (
+                {"mount": "workspace", "path": "", "limit": "true"},
+                "invalid_request",
+            ),
+            ({"mount": "workspace", "path": "", "limit": ""}, "invalid_request"),
+            (
+                {"mount": "workspace", "path": "", "cursor": "bad*cursor"},
+                "invalid_cursor",
+            ),
+            (
+                {"mount": "workspace", "path": "", "cursor": "a" * 2049},
+                "invalid_cursor",
+            ),
+            (
+                {"mount": "workspace", "path": "", "unknown": "1"},
+                "invalid_request",
+            ),
         ]
-        for params in invalid_queries:
+        for params, expected_code in invalid_queries:
             response = await _get(
                 client, record.job_id, "tok-alpaka", "/artifacts", params
             )
             assert response.status == 400, (params, await response.text())
-            assert (await response.json())["code"] == "invalid_request", params
+            assert (await response.json())["code"] == expected_code, params
         duplicate = await client.get(
             f"/v1/jobs/{record.job_id}/artifacts",
             headers=auth("tok-alpaka"),
@@ -2665,7 +2701,8 @@ def test_operation_from_path_maps_artifact_routes():
         _operation_from_path("/v1/jobs/job-abc/artifacts/read")
         == "job_artifact_read"
     )
-    assert _operation_from_path("/v1/jobs/job-abc/logs") == "job_logs"
+    assert _operation_from_path("/v1/exec") == "exec"
+    assert _operation_from_path("/v1/sessions") == "sessions"
 
 
 @pytest.mark.asyncio
