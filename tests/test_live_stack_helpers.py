@@ -161,6 +161,36 @@ def test_redact_tokens_removes_all_bearer_values_from_log_artifacts(tmp_path):
     assert unchanged.read_text(encoding="utf-8") == "nothing secret here\n"
 
 
+def test_redact_tokens_rewrites_writable_file_in_readonly_directory(
+    tmp_path, monkeypatch
+):
+    module = _load_module("redact_tokens_readonly_dir_test", REDACT_TOKENS)
+    root = tmp_path / "logs"
+    root.mkdir()
+    artifact = root / "pytest.log"
+    artifact.write_text("token secret-value\n", encoding="utf-8")
+    artifact.chmod(0o666)
+    root.chmod(0o555)
+    if os.geteuid() == 0:
+        real_open = os.open
+
+        def deny_tmp(path, flags, mode=0o777):
+            if str(path).endswith(".tmp"):
+                raise PermissionError(13, "Permission denied", str(path))
+            return real_open(path, flags, mode)
+
+        monkeypatch.setattr(module.os, "open", deny_tmp)
+    try:
+        assert module.redact_tree(root, [b"secret-value"]) == 1
+        content = artifact.read_text(encoding="utf-8")
+        assert "secret-value" not in content
+        assert "[REDACTED]" in content
+        assert stat.S_IMODE(artifact.stat().st_mode) == 0o666
+        assert list(root.iterdir()) == [artifact]
+    finally:
+        root.chmod(0o755)
+
+
 def test_redact_tokens_rejects_verification_failure(tmp_path, monkeypatch):
     module = _load_module("redact_tokens_verify_test", REDACT_TOKENS)
     artifact = tmp_path / "pytest.log"
