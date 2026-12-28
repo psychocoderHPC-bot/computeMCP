@@ -821,6 +821,31 @@ async def test_sftp_deploy_failure_preserves_files_and_clears_previous_marker():
     assert not [path for path in store if ".computemcp-tmp." in path]
 
 
+@pytest.mark.asyncio
+async def test_sftp_deploy_removes_stale_markers():
+    deploy_dir = "/remote/bundle"
+    stale_marker = posixpath.join(deploy_dir, ".computemcp-bundle-old")
+    new_marker = ".computemcp-bundle-new"
+    marker_path = posixpath.join(deploy_dir, new_marker)
+    bundle_file = posixpath.join(deploy_dir, "computemcp-job.sh")
+    store: dict[str, bytes] = {
+        stale_marker: b"old",
+        bundle_file: b"previous bundle\n",
+    }
+    factory = _sftp_factory(store)
+    contents = bundle_module.BundleContents(
+        (("computemcp-job.sh", b"new bundle\n"),), "deadbeef"
+    )
+
+    await bundle_module._deploy_sftp(
+        factory, None, deploy_dir, contents, new_marker
+    )
+
+    assert stale_marker not in store
+    assert store[marker_path] == b"deadbeef"
+    assert store[bundle_file] == b"new bundle\n"
+
+
 @pytest.mark.parametrize(
     ("pattern_name", "valid", "invalid"),
     [
