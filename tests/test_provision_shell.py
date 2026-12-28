@@ -4824,8 +4824,9 @@ def test_job_sh_writable_lock_wait_invalid_and_slurm_end_time(tmp_path):
     assert not log.exists()
 
     # Unparseable SLURM_JOB_END_TIME is ignored in favor of the finite budget,
-    # and a Slurm job end within the 30 s margin forces an immediate timeout
-    # (75) when the lock is held, without starting the container.
+    # while a Slurm job end within the 30 s margin or already in the past forces
+    # an immediate timeout (75) when the lock is held, without starting the
+    # container.
     budget_settings = tmp_path / "budget.settings"
     budget_settings.write_text(
         base_settings.read_text(encoding="utf-8")
@@ -4862,6 +4863,26 @@ def test_job_sh_writable_lock_wait_invalid_and_slurm_end_time(tmp_path):
         )
     assert result.returncode == 75, (result.returncode, result.stderr)
     assert "remained busy" in result.stderr
+    assert not log.exists()
+
+    # A numeric SLURM_JOB_END_TIME already in the past also forces an immediate
+    # timeout (75) instead of falling back to the default wait budget.
+    with lock_path.open("a+") as held:
+        fcntl.flock(held.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        expired = subprocess.run(
+            ["/bin/bash", str(JOB), str(base_settings)],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            env={
+                "SLURM_JOB_ID": "1010",
+                "PATH": "/usr/bin:/bin",
+                "SLURM_JOB_END_TIME": str(int(time.time()) - 5),
+            },
+            cwd=tmp_path,
+        )
+    assert expired.returncode == 75, (expired.returncode, expired.stderr)
+    assert "remained busy" in expired.stderr
     assert not log.exists()
 
 def test_job_sh_interrupt_during_deferred_configure_cleans_without_start(tmp_path):

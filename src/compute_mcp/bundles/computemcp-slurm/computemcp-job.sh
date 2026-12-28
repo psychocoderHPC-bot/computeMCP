@@ -344,7 +344,7 @@ if budget:
     if value == 0:
         value = DEFAULT_WAIT_SECONDS
 deadline = now + value
-if end and end.isdigit() and int(end) > now:
+if end and end.isdigit():
     deadline = min(deadline, max(now, int(end) - 30))
 print(int(deadline * 1000))
 PYLOCKWAIT
