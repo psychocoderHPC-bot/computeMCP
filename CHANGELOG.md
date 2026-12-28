@@ -79,6 +79,62 @@ semantic versioning.
   `client_key_sha256` optionally restricts a target to one agent key.
 - `computeMCP-vault-signer` and a systemd user unit serve the SSH keys of a Terok
   vault to the gateway, with one agent socket for each target.
+- Read-only headless artifact and full-log retrieval for completed managed
+  private headless jobs without allocating a second job, opening an
+  SSH/container endpoint, starting a container or mutating job state. MCP adds
+  `computeMCP_job_artifacts(job_id, mount, path="", recursive=false,
+  cursor=null, limit=50)` and
+  `computeMCP_job_artifact_download(job_id, mount, path, local_path)`;
+  `computeMCP_job_logs(job_id, stream="both", offset=null, limit=null)` is
+  extended additively with raw log-file byte-offset paging (`offset`/`limit`,
+  limit 4..32768 default 32768, `limit` without `offset` rejected); the
+  legacy 32 KiB tail, its codes and its parser tolerance remain unchanged.
+  HTTP adds `GET /v1/jobs/{job_id}/artifacts` and
+  `GET /v1/jobs/{job_id}/artifacts/read` and extends
+  `GET /v1/jobs/{job_id}/logs` with `offset`/`limit`. Retrieval accepts only
+  the recorded `workspace` or exact recorded `data_...` handle and relative
+  POSIX paths, rejects traversal/absolute/control paths and symlink
+  entries/roots with descriptor-relative `O_NOFOLLOW` opens and device/inode
+  checks, and returns current live bytes (`sha256` per page/download,
+  `bytes_read`, `size`, `offset`/`next_offset`, `eof`/`complete`/`truncated`,
+  guarded `result`). There is no completion snapshot, TTL, gateway copy or
+  gateway cleanup; changed, added or removed files after completion are
+  visible, and mid-read or between-page mutation returns `artifact_changed`.
+  Artifact listing is bounded to 5000 entries and depth 8 with canonical
+  base64url cursors <= 2048 chars, page size 1..100; artifact read pages are
+  1..65536 bytes; log paging cuts only at valid UTF-8 scalar boundaries or
+  bounded ANSI CSI sequences (1024-byte cap, raw page at most `limit + 1024`
+  only to complete a CSI starting at the page offset), reconstructs full
+  sanitized logs across pages, has no checksum, and guards result metadata on
+  every page. Headless log reads (legacy and paging) and artifacts are
+  owner-only with no administrator bypass (foreign/unknown/admin non-owner
+  return 404); non-headless logs keep existing admin behavior. Data-mount
+  retrieval requires a valid recorded plan digest, rechecks current grants
+  before and after the helper result and binds the persisted plan digest;
+  shared workspace scope rechecks current shared-use before and after, while
+  private workspace requires the recorded workspace selection. New safe codes
+  and statuses include `job_not_started`, `job_expired`, `job_unavailable`,
+  `mount_not_selected`, `artifact_not_found`, `artifact_changed`,
+  `incomplete_binding`, `target_mismatch`, `unsupported_capability`,
+  `symlink_rejected`, `invalid_cursor`, `data_grant_revoked`,
+  `data_access_denied`, `data_not_found`, `data_source_changed` and
+  `shared_data_access_conflict`. Retrieval requires a live target route
+  (`target-open`), a live helper and deployed capability `job_artifacts_v1`
+  (bundle `bundle_revision` 3, helper protocol 1, mux protocol 3, operations
+  unchanged); `job_artifacts_v1` is advertised in helper `--capabilities` and
+  the manifest. Upgrade the gateway before the bundle: an old gateway rejects
+  the unknown manifest key fail-closed, a new gateway on an old deployed
+  manifest treats the capability as false and rejects artifacts/paged logs
+  with `unsupported_capability` while legacy logs/`OBSERVE`/`SUBMIT` remain
+  functional, and an old helper rejects new fields as `unknown_field` without
+  silent fallback; the bundle content digest triggers redeploy. Audit gains
+  `job_artifacts` and `job_artifact_read` operations without relative paths,
+  file bytes or host paths. Unit/HTTP/live tests cover exact small/large
+  workspace and data-handle bytes, mutations after completion, logs over
+  32 KiB, traversal/symlink/foreign/unrecorded/revoked/shared-workspace
+  revocation, expired/unavailable/route-closed codes, old-manifest capability
+  gating, unchanged job/scheduler ids, MCP stdio tools and Docker/Apptainer ×
+  host-key `off`/`secured` live cells.
 - Operator-approved research-directory grants and explicit per-job data mounts
   for managed Slurm containers. Durable state under `<state-root>/data/` uses
   strict versioned Pydantic records (`schemas/data.py`: requests `dreq_`,

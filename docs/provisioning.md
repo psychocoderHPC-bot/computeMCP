@@ -260,11 +260,16 @@ tools or deploy layout report `operator_action_required`. The manifest pins help
 protocol 1, renderer revision `computemcp-slurm-renderer-v2`, parser version
 `computemcp-slurm-ops-parser-v5` with per-scheduler `parser_versions`
 (including `squeue-delimited-v4`, `sacct-delimited-v3` and
-`sinfo-delimited-v2`), `inspect_kinds`, and additive capabilities
+`sinfo-delimited-v2`), `inspect_kinds`, bundle revision 3, and additive capabilities
 `environment_support`, `job_name_binding_v1`, `stdout_stderr_separated`,
 `test_only_estimate`, `build_manifest_v2`, `headless_jobs_v1`,
-`target_workspace_v1` and `data_mounts_v1`; it participates in the bundle
-content digest so an upgraded bundle is redeployed on the next connect. Parser
+`target_workspace_v1`, `data_mounts_v1` and `job_artifacts_v1`; it participates
+in the bundle content digest so an upgraded bundle is redeployed on the next
+connect. Deploy the gateway before deploying this bundle revision: an old
+gateway rejects the unknown `job_artifacts_v1` manifest key fail-closed, while
+a new gateway treats the capability as false on an old deployed manifest and
+returns 409 `unsupported_capability` for artifact/log-paging retrieval while
+legacy logs, `OBSERVE` and `SUBMIT` remain functional. Parser
 v5 uses unit-separated (`0x1F`) squeue/squeue-binding projections so pipes in
 job names/comments cannot shift fields, isolates malformed ordinary rows with
 bounded skip warnings while managed identities fail closed, accepts bounded
@@ -283,10 +288,20 @@ known-ID observe/cancel, `stdout_stderr_separated` for typed
 inspection/TEST_ONLY/managed results, `test_only_estimate` for TEST_ONLY,
 `build_manifest_v2` for new builds, `data_mounts_v1` for data-mount plans,
 probes, activation decisions and `COMPUTEMCP_DEPLOYMENT_GENERATION`/
-`COMPUTEMCP_DATA_ACTIVATION_TIMEOUT` settings, `renderer_revision` and
-`inspect_kinds` equality, and `parser_version`/`parser_versions` plus response
-parser versions where applicable); helper `--capabilities` remains an operator
-diagnostic. The helper exposes typed `DATA_PROBE` (pure-Python route-node
+`COMPUTEMCP_DATA_ACTIVATION_TIMEOUT` settings, `job_artifacts_v1` for artifact
+list/download and log paging over the additive `OBSERVE` fields,
+`renderer_revision` and `inspect_kinds` equality, and
+`parser_version`/`parser_versions` plus response parser versions where
+applicable, including artifact list/read parser versions
+`computemcp-slurm-artifact-list-v1` and
+`computemcp-slurm-artifact-read-v1` and paged-log
+`computemcp-slurm-logs-v1`); helper `--capabilities` remains an operator
+diagnostic. Legacy log tails do not require `job_artifacts_v1`. Artifact reads
+are current-bytes reads over recorded workspace/data roots with descriptor-
+relative `O_NOFOLLOW` traversal, pre/post identity tokens and no job/endpoint/
+mutation; log paging uses raw byte offsets with bounded UTF-8/ANSI CSI safe
+cuts (`limit + 1024` maximum raw page only for a CSI sequence starting at the
+page offset). The helper exposes typed `DATA_PROBE` (pure-Python route-node
 directory observation without shell interpolation) and `DATA_ACTIVATE`
 (atomic mode-0600 one-use activation decision write); `SUBMIT` carries an
 additive `data_mounts` plan only when nonempty and supported, the provisioning
@@ -310,6 +325,17 @@ concurrently under one byte/time budget, parses machine records only from
 stdout and sanitizes stderr into bounded diagnostics. The gateway's state root
 needs no storage shared with the login node; see
 [operations.md](operations.md).
+
+Headless artifact and full-log retrieval uses the same typed helper route and
+existing `OBSERVE` operation additively (no new typed operation). Artifact list/download and raw-offset log paging are read-only over
+recorded workspace/data roots with relative-only paths, descriptor-relative
+`O_NOFOLLOW` opens, required dev/ino matches, current live bytes and pre/post
+identity checks; no job, endpoint, container, activation or mutation is
+created. Data-handle retrieval requires matching persisted `data-plan.json`
+contents and digest; missing cluster state on an owned terminal record returns
+`job_expired`, closed route or helper failure returns `job_unavailable`.
+Retrieval never deletes workspace/data state or job state; sites own cleanup,
+and there is no snapshot, TTL or gateway copy.
 
 ### 1.3.1 Apptainer prerequisites
 
@@ -1037,7 +1063,9 @@ D/writable/<generation>/shared/sandbox/                shared job root
   build, no fakeroot/clean downgrade). A missing artifact, digest/account
   mismatch or explicit image/build conflict fails closed. A host key embedded
   in a shared SIF is never cloned; trusted provisioning supplies the scoped SSH
-  identity and clean mode keeps the SIF's own host identity.
+  identity and clean mode keeps the SIF's own host identity. Headless retrieval
+  never rebuilds, starts or mounts containers; it reads recorded workspace/data
+  paths and protected job state directly over the route.
 - Gateway → helper v2 settings add the frozen identity and protected paths.
   `bundle.environment_settings_for_plan` emits `COMPUTEMCP_QUEUE`,
   `COMPUTEMCP_ENVIRONMENT`, `COMPUTEMCP_DEPLOYMENT_ID`,
@@ -1141,10 +1169,14 @@ D/writable/<generation>/shared/sandbox/                shared job root
   pins. Inspection, preview and `TEST_ONLY` never run provisioning hooks,
   build images, start containers or submit jobs. If the deployed manifest lacks
   `environment_support`, `stdout_stderr_separated`, `test_only_estimate`,
-  `build_manifest_v2`, `job_name_binding_v1`, a matching `renderer_revision`,
-  an exact `inspect_kinds` set or matching parser v5 contracts as required by
-  the operation, canonical actions fail closed with `unsupported` /
-  `unsupported_capability` and no numeric fallback.
+  `build_manifest_v2`, `job_name_binding_v1`, `job_artifacts_v1`,
+  `headless_jobs_v1`, `target_workspace_v1`, `data_mounts_v1`, a matching
+  `renderer_revision`, an exact `inspect_kinds` set or matching parser v5
+  contracts as required by the operation, canonical actions fail closed with
+  `unsupported` / `unsupported_capability` and no numeric fallback. Artifact
+  and log-paging retrieval also require a live target route: a closed route
+  returns 503 `job_unavailable` before helper dispatch, while legacy log
+  tails keep their existing behavior.
 - Queue limits and locked presets are operator config only and require no
   helper/mux/bundle protocol change. Test policies use the literal
   `@site-default` sentinel only for site-default dimensions (concrete pairs

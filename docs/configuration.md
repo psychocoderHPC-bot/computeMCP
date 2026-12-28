@@ -1505,7 +1505,9 @@ No CLI arguments. `main()` reads only the runtime environment
 error with a message pointing to the handshake flow.
 
 The managed Slurm MCP tools (`computeMCP_slurm`, `computeMCP_job_preview`,
-`computeMCP_target_draft`, `computeMCP_job_test`, `computeMCP_job_diagnose`)
+`computeMCP_target_draft`, `computeMCP_job_test`, `computeMCP_job_diagnose`,
+`computeMCP_job_logs` with optional `offset`/`limit` paging,
+`computeMCP_job_artifacts` and `computeMCP_job_artifact_download`)
 and the additive `queue`/`walltime` options on `computeMCP_job_start` are
 documented in section 23 and
 [slurm-managed-queues.md](slurm-managed-queues.md#72-mcp-tools). Config v2 adds
@@ -1943,7 +1945,16 @@ Managed helper consolidation adds parser version
 `computemcp-slurm-ops-parser-v5`, per-scheduler `parser_versions` (including
 `squeue-delimited-v4`, `sacct-delimited-v3` and `sinfo-delimited-v2`), and
 capabilities `job_name_binding_v1`, `stdout_stderr_separated`,
-`test_only_estimate`, `build_manifest_v2` (alongside `environment_support`).
+`test_only_estimate`, `build_manifest_v2`, `headless_jobs_v1`,
+`target_workspace_v1`, `data_mounts_v1` and `job_artifacts_v1` (alongside
+`environment_support`); bundle revision is 3. Headless artifact list/read
+records use `computemcp-slurm-artifact-list-v1` and
+`computemcp-slurm-artifact-read-v1`, and paged logs keep
+`computemcp-slurm-logs-v1`. Headless retrieval reads current live bytes with
+no snapshot/TTL/gateway copy, is owner-only for logs and artifacts with no
+admin bypass, rechecks data grants/shared workspace shared-use before and
+after the helper result, requires a live route and `job_artifacts_v1`, and
+never allocates a second job or mutates state.
 Parser v5 uses unit-separated (`0x1F`) squeue/squeue-binding rows so pipes in
 names/comments cannot shift fields, isolates malformed ordinary rows with
 bounded skip warnings while managed rows fail closed, accepts bounded
@@ -1996,7 +2007,10 @@ destinations include `/computemcp`, `/computemcp/workspace`,
 `/boot`, `/var`, `/opt`, `/root`, managed homes and workspace. Data requests
 are closed-schema and validated at the MCP boundary; no raw mount path, mount
 option or mode override is accepted in a job request, and `computeMCP-slurm`
-remains read-only with no data-handle option. Operators use the `data-*` gatewayctl
+remains read-only with no data-handle option. Headless artifact/log retrieval
+uses recorded `workspace` or exact recorded `data_...` mounts only, requires
+the recorded `data_plan_digest` for data handles, and rechecks grants and
+shared-workspace shared-use before and after the helper result. Operators use the `data-*` gatewayctl
 commands and `/v1/data/*` routes documented in
 [slurm-managed-queues.md](slurm-managed-queues.md#56-operator-approved-data-directories-and-job-mounts).
 
