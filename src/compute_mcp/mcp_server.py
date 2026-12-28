@@ -2060,7 +2060,7 @@ def build_server(client: GatewayClient) -> MCPServer:
         body = _local_validate(
             lambda: build_diagnose_body(environment=request.environment)
         )
-        return await _request_structured(
+        return await _job_request_structured(
             client,
             "POST",
             f"/v1/jobs/{segment}/diagnose",
@@ -2120,7 +2120,7 @@ def build_server(client: GatewayClient) -> MCPServer:
             "computeMCP_job_logs",
         )
         segment = urllib.parse.quote(request.job_id, safe="")
-        return await _request_structured(
+        return await _job_request_structured(
             client,
             "GET",
             f"/v1/jobs/{segment}/logs",
