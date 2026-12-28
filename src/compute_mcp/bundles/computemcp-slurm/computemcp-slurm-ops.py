@@ -393,6 +393,7 @@ _V2_IDENTITY_KEYS = (
 JOB_NAME_BINDING_CAPABILITY = "job_name_binding_v1"
 STDOUT_STDERR_CAPABILITY = "stdout_stderr_separated"
 TEST_ONLY_ESTIMATE_CAPABILITY = "test_only_estimate"
+JOB_ARTIFACTS_CAPABILITY = "job_artifacts_v1"
 PARSER_VERSIONS = {
     "sinfo": SINFO_PARSER,
     "squeue": SQUEUE_PARSER,
@@ -4475,6 +4476,49 @@ _RUN_PAYLOAD_B64_MAX = 16384
 _LOG_RESULT_BYTES = 4096
 _SETTINGS_BASENAME_RE = re.compile(r"^srun-[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.settings$")
 
+# Log paging, bounded CSI sanitizer and read-only retrieval bounds.
+MAX_LOG_PAGING_LIMIT = 32768
+MIN_LOG_PAGING_LIMIT = 4
+LOG_ANSI_CSI_MAX_BYTES = 1024
+LOGS_PARSER_VERSION = "computemcp-slurm-logs-v1"
+MAX_ARTIFACT_ENTRY_LIMIT = 100
+MIN_ARTIFACT_ENTRY_LIMIT = 1
+ARTIFACT_LIST_DEFAULT_LIMIT = 50
+ARTIFACT_READ_LIMIT = 65536
+MIN_ARTIFACT_BYTE_LIMIT = 1
+ARTIFACT_PATH_MAX_BYTES = 1024
+ARTIFACT_PATH_COMPONENT_MAX_BYTES = 255
+ARTIFACT_MAX_DEPTH = 8
+ARTIFACT_MAX_SCAN_ENTRIES = 5000
+ARTIFACT_CURSOR_MAX_CHARS = 2048
+ARTIFACT_LIST_PARSER_VERSION = "computemcp-slurm-artifact-list-v1"
+ARTIFACT_READ_PARSER_VERSION = "computemcp-slurm-artifact-read-v1"
+_ARTIFACT_MOUNT_RE = re.compile(r"^(workspace|data_[A-Za-z0-9_-]{16,64})$")
+_ARTIFACT_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_ARTIFACT_CURSOR_CHARS_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_DATA_PLAN_MAX_BYTES = 65536
+
+OBSERVE_ARTIFACT_FIELDS = frozenset(
+    {
+        "artifact_op",
+        "artifact_mount",
+        "artifact_path",
+        "artifact_recursive",
+        "artifact_cursor",
+        "artifact_entry_limit",
+        "artifact_offset",
+        "artifact_byte_limit",
+        "artifact_version",
+    }
+)
+OBSERVE_LOG_PAGING_FIELDS = frozenset({"log_offset", "log_limit"})
+OBSERVE_DATA_PLAN_DIGEST_FIELD = "expected_data_plan_digest"
+OBSERVE_RETRIEVAL_EXTRA_FIELDS = (
+    OBSERVE_ARTIFACT_FIELDS
+    | OBSERVE_LOG_PAGING_FIELDS
+    | {OBSERVE_DATA_PLAN_DIGEST_FIELD}
+)
+
 
 def _validate_workspace_and_run_settings(settings, *, data_mounts=None):
     """Validate additive workspace/headless keys in managed settings."""
@@ -4640,22 +4684,206 @@ def _validate_workspace_and_run_settings(settings, *, data_mounts=None):
         raise RequestRejected("invalid_settings")
 
 
+_CSI_PARAM_BYTES = frozenset(b"0123456789;?")
+
+
+def _utf8_scalar_info(lead):
+    """Return (length, (second_lo, second_hi)) for a valid UTF-8 lead byte."""
+    if lead < 0xC2:
+        return None
+    if lead <= 0xDF:
+        return 2, (0x80, 0xBF)
+    if lead <= 0xEF:
+        if lead == 0xE0:
+            return 3, (0xA0, 0xBF)
+        if lead == 0xED:
+            return 3, (0x80, 0x9F)
+        return 3, (0x80, 0xBF)
+    if lead <= 0xF4:
+        if lead == 0xF0:
+            return 4, (0x90, 0xBF)
+        if lead == 0xF4:
+            return 4, (0x80, 0x8F)
+        return 4, (0x80, 0xBF)
+    return None
+
+
+def _utf8_continuation_ok(info, index, byte):
+    if index == 1:
+        lo, hi = info[1]
+        return lo <= byte <= hi
+    return 0x80 <= byte <= 0xBF
+
+
+def _decode_utf8_scalar(data, index):
+    """Decode one complete valid UTF-8 scalar at index, else return None."""
+    lead = data[index]
+    if lead < 0x80:
+        return chr(lead), 1
+    info = _utf8_scalar_info(lead)
+    if info is None:
+        return None
+    length = info[0]
+    if index + length > len(data):
+        return None
+    for offset in range(1, length):
+        if not _utf8_continuation_ok(info, offset, data[index + offset]):
+            return None
+    try:
+        return data[index : index + length].decode("utf-8"), length
+    except UnicodeDecodeError:
+        return None
+
+
+def _parse_csi_end(data, start, limit):
+    """Return the exclusive end of a bounded CSI at start within limit.
+
+    Returns None when the grammar is invalid, no final byte is present before
+    limit, or the sequence exceeds LOG_ANSI_CSI_MAX_BYTES.
+    """
+    if start + 1 >= limit:
+        return None
+    if data[start] != 0x1B or data[start + 1] != 0x5B:
+        return None
+    bound = min(limit, start + LOG_ANSI_CSI_MAX_BYTES)
+    index = start + 2
+    while index < bound and data[index] in _CSI_PARAM_BYTES:
+        index += 1
+    while index < bound and 0x20 <= data[index] <= 0x2F:
+        index += 1
+    if index < bound and 0x40 <= data[index] <= 0x7E:
+        end = index + 1
+        if end - start <= LOG_ANSI_CSI_MAX_BYTES:
+            return end
+    return None
+
+
 def _sanitize_log_bytes(data):
-    """Decode bounded job log bytes and strip controls/ANSI escapes."""
+    """Deterministic bounded byte sanitizer shared by legacy and paged logs."""
     if data is None:
         return ""
-    text = data.decode("utf-8", "replace")
-    text = _ANSI_ESCAPE_RE.sub("", text)
     out = []
-    for ch in text:
-        code = ord(ch)
+    index = 0
+    length = len(data)
+    while index < length:
+        byte = data[index]
+        if byte == 0x1B and index + 1 < length and data[index + 1] == 0x5B:
+            end = _parse_csi_end(data, index, length)
+            if end is not None:
+                index = end
+                continue
+            out.append(" ")
+            index += 1
+            continue
+        if byte < 0x80:
+            ch = chr(byte)
+            index += 1
+        else:
+            decoded = _decode_utf8_scalar(data, index)
+            if decoded is None:
+                out.append("\ufffd")
+                index += 1
+                continue
+            ch, scalar_length = decoded
+            index += scalar_length
         if ch in ("\n", "\t"):
             out.append(ch)
-        elif code < 0x20 or code == 0x7F or unicodedata.category(ch) in ("Cc", "Cf"):
+            continue
+        code = ord(ch)
+        if code < 0x20 or code == 0x7F or unicodedata.category(ch) in ("Cc", "Cf"):
             out.append(" ")
         else:
             out.append(ch)
     return "".join(out)
+
+
+def _trailing_utf8_incomplete(data, boundary):
+    """Find the longest trailing suffix of data[:boundary] that is an
+    incomplete prefix of a valid UTF-8 scalar.
+
+    Returns (start, scalar_end_or_None).  scalar_end is the exclusive end of
+    the completed scalar when all completion bytes are present and valid.
+    """
+    if boundary <= 0:
+        return None, None
+    earliest = max(0, boundary - 3)
+    for start in range(earliest, boundary):
+        info = _utf8_scalar_info(data[start])
+        if info is None:
+            continue
+        scalar_length = info[0]
+        present = boundary - start
+        if present >= scalar_length:
+            continue
+        prefix_ok = True
+        for offset in range(1, present):
+            if not _utf8_continuation_ok(info, offset, data[start + offset]):
+                prefix_ok = False
+                break
+        if not prefix_ok:
+            continue
+        scalar_end = None
+        end = start + scalar_length
+        if end <= len(data):
+            completion_ok = True
+            for offset in range(present, scalar_length):
+                if not _utf8_continuation_ok(
+                    info, offset, data[start + offset]
+                ):
+                    completion_ok = False
+                    break
+            if completion_ok:
+                scalar_end = end
+        return start, scalar_end
+    return None, None
+
+
+def _find_crossing_csi(data, boundary):
+    """Find a bounded CSI starting before boundary and ending after it."""
+    upper = min(boundary, len(data))
+    if upper <= 0:
+        return None, None
+    start = data.rfind(b"\x1b", 0, upper)
+    if start < 0:
+        return None, None
+    end = _parse_csi_end(data, start, len(data))
+    if end is None or end <= boundary:
+        return None, None
+    return start, end
+
+
+def _log_page_safe_cut(window, limit):
+    """Choose a safe raw cut <= len(window) for one non-EOF log page."""
+    if not window:
+        return 0
+    boundary = min(limit, len(window))
+    if boundary <= 0:
+        return 1
+    backups = []
+    extension = None
+    utf8_start, scalar_end = _trailing_utf8_incomplete(window, boundary)
+    if utf8_start is not None:
+        if utf8_start > 0:
+            backups.append(utf8_start)
+        elif scalar_end is not None and scalar_end <= len(window):
+            extension = scalar_end
+    csi_start, csi_end = _find_crossing_csi(window, boundary)
+    if csi_start is not None:
+        if csi_start > 0:
+            backups.append(csi_start)
+        elif csi_end <= len(window):
+            extension = csi_end
+    if extension is not None and not backups:
+        cut = extension
+    else:
+        cut = min([boundary] + backups)
+    if cut <= 0:
+        cut = 1
+    if cut > len(window):
+        cut = len(window)
+    if cut < 1:
+        cut = 1
+    return cut
 
 
 def _read_bounded_log_file(path, max_bytes, code="logs_unavailable"):
@@ -4726,16 +4954,7 @@ def _validate_log_state_dir(settings_path, managed_job_id):
     return state_dir
 
 
-def _read_log_result(state_dir):
-    raw, _truncated = _read_bounded_log_file(
-        os.path.join(state_dir, "result.json"), _LOG_RESULT_BYTES
-    )
-    if raw is None:
-        return None
-    try:
-        payload = json.loads(raw.decode("utf-8"))
-    except Exception:
-        return None
+def _summarize_result_payload(payload):
     if not isinstance(payload, dict):
         return None
     result = {}
@@ -4754,6 +4973,457 @@ def _read_log_result(state_dir):
     return result or None
 
 
+def _read_log_result(state_dir):
+    raw, _truncated = _read_bounded_log_file(
+        os.path.join(state_dir, "result.json"), _LOG_RESULT_BYTES
+    )
+    if raw is None:
+        return None
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return None
+    return _summarize_result_payload(payload)
+
+
+def _read_guarded_result(state_dir, expected_job_id, expected_scheduler_id):
+    """Best-effort guarded result metadata for paging logs and artifacts."""
+    try:
+        raw, _truncated = _read_bounded_log_file(
+            os.path.join(state_dir, "result.json"), _LOG_RESULT_BYTES
+        )
+    except (RequestRejected, OSError):
+        return None
+    if raw is None:
+        return None
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    if "job_id" in payload and payload.get("job_id") != expected_job_id:
+        return None
+    if (
+        expected_scheduler_id is not None
+        and "slurm_job_id" in payload
+        and payload.get("slurm_job_id") != expected_scheduler_id
+    ):
+        return None
+    return _summarize_result_payload(payload)
+
+
+def _validate_retrieval_state_dir(settings_path, managed_job_id):
+    if not isinstance(settings_path, str) or not settings_path:
+        raise RequestRejected("missing_required_filter")
+    try:
+        path = _validate_managed_path(settings_path, "state_dir_invalid")
+    except RequestRejected:
+        raise RequestRejected("state_dir_invalid")
+    parts = path.split("/")
+    if (
+        len(parts) < 5
+        or parts[-2] != managed_job_id
+        or parts[-3] != "jobs"
+        or parts[-4] != "state"
+        or not _SETTINGS_BASENAME_RE.match(parts[-1])
+    ):
+        raise RequestRejected("state_dir_invalid")
+    state_dir = os.path.dirname(path)
+    jobs_dir = os.path.dirname(state_dir)
+    state_root = os.path.dirname(jobs_dir)
+    for directory in (state_root, jobs_dir, state_dir):
+        try:
+            st = os.lstat(directory)
+        except FileNotFoundError:
+            raise RequestRejected("job_state_missing")
+        except OSError:
+            raise RequestRejected("job_state_unreadable")
+        if (
+            stat.S_ISLNK(st.st_mode)
+            or not stat.S_ISDIR(st.st_mode)
+            or st.st_uid != os.getuid()
+            or (st.st_mode & 0o022)
+        ):
+            raise RequestRejected("state_dir_invalid")
+    try:
+        real_dir = os.path.realpath(state_dir)
+    except OSError:
+        raise RequestRejected("job_state_unreadable")
+    if not real_dir.endswith("/state/jobs/" + managed_job_id):
+        raise RequestRejected("state_dir_invalid")
+    return state_dir
+
+
+def _verify_settings_file_retrieval(settings_path, managed_job_id):
+    path = _validate_managed_path(settings_path, "state_dir_invalid")
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        raise RequestRejected("settings_missing")
+    except OSError:
+        raise RequestRejected("job_state_unreadable")
+    if (
+        stat.S_ISLNK(st.st_mode)
+        or not stat.S_ISREG(st.st_mode)
+        or st.st_uid != os.getuid()
+        or (st.st_mode & 0o077)
+    ):
+        raise RequestRejected("settings_insecure")
+    if st.st_size <= 0 or st.st_size > MAX_SETTINGS_BYTES:
+        raise RequestRejected("settings_invalid")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        raise RequestRejected("settings_missing")
+    except OSError:
+        raise RequestRejected("job_state_unreadable")
+    try:
+        fst = os.fstat(fd)
+    except OSError:
+        os.close(fd)
+        raise RequestRejected("job_state_unreadable")
+    if (
+        not stat.S_ISREG(fst.st_mode)
+        or fst.st_uid != os.getuid()
+        or (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino)
+    ):
+        os.close(fd)
+        raise RequestRejected("settings_insecure")
+    try:
+        with os.fdopen(fd, "rb") as handle:
+            data = handle.read(MAX_SETTINGS_BYTES + 1)
+    except OSError:
+        raise RequestRejected("job_state_unreadable")
+    if len(data) > MAX_SETTINGS_BYTES or b"\x00" in data or b"\r" in data:
+        raise RequestRejected("settings_invalid")
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise RequestRejected("settings_invalid")
+    frozen = _parse_frozen_settings_text(text, managed_job_id)
+    return "sha256:" + hashlib.sha256(data).hexdigest(), frozen
+
+
+def _load_retrieval_data_plan(state_dir, expected_data_plan_digest):
+    if expected_data_plan_digest is not None:
+        if (
+            not isinstance(expected_data_plan_digest, str)
+            or not _ARTIFACT_HEX64_RE.match(expected_data_plan_digest)
+        ):
+            raise RequestRejected("invalid_request")
+    path = os.path.join(state_dir, "data-plan.json")
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        if expected_data_plan_digest is not None:
+            raise RequestRejected("data_plan_missing")
+        return None
+    except OSError:
+        raise RequestRejected("job_state_unreadable")
+    if expected_data_plan_digest is None:
+        raise RequestRejected("constraint_mismatch")
+    if (
+        stat.S_ISLNK(st.st_mode)
+        or not stat.S_ISREG(st.st_mode)
+        or st.st_uid != os.getuid()
+        or st.st_size > _DATA_PLAN_MAX_BYTES
+    ):
+        raise RequestRejected("data_plan_invalid")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        raise RequestRejected("data_plan_missing")
+    except OSError:
+        raise RequestRejected("job_state_unreadable")
+    try:
+        fst = os.fstat(fd)
+    except OSError:
+        os.close(fd)
+        raise RequestRejected("job_state_unreadable")
+    if (
+        not stat.S_ISREG(fst.st_mode)
+        or fst.st_uid != os.getuid()
+        or fst.st_size > _DATA_PLAN_MAX_BYTES
+        or (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino)
+    ):
+        os.close(fd)
+        raise RequestRejected("data_plan_invalid")
+    try:
+        with os.fdopen(fd, "rb") as handle:
+            raw = handle.read(_DATA_PLAN_MAX_BYTES + 1)
+    except OSError:
+        raise RequestRejected("job_state_unreadable")
+    if len(raw) > _DATA_PLAN_MAX_BYTES:
+        raise RequestRejected("data_plan_invalid")
+    doc = _load_strict_json_object(raw)
+    if doc is None:
+        raise RequestRejected("data_plan_invalid")
+    try:
+        plan = _validate_data_mounts(doc)
+    except RequestRejected:
+        raise RequestRejected("data_plan_invalid")
+    if plan["plan_digest"] != "sha256:" + expected_data_plan_digest:
+        raise RequestRejected("constraint_mismatch")
+    return plan
+
+
+def _validate_retrieval_settings(
+    frozen, managed_job_id, settings_path, expected_data_plan_digest
+):
+    if expected_data_plan_digest is not None:
+        if (
+            not isinstance(expected_data_plan_digest, str)
+            or not _ARTIFACT_HEX64_RE.match(expected_data_plan_digest)
+        ):
+            raise RequestRejected("invalid_request")
+    if not isinstance(frozen, dict) or not frozen:
+        raise RequestRejected("settings_invalid")
+    if not isinstance(managed_job_id, str) or not _JOB_ID_RE.match(managed_job_id):
+        raise RequestRejected("invalid_request")
+    try:
+        path = _validate_managed_path(settings_path, "state_dir_invalid")
+    except RequestRejected:
+        raise RequestRejected("state_dir_invalid")
+    if MANAGED_SETTINGS_REQUIRED - set(frozen):
+        raise RequestRejected("settings_invalid")
+    result = dict(frozen)
+    if result.get("COMPUTEMCP_JOB_ID") != managed_job_id:
+        raise RequestRejected("constraint_mismatch")
+    if result.get("COMPUTEMCP_JOB_KIND") != "private":
+        raise RequestRejected("constraint_mismatch")
+    if result.get("COMPUTEMCP_RUN_MODE") != "headless":
+        raise RequestRejected("constraint_mismatch")
+    system = result.get("COMPUTEMCP_SYSTEM")
+    if not isinstance(system, str) or system in (".", "..") or not _IDENT_RE.match(system):
+        raise RequestRejected("settings_invalid")
+    try:
+        storage_root = _validate_managed_path(
+            result.get("COMPUTEMCP_STORAGE_ROOT"), "settings_invalid"
+        )
+        state_dir_setting = _validate_managed_path(
+            result.get("COMPUTEMCP_STATE_DIR"), "settings_invalid"
+        )
+    except RequestRejected:
+        raise RequestRejected("settings_invalid")
+    expected_state = "%s/%s/state/jobs/%s" % (
+        storage_root,
+        system,
+        managed_job_id,
+    )
+    if state_dir_setting != expected_state:
+        raise RequestRejected("constraint_mismatch")
+    expected_path = "%s/srun-%s.settings" % (state_dir_setting, system)
+    if path != expected_path:
+        raise RequestRejected("constraint_mismatch")
+    client_id = result.get("COMPUTEMCP_CLIENT_ID", "")
+    if not client_id or client_id in (".", "..") or not _IDENT_RE.match(client_id):
+        raise RequestRejected("settings_invalid")
+    if result.get("COMPUTEMCP_ROOT_MODE") not in ("fakeroot", "clean"):
+        raise RequestRejected("settings_invalid")
+    if result.get("COMPUTEMCP_CONTAINER_RUNTIME") not in ("apptainer", "docker"):
+        raise RequestRejected("settings_invalid")
+    bundle_dir = _bundle_dir()
+    if "COMPUTEMCP_BUNDLE_DIR" in result:
+        if result["COMPUTEMCP_BUNDLE_DIR"] != bundle_dir:
+            raise RequestRejected("constraint_mismatch")
+    result["COMPUTEMCP_BUNDLE_DIR"] = bundle_dir
+    if "COMPUTEMCP_DEPLOYMENT_GENERATION" in result:
+        if not re.match(
+            r"^[0-9]{1,12}$", result["COMPUTEMCP_DEPLOYMENT_GENERATION"]
+        ):
+            raise RequestRejected("settings_invalid")
+    if "COMPUTEMCP_DATA_ACTIVATION_TIMEOUT" in result:
+        activation_timeout = result["COMPUTEMCP_DATA_ACTIVATION_TIMEOUT"]
+        if not re.match(r"^[0-9]{1,5}$", activation_timeout):
+            raise RequestRejected("settings_invalid")
+        if not 1 <= int(activation_timeout) <= 3600:
+            raise RequestRejected("settings_invalid")
+    try:
+        _validate_v2_settings(result)
+    except RequestRejected as exc:
+        if exc.code == "invalid_settings":
+            raise RequestRejected("settings_invalid") from None
+        raise
+    state_dir = os.path.dirname(path)
+    validated_plan = _load_retrieval_data_plan(
+        state_dir, expected_data_plan_digest
+    )
+    data_selected = (
+        "COMPUTEMCP_DEPLOYMENT_GENERATION" in result
+        or "COMPUTEMCP_DATA_ACTIVATION_TIMEOUT" in result
+    )
+    if data_selected and validated_plan is None:
+        raise RequestRejected("data_plan_missing")
+    try:
+        _validate_workspace_and_run_settings(result, data_mounts=validated_plan)
+    except RequestRejected as exc:
+        if exc.code in ("invalid_settings", "request_too_large"):
+            raise RequestRejected("settings_invalid") from None
+        if exc.code == "invalid_data_mounts":
+            raise RequestRejected("invalid_data_mounts") from None
+        raise
+    if "COMPUTEMCP_SRUN_ARGS" in result:
+        try:
+            _validate_srun_args_text(result["COMPUTEMCP_SRUN_ARGS"])
+        except RequestRejected as exc:
+            if exc.code in ("invalid_settings", "forbidden_option"):
+                raise RequestRejected("settings_invalid") from None
+            raise
+    return result, validated_plan
+
+
+def _open_log_for_page(path):
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None, None
+    except OSError:
+        raise RequestRejected("logs_unavailable")
+    if (
+        stat.S_ISLNK(st.st_mode)
+        or not stat.S_ISREG(st.st_mode)
+        or st.st_uid != os.getuid()
+    ):
+        raise RequestRejected("invalid_log_file")
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return None, None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise RequestRejected("invalid_log_file")
+        raise RequestRejected("logs_unavailable")
+    try:
+        fst = os.fstat(fd)
+    except OSError:
+        os.close(fd)
+        raise RequestRejected("logs_unavailable")
+    if (
+        not stat.S_ISREG(fst.st_mode)
+        or fst.st_uid != os.getuid()
+        or (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino)
+    ):
+        os.close(fd)
+        raise RequestRejected("invalid_log_file")
+    return fd, fst
+
+
+def _pread_log_bytes(fd, offset, count):
+    buf = bytearray()
+    while len(buf) < count:
+        try:
+            chunk = os.pread(fd, count - len(buf), offset + len(buf))
+        except InterruptedError:
+            continue
+        except OSError:
+            raise RequestRejected("logs_unavailable")
+        if not chunk:
+            break
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _paginate_log_stream(state_dir, scheduler_id, suffix, offset, limit):
+    path = os.path.join(state_dir, "slurm-%s.%s" % (scheduler_id, suffix))
+    fd, st = _open_log_for_page(path)
+    if fd is None:
+        return {
+            "text": "",
+            "present": False,
+            "offset": offset,
+            "next_offset": offset,
+            "size": None,
+            "eof": True,
+            "complete": True,
+            "truncated": False,
+        }
+    try:
+        size = st.st_size
+        if offset >= size:
+            raw_page = b""
+            next_offset = size
+        else:
+            remaining = size - offset
+            if remaining <= limit:
+                raw_page = _pread_log_bytes(fd, offset, remaining)
+                if not raw_page:
+                    next_offset = size
+                else:
+                    next_offset = offset + len(raw_page)
+            else:
+                window_length = min(remaining, limit + LOG_ANSI_CSI_MAX_BYTES)
+                window = _pread_log_bytes(fd, offset, window_length)
+                if not window:
+                    raw_page = b""
+                    next_offset = size
+                else:
+                    cut = _log_page_safe_cut(window, limit)
+                    if cut < 1:
+                        cut = 1
+                    if cut > len(window):
+                        cut = len(window)
+                    raw_page = window[:cut]
+                    next_offset = offset + len(raw_page)
+                    if next_offset > size:
+                        next_offset = size
+                    if next_offset <= offset:
+                        if raw_page:
+                            next_offset = offset + len(raw_page)
+                        else:
+                            next_offset = size
+        eof = next_offset >= size
+        return {
+            "text": _sanitize_log_bytes(raw_page),
+            "present": True,
+            "offset": offset,
+            "next_offset": next_offset,
+            "size": size,
+            "eof": eof,
+            "complete": eof,
+            "truncated": next_offset < size,
+        }
+    finally:
+        os.close(fd)
+
+
+def _validate_expected_data_plan_digest(obj):
+    value = obj.get(OBSERVE_DATA_PLAN_DIGEST_FIELD)
+    if value is None:
+        return None
+    if not isinstance(value, str) or not _ARTIFACT_HEX64_RE.match(value):
+        raise RequestRejected("invalid_request")
+    return value
+
+
+def _validate_log_paging_request(obj):
+    if "log_offset" not in obj:
+        if "log_limit" in obj:
+            raise RequestRejected("invalid_request")
+        return None, None
+    offset = obj.get("log_offset")
+    if not _is_int(offset) or offset < 0:
+        raise RequestRejected("invalid_request")
+    if "log_limit" in obj:
+        limit = obj.get("log_limit")
+    else:
+        limit = MAX_LOG_PAGING_LIMIT
+    if (
+        not _is_int(limit)
+        or not MIN_LOG_PAGING_LIMIT <= limit <= MAX_LOG_PAGING_LIMIT
+    ):
+        raise RequestRejected("invalid_request")
+    _validate_expected_data_plan_digest(obj)
+    return offset, limit
+
+
 def _handle_logs_read(obj, fields):
     managed_job_id = fields["managed_job_id"]
     scheduler_id = fields["scheduler_id"]
@@ -4767,6 +5437,64 @@ def _handle_logs_read(obj, fields):
         or not settings_path
     ):
         raise RequestRejected("missing_required_filter")
+    paging = "log_offset" in obj or "log_limit" in obj
+    if paging:
+        offset, limit = _validate_log_paging_request(obj)
+        if not isinstance(scheduler_id, str) or not _SCHEDULER_ID_RE.match(
+            scheduler_id
+        ):
+            raise RequestRejected("invalid_request")
+        expected_digest = _validate_expected_data_plan_digest(obj)
+        state_dir = _validate_retrieval_state_dir(
+            settings_path, managed_job_id
+        )
+        _settings_sha, frozen = _verify_settings_file_retrieval(
+            settings_path, managed_job_id
+        )
+        _validate_retrieval_settings(
+            frozen, managed_job_id, settings_path, expected_digest
+        )
+        out_fields = _paginate_log_stream(
+            state_dir, scheduler_id, "out", offset, limit
+        )
+        err_fields = _paginate_log_stream(
+            state_dir, scheduler_id, "err", offset, limit
+        )
+        guarded = _read_guarded_result(
+            state_dir, managed_job_id, scheduler_id
+        )
+        record = {
+            "managed_job_id": managed_job_id,
+            "scheduler_id": scheduler_id,
+            "stdout": out_fields["text"],
+            "stderr": err_fields["text"],
+            "stdout_present": out_fields["present"],
+            "stderr_present": err_fields["present"],
+            "stdout_truncated": out_fields["truncated"],
+            "stderr_truncated": err_fields["truncated"],
+            "stdout_offset": offset,
+            "stdout_next_offset": out_fields["next_offset"],
+            "stdout_size": out_fields["size"],
+            "stdout_eof": out_fields["eof"],
+            "stdout_complete": out_fields["complete"],
+            "stderr_offset": offset,
+            "stderr_next_offset": err_fields["next_offset"],
+            "stderr_size": err_fields["size"],
+            "stderr_eof": err_fields["eof"],
+            "stderr_complete": err_fields["complete"],
+            "paging": True,
+            "log_offset": offset,
+            "log_limit": limit,
+            "result": guarded,
+        }
+        return make_result(
+            "ok",
+            "ok",
+            records=[record],
+            observed_at=utc_now(),
+            parser_version=LOGS_PARSER_VERSION,
+            remote_cost=1,
+        )
     state_dir = _validate_log_state_dir(settings_path, managed_job_id)
     stdout_raw, stdout_truncated = _read_bounded_log_file(
         os.path.join(state_dir, "slurm-%s.out" % scheduler_id),
@@ -4792,9 +5520,643 @@ def _handle_logs_read(obj, fields):
         "ok",
         records=[record],
         observed_at=utc_now(),
-        parser_version="computemcp-slurm-logs-v1",
+        parser_version=LOGS_PARSER_VERSION,
         remote_cost=1,
     )
+
+
+def _validate_artifact_relative_path(value, *, allow_empty):
+    if not isinstance(value, str):
+        raise RequestRejected("path_invalid")
+    if value == "":
+        if allow_empty:
+            return value
+        raise RequestRejected("path_invalid")
+    if "\\" in value:
+        raise RequestRejected("path_invalid")
+    try:
+        encoded = value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise RequestRejected("path_invalid")
+    if len(encoded) > ARTIFACT_PATH_MAX_BYTES:
+        raise RequestRejected("path_invalid")
+    for ch in value:
+        code = ord(ch)
+        if code < 0x20 or code == 0x7F:
+            raise RequestRejected("path_invalid")
+        if unicodedata.category(ch) in ("Cc", "Cf", "Cs"):
+            raise RequestRejected("path_invalid")
+    if value.startswith("/") or value.endswith("/") or "//" in value:
+        raise RequestRejected("path_invalid")
+    for part in value.split("/"):
+        if part in ("", ".", ".."):
+            raise RequestRejected("path_invalid")
+        try:
+            part_bytes = part.encode("utf-8")
+        except UnicodeEncodeError:
+            raise RequestRejected("path_invalid")
+        if len(part_bytes) > ARTIFACT_PATH_COMPONENT_MAX_BYTES:
+            raise RequestRejected("path_invalid")
+    return value
+
+
+def _artifact_cursor_encode(after_path):
+    payload = json.dumps(
+        {"after": after_path, "v": 1},
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    token = base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+    if len(token) > ARTIFACT_CURSOR_MAX_CHARS:
+        raise RequestRejected("path_invalid")
+    return token
+
+
+def _artifact_cursor_decode(value):
+    if (
+        not isinstance(value, str)
+        or not value
+        or len(value) > ARTIFACT_CURSOR_MAX_CHARS
+        or not _ARTIFACT_CURSOR_CHARS_RE.match(value)
+    ):
+        raise RequestRejected("invalid_cursor")
+    padded = value + "=" * ((4 - len(value) % 4) % 4)
+    try:
+        raw = base64.b64decode(
+            padded.encode("ascii"), altchars=b"-_", validate=True
+        )
+    except (binascii.Error, ValueError, UnicodeEncodeError):
+        raise RequestRejected("invalid_cursor")
+    try:
+        raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise RequestRejected("invalid_cursor")
+    doc = _load_strict_json_object(raw)
+    if not isinstance(doc, dict) or set(doc) != {"after", "v"}:
+        raise RequestRejected("invalid_cursor")
+    if type(doc.get("v")) is not int or doc.get("v") != 1:
+        raise RequestRejected("invalid_cursor")
+    after = doc.get("after")
+    if not isinstance(after, str):
+        raise RequestRejected("invalid_cursor")
+    try:
+        _validate_artifact_relative_path(after, allow_empty=False)
+    except RequestRejected:
+        raise RequestRejected("invalid_cursor")
+    try:
+        canonical = _artifact_cursor_encode(after)
+    except RequestRejected:
+        raise RequestRejected("invalid_cursor")
+    if canonical != value:
+        raise RequestRejected("invalid_cursor")
+    return after
+
+
+def _open_artifact_root(root):
+    try:
+        st = os.lstat(root)
+    except FileNotFoundError:
+        raise RequestRejected("mount_unavailable")
+    except OSError:
+        raise RequestRejected("mount_unavailable")
+    if stat.S_ISLNK(st.st_mode):
+        raise RequestRejected("symlink_rejected")
+    if not stat.S_ISDIR(st.st_mode):
+        raise RequestRejected("mount_unavailable")
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    try:
+        fd = os.open(root, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise RequestRejected("symlink_rejected")
+        raise RequestRejected("mount_unavailable")
+    try:
+        fst = os.fstat(fd)
+    except OSError:
+        os.close(fd)
+        raise RequestRejected("mount_unavailable")
+    if not stat.S_ISDIR(fst.st_mode):
+        os.close(fd)
+        raise RequestRejected("path_invalid")
+    if (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino):
+        os.close(fd)
+        raise RequestRejected("symlink_rejected")
+    return fd, fst
+
+
+def _stat_artifact_component(parent_fd, name, *, final):
+    try:
+        return os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        raise RequestRejected(
+            "artifact_not_found" if final else "path_invalid"
+        )
+    except OSError:
+        raise RequestRejected("path_invalid")
+
+
+def _walk_artifact_path(root_fd, relative_path, *, want_dir):
+    parts = relative_path.split("/") if relative_path else []
+    if not parts:
+        if not want_dir:
+            raise RequestRejected("path_invalid")
+        try:
+            return os.dup(root_fd)
+        except OSError:
+            raise RequestRejected("path_invalid")
+    current_fd = None
+    dir_fd = root_fd
+    dir_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    file_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    try:
+        for index, part in enumerate(parts):
+            is_last = index == len(parts) - 1
+            if is_last and not want_dir:
+                st = _stat_artifact_component(dir_fd, part, final=True)
+                if stat.S_ISLNK(st.st_mode):
+                    raise RequestRejected("symlink_rejected")
+                if not stat.S_ISREG(st.st_mode):
+                    raise RequestRejected("path_invalid")
+                try:
+                    fd = os.open(part, file_flags, dir_fd=dir_fd)
+                except FileNotFoundError:
+                    raise RequestRejected("artifact_not_found")
+                except OSError as exc:
+                    if exc.errno == errno.ELOOP:
+                        raise RequestRejected("symlink_rejected")
+                    raise RequestRejected("path_invalid")
+                try:
+                    fst = os.fstat(fd)
+                except OSError:
+                    os.close(fd)
+                    raise RequestRejected("path_invalid")
+                if (
+                    not stat.S_ISREG(fst.st_mode)
+                    or (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino)
+                ):
+                    os.close(fd)
+                    raise RequestRejected("artifact_changed")
+                if current_fd is not None:
+                    os.close(current_fd)
+                    current_fd = None
+                return fd
+            st = _stat_artifact_component(dir_fd, part, final=is_last)
+            if stat.S_ISLNK(st.st_mode):
+                raise RequestRejected("symlink_rejected")
+            if not stat.S_ISDIR(st.st_mode):
+                raise RequestRejected("path_invalid")
+            try:
+                fd = os.open(part, dir_flags, dir_fd=dir_fd)
+            except FileNotFoundError:
+                raise RequestRejected(
+                    "artifact_not_found" if is_last else "path_invalid"
+                )
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise RequestRejected("symlink_rejected")
+                raise RequestRejected("path_invalid")
+            try:
+                fst = os.fstat(fd)
+            except OSError:
+                os.close(fd)
+                raise RequestRejected("path_invalid")
+            if (
+                not stat.S_ISDIR(fst.st_mode)
+                or (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino)
+            ):
+                os.close(fd)
+                raise RequestRejected("path_invalid")
+            if current_fd is not None:
+                os.close(current_fd)
+            current_fd = fd
+            dir_fd = fd
+        result_fd = current_fd
+        current_fd = None
+        if result_fd is None:
+            result_fd = os.dup(root_fd)
+        return result_fd
+    finally:
+        if current_fd is not None:
+            os.close(current_fd)
+
+
+def _resolve_artifact_root(
+    artifact_mount, settings, validated_plan, state_dir
+):
+    workspace_dir = settings.get("COMPUTEMCP_WORKSPACE_DIR", "")
+    if artifact_mount == "workspace":
+        if not workspace_dir:
+            raise RequestRejected("mount_not_selected")
+        try:
+            root = _validate_managed_path(workspace_dir, "mount_unavailable")
+        except RequestRejected:
+            raise RequestRejected("mount_unavailable")
+    else:
+        if validated_plan is None:
+            raise RequestRejected("mount_not_selected")
+        handle_mount = None
+        for item in validated_plan["mounts"]:
+            if item["handle"] == artifact_mount:
+                handle_mount = item
+                break
+        if handle_mount is None:
+            raise RequestRejected("mount_not_selected")
+        try:
+            root = _validate_data_path(
+                handle_mount["native_path"], "invalid_data_mounts"
+            )
+        except RequestRejected:
+            raise RequestRejected("invalid_data_mounts")
+    if root == "/":
+        raise RequestRejected("mount_unavailable")
+    protected = [
+        state_dir,
+        settings.get("COMPUTEMCP_STATE_DIR", ""),
+        settings.get("COMPUTEMCP_STORAGE_ROOT", ""),
+        settings.get("COMPUTEMCP_ENVIRONMENT_DIR", ""),
+        settings.get("COMPUTEMCP_IMAGE_DIR", ""),
+        settings.get("COMPUTEMCP_WRITABLE_SANDBOX_DIR", ""),
+        settings.get("COMPUTEMCP_HOST_HOME", ""),
+        settings.get("COMPUTEMCP_BUNDLE_DIR", ""),
+        settings.get("COMPUTEMCP_HOME_BASE", ""),
+        workspace_dir,
+        _bundle_dir(),
+    ]
+    for item in protected:
+        if not item:
+            continue
+        if artifact_mount == "workspace" and item == root:
+            continue
+        if _v2_paths_overlap(root, item):
+            raise RequestRejected("mount_unavailable")
+    return root
+
+
+def _list_artifacts(base_fd, base_path, recursive, after_path, limit):
+    entries = []
+    truncated = False
+
+    def scan_dir(dir_fd, rel_prefix, depth):
+        nonlocal truncated
+        try:
+            iterator = os.scandir(dir_fd)
+        except OSError:
+            raise RequestRejected("path_invalid")
+        with iterator:
+            for entry in iterator:
+                if truncated:
+                    break
+                name = entry.name
+                full_path = (
+                    rel_prefix + "/" + name if rel_prefix else name
+                )
+                try:
+                    _validate_artifact_relative_path(
+                        full_path, allow_empty=False
+                    )
+                except RequestRejected:
+                    continue
+                try:
+                    st = os.stat(
+                        name, dir_fd=dir_fd, follow_symlinks=False
+                    )
+                except OSError:
+                    continue
+                if stat.S_ISLNK(st.st_mode):
+                    continue
+                if stat.S_ISREG(st.st_mode):
+                    if len(entries) >= ARTIFACT_MAX_SCAN_ENTRIES:
+                        truncated = True
+                        break
+                    entries.append(
+                        {
+                            "path": full_path,
+                            "type": "file",
+                            "size": st.st_size,
+                        }
+                    )
+                    continue
+                if stat.S_ISDIR(st.st_mode):
+                    if len(entries) >= ARTIFACT_MAX_SCAN_ENTRIES:
+                        truncated = True
+                        break
+                    entries.append(
+                        {
+                            "path": full_path,
+                            "type": "directory",
+                            "size": None,
+                        }
+                    )
+                    if not recursive:
+                        continue
+                    entry_depth = depth + 1
+                    if entry_depth >= ARTIFACT_MAX_DEPTH:
+                        truncated = True
+                        break
+                    child_fd = None
+                    try:
+                        child_flags = (
+                            os.O_RDONLY
+                            | getattr(os, "O_DIRECTORY", 0)
+                            | getattr(os, "O_NOFOLLOW", 0)
+                        )
+                        child_fd = os.open(
+                            name, child_flags, dir_fd=dir_fd
+                        )
+                        child_st = os.fstat(child_fd)
+                        if (
+                            stat.S_ISDIR(child_st.st_mode)
+                            and (child_st.st_dev, child_st.st_ino)
+                            == (st.st_dev, st.st_ino)
+                        ):
+                            scan_dir(child_fd, full_path, entry_depth)
+                    except OSError:
+                        continue
+                    finally:
+                        if child_fd is not None:
+                            os.close(child_fd)
+                    continue
+                continue
+
+    scan_dir(base_fd, base_path, 0)
+    entries.sort(key=lambda item: item["path"])
+    if after_path is not None:
+        entries = [
+            item for item in entries if item["path"] > after_path
+        ]
+    page = entries[:limit]
+    if truncated:
+        return page, None, True, False
+    if len(entries) > limit:
+        return page, _artifact_cursor_encode(page[-1]["path"]), False, False
+    return page, None, False, True
+
+
+def _artifact_identity(st):
+    return (
+        st.st_dev,
+        st.st_ino,
+        st.st_size,
+        st.st_mtime_ns,
+        st.st_ctime_ns,
+    )
+
+
+def _artifact_version_token(st):
+    payload = "%d:%d:%d:%d:%d" % _artifact_identity(st)
+    return hashlib.sha256(payload.encode("ascii")).hexdigest()
+
+
+def _read_artifact_page(fd, offset, byte_limit, supplied_version):
+    try:
+        pre = os.fstat(fd)
+    except OSError:
+        raise RequestRejected("artifact_changed")
+    if not stat.S_ISREG(pre.st_mode):
+        raise RequestRejected("path_invalid")
+    pre_identity = _artifact_identity(pre)
+    pre_token = _artifact_version_token(pre)
+    if supplied_version is not None and supplied_version != pre_token:
+        raise RequestRejected("artifact_changed")
+    size = pre.st_size
+    if offset >= size:
+        buf = b""
+        try:
+            post = os.fstat(fd)
+        except OSError:
+            raise RequestRejected("artifact_changed")
+        if _artifact_identity(post) != pre_identity:
+            raise RequestRejected("artifact_changed")
+        post_token = _artifact_version_token(post)
+        if post_token != pre_token:
+            raise RequestRejected("artifact_changed")
+        next_offset = size
+        eof = True
+        truncated = False
+    else:
+        buf_array = bytearray()
+        while (
+            len(buf_array) < byte_limit
+            and offset + len(buf_array) < size
+        ):
+            remaining = byte_limit - len(buf_array)
+            try:
+                chunk = os.pread(
+                    fd, remaining, offset + len(buf_array)
+                )
+            except InterruptedError:
+                continue
+            except OSError:
+                raise RequestRejected("artifact_changed")
+            if not chunk:
+                break
+            buf_array.extend(chunk)
+        try:
+            post = os.fstat(fd)
+        except OSError:
+            raise RequestRejected("artifact_changed")
+        if _artifact_identity(post) != pre_identity:
+            raise RequestRejected("artifact_changed")
+        post_token = _artifact_version_token(post)
+        if post_token != pre_token:
+            raise RequestRejected("artifact_changed")
+        if not buf_array:
+            raise RequestRejected("artifact_changed")
+        buf = bytes(buf_array)
+        next_offset = offset + len(buf)
+        if next_offset > size:
+            raise RequestRejected("artifact_changed")
+        eof = next_offset >= size
+        truncated = next_offset < size
+    return {
+        "size": size,
+        "offset": offset,
+        "next_offset": next_offset,
+        "eof": eof,
+        "complete": eof,
+        "truncated": truncated,
+        "bytes_read": len(buf),
+        "sha256": hashlib.sha256(buf).hexdigest(),
+        "data_b64": base64.b64encode(buf).decode("ascii"),
+        "artifact_version": post_token,
+    }
+
+
+def _handle_artifact(obj, fields):
+    managed_job_id = fields.get("managed_job_id")
+    scheduler_id = fields.get("scheduler_id")
+    settings_path = obj.get("settings_path")
+    if "settings_path" not in obj or managed_job_id is None:
+        raise RequestRejected("missing_required_filter")
+    if (
+        not isinstance(managed_job_id, str)
+        or not _JOB_ID_RE.match(managed_job_id)
+    ):
+        raise RequestRejected("invalid_request")
+    if not isinstance(settings_path, str):
+        if settings_path is None:
+            raise RequestRejected("missing_required_filter")
+        raise RequestRejected("invalid_request")
+    if not settings_path:
+        raise RequestRejected("missing_required_filter")
+    op = obj.get("artifact_op")
+    if op not in ("list", "read"):
+        raise RequestRejected("invalid_request")
+    if "artifact_mount" not in obj or "artifact_path" not in obj:
+        raise RequestRejected("missing_required_filter")
+    mount = obj.get("artifact_mount")
+    if not isinstance(mount, str) or not _ARTIFACT_MOUNT_RE.match(mount):
+        raise RequestRejected("invalid_request")
+    raw_path = obj.get("artifact_path")
+    if not isinstance(raw_path, str):
+        raise RequestRejected("invalid_request")
+    artifact_path = _validate_artifact_relative_path(
+        raw_path, allow_empty=(op == "list")
+    )
+    expected_digest = _validate_expected_data_plan_digest(obj)
+    if op == "list":
+        for field in (
+            "artifact_offset",
+            "artifact_byte_limit",
+            "artifact_version",
+        ):
+            if field in obj:
+                raise RequestRejected("invalid_request")
+        recursive = obj.get("artifact_recursive", False)
+        if type(recursive) is not bool:
+            raise RequestRejected("invalid_request")
+        cursor = obj.get("artifact_cursor")
+        after_path = None
+        if cursor is not None:
+            if not isinstance(cursor, str):
+                raise RequestRejected("invalid_request")
+            after_path = _artifact_cursor_decode(cursor)
+        entry_limit = obj.get(
+            "artifact_entry_limit", ARTIFACT_LIST_DEFAULT_LIMIT
+        )
+        if (
+            not _is_int(entry_limit)
+            or not MIN_ARTIFACT_ENTRY_LIMIT
+            <= entry_limit
+            <= MAX_ARTIFACT_ENTRY_LIMIT
+        ):
+            raise RequestRejected("invalid_request")
+    else:
+        for field in (
+            "artifact_recursive",
+            "artifact_cursor",
+            "artifact_entry_limit",
+        ):
+            if field in obj:
+                raise RequestRejected("invalid_request")
+        offset = obj.get("artifact_offset", 0)
+        if not _is_int(offset) or offset < 0:
+            raise RequestRejected("invalid_request")
+        byte_limit = obj.get("artifact_byte_limit", ARTIFACT_READ_LIMIT)
+        if (
+            not _is_int(byte_limit)
+            or not MIN_ARTIFACT_BYTE_LIMIT
+            <= byte_limit
+            <= ARTIFACT_READ_LIMIT
+        ):
+            raise RequestRejected("invalid_request")
+        supplied_version = obj.get("artifact_version")
+        if supplied_version is not None:
+            if (
+                not isinstance(supplied_version, str)
+                or not _ARTIFACT_HEX64_RE.match(supplied_version)
+            ):
+                raise RequestRejected("invalid_request")
+    state_dir = _validate_retrieval_state_dir(settings_path, managed_job_id)
+    _settings_sha, frozen = _verify_settings_file_retrieval(
+        settings_path, managed_job_id
+    )
+    retrieval_settings, validated_plan = _validate_retrieval_settings(
+        frozen, managed_job_id, settings_path, expected_digest
+    )
+    root = _resolve_artifact_root(
+        mount, retrieval_settings, validated_plan, state_dir
+    )
+    root_fd, _root_st = _open_artifact_root(root)
+    try:
+        if op == "list":
+            base_fd = _walk_artifact_path(
+                root_fd, artifact_path, want_dir=True
+            )
+            try:
+                entries, next_cursor, truncated, complete = (
+                    _list_artifacts(
+                        base_fd,
+                        artifact_path,
+                        recursive,
+                        after_path,
+                        entry_limit,
+                    )
+                )
+            finally:
+                os.close(base_fd)
+            record = {
+                "managed_job_id": managed_job_id,
+                "artifact_op": "list",
+                "mount": mount,
+                "path": artifact_path,
+                "recursive": recursive,
+                "entries": entries,
+                "next_cursor": next_cursor,
+                "truncated": truncated,
+                "complete": complete,
+                "result": _read_guarded_result(
+                    state_dir, managed_job_id, scheduler_id
+                ),
+            }
+            return make_result(
+                "ok",
+                "ok",
+                records=[record],
+                observed_at=utc_now(),
+                parser_version=ARTIFACT_LIST_PARSER_VERSION,
+                remote_cost=1,
+            )
+        file_fd = _walk_artifact_path(root_fd, artifact_path, want_dir=False)
+        try:
+            page = _read_artifact_page(
+                file_fd, offset, byte_limit, supplied_version
+            )
+        finally:
+            os.close(file_fd)
+        record = {
+            "managed_job_id": managed_job_id,
+            "artifact_op": "read",
+            "mount": mount,
+            "path": artifact_path,
+        }
+        record.update(page)
+        record["result"] = _read_guarded_result(
+            state_dir, managed_job_id, scheduler_id
+        )
+        return make_result(
+            "ok",
+            "ok",
+            records=[record],
+            observed_at=utc_now(),
+            parser_version=ARTIFACT_READ_PARSER_VERSION,
+            remote_cost=1,
+        )
+    finally:
+        os.close(root_fd)
 
 
 def _validate_srun_args_text(value):
@@ -7551,7 +8913,7 @@ def _handle_observe(obj, fields):
         "include_logs",
         "include_data_activation",
         "settings_path",
-    }
+    } | set(OBSERVE_RETRIEVAL_EXTRA_FIELDS)
     _require_keys(obj, allowed, required=("request_id",))
     _validate_request_id(obj)
     include_logs = obj.get("include_logs", False)
@@ -7562,13 +8924,42 @@ def _handle_observe(obj, fields):
     _require_current_site_user(fields, user)
     scheduler_id = fields["scheduler_id"]
     managed_job_id = fields["managed_job_id"]
+    has_artifact_op = "artifact_op" in obj
+    artifact_only_present = any(
+        key in obj
+        for key in OBSERVE_ARTIFACT_FIELDS
+        if key != "artifact_op"
+    )
+    if artifact_only_present and not has_artifact_op:
+        raise RequestRejected("unknown_field")
+    if has_artifact_op:
+        if include_logs or include_data_activation:
+            raise RequestRejected("invalid_request")
+        if "log_offset" in obj or "log_limit" in obj:
+            raise RequestRejected("unknown_field")
+        return _handle_artifact(obj, fields)
+    has_log_paging_field = (
+        "log_offset" in obj or "log_limit" in obj
+    )
+    paging_logs = include_logs and has_log_paging_field
+    if has_log_paging_field:
+        if include_logs is not True:
+            raise RequestRejected("unknown_field")
+        _validate_log_paging_request(obj)
+    if OBSERVE_DATA_PLAN_DIGEST_FIELD in obj and not paging_logs:
+        raise RequestRejected("unknown_field")
     state_dir = None
     if include_logs or include_data_activation:
         if "settings_path" not in obj or managed_job_id is None:
             raise RequestRejected("missing_required_filter")
-        state_dir = _validate_log_state_dir(
-            obj.get("settings_path"), managed_job_id
-        )
+        if paging_logs:
+            state_dir = _validate_retrieval_state_dir(
+                obj.get("settings_path"), managed_job_id
+            )
+        else:
+            state_dir = _validate_log_state_dir(
+                obj.get("settings_path"), managed_job_id
+            )
     elif "settings_path" in obj:
         raise RequestRejected("unknown_field")
     if include_logs:
@@ -7754,11 +9145,17 @@ def handle_lifecycle(obj):
     elif op in ("ATTACH", "DETACH"):
         allowed = common | managed_extra | binding_extra | observe_extra
     elif op == "OBSERVE":
-        allowed = common | binding_extra | observe_extra | {
-            "include_logs",
-            "include_data_activation",
-            "settings_path",
-        }
+        allowed = (
+            common
+            | binding_extra
+            | observe_extra
+            | {
+                "include_logs",
+                "include_data_activation",
+                "settings_path",
+            }
+            | set(OBSERVE_RETRIEVAL_EXTRA_FIELDS)
+        )
     elif op == "CANCEL":
         allowed = common | binding_extra | observe_extra
     else:
@@ -7818,6 +9215,7 @@ def capabilities_payload():
         "headless_jobs_v1": True,
         "target_workspace_v1": True,
         "data_mounts_v1": True,
+        "job_artifacts_v1": True,
         "parser_versions": dict(PARSER_VERSIONS),
     }
 
