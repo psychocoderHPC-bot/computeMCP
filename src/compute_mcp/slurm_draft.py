@@ -7529,7 +7529,7 @@ def _prepare_install_state(
     )
     try:
         current_config = load_config(config_path)
-    except (ConfigError, tomllib.TOMLDecodeError) as exc:
+    except (ConfigError, tomllib.TOMLDecodeError, OSError, UnicodeDecodeError) as exc:
         raise InstallerError(
             "invalid_config", "current configuration does not load"
         ) from exc
@@ -7618,7 +7618,7 @@ def _prepare_install_state(
         from .config import _load_toml_files
 
         merged_raw, _ordered, sources = _load_toml_files(config_path)
-    except (ConfigError, tomllib.TOMLDecodeError) as exc:
+    except (ConfigError, tomllib.TOMLDecodeError, OSError, UnicodeDecodeError) as exc:
         raise InstallerError(
             "invalid_config", "current configuration include graph is invalid"
         ) from exc
@@ -7677,7 +7677,7 @@ def _prepare_install_state(
             )
         try:
             existing_text = destination.read_text(encoding="utf-8")
-        except OSError as exc:
+        except (OSError, UnicodeDecodeError) as exc:
             raise InstallerError(
                 "invalid_include_path", "destination is unreadable"
             ) from exc
@@ -7690,7 +7690,12 @@ def _prepare_install_state(
             # include is the recovery action.
             state_status = "recovery"
         else:
-            current_text = config_path.read_text(encoding="utf-8")
+            try:
+                current_text = config_path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
+                raise InstallerError(
+                    "invalid_config", "current configuration is unreadable"
+                ) from exc
             if target_name not in current_config.targets:
                 raise InstallerError(
                     "conflict",
@@ -7737,7 +7742,12 @@ def _prepare_install_state(
         target_name,
         token_file=getattr(current_config, "token_file", None),
     )
-    current_text = config_path.read_text(encoding="utf-8")
+    try:
+        current_text = config_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise InstallerError(
+            "invalid_config", "current configuration is unreadable"
+        ) from exc
     updated_text = (
         current_text
         if include_present
