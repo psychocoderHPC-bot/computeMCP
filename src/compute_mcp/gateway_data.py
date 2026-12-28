@@ -1593,14 +1593,13 @@ def _job_uses_grant(record: Any, grant: Any) -> bool:
     ]
     if not mounted:
         return False
-    participants = {
-        record.owner_client_id,
-        *tuple(getattr(record, "data_audience", ()) or ()),
-    }
-    for item in getattr(record, "data_audience_grants", ()) or ():
-        if isinstance(item, Mapping) and isinstance(item.get("client"), str):
-            participants.add(item["client"])
-    return grant.client in participants
+    return any(
+        isinstance(item, Mapping)
+        and item.get("handle") == grant.resource_id
+        and item.get("client") == grant.client
+        and item.get("grant_id") == grant.grant_id
+        for item in getattr(record, "data_audience_grants", ()) or ()
+    )
 
 
 def revoked_job_effects(
