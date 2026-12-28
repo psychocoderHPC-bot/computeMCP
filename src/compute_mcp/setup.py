@@ -5057,7 +5057,7 @@ def collect_target(
                 qos=qos or None,
                 use_site_account=not account,
                 use_site_qos=not qos,
-                max_nodes=1,
+                max_nodes=answers.allocation_max_nodes or 1,
                 # Keep the numeric max_* fields aligned with the node for
                 # commented discovery defaults; v2 rendering omits the actual
                 # limits_gpus/cpus/mem pins so omitted costs still track the

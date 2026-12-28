@@ -3838,6 +3838,29 @@ def test_prompt_time_validation_for_ports_durations_and_memory():
     assert answers.resource_pool == "rosi-site"
 
 
+def test_wizard_queue_limits_nodes_uses_maximum_nodes_answer(monkeypatch):
+    from compute_mcp.setup import collect_target
+
+    monkeypatch.setattr("compute_mcp.setup.probe_ssh_alias", lambda alias: None)
+    values = [
+        "rosi", "tunnel", "rosi", "agent", "/k", "", "n", "n",
+        "client",
+        "y", "apptainer", "/scratch/u/computemcp", "docker://ubuntu:24.04", "nvidia",
+        "y", "",
+        "y", "direct", "y",
+        "24", "4", "378000M", "", "", "2", "gpu", "01:00:00", "proj", "",
+        "short", "gpu-debug", "proj", "normal", "development",
+        "docker://ubuntu:24.04", "00:30:00", "00:10:00", "rosi-site",
+    ]
+    answers = collect_target(_wizard(values), set(), config_version=2)
+    assert answers.allocation_max_nodes == 2
+    assert answers.queue_profiles[0].max_nodes == 2
+    parsed = tomllib.loads(render_target_file(answers, config_version=2))
+    target = parsed["targets"]["rosi"]
+    assert target["allocation"]["max-nodes"] == 2
+    assert target["queues"]["short"]["limits"]["nodes"] == 2
+
+
 def test_v2_bootstrap_answers_creates_default_pool_nested_limits_and_explicit_admin(tmp_path):
     from compute_mcp.setup import Wizard
 
