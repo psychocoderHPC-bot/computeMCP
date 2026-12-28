@@ -3,6 +3,7 @@
 """Runtime safety regressions use stub CLIs, never an installed runtime."""
 
 import fcntl
+import shlex
 import subprocess
 
 import pytest
@@ -17,6 +18,7 @@ from test_provision_shell import (
 )
 
 TARGET = "runtime-test"
+CONTAINER_NAME = f"computemcp-{TARGET}"
 
 
 @pytest.fixture(params=("docker",))
@@ -51,6 +53,32 @@ def _run(script, action, env):
     )
     assert result.returncode == 0, result.stderr
     return result.stdout
+
+
+def _trace(tmp_path):
+    return (tmp_path / "runtime.log").read_text().splitlines()
+
+
+def _call(tmp_path, verb):
+    """The arguments of the only runtime call of this kind."""
+    (line,) = [line for line in _trace(tmp_path) if line.split()[1] == verb]
+    return shlex.split(line)
+
+
+def _value(args, option):
+    return args[args.index(option) + 1]
+
+
+def _fails(script, action, env):
+    result = subprocess.run(
+        ["bash", str(script), action],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode != 0, result.stdout
+    return result.stderr
 
 
 def test_provision_releases_lock_with_container_running(runtime_env, tmp_path):
@@ -136,3 +164,73 @@ def test_runtime_stop_failure_reaches_provisioner(runtime_env, tmp_path, stubs):
     )
     assert result.returncode == 23
     assert "runtime stop failed" in result.stderr
+
+
+def test_creation_limits(runtime_env, tmp_path):
+    runtime_env.update(
+        COMPUTEMCP_CONTAINER_CPUS="0",
+        COMPUTEMCP_CONTAINER_MEMORY_MIB="1024",
+        COMPUTEMCP_CONTAINER_MEMORY_SWAP_MIB="1024",
+        COMPUTEMCP_CONTAINER_SHM_SIZE_MIB="512",
+    )
+    _run(CONTAINER, "build", runtime_env)
+    create = _call(tmp_path, "create")
+    assert "--cpus" not in create
+    assert _value(create, "--memory") == "1024m"
+    assert _value(create, "--memory-swap") == "1024m"
+    assert _value(create, "--shm-size") == "512m"
+
+
+@pytest.mark.parametrize(
+    "existing, swap, expected",
+    [
+        # NanoCpus, Memory and MemorySwap of the existing container.
+        ("2000000000 1073741824 2147483648", "1024", "--memory 1024m --memory-swap 1024m"),
+        ("2000000000 1073741824 1073741824", "1024", None),
+        ("2000000000 536870912 1073741824", None, "--memory 1024m --memory-swap 2048m"),
+        ("1000000000 1073741824 2147483648", None, "--cpus 2"),
+    ],
+    ids=["swap-only", "unchanged", "memory-only", "cpus-only"],
+)
+def test_restart_updates_the_limits(runtime_env, tmp_path, existing, swap, expected):
+    """A refresh changes the limits of the container without recreating it."""
+    runtime = runtime_env["COMPUTEMCP_CONTAINER_RUNTIME"]
+    _run(PROVISION, "submit", runtime_env)
+    _run(PROVISION, "stop", runtime_env)
+    (tmp_path / "runtime.log").write_text("")
+    runtime_env.update(
+        COMPUTEMCP_CONTAINER_CPUS="2",
+        COMPUTEMCP_CONTAINER_MEMORY_MIB="1024",
+        DOCKER_STUB_LIMITS=existing,
+    )
+    if swap is not None:
+        runtime_env["COMPUTEMCP_CONTAINER_MEMORY_SWAP_MIB"] = swap
+    _run(PROVISION, "submit", runtime_env)
+    trace = _trace(tmp_path)
+    assert not [line for line in trace if line.startswith(f"{runtime} create ")]
+    assert trace.count(f"{runtime} start {CONTAINER_NAME}") == 1
+    updates = [line for line in trace if line.startswith(f"{runtime} update ")]
+    if expected is None:
+        assert not updates
+    else:
+        assert updates == [f"{runtime} update {expected} {CONTAINER_NAME}"]
+
+
+@pytest.mark.parametrize("swap", [None, "1024"])
+def test_refused_limit_update(runtime_env, tmp_path, swap):
+    """The container starts with its old limits, but not with too much swap."""
+    runtime = runtime_env["COMPUTEMCP_CONTAINER_RUNTIME"]
+    _run(PROVISION, "submit", runtime_env)
+    _run(PROVISION, "stop", runtime_env)
+    runtime_env.update(
+        COMPUTEMCP_CONTAINER_MEMORY_MIB="1024",
+        DOCKER_STUB_LIMITS="0 2147483648 4294967296",
+        DOCKER_STUB_UPDATE_EXIT="1",
+    )
+    if swap is None:
+        _run(PROVISION, "submit", runtime_env)
+    else:
+        runtime_env["COMPUTEMCP_CONTAINER_MEMORY_SWAP_MIB"] = swap
+        assert "Could not change the limits" in _fails(PROVISION, "submit", runtime_env)
+    starts = _trace(tmp_path).count(f"{runtime} start {CONTAINER_NAME}")
+    assert starts == (2 if swap is None else 1)

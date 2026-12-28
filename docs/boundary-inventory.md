@@ -190,8 +190,8 @@ are recorded here so wiring can be done without changing accepted payloads.
 
 ## Configuration sources
 
-The TOML loader in `src/compute_mcp/config.py` (`load_config` at `config.py:3320`,
-`_parse_config_v2` at `config.py:5810`) remains the authoritative typed parser
+The TOML loader in `src/compute_mcp/config.py` (`load_config` at `config.py:3369`,
+`_parse_config_v2` at `config.py:5868`) remains the authoritative typed parser
 for file configuration and is not migrated to Pydantic. `schemas.settings`
 covers only the text layers that callers pass explicitly (process environment
 mappings and CLI option text). Its parsers are pure: no `os.environ` read, no

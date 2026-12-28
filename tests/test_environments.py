@@ -119,6 +119,27 @@ def test_container_limits_are_inherited_and_overridden(config_file):
     assert limits(b) == ("0", "0")
 
 
+def test_container_sizes_are_emitted_only_when_set(config_file):
+    from compute_mcp.gateway import _container_env_fields
+
+    text = config_file.read_text()
+    config_file.write_text(
+        text.replace(
+            "[targets.host.environments.a]\n",
+            '[targets.host.environments.a]\nshm-size = "4G"\n'
+            'memory = "1G"\nmemory-swap = "1G"\n',
+        )
+    )
+    shm, swap = (
+        f"COMPUTEMCP_CONTAINER_{size}_MIB" for size in ("SHM_SIZE", "MEMORY_SWAP")
+    )
+    default, a, b = map(
+        _container_env_fields, load_config(config_file).targets.values()
+    )
+    assert (a[shm], a[swap]) == ("4096", "1024")
+    assert not {shm, swap} & (set(default) | set(b))
+
+
 @pytest.mark.parametrize(
     "line", ["cpus = -1", "cpus = true", 'cpus = "4"', 'memory = "64"', "memory = -1"]
 )

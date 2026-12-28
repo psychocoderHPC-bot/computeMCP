@@ -417,6 +417,8 @@ def test_docker_container_commented_resource_limits():
     )
     assert "# cpus = 1" in block
     assert '# memory = "20G"' in block
+    assert '# shm-size = "4G"' in block
+    assert '# memory-swap = "20G"' in block
     # Apptainer rejects Docker-only limits; do not emit them there.
     apptainer = render_target_block(
         TargetAnswers(
@@ -429,6 +431,8 @@ def test_docker_container_commented_resource_limits():
     )
     assert "# cpus = 1" not in apptainer
     assert '# memory = "20G"' not in apptainer
+    assert "shm-size" not in apptainer
+    assert "memory-swap" not in apptainer
 
 
 def test_slurm_target_active_mappings_and_commented_defaults():
@@ -794,6 +798,8 @@ def test_every_commented_default_loads_when_uncommented(tmp_path):
                 continue
             exercised += 1
             variant = original_text.replace(line, line[2:], 1)
+            if key == "memory-swap":  # needs the memory limit it extends
+                variant = variant.replace("# memory = ", "memory = ", 1)
             target_path.write_text(variant)
             try:
                 load_config(config_path)
@@ -3660,6 +3666,18 @@ def _active_table_commented_options(text):
     return lines, found
 
 
+def _container_host_target():
+    return TargetAnswers(
+        name="dock",
+        ssh_targets=("dock",),
+        user="agent",
+        client_key="/k",
+        container_runtime="docker",
+        container_storage_root="/srv/computemcp",
+        bundle=True,
+    )
+
+
 def _discovery_corpus(tmp_path):
     tokens = tmp_path / "tokens.toml"
     tokens.write_text(
@@ -3700,6 +3718,7 @@ def _discovery_corpus(tmp_path):
         "v2_comments_only_target": render_target_file(
             v2_comments_only_target, config_version=2
         ),
+        "v2_container_host": render_target_file(_container_host_target()),
     }
 
 def _has_manifest_key(text, key, default):
@@ -5088,6 +5107,8 @@ def test_v2_example_commented_blocks_load_with_real_loader(tmp_path):
         assert cfg.config_version == 2
         if start_marker == "# [targets.nativeHost]":
             assert cfg.targets["nativeHost"].native_access is True
+            container = cfg.targets["containerHost"].container
+            assert container.memory_swap_mib == container.memory_mib == 65536
         if start_marker == "# [clients.operator]":
             assert cfg.clients["operator"].admin is True
             assert set(cfg.clients["operator"].slurm_policy.access) == {"rosi"}

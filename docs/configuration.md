@@ -1051,11 +1051,16 @@ or compute node. `runtime` is the only required key.
 | `build-location` | optional | string | Where the apptainer sandbox is built: `"login"` (default) builds and configures on the login/head node before submitting the allocation; `"compute"` skips the login build and builds on the first allocated compute node (required on an architecture-mismatched partition and requires Slurm). When Slurm is absent, `"compute"` warns and falls back to building on the login/route node. | `"login"` / `"compute"` | `"login"` |
 | `cpus` | optional | integer | Cores a Docker container may use. `0` means no limit. Docker only, and ignored in Slurm jobs, where the allocation decides. | e.g. `16`, `0` | not set → no limit (all host cores) |
 | `memory` | optional | string or integer | Memory a Docker container may use, using the same memory units as `node.memory`; unlike `node.memory`, a bare integer is interpreted as MiB. `"0"` or integer `0` means no limit. Same scope as `cpus`. Must convert exactly to whole MiB; fractional or sub-MiB values, non-finite numbers and integer overflow are rejected at load. | e.g. `"64G"`, `1024`, `"0"` | not set → 20 GiB |
+| `shm-size` | optional | string or integer | Size of `/dev/shm` in a Docker container, in the units of `memory`; must be positive. MPI and PyTorch workloads often need more than Docker's default. Docker only, and a load error on a Slurm target. Applied when the container is created: remove an existing container to change it. | e.g. `"4G"`, `512` | not set → Docker's default (64 MiB) |
+| `memory-swap` | optional | string or integer | Total of memory and swap a Docker container may use, in the units of `memory`. Requires a `memory` limit and must not be below it; equal to `memory` means no swap. Same scope as `shm-size`. | e.g. `"64G"` | not set → Docker's default (twice `memory`) |
 
-A changed `cpus` or `memory` reaches an existing container at its next start.
+A changed `cpus`, `memory` or `memory-swap` reaches an existing container at its
+next start. When the runtime refuses the change, the container starts with its
+old limits, except that it does not start with another swap limit than the
+configured one.
 Removing `cpus` removes an existing CPU cap at the next start; because Docker
 `update` ignores `--cpus 0`, the helper sets the quota to the host CPU count
-instead. Removing `memory` keeps the container's current memory limit.
+instead. Removing `memory` or `memory-swap` keeps the container's current limit.
 
 Unknown keys under `[targets.<name>.container]` are a load error. This block
 alone (no node/allocation/slurm) still makes `_env_configured` true so the
@@ -1089,7 +1094,7 @@ selectors described in [config-v2.md](config-v2.md).
 
 | Keyword | Type | Description | Default |
 |---|---|---|---|
-| `image`, `gpus`, `sandbox`, `build-location`, `cpus`, `memory` | as in `[container]` | Override the target's container. | the target's value |
+| `image`, `gpus`, `sandbox`, `build-location`, `cpus`, `memory`, `shm-size`, `memory-swap` | as in `[container]` | Override the target's container. | the target's value |
 | `host-home` | string | Host path mounted as the home. | not set; for a non-Slurm environment the helper's system-directory home default applies. Config v2 container/bundle targets (including non-Slurm/direct and dotted environments) enforce canonical layout separation: unset `home_base` derives the sibling `<storage-root>-homes` outside the storage root, and homes/`host_home` must not overlap storage/environment/image/writable/state/deploy paths. |
 | `host_key_sha256` | string | Key pin of this environment's container. With the target's `host_key_check = "accept-new"`, the first key is saved here. | not set |
 | `node_info` | array of strings | Operator hints. | the target's value |
@@ -1566,6 +1571,8 @@ The contract, with the condition under which each variable is emitted:
 | `COMPUTEMCP_SANDBOX` | `"true"` iff a container exists and `sandbox` is true; else `"false"`. |
 | `COMPUTEMCP_CONTAINER_CPUS` | `container.cpus`; `0` for no limit, `""` when not set or on a Slurm target. An empty value sends no Docker `--cpus` cap. |
 | `COMPUTEMCP_CONTAINER_MEMORY_MIB` | `container.memory` in MiB; `0` for no limit, `""` when not set or on a Slurm target. |
+| `COMPUTEMCP_CONTAINER_SHM_SIZE_MIB` | `container.shm-size` in MiB. Emitted **only** when set. |
+| `COMPUTEMCP_CONTAINER_MEMORY_SWAP_MIB` | `container.memory-swap` in MiB. Emitted **only** when set. |
 | `COMPUTEMCP_BUILD_LOCATION` | `container.build_location` (normalised: `login`/`compute`), or `"login"`. |
 | `COMPUTEMCP_SSH_USER` | `container_login_user(target)` - the resolved container dial account. Emitted **only** when a container or bundle block is present. |
 | `COMPUTEMCP_SSH_PUBLIC_KEY` | Public key from `client_public_key` or derived from `client_key`. Emitted **only** when a bundle block is present **and** the public key is non-empty. |

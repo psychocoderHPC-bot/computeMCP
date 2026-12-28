@@ -594,6 +594,8 @@ or manual). Keys:
 | `host-home` | string | Host directory carrying `.ssh/authorized_keys` that the container trusts. On all v2 container/bundle targets (Slurm or non-Slurm, including dotted environments) it must not equal or overlap (either direction) the storage root, environment/image/writable, state or bundle deploy paths. |
 | `sandbox` | boolean | Informational flag; the helper reads the actual sandbox path. |
 | `build-location` | `"login"` or `"compute"` | Where the sandbox is built (see [section 1.7](#17-build-location)). |
+| `shm-size` | string or integer | Size of `/dev/shm` in a new Docker container, e.g. `"4G"`; non-Slurm targets only. |
+| `memory-swap` | string or integer | Total of memory and swap of a Docker container; equal to `memory` means no swap. Non-Slurm targets only. |
 
 A `[container]` block alone is enough to build the `COMPUTEMCP_*` transport
 contract even on a manual target (see [section 3](#3-environment-transport-contract)).
@@ -729,6 +731,8 @@ array.
 | `COMPUTEMCP_BUILD_LOCATION` | `container.build-location` or literal `login`. |
 | `COMPUTEMCP_CONTAINER_CPUS` | `container.cpus`; `0` for no limit, empty when not set or on a Slurm target. |
 | `COMPUTEMCP_CONTAINER_MEMORY_MIB` | `container.memory` in MiB; `0` for no limit, empty when not set or on a Slurm target. |
+| `COMPUTEMCP_CONTAINER_SHM_SIZE_MIB` | `container.shm-size` in MiB, passed as `--shm-size` to `docker create`. Emitted only when set. |
+| `COMPUTEMCP_CONTAINER_MEMORY_SWAP_MIB` | `container.memory-swap` in MiB, passed as `--memory-swap`. Emitted only when set. |
 
 A Docker container is created without `--cpus` when neither `container.cpus`
 nor a Slurm allocation sets a CPU count, so it can use all host cores. An

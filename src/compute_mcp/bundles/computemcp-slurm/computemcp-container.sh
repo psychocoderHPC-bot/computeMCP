@@ -819,10 +819,15 @@ RUN_MODE="${COMPUTEMCP_RUN_MODE:-}"
 LOCK_WAIT_SECONDS="${COMPUTEMCP_LOCK_WAIT_SECONDS:-10}"
 
 # Configured limits of a Docker container: empty is not configured, 0 no limit.
+# The swap limit is the total of memory and swap.
 CONTAINER_CPUS="${COMPUTEMCP_CONTAINER_CPUS:-}"
 CONTAINER_MEMORY_MIB="${COMPUTEMCP_CONTAINER_MEMORY_MIB:-}"
+CONTAINER_MEMORY_SWAP_MIB="${COMPUTEMCP_CONTAINER_MEMORY_SWAP_MIB:-}"
+CONTAINER_SHM_SIZE_MIB="${COMPUTEMCP_CONTAINER_SHM_SIZE_MIB:-}"
 [[ "$CONTAINER_CPUS" =~ ^[0-9]*$ ]] || { echo "Invalid CPU limit: $CONTAINER_CPUS" >&2; exit 2; }
 [[ "$CONTAINER_MEMORY_MIB" =~ ^[0-9]*$ ]] || { echo "Invalid memory limit: $CONTAINER_MEMORY_MIB" >&2; exit 2; }
+[[ "$CONTAINER_MEMORY_SWAP_MIB" =~ ^[0-9]*$ ]] || { echo "Invalid memory and swap limit: $CONTAINER_MEMORY_SWAP_MIB" >&2; exit 2; }
+[[ "$CONTAINER_SHM_SIZE_MIB" =~ ^[0-9]*$ ]] || { echo "Invalid /dev/shm size: $CONTAINER_SHM_SIZE_MIB" >&2; exit 2; }
 
 if ! { [[ "$SYSTEM" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] && [ "$SYSTEM" != . ] && [ "$SYSTEM" != .. ]; }; then
     echo "Invalid system name: $SYSTEM" >&2
@@ -6060,6 +6065,8 @@ docker_create_container() {
     if [ -n "$CPUS" ] && [ "$CPUS" != 0 ]; then
         ARGS+=(--cpus "$CPUS")
     fi
+    [ -z "$CONTAINER_MEMORY_SWAP_MIB" ] || ARGS+=(--memory-swap "${CONTAINER_MEMORY_SWAP_MIB}m")
+    [ -z "$CONTAINER_SHM_SIZE_MIB" ] || ARGS+=(--shm-size "${CONTAINER_SHM_SIZE_MIB}m")
     local DEVICE GID
     local -A DEVICE_GROUPS=()
     if has_vendor nvidia; then
@@ -6119,14 +6126,15 @@ docker_endpoint() {
 
 # Bring an existing container to the configured limits.  ``docker update`` ignores
 # 0, so "no limit" becomes the size of the host, and it refuses a memory limit
-# above the old swap limit, so both are set (twice the memory, as at creation).
+# above the old swap limit, so both are set (twice the memory, as at creation,
+# unless a swap limit is configured).
 docker_update_limits() {
-    local CPUS MEMORY
-    local ARGS=() HAVE HAVE_CPUS HAVE_MEMORY
+    local CPUS MEMORY SWAP="$CONTAINER_MEMORY_SWAP_MIB"
+    local ARGS=() HAVE HAVE_CPUS HAVE_MEMORY HAVE_SWAP
     CPUS="$(docker_cpu_limit)" || return 2
     MEMORY="$(docker_memory_limit_mib)"
-    HAVE="$("${DOCKER_CMD[@]}" container inspect --format '{{.HostConfig.NanoCpus}} {{.HostConfig.Memory}}' "$NAME")"
-    read -r HAVE_CPUS HAVE_MEMORY <<< "$HAVE"
+    HAVE="$("${DOCKER_CMD[@]}" container inspect --format '{{.HostConfig.NanoCpus}} {{.HostConfig.Memory}} {{.HostConfig.MemorySwap}}' "$NAME")"
+    read -r HAVE_CPUS HAVE_MEMORY HAVE_SWAP <<< "$HAVE"
     # Unconfigured/unlimited CPUs (empty or 0) must not keep an older cap
     # (for example a container created with the old one-core default).
     if [ -z "$CPUS" ] || [ "$CPUS" = 0 ]; then
@@ -6146,13 +6154,18 @@ docker_update_limits() {
         fi
     fi
     if [ "$MEMORY" != 0 ]; then
-        [ "$HAVE_MEMORY" = "$((MEMORY * 1048576))" ] ||
-            ARGS+=(--memory "${MEMORY}m" --memory-swap "$((MEMORY * 2))m")
+        if [ "$HAVE_MEMORY" != "$((MEMORY * 1048576))" ] ||
+            { [ -n "$SWAP" ] && [ "$HAVE_SWAP" != "$((SWAP * 1048576))" ]; }; then
+            ARGS+=(--memory "${MEMORY}m" --memory-swap "${SWAP:-$((MEMORY * 2))}m")
+        fi
     fi
     [ "${#ARGS[@]}" -gt 0 ] || return 0
-    # A refused limit must not keep the container from starting.
-    "${DOCKER_CMD[@]}" update "${ARGS[@]}" "$NAME" >&2 ||
+    # A refused limit must not keep the container from starting, unless it would
+    # start with another swap limit than the configured one.
+    "${DOCKER_CMD[@]}" update "${ARGS[@]}" "$NAME" >&2 || {
         echo "Could not change the limits of $NAME; it keeps its old ones." >&2
+        [ -z "$SWAP" ] || [ "$HAVE_SWAP" = "$((SWAP * 1048576))" ] || return 1
+    }
 }
 
 docker_workspace_mount_current() {

@@ -1287,6 +1287,8 @@ TARGET_CONTAINER_OPTIONALS: tuple[tuple[str, object, str], ...] = (
     ("build-location", "login", "login or compute; compute needs Slurm"),
     ("cpus", 1, "Docker CPU limit; 0 means no limit"),
     ("memory", "20G", "Docker memory limit; 0 or '0' means no limit"),
+    ("shm-size", "4G", "size of /dev/shm in a new Docker container"),
+    ("memory-swap", "20G", "total of memory and swap; equal to memory means no swap"),
 )
 TARGET_NODE_OPTIONALS: tuple[tuple[str, object, str], ...] = (
     ("cpus", 24, "allocatable Slurm CPUs per node"),
@@ -3677,6 +3679,10 @@ def render_target_block(
         container_entries: list[tuple[str, object] | tuple[str, object, str]] = []
         for key, value, hint in TARGET_CONTAINER_OPTIONALS:
             if key in ("cpus", "memory") and answers.container_runtime != "docker":
+                continue
+            if key in ("shm-size", "memory-swap") and (
+                answers.container_runtime != "docker" or slurm_configured
+            ):
                 continue
             if key == "host-home":
                 value = f"$HOME/computemcp-homes/{answers.name}/home"

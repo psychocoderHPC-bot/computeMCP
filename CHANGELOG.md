@@ -455,6 +455,9 @@ semantic versioning.
   explicit access trees; `--bootstrap` always writes config v2.
 - `cpus` and `memory` in `[targets.X.container]` and environments limit a
   Docker container, with `0` for no limit.
+- `shm-size` in `[targets.X.container]` and environments sets the size of
+  `/dev/shm` when a Docker container is created on a non-Slurm target.
+  `memory-swap` limits the total of its memory and swap.
 - Draft provenance and confirmation: client-proposed associations are labeled
   provisional (`association_source=client-proposed`) with
   `association_operator_confirmation_required`; the draft stays incomplete,
