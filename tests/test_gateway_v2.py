@@ -5535,6 +5535,89 @@ async def test_enrollment_deny_approved_uncollected_removes_client_and_token(
         await env.gw.stop()
 
 
+@pytest.mark.parametrize(
+    "layout",
+    ["explicit-empty-clients-header", "dotted-key-token-file"],
+)
+async def test_enrollment_deny_rolls_back_supported_toml_layouts(
+    tmp_path, layout
+):
+    from compute_mcp.config import load_tokens
+
+    raw = gateway_raw()
+    raw["server"] = {"allow_enrollment": True}
+    tokens = tmp_path / "tokens.toml"
+    raw["auth"] = {"token_file": str(tokens)}
+    raw["clients"]["admin"] = {
+        "token": "tok-admin",
+        "admin": True,
+        "access": {
+            "rosi": {
+                "max-jobs": 1,
+                "queues": {
+                    "q-v100": {
+                        "environments": ["development"],
+                        "max-jobs": 1,
+                    }
+                },
+            }
+        },
+    }
+    config_path = tmp_path / "config.toml"
+    if layout == "explicit-empty-clients-header":
+        tokens.write_text("[tokens]\n", encoding="utf-8")
+        (tmp_path / "clients.toml").write_text(
+            _render_generic_toml({"clients": raw["clients"]}),
+            encoding="utf-8",
+        )
+        entry_body = {key: value for key, value in raw.items() if key != "clients"}
+        config_path.write_text(
+            "config-version = 2\n"
+            'include = ["clients.toml"]\n'
+            + _render_generic_toml(entry_body).replace(
+                "config-version = 2\n", "", 1
+            )
+            + "[clients]\n",
+            encoding="utf-8",
+        )
+    else:
+        tokens.write_text(
+            'tokens.denyci = "sha256:' + "0" * 64 + '"\n',
+            encoding="utf-8",
+        )
+        config_path.write_text(_render_generic_toml(raw), encoding="utf-8")
+    config_path.chmod(0o600)
+    cfg = load_config(config_path)
+    gw = Gateway(cfg)
+    pending, _ = gw.enrollments.create("denyci", ("rosi",), None, None)
+    access = {
+        "rosi": {
+            "max-jobs": 1,
+            "queues": {
+                "q-v100": {
+                    "environments": ["development"],
+                    "max-jobs": 1,
+                }
+            },
+        }
+    }
+    approved = await gw.approve_enrollment(pending.request_id, access=access)
+    assert approved.status == "approved"
+    assert approved.token
+    assert "denyci" in config_path.read_text(encoding="utf-8")
+    assert "denyci" in tokens.read_text(encoding="utf-8")
+    assert gw.auth.known_client(approved.token) is not None
+
+    denied = await gw.deny_enrollment(pending.request_id)
+    assert denied.status == "denied"
+    assert "denyci" not in config_path.read_text(encoding="utf-8")
+    assert "denyci" not in tokens.read_text(encoding="utf-8")
+    reloaded = load_config(config_path)
+    assert "denyci" not in reloaded.clients
+    assert "denyci" not in load_tokens(tokens)
+    assert gw.auth.known_client(approved.token) is None
+
+
 async def test_http_installer_apply_requires_expected_revision_and_unresolved_artifact(
     tmp_path,
 ):

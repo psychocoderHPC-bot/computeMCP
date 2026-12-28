@@ -697,6 +697,23 @@ def _restore_file_snapshot(path: Path, snapshot: tuple[bool, str, int | None]) -
             pass
 
 
+def _normalized_empty_table(data: dict, key: str) -> dict:
+    """Normalize an emptied parent table for semantic TOML comparison.
+
+    An appended block creates an implicit super-table when the operator had no
+    table header; deleting its last entry makes tomlkit render no table at
+    all.  An explicit operator header (for example an empty ``[clients]`` or
+    ``[tokens]`` header) remains in place and reparses as ``{key: {}}``.  Both
+    forms are semantically identical, so accept either while still comparing
+    every other value exactly.
+    """
+    normalized = dict(data)
+    value = normalized.get(key)
+    if isinstance(value, dict) and not value:
+        normalized.pop(key, None)
+    return normalized
+
+
 def _remove_appended_client(path: Path, client_id: str) -> bool:
     """Remove one appended ``[clients.<id>]`` table from the entry config."""
     import tomllib
@@ -722,13 +739,6 @@ def _remove_appended_client(path: Path, client_id: str) -> bool:
             if present:
                 del clients[client_id]
                 changed = True
-            if (
-                changed
-                and hasattr(clients, "__len__")
-                and len(clients) == 0
-                and not raw.get("clients")
-            ):
-                del document["clients"]
         if not changed:
             return False
         updated = document.as_string()
@@ -743,7 +753,9 @@ def _remove_appended_client(path: Path, client_id: str) -> bool:
             expected["clients"] = expected_clients
         else:
             expected.pop("clients", None)
-        if reparsed != expected:
+        if _normalized_empty_table(reparsed, "clients") != _normalized_empty_table(
+            expected, "clients"
+        ):
             raise ConfigError(
                 "cannot safely remove the appended enrollment client block"
             )
@@ -802,7 +814,9 @@ def _remove_token_entry(path: Path, client_id: str) -> bool:
             reparsed = tomllib.loads(updated)
         except Exception as exc:
             raise ConfigError(str(exc)) from exc
-        if reparsed != expected:
+        if _normalized_empty_table(reparsed, "tokens") != _normalized_empty_table(
+            expected, "tokens"
+        ):
             raise ConfigError(
                 "cannot safely remove the enrollment token entry"
             )
