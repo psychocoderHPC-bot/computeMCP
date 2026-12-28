@@ -1567,6 +1567,22 @@ def test_preset_alias_data_route_documentation_matches_resolver():
     assert "alias selectors are accepted only for private" not in operations
 
 
+def test_compute_node_prerequisites_cover_batch_script_tools():
+    text = " ".join((REPO / "docs" / "provisioning.md").read_text().split())
+    prereq_start = text.index("Login-node prerequisites:")
+    prereq_end = text.index("Optional Slurm helper environment", prereq_start)
+    prereq = text[prereq_start:prereq_end]
+    compute_clause = prereq.split("Compute nodes need", 1)[1]
+    compute_clause = compute_clause.split(".", 1)[0]
+    for tool in ("runtime", "`python3`", "Bash", "`flock`"):
+        assert tool in compute_clause, (
+            f"compute-node prerequisites omit {tool}: {compute_clause}"
+        )
+    job_script = (BUNDLE / "computemcp-job.sh").read_text()
+    assert job_script.startswith("#!/usr/bin/env bash\n")
+    assert re.search(r"^flock ", job_script, re.MULTILINE)
+
+
 def test_docs_do_not_advertise_removed_v1_legacy_support():
     # The scan must catch positive advertising, not reject negative or
     # warning statements that say the removed form is rejected.

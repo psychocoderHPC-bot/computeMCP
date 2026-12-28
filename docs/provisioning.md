@@ -130,7 +130,7 @@ policy and queue-local environment pins; drafts from this source report
 
 Login-node prerequisites: Slurm client tools (`sbatch`, `squeue`, `scancel`,
 `srun`), Bash, `flock`, `python3`, and the selected runtime (`apptainer` or
-`docker`). Compute nodes need the same runtime and `python3`.
+`docker`). Compute nodes need the same runtime, `python3`, Bash, and `flock`.
 
 Optional Slurm helper environment is configured on the gateway process, not in
 TOML: `COMPUTEMCP_SLURM_TOOLS_DIR`, `COMPUTEMCP_SLURM_PATH` and
