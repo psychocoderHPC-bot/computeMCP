@@ -1649,12 +1649,12 @@ concurrent managed submissions run serially instead of failing fast (deadline
 expiry exits 75). The setting is allowlisted/validated in managed settings and
 emitted by `write_settings`. Login prepare for every managed Apptainer fakeroot
 job defers writable/home configuration to the compute node via the per-job
-`writable-deferred` marker. Headless Docker runs
-skip that persistent-sandbox lock and may run concurrently. Clean root mode
-uses disposable tmpfs writes, has no persistent writable sandbox, and can run
-concurrently; preview/usage report additive `writable_concurrency` (1 for
-Apptainer fakeroot, null otherwise) and active/queued writer counts without
-changing max-jobs admission.
+`writable-deferred` marker. Docker and Podman runs (interactive and headless)
+have no persistent Apptainer writable sandbox, skip that lock, and may run
+concurrently. Clean root mode uses disposable tmpfs writes, has no persistent
+writable sandbox, and can run concurrently; preview/usage report additive
+`writable_concurrency` (1 for Apptainer fakeroot, null otherwise) and
+active/queued writer counts without changing max-jobs admission.
 
 The additive request fields are available on private managed
 `computeMCP_job_preview`, `computeMCP_job_start` and HTTP `/preview`/`/sbatch`:
@@ -1671,7 +1671,9 @@ The additive request fields are available on private managed
   allowed for staged shared libraries. Docker headless runs stage the remaining
   variables and apply them only after dropping to the container user.
   Apptainer fakeroot headless runs execute as UID 0 inside the fakeroot user
-  namespace and apply the environment directly to that process, stripping any
+  namespace; the data-mount verifier runs in the clean container environment,
+  then the saved command environment is applied only for the user process,
+  stripping any
   Apptainer-injected `LD_PRELOAD`, `FAKEROOT*` (including `FAKEROOTFUID`, `FAKEROOTFGID`, `FAKEROOTSUID`, `FAKEROOTSGID`), `FAKED_MODE` and stale
   sudo-fakeroot marker variables while preserving `PATH`,
   `CUDA_VISIBLE_DEVICES` and a valid `LD_LIBRARY_PATH`; writes under the

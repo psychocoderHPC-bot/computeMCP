@@ -5293,6 +5293,18 @@ def _validate_retrieval_settings(
             raise RequestRejected("settings_invalid")
         if not 1 <= int(activation_timeout) <= 3600:
             raise RequestRejected("settings_invalid")
+    if "COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS" in result:
+        wait_value = result["COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS"]
+        if not isinstance(wait_value, str) or not re.match(
+            r"^[0-9]+(?:\.[0-9]+)?$", wait_value
+        ):
+            raise RequestRejected("settings_invalid")
+        try:
+            wait_seconds = float(wait_value)
+        except ValueError:
+            raise RequestRejected("settings_invalid")
+        if wait_seconds < 0 or wait_seconds > 86400:
+            raise RequestRejected("settings_invalid")
     try:
         _validate_v2_settings(result)
     except RequestRejected as exc:

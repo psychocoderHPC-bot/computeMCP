@@ -3285,10 +3285,15 @@ apptainer_headless_pwd_and_cmd() {
     local RUN_CWD_ARG="$1"
     if [ "${#DATA_MOUNT_PATHS[@]}" -gt 0 ]; then
         APPTAINER_PWD_ARGS=(--pwd /)
+        # Run the mount verifier with the clean container environment, then
+        # apply the saved user environment (including LD_LIBRARY_PATH) only
+        # for the user command.  The verifier unsets loader variables before
+        # exec, so the environment must be applied after verification.
         APPTAINER_EXEC_CMD=(
-            "${USER_CMD_ENV[@]}" /bin/sh -c "$DATA_VERIFY_SH"
+            /bin/sh -c "$DATA_VERIFY_SH"
             computemcp-verify-mounts exec "${#DATA_MOUNT_PATHS[@]}"
-            "${VERIFY_RECORDS[@]}" "$RUN_CWD_ARG" "${RUN_ARGV[@]}"
+            "${VERIFY_RECORDS[@]}" "$RUN_CWD_ARG"
+            "${USER_CMD_ENV[@]}" "${RUN_ARGV[@]}"
         )
     else
         APPTAINER_PWD_ARGS=(--pwd "$RUN_CWD_ARG")

@@ -1071,7 +1071,8 @@ never auto-deleted; tell the user to inspect/clean it manually if recovery is
 needed) instead of blocking the job. Managed Apptainer fakeroot jobs serialize
 on the writable-sandbox lock with a bounded wait (default 3600 s, max 86400 s;
 `COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS`), so concurrent submissions wait and
-run serially; clean root mode runs concurrently. Usage/preview expose
+run serially; clean root mode and Docker/Podman run concurrently.
+Usage/preview expose
 `writable_concurrency`, `active_writers`, `queued_writers` and
 `queue_behavior` without changing `max_jobs` admission.
 

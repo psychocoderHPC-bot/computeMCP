@@ -2181,6 +2181,59 @@ def test_apptainer_headless_wrapper_propagates_run_env_without_apptainer_env(
     assert "APPTAINERENV_HOME" not in " ".join(argv)
 
 
+def test_apptainer_headless_data_verifier_clean_env_preserves_ld_library_path(
+    tmp_path,
+):
+    source = tmp_path / "source"
+    source.mkdir()
+    dest = "/mnt/computemcp/data"
+    plan_path = _write_plan(tmp_path / "plan.json", _plan(_mount(1, source, dest)))
+    sandbox = _make_apptainer_headless_sandbox(tmp_path)
+    env = _sandbox_plan_env(tmp_path, sandbox, plan_path)
+    state = Path(env["COMPUTEMCP_STATE_DIR"])
+    (state / "run.env").write_bytes(
+        b"LD_LIBRARY_PATH=/computemcp/workspace/lib\x00"
+        b"CUSTOM=hello world\x00"
+    )
+    (state / "run.cwd").write_text(dest + "/subdir\n", encoding="utf-8")
+    result = subprocess.run(
+        ["bash", str(CONTAINER), "run"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    execs = [
+        entry
+        for entry in _runtime_log(Path(env["FAKE_RUNTIME_LOG"]))
+        if entry["argv"] and entry["argv"][0] == "exec"
+    ]
+    assert len(execs) == 1, execs
+    argv = execs[0]["argv"]
+    image_index = argv.index(str(sandbox))
+    user_cmd = argv[image_index + 1 :]
+    # The verifier itself starts in the clean container environment; the
+    # saved user environment is applied only after its exec branch.
+    assert user_cmd[0] == "/bin/sh"
+    assert user_cmd[1] == "-c"
+    verify_index = user_cmd.index("computemcp-verify-mounts")
+    assert verify_index > 1
+    assert user_cmd[verify_index + 1] == "exec"
+    env_index = user_cmd.index("env")
+    assert env_index > user_cmd.index(dest + "/subdir")
+    for assignment in (
+        "HOME=/home/ubuntu",
+        "LD_LIBRARY_PATH=/computemcp/workspace/lib",
+        "CUSTOM=hello world",
+    ):
+        assert assignment not in user_cmd[:env_index]
+        assert assignment in user_cmd[env_index:]
+    assert "-u" in user_cmd[env_index:]
+    assert "FAKEROOTKEY" in user_cmd[env_index:]
+    assert user_cmd[-1] == "/bin/true"
+
+
 def test_apptainer_writable_sandbox_prepares_missing_data_destinations(tmp_path):
     source_ro = tmp_path / "input source"
     source_rw = tmp_path / "output source"

@@ -274,10 +274,9 @@ else
     unset COMPUTEMCP_DATA_PLAN_FILE
 fi
 
-# Fakeroot writers serialize on the selected writable sandbox; acquire after
-# the data gate and before build/configure/start/run. Managed jobs wait
-# with a bounded deadline; clean modes need no lock.
-if [ -n "${COMPUTEMCP_DEPLOYMENT_ID:-}" ] && [ "${COMPUTEMCP_ROOT_MODE:-fakeroot}" != clean ] && ! { [ "${COMPUTEMCP_RUN_MODE:-}" = headless ] && [ "${COMPUTEMCP_CONTAINER_RUNTIME:-apptainer}" != apptainer ]; }; then
+# Apptainer fakeroot writers serialize on the selected writable sandbox;
+# clean modes and Docker/Podman have no persistent sandbox and need no lock.
+if [ -n "${COMPUTEMCP_DEPLOYMENT_ID:-}" ] && [ "${COMPUTEMCP_ROOT_MODE:-fakeroot}" != clean ] && [ "${COMPUTEMCP_CONTAINER_RUNTIME:-apptainer}" = apptainer ]; then
     WRITABLE_SANDBOX="${COMPUTEMCP_WRITABLE_SANDBOX_DIR:?COMPUTEMCP_WRITABLE_SANDBOX_DIR is required}"
     WRITABLE_LOCK="${WRITABLE_SANDBOX}.lock"
     python3 - "$WRITABLE_LOCK" <<'PYLOCK'
@@ -351,13 +350,11 @@ PYLOCKWAIT
 )" || { echo "Invalid writable-sandbox lock wait configuration." >&2; exit 2; }
     if ! flock -n 7; then
         WAIT_START="$(current_ms)"
+        lock_timeout() { printf 'Writable sandbox %s remained busy after %d.%03ds (timed out waiting for the writable-sandbox lock); refusing a concurrent writer.\n' "$WRITABLE_SANDBOX" "$((($1-WAIT_START)/1000))" "$((($1-WAIT_START)%1000))" >&2; exit 75; }
         echo "Writable sandbox $WRITABLE_SANDBOX is busy; waiting for the current writer to finish." >&2
         while :; do
             NOW="$(current_ms)"
-            if [ "$LOCK_DEADLINE" != unlimited ] && [ "$NOW" -ge "$LOCK_DEADLINE" ]; then
-                printf 'Writable sandbox %s remained busy after %d.%03ds (timed out waiting for the writable-sandbox lock); refusing a concurrent writer.\n' "$WRITABLE_SANDBOX" "$(((NOW-WAIT_START)/1000))" "$(((NOW-WAIT_START)%1000))" >&2
-                exit 75
-            fi
+            if [ "$LOCK_DEADLINE" != unlimited ] && [ "$NOW" -ge "$LOCK_DEADLINE" ]; then lock_timeout "$NOW"; fi
             SLEEP_MS=1000
             if [ "$LOCK_DEADLINE" != unlimited ]; then
                 LEFT=$((LOCK_DEADLINE - NOW))
@@ -366,6 +363,8 @@ PYLOCKWAIT
             fi
             sleep "$(printf '%d.%03d' "$((SLEEP_MS / 1000))" "$((SLEEP_MS % 1000))")" 7>&- 8>&- &
             wait "$!" || true
+            NOW="$(current_ms)"
+            if [ "$LOCK_DEADLINE" != unlimited ] && [ "$NOW" -ge "$LOCK_DEADLINE" ]; then lock_timeout "$NOW"; fi
             if flock -n 7; then break; fi
         done
         NOW="$(current_ms)"

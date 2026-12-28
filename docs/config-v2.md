@@ -1119,8 +1119,9 @@ explicit local/recipe mode rejects conflicting request overrides.
   3600 s and maximum 86400 s; empty/0 uses the default and unparseable Slurm
   end time is ignored; an expired deadline still exits 75 with a timeout
   message), while manual/direct
-  configure/start contention remains exit 75. Clean root mode has no
-  persistent writable sandbox and runs concurrently. The selected home is mounted at
+  configure/start contention remains exit 75. Clean root mode and non-Apptainer
+  runtimes (Docker/Podman, interactive and headless) have no persistent
+  Apptainer writable sandbox and run concurrently. The selected home is mounted at
   `/home/<container_user>`. The Dropbear host key is generated inside the
   staging build sandbox, immediately moved to the protected operator-only
   `<image-dir>/identity/dropbear_ed25519_host_key` (directory `0700`, key

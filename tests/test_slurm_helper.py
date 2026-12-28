@@ -8003,6 +8003,27 @@ def test_artifact_state_and_settings_error_codes(
     _assert_rejected(
         _list_job(settings_missing_key), "settings_invalid"
     )
+    valid_wait = _retrieval_fixture(
+        module,
+        tmp_path,
+        job_id="job-settings-valid-wait",
+        settings_overrides={"COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS": "0.5"},
+    )
+    (valid_wait["workspace_dir"] / "probe.txt").write_text(
+        "ok", encoding="utf-8"
+    )
+    valid_wait_result = _list_job(valid_wait)
+    assert valid_wait_result["status"] == "ok", valid_wait_result
+    for index, bad_wait in enumerate(("-1", "86401", "abc", "1e3", "1; true")):
+        bad_wait_fixture = _retrieval_fixture(
+            module,
+            tmp_path,
+            job_id=f"job-settings-bad-wait-{index}",
+            settings_overrides={
+                "COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS": bad_wait
+            },
+        )
+        _assert_rejected(_list_job(bad_wait_fixture), "settings_invalid")
 
     shared_kind = _retrieval_fixture(
         module, tmp_path, job_id="job-settings-shared"

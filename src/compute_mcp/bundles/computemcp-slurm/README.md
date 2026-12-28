@@ -421,8 +421,8 @@ bounded deadline expiry still exits 75 with a clear timeout message. The setting
 is allowlisted/validated in managed settings and persisted by
 `computemcp-provision.sh write_settings` when exported by a login provision-env
 hook or supplied in managed settings. Clean root mode keeps disposable
-per-job writes and remains parallel without the lock, and Docker/Podman
-headless skips the persistent sandbox lock. `usage` and preview report
+per-job writes and remains parallel without the lock, and Docker/Podman runs
+(interactive and headless) skip the persistent sandbox lock. `usage` and preview report
 additive `writable_concurrency` (1 for Apptainer fakeroot, null otherwise) and
 active/queued writer counts while `max_jobs` remains the in-flight admission
 quota. `COMPUTEMCP_DEPLOYMENT_GENERATION` and

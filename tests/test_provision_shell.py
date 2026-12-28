@@ -4751,6 +4751,125 @@ def test_job_sh_waits_for_writable_lock_then_starts(tmp_path):
             assert log.read_text(encoding="utf-8").splitlines() == ["start", "stop"]
             assert _lock_is_free(lock_path)
 
+@pytest.mark.parametrize("runtime", ["docker", "podman"])
+def test_job_sh_non_apptainer_interactive_skips_writable_lock(tmp_path, runtime):
+    port = _free_port()
+    log = tmp_path / "container.log"
+    bundle = _write_writable_stub_bundle(tmp_path, port, log)
+    state = tmp_path / "state"
+    state.mkdir()
+    writable = tmp_path / "writable" / "sandbox"
+    writable.mkdir(parents=True)
+    lock_path = Path(str(writable) + ".lock")
+    stderr_file = tmp_path / "stderr.log"
+    settings = _writable_job_settings(
+        tmp_path,
+        state=state,
+        bundle=bundle,
+        writable=writable,
+        port=port,
+        extra=(
+            f"export COMPUTEMCP_CONTAINER_RUNTIME={runtime}",
+            "export COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS=1",
+        ),
+    )
+    with _simple_ssh_banner(port):
+        assert _wait_port(port, timeout=10)
+        with lock_path.open("a+") as held:
+            fcntl.flock(held.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with stderr_file.open("w", encoding="utf-8") as err:
+                proc = subprocess.Popen(
+                    ["/bin/bash", str(JOB), str(settings)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=err,
+                    env={"SLURM_JOB_ID": "1011", "PATH": "/usr/bin:/bin"},
+                    cwd=tmp_path,
+                    start_new_session=True,
+                )
+                try:
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline:
+                        if (state / "ready").is_file() and log.exists():
+                            break
+                        if proc.poll() is not None:
+                            break
+                        time.sleep(0.05)
+                    assert proc.poll() is None, stderr_file.read_text(
+                        encoding="utf-8"
+                    )
+                    assert (state / "ready").is_file(), stderr_file.read_text(
+                        encoding="utf-8"
+                    )
+                    stderr_text = stderr_file.read_text(encoding="utf-8")
+                    assert "waiting" not in stderr_text
+                    os.kill(proc.pid, signal.SIGTERM)
+                    proc.wait(timeout=10)
+                finally:
+                    with contextlib.suppress(OSError):
+                        os.killpg(proc.pid, signal.SIGTERM)
+                    with contextlib.suppress(Exception):
+                        proc.wait(timeout=5)
+            assert log.read_text(encoding="utf-8").splitlines() == ["start", "stop"]
+    assert _lock_is_free(lock_path)
+
+
+def test_job_sh_writable_lock_released_after_deadline_exits_75(tmp_path):
+    port = _free_port()
+    log = tmp_path / "container.log"
+    bundle = _write_writable_stub_bundle(tmp_path, port, log)
+    state = tmp_path / "state"
+    state.mkdir()
+    writable = tmp_path / "writable" / "sandbox"
+    writable.mkdir(parents=True)
+    lock_path = Path(str(writable) + ".lock")
+    stderr_file = tmp_path / "stderr.log"
+    settings = _writable_job_settings(
+        tmp_path,
+        state=state,
+        bundle=bundle,
+        writable=writable,
+        port=port,
+        extra=(
+            "export COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS=1.0",
+            "export COMPUTEMCP_SSH_WAIT_SECONDS=1",
+        ),
+    )
+    with lock_path.open("a+") as held:
+        fcntl.flock(held.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with stderr_file.open("w", encoding="utf-8") as err:
+            proc = subprocess.Popen(
+                ["/bin/bash", str(JOB), str(settings)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=err,
+                env={"SLURM_JOB_ID": "1012", "PATH": "/usr/bin:/bin"},
+                cwd=tmp_path,
+                start_new_session=True,
+            )
+            try:
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    if "waiting" in stderr_file.read_text(encoding="utf-8"):
+                        break
+                    if proc.poll() is not None:
+                        break
+                    time.sleep(0.01)
+                assert proc.poll() is None, stderr_file.read_text(encoding="utf-8")
+                assert "waiting" in stderr_file.read_text(encoding="utf-8")
+                fcntl.flock(held.fileno(), fcntl.LOCK_UN)
+                proc.wait(timeout=10)
+            finally:
+                with contextlib.suppress(OSError):
+                    os.killpg(proc.pid, signal.SIGTERM)
+                with contextlib.suppress(Exception):
+                    proc.wait(timeout=5)
+        stderr_text = stderr_file.read_text(encoding="utf-8")
+    assert proc.returncode == 75, (proc.returncode, stderr_text)
+    assert "remained busy" in stderr_text
+    assert not log.exists()
+
+
 def test_job_sh_writable_lock_wait_timeout_exits_75(tmp_path):
     port = _free_port()
     log = tmp_path / "container.log"
