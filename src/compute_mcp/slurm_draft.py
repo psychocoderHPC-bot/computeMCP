@@ -60,7 +60,7 @@ import tempfile
 import time
 import tomllib
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
@@ -72,6 +72,7 @@ from .config import (
     ConfigError,
     GatewayConfig,
     TargetConfig,
+    effective_tasks_per_node,
     format_duration_minutes,
     load_config,
     parse_duration_minutes_exact,
@@ -1655,6 +1656,26 @@ def _clean_stage_options(
     return cleaned
 
 
+def _default_cpus_mapping_allowed(
+    options: Mapping[str, object], *, planned_node_counts: Collection[int]
+) -> bool:
+    """Whether the default cpus-per-node mapping is valid for every plan.
+
+    The emitted candidate is validated at plan time with concrete node counts.
+    Share ``config.effective_tasks_per_node`` so the mapping is seeded only
+    when each validated plan resolves to exactly one task per node.
+    """
+    if not planned_node_counts:
+        return False
+    for nodes in planned_node_counts:
+        try:
+            if effective_tasks_per_node(options, nodes) != 1:
+                return False
+        except ConfigError:
+            return False
+    return True
+
+
 def _clean_stage_mapping(
     mapping: Mapping[str, object] | None,
 ) -> dict[str, str]:
@@ -2869,21 +2890,35 @@ def _v2_candidate_render_context(
             mapping_representation = preferred
     else:
         annotations.append("observed: CPU-only shape; no GPU mapping is emitted")
-    sbatch_map: dict[str, str] = {
-        "nodes": "nodes",
-        "cpus-per-node": "cpus-per-task",
-        "memory-per-node": "mem",
-    }
+    # Candidate validation resolves the default plan (nodes = 1), the
+    # canonical two-node plan when permitted, and any preview nodes override.
+    planned_node_counts = {1}
+    if max_nodes >= 2:
+        planned_node_counts.add(2)
+    override_nodes = overrides.get("nodes")
+    if (
+        isinstance(override_nodes, int)
+        and not isinstance(override_nodes, bool)
+        and override_nodes > 0
+    ):
+        planned_node_counts.add(override_nodes)
+    sbatch_map: dict[str, str] = {"nodes": "nodes"}
+    if _default_cpus_mapping_allowed(
+        sbatch_options_clean, planned_node_counts=planned_node_counts
+    ):
+        sbatch_map["cpus-per-node"] = "cpus-per-task"
+    sbatch_map["memory-per-node"] = "mem"
     for key, value in cleaned_sbatch_map.items():
         if key == "gpus-per-node":
             continue
         sbatch_map[key] = value
     if mapping_representation is not None:
         sbatch_map["gpus-per-node"] = mapping_representation
-    srun_map: dict[str, str] = {
-        "nodes": "nodes",
-        "cpus-per-node": "cpus-per-task",
-    }
+    srun_map: dict[str, str] = {"nodes": "nodes"}
+    if _default_cpus_mapping_allowed(
+        srun_options_clean, planned_node_counts=planned_node_counts
+    ):
+        srun_map["cpus-per-node"] = "cpus-per-task"
     for key, value in cleaned_srun_map.items():
         srun_map[key] = value
 
