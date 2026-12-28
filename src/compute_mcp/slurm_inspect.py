@@ -1391,6 +1391,22 @@ def _record_visible(
     return False
 
 
+def _inspection_admin_allowed(snapshot: Any, principal: str) -> bool:
+    """Whether ``principal`` may inspect jobs across client ownership.
+
+    The reserved operator shortcut and an explicitly configured
+    ``admin = true`` client are both privileged for inspection-wide job
+    visibility.  Non-admin clients keep owner and scoped visibility only.
+    """
+    if operator_principal_allowed(snapshot, principal):
+        return True
+    cfg = getattr(snapshot, "config", None)
+    clients = getattr(cfg, "clients", None)
+    if isinstance(clients, Mapping) and principal in clients:
+        return getattr(clients[principal], "admin", False) is True
+    return False
+
+
 def _record_authorized_for_job_inspect(
     snapshot: PolicySnapshot,
     target_policy: TargetSlurmPolicy,
@@ -1437,7 +1453,7 @@ def _record_authorized_for_job_inspect(
             ):
                 return False
         return True
-    operator = operator_request or operator_principal_allowed(
+    operator = operator_request or _inspection_admin_allowed(
         snapshot, principal
     )
     if (
@@ -3719,7 +3735,7 @@ class SlurmInspectionService:
             pool_id=target_policy.resource_pool,
             pool_members=pool_members,
         )
-        operator = operator_principal_allowed(snapshot, principal)
+        operator = _inspection_admin_allowed(snapshot, principal)
         visible_queues = set(
             _v2_visible_queue_names(
                 snapshot, principal, target, target_policy
@@ -4035,7 +4051,7 @@ class SlurmInspectionService:
         if record.target != target:
             raise _not_found()
         if (
-            not operator_principal_allowed(snapshot, principal)
+            not _inspection_admin_allowed(snapshot, principal)
             and record.owner_client_id != principal
             and getattr(record, "kind", None) != "shared"
         ):
@@ -4077,7 +4093,7 @@ class SlurmInspectionService:
         record = self._load_owned_record(
             store, snapshot, principal, target, job_id
         )
-        operator = operator_principal_allowed(snapshot, principal)
+        operator = _inspection_admin_allowed(snapshot, principal)
         if not _record_authorized_for_job_inspect(
             snapshot,
             target_policy,
@@ -4250,7 +4266,7 @@ class SlurmInspectionService:
         record = self._load_owned_record(
             store, snapshot, principal, target, job_id
         )
-        operator = operator_principal_allowed(snapshot, principal)
+        operator = _inspection_admin_allowed(snapshot, principal)
         env_filter: str | None = context.get("environment")  # type: ignore[assignment]
         return self._prepare_diagnose_record(
             snapshot,
@@ -4277,7 +4293,7 @@ class SlurmInspectionService:
         target_policy = _target_policy(snapshot, target)
         client_policy = _client_policy(snapshot, principal)
         client_config = snapshot.config.clients.get(principal)
-        operator_request = operator_request or operator_principal_allowed(
+        operator_request = operator_request or _inspection_admin_allowed(
             snapshot, principal
         )
         allowed = bool(
@@ -4904,7 +4920,7 @@ class SlurmInspectionService:
             if isinstance(principal, str) and principal
             else authoritative.owner_client_id
         )
-        operator_request = bool(admin) or operator_principal_allowed(
+        operator_request = bool(admin) or _inspection_admin_allowed(
             snapshot, caller_principal
         )
         if (
@@ -4986,7 +5002,7 @@ async def diagnose_job(
             raise _invalid("record must be a JobRecord")
         if (
             not admin
-            and not operator_principal_allowed(snapshot, principal)
+            and not _inspection_admin_allowed(snapshot, principal)
             and not _record_has_preset_identity(record)
             and getattr(record, "kind", None) != "shared"
             and record.owner_client_id != principal
