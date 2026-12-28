@@ -945,8 +945,11 @@ def test_headless_script_paths_skip_interactive_container_and_preserve_signal_rc
     prepares = re.findall(
         r"(?m)^\s*prepare-run\)\n(.*?)^\s*;;\n", container, re.S
     )
-    assert len(prepares) == 2
-    for prepare in prepares:
+    assert len(prepares) == 3
+    apptainer_preflight = prepares[0]
+    assert "check_apptainer_prerequisites" in apptainer_preflight
+    assert 'COMPUTEMCP_DEFER_APPTAINER_WRITABLE:-0' in apptainer_preflight
+    for prepare in prepares[1:]:
         assert "docker_create_container" not in prepare
         assert "install_authorized_key" not in prepare
         assert "COMPUTEMCP_SKIP_SSH_KEY=1" in prepare
