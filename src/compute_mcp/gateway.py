@@ -12946,6 +12946,9 @@ class Gateway:
         if target_cfg is None:
             base["code"] = "target_mismatch"
             return base
+        post_check, expected_digest = self._authorize_paged_log_retrieval(
+            record, target_cfg
+        )
         await self._require_job_retrieval_capability(
             target_cfg,
             requires_data_mount=bool(
@@ -12953,7 +12956,6 @@ class Gateway:
             ),
             mode="logs_paging",
         )
-        expected_digest = self._record_expected_data_plan_digest(record)
         transport = self._slurm_transport()
         lifecycle = getattr(transport, "lifecycle", None)
         if not callable(lifecycle):
@@ -12995,8 +12997,12 @@ class Gateway:
                 record.job_id,
                 type(exc).__name__,
             )
+            self._recheck_active_target(record.target)
+            post_check()
             base["code"] = "job_unavailable"
             return base
+        self._recheck_active_target(record.target)
+        post_check()
         status = str(getattr(outcome, "status", "") or "")
         code = str(getattr(outcome, "code", "") or "")
         if status != "ok":
@@ -13088,6 +13094,7 @@ class Gateway:
                 artifact_op,
                 type(exc).__name__,
             )
+            self._recheck_active_target(record.target)
             raise PolicyError(
                 "job_unavailable", "job artifacts are unavailable"
             ) from None
@@ -13142,6 +13149,7 @@ class Gateway:
             cursor=cursor,
             entry_limit=limit,
         )
+        self._recheck_active_target(record.target)
         if (
             str(getattr(outcome, "parser_version", "") or "")
             != _ARTIFACT_LIST_PARSER
@@ -13209,6 +13217,7 @@ class Gateway:
             byte_limit=limit,
             version=version,
         )
+        self._recheck_active_target(record.target)
         if (
             str(getattr(outcome, "parser_version", "") or "")
             != _ARTIFACT_READ_PARSER
@@ -13758,6 +13767,81 @@ class Gateway:
                 "target helper does not support headless job retrieval",
             )
 
+    def _recheck_active_target(self, name: str) -> TargetConfig:
+        target = self._active_target(name)
+        if target is None:
+            raise PolicyError(
+                "target_mismatch", "recorded target is not configured"
+            )
+        return target
+
+    def _record_data_grant_recheck(self, record: "jobcore.JobRecord"):
+        plan = gd.reconstruct_record_plan(record)
+
+        def _data_post_check() -> None:
+            ok, reason = self._data_access().recheck_plan_for_activation(
+                plan=plan,
+                client=record.owner_client_id,
+                target=record.target,
+                shared=False,
+                audience=(),
+            )
+            if not ok:
+                code = _DATA_RETRIEVAL_REASON_CODES.get(
+                    reason or "", "data_access_denied"
+                )
+                raise PolicyError(
+                    code, "data grant or source is no longer available"
+                )
+
+        return _data_post_check
+
+    def _authorize_paged_log_retrieval(
+        self,
+        record: "jobcore.JobRecord",
+        target_cfg: TargetConfig,
+    ):
+        handles = tuple(getattr(record, "data_handles", ()) or ())
+        mounts = tuple(getattr(record, "data_mounts", ()) or ())
+        workspace_scope = getattr(record, "workspace_scope", None)
+        checks = []
+        expected_digest = None
+        if workspace_scope is not None:
+            workspace_post, expected_digest = self._authorize_artifact_mount(
+                record, target_cfg, "workspace"
+            )
+            checks.append(workspace_post)
+        elif (
+            getattr(record, "workspace_mode", None) is not None
+            or getattr(record, "workspace_dir", None) is not None
+        ):
+            raise PolicyError(
+                "job_unavailable", "recorded workspace is no longer available"
+            )
+        if handles or mounts:
+            if not handles:
+                raise PolicyError(
+                    "job_unavailable", "recorded data plan is unavailable"
+                )
+            expected_digest = self._record_expected_data_plan_digest(record)
+            if expected_digest is None:
+                raise PolicyError(
+                    "job_unavailable", "recorded data plan is unavailable"
+                )
+            data_post = self._record_data_grant_recheck(record)
+            data_post()
+            checks.append(data_post)
+        if not checks:
+            return (lambda: None), expected_digest
+        if len(checks) == 1:
+            return checks[0], expected_digest
+
+        def _post_check() -> None:
+            for check in checks:
+                check()
+
+        return _post_check, expected_digest
+
     def _authorize_artifact_mount(
         self,
         record: "jobcore.JobRecord",
@@ -13832,24 +13916,7 @@ class Gateway:
             raise PolicyError(
                 "job_unavailable", "recorded data plan is unavailable"
             )
-        plan = gd.reconstruct_record_plan(record)
-
-        def _data_post_check() -> None:
-            ok, reason = self._data_access().recheck_plan_for_activation(
-                plan=plan,
-                client=record.owner_client_id,
-                target=record.target,
-                shared=False,
-                audience=(),
-            )
-            if not ok:
-                code = _DATA_RETRIEVAL_REASON_CODES.get(
-                    reason or "", "data_access_denied"
-                )
-                raise PolicyError(
-                    code, "data grant or source is no longer available"
-                )
-
+        _data_post_check = self._record_data_grant_recheck(record)
         _data_post_check()
         return _data_post_check, expected_digest
 

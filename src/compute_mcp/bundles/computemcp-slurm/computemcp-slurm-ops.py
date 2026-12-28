@@ -5267,7 +5267,11 @@ def _validate_retrieval_settings(
         raise RequestRejected("settings_invalid")
     if result.get("COMPUTEMCP_ROOT_MODE") not in ("fakeroot", "clean"):
         raise RequestRejected("settings_invalid")
-    if result.get("COMPUTEMCP_CONTAINER_RUNTIME") not in ("apptainer", "docker"):
+    if result.get("COMPUTEMCP_CONTAINER_RUNTIME") not in (
+        "apptainer",
+        "docker",
+        "podman",
+    ):
         raise RequestRejected("settings_invalid")
     bundle_dir = _bundle_dir()
     if "COMPUTEMCP_BUNDLE_DIR" in result:
@@ -5718,13 +5722,11 @@ def _open_artifact_root(root):
     return fd, fst
 
 
-def _stat_artifact_component(parent_fd, name, *, final):
+def _stat_artifact_component(parent_fd, name):
     try:
         return os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
     except FileNotFoundError:
-        raise RequestRejected(
-            "artifact_not_found" if final else "path_invalid"
-        )
+        raise RequestRejected("artifact_not_found")
     except OSError:
         raise RequestRejected("path_invalid")
 
@@ -5754,7 +5756,7 @@ def _walk_artifact_path(root_fd, relative_path, *, want_dir):
         for index, part in enumerate(parts):
             is_last = index == len(parts) - 1
             if is_last and not want_dir:
-                st = _stat_artifact_component(dir_fd, part, final=True)
+                st = _stat_artifact_component(dir_fd, part)
                 if stat.S_ISLNK(st.st_mode):
                     raise RequestRejected("symlink_rejected")
                 if not stat.S_ISREG(st.st_mode):
@@ -5782,7 +5784,7 @@ def _walk_artifact_path(root_fd, relative_path, *, want_dir):
                     os.close(current_fd)
                     current_fd = None
                 return fd
-            st = _stat_artifact_component(dir_fd, part, final=is_last)
+            st = _stat_artifact_component(dir_fd, part)
             if stat.S_ISLNK(st.st_mode):
                 raise RequestRejected("symlink_rejected")
             if not stat.S_ISDIR(st.st_mode):
@@ -5790,9 +5792,7 @@ def _walk_artifact_path(root_fd, relative_path, *, want_dir):
             try:
                 fd = os.open(part, dir_flags, dir_fd=dir_fd)
             except FileNotFoundError:
-                raise RequestRejected(
-                    "artifact_not_found" if is_last else "path_invalid"
-                )
+                raise RequestRejected("artifact_not_found")
             except OSError as exc:
                 if exc.errno == errno.ELOOP:
                     raise RequestRejected("symlink_rejected")
@@ -5877,9 +5877,10 @@ def _resolve_artifact_root(
 def _list_artifacts(base_fd, base_path, recursive, after_path, limit):
     entries = []
     truncated = False
+    scanned = 0
 
     def scan_dir(dir_fd, rel_prefix, depth):
-        nonlocal truncated
+        nonlocal truncated, scanned
         try:
             iterator = os.scandir(dir_fd)
         except OSError:
@@ -5887,6 +5888,10 @@ def _list_artifacts(base_fd, base_path, recursive, after_path, limit):
         with iterator:
             for entry in iterator:
                 if truncated:
+                    break
+                scanned += 1
+                if scanned > ARTIFACT_MAX_SCAN_ENTRIES:
+                    truncated = True
                     break
                 name = entry.name
                 full_path = (
@@ -5907,9 +5912,6 @@ def _list_artifacts(base_fd, base_path, recursive, after_path, limit):
                 if stat.S_ISLNK(st.st_mode):
                     continue
                 if stat.S_ISREG(st.st_mode):
-                    if len(entries) >= ARTIFACT_MAX_SCAN_ENTRIES:
-                        truncated = True
-                        break
                     entries.append(
                         {
                             "path": full_path,
@@ -5919,9 +5921,6 @@ def _list_artifacts(base_fd, base_path, recursive, after_path, limit):
                     )
                     continue
                 if stat.S_ISDIR(st.st_mode):
-                    if len(entries) >= ARTIFACT_MAX_SCAN_ENTRIES:
-                        truncated = True
-                        break
                     entries.append(
                         {
                             "path": full_path,

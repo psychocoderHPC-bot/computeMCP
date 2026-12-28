@@ -133,8 +133,8 @@ semantic versioning.
   workspace and data-handle bytes, mutations after completion, logs over
   32 KiB, traversal/symlink/foreign/unrecorded/revoked/shared-workspace
   revocation, expired/unavailable/route-closed codes, old-manifest capability
-  gating, unchanged job/scheduler ids, MCP stdio tools and Docker/Apptainer ×
-  host-key `off`/`secured` live cells.
+  gating, unchanged job/scheduler ids, MCP stdio tools and Docker/Podman/Apptainer ×
+  host-key `off`/`secured` live cells (all six cells).
 - Operator-approved research-directory grants and explicit per-job data mounts
   for managed Slurm containers. Durable state under `<state-root>/data/` uses
   strict versioned Pydantic records (`schemas/data.py`: requests `dreq_`,

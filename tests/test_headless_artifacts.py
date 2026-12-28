@@ -167,6 +167,7 @@ def _make_helper_job(
     corrupt_plan: bool = False,
     plan_digest_mismatch: bool = False,
     data_handle_in_plan: str | None = None,
+    container_runtime: str = "docker",
 ):
     root = tmp_path / "fixture"
     storage = root / "storage"
@@ -216,7 +217,7 @@ def _make_helper_job(
         "COMPUTEMCP_SSH_USER": "ubuntu",
         "COMPUTEMCP_IMAGE": "docker://ubuntu:22.04",
         "COMPUTEMCP_ROOT_MODE": "fakeroot",
-        "COMPUTEMCP_CONTAINER_RUNTIME": "docker",
+        "COMPUTEMCP_CONTAINER_RUNTIME": container_runtime,
         "COMPUTEMCP_RUN_MODE": "headless",
         "COMPUTEMCP_RUN_PAYLOAD": base64.b64encode(
             json.dumps(
@@ -418,6 +419,27 @@ def test_helper_capabilities_advertise_job_artifacts():
     }
 
 
+@pytest.mark.parametrize("runtime", ["docker", "podman", "apptainer"])
+def test_helper_artifact_and_log_retrieval_accepts_supported_runtimes(
+    tmp_path, runtime
+):
+    info = _make_helper_job(
+        tmp_path / runtime,
+        container_runtime=runtime,
+        logs=(b"out\n", b"err\n"),
+    )
+    (info.workspace / "file.txt").write_text("data", encoding="utf-8")
+    list_record = _record_of(_helper_list(info))
+    assert [entry["path"] for entry in list_record["entries"]] == ["file.txt"]
+    read_record = _record_of(_helper_read(info, "file.txt"))
+    assert base64.b64decode(read_record["data_b64"]) == b"data"
+    logs_record = _record_of(
+        _helper_logs(info, log_offset=0, log_limit=100)
+    )
+    assert logs_record["stdout"] == "out\n"
+    assert logs_record["stderr"] == "err\n"
+
+
 def test_helper_list_pagination_global_order_and_canonical_cursor(tmp_path):
     info = _make_helper_job(tmp_path)
     (info.workspace / "a").mkdir()
@@ -594,6 +616,35 @@ def test_helper_list_depth_and_scan_caps_mark_truncated(tmp_path):
     ]
 
 
+def test_helper_list_scan_cap_counts_skipped_entries(tmp_path, monkeypatch):
+    helper = _helper()
+    monkeypatch.setattr(helper, "ARTIFACT_MAX_SCAN_ENTRIES", 8)
+    info = _make_helper_job(tmp_path)
+    outside = tmp_path / "outside.txt"
+    outside.write_text("secret", encoding="utf-8")
+    for index in range(4):
+        (info.workspace / f"link{index}").symlink_to(outside)
+    os.mkfifo(info.workspace / "pipe0")
+    os.mkfifo(info.workspace / "pipe1")
+    for index in range(2):
+        bad_name = f"bad-{index}-".encode() + b"\xff.txt"
+        fd = os.open(
+            bytes(info.workspace) + b"/" + bad_name,
+            os.O_WRONLY | os.O_CREAT,
+            0o600,
+        )
+        os.close(fd)
+    (info.workspace / "z.txt").write_text("z", encoding="utf-8")
+
+    record = _record_of(
+        _helper_list(info, artifact_recursive=True, artifact_entry_limit=100)
+    )
+    assert record["truncated"] is True
+    assert record["complete"] is False
+    assert record["next_cursor"] is None
+    assert len(record["entries"]) <= 1
+
+
 def test_helper_list_skips_symlinks_special_and_invalid_utf8(tmp_path):
     info = _make_helper_job(tmp_path)
     (info.workspace / "real.txt").write_text("real", encoding="utf-8")
@@ -667,6 +718,35 @@ def test_helper_rejects_symlink_roots_components_and_fifo(tmp_path):
     assert _rejection_code(_helper_read(info2, "fifo")) in (
         "path_invalid",
         "artifact_not_found",
+    )
+
+
+def test_helper_missing_components_return_artifact_not_found(tmp_path):
+    info = _make_helper_job(tmp_path)
+    (info.workspace / "file.txt").write_text("data", encoding="utf-8")
+    assert (
+        _rejection_code(_helper_list(info, path="missing/sub"))
+        == "artifact_not_found"
+    )
+    assert (
+        _rejection_code(_helper_list(info, path="missing"))
+        == "artifact_not_found"
+    )
+    assert (
+        _rejection_code(_helper_read(info, "missing/file.txt"))
+        == "artifact_not_found"
+    )
+    assert (
+        _rejection_code(_helper_read(info, "missing/sub/file.txt"))
+        == "artifact_not_found"
+    )
+    assert (
+        _rejection_code(_helper_read(info, "absent.txt"))
+        == "artifact_not_found"
+    )
+    assert (
+        _rejection_code(_helper_read(info, "file.txt/child"))
+        == "path_invalid"
     )
 
 
@@ -865,6 +945,10 @@ def test_helper_read_detects_same_size_in_place_mutation_pre_post_fstat(
                 handle.write(b"B" * len(payload))
                 handle.flush()
                 os.fsync(handle.fileno())
+            # Advance mtime explicitly so the identity token changes even on
+            # coarse-timestamp filesystems (same-size in-place write).
+            mutated_mtime = target.stat().st_mtime_ns + 10_000_000_000
+            os.utime(target, ns=(mutated_mtime, mutated_mtime))
         return chunk
 
     monkeypatch.setattr(helper.os, "pread", mutating_pread)
@@ -2902,6 +2986,8 @@ async def test_logs_paging_data_handle_expected_digest_binding(tmp_path):
         base = await _submit_terminal_headless(env, client)
         data_record = _with_data_selection(base)
         env.gw._ensure_jobs().store.save_record(data_record)
+        fake_access = _Recheck([(True, None)])
+        env.gw._data_access = lambda: fake_access  # type: ignore[method-assign]
         response = await _get(
             client,
             data_record.job_id,
@@ -2915,8 +3001,15 @@ async def test_logs_paging_data_handle_expected_digest_binding(tmp_path):
         request_obj = transport.lifecycle_requests[-1]
         expected_hex = data_record.data_plan_digest.split(":", 1)[1]
         assert getattr(request_obj, "expected_data_plan_digest", None) == expected_hex
+        assert len(fake_access.calls) == 2
+        assert fake_access.calls[0]["client"] == "alpaka"
+        assert fake_access.calls[0]["target"] == "rosi"
+        assert fake_access.calls[0]["shared"] is False
+        assert tuple(fake_access.calls[0]["audience"]) == ()
+        assert fake_access.calls[0]["plan"].digest == data_record.data_plan_digest
 
         before = len(transport.lifecycle_requests)
+        before_calls = len(fake_access.calls)
         transport.data_mounts_v1 = False
         missing_capability = await _get(
             client,
@@ -2928,7 +3021,270 @@ async def test_logs_paging_data_handle_expected_digest_binding(tmp_path):
         assert missing_capability.status == 409, await missing_capability.text()
         assert (await missing_capability.json())["code"] == "unsupported_capability"
         assert len(transport.lifecycle_requests) == before
+        assert len(fake_access.calls) == before_calls + 1
         transport.data_mounts_v1 = True
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["pre", "post"])
+@pytest.mark.parametrize(
+    ("reason", "status", "code"),
+    [
+        ("data_grant_revoked", 409, "data_grant_revoked"),
+        ("data_not_found", 404, "data_not_found"),
+        ("data_access_denied", 403, "data_access_denied"),
+        ("data_source_changed", 422, "data_source_changed"),
+        ("shared_data_access_conflict", 409, "shared_data_access_conflict"),
+        ("unexpected_reason", 403, "data_access_denied"),
+    ],
+)
+async def test_logs_paging_data_grant_pre_and_post_recheck_failures(
+    tmp_path, phase, reason, status, code
+):
+    env, transport, client = await _artifact_gateway(tmp_path)
+    try:
+        base = await _submit_terminal_headless(env, client)
+        record = _with_data_selection(base)
+        env.gw._ensure_jobs().store.save_record(record)
+        results = (
+            [(False, reason)]
+            if phase == "pre"
+            else [(True, None), (False, reason)]
+        )
+        fake_access = _Recheck(results)
+        env.gw._data_access = lambda: fake_access  # type: ignore[method-assign]
+        response = await _get(
+            client,
+            record.job_id,
+            "tok-alpaka",
+            "/logs",
+            {"offset": "0", "limit": "100"},
+        )
+        assert response.status == status, await response.text()
+        body = await response.json()
+        assert body["code"] == code
+        assert "stdout" not in body
+        assert "stderr" not in body
+        assert "out" not in await response.text()
+        if phase == "pre":
+            assert transport.lifecycle_requests == []
+            assert len(fake_access.calls) == 1
+        else:
+            assert len(transport.lifecycle_requests) == 1
+            assert len(fake_access.calls) == 2
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+
+@pytest.mark.asyncio
+async def test_logs_paging_workspace_layout_and_shared_use_rechecks(tmp_path):
+    env, transport, client = await _artifact_gateway(tmp_path)
+    try:
+        record = await _submit_terminal_headless(env, client)
+        store = env.gw._ensure_jobs().store
+
+        mismatch = dataclasses.replace(
+            record, workspace_dir="/scratch/other/workspace"
+        )
+        store.save_record(mismatch)
+        before = len(transport.lifecycle_requests)
+        response = await _get(
+            client,
+            mismatch.job_id,
+            "tok-alpaka",
+            "/logs",
+            {"offset": "0", "limit": "100"},
+        )
+        assert response.status == 503, await response.text()
+        assert (await response.json())["code"] == "job_unavailable"
+        assert len(transport.lifecycle_requests) == before
+
+        no_workspace = dataclasses.replace(
+            record,
+            workspace_scope=None,
+            workspace_mode=None,
+            workspace_dir=None,
+        )
+        store.save_record(no_workspace)
+        original_shared = env.gw._shared_use_allowed_for_principal
+        env.gw._shared_use_allowed_for_principal = lambda principal, name: (  # type: ignore[method-assign]
+            (_ for _ in ()).throw(
+                AssertionError("no-workspace logs checked shared-use")
+            )
+        )
+        no_workspace_response = await _get(
+            client,
+            no_workspace.job_id,
+            "tok-alpaka",
+            "/logs",
+            {"offset": "0", "limit": "100"},
+        )
+        assert no_workspace_response.status == 200, await no_workspace_response.text()
+        env.gw._shared_use_allowed_for_principal = original_shared  # type: ignore[method-assign]
+
+        private = dataclasses.replace(record, workspace_scope="private")
+        store.save_record(private)
+        env.gw._shared_use_allowed_for_principal = lambda principal, name: (  # type: ignore[method-assign]
+            (_ for _ in ()).throw(
+                AssertionError("private workspace checked shared-use")
+            )
+        )
+        private_response = await _get(
+            client,
+            private.job_id,
+            "tok-alpaka",
+            "/logs",
+            {"offset": "0", "limit": "100"},
+        )
+        assert private_response.status == 200, await private_response.text()
+        env.gw._shared_use_allowed_for_principal = original_shared  # type: ignore[method-assign]
+
+        shared_record = await _submit_terminal_headless(
+            env,
+            client,
+            workspace_scope="shared",
+            request_id="headless-shared-logs",
+        )
+        before = len(transport.lifecycle_requests)
+        env.gw._shared_use_allowed_for_principal = lambda principal, name: False  # type: ignore[method-assign]
+        revoked = await _get(
+            client,
+            shared_record.job_id,
+            "tok-alpaka",
+            "/logs",
+            {"offset": "0", "limit": "100"},
+        )
+        assert revoked.status == 403, await revoked.text()
+        assert (await revoked.json())["code"] == "data_access_denied"
+        assert len(transport.lifecycle_requests) == before
+
+        calls = {"count": 0}
+
+        def shared_sequence(principal, name):
+            calls["count"] += 1
+            return calls["count"] == 1
+
+        env.gw._shared_use_allowed_for_principal = shared_sequence  # type: ignore[method-assign]
+        before = len(transport.lifecycle_requests)
+        post_revoked = await _get(
+            client,
+            shared_record.job_id,
+            "tok-alpaka",
+            "/logs",
+            {"offset": "0", "limit": "100"},
+        )
+        assert post_revoked.status == 403, await post_revoked.text()
+        post_body = await post_revoked.json()
+        assert post_body["code"] == "data_access_denied"
+        assert "stdout" not in post_body
+        assert "out" not in await post_revoked.text()
+        assert len(transport.lifecycle_requests) == before + 1
+        assert calls["count"] == 2
+        env.gw._shared_use_allowed_for_principal = original_shared  # type: ignore[method-assign]
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+
+@pytest.mark.asyncio
+async def test_legacy_logs_skip_paged_data_and_shared_use_rechecks(tmp_path):
+    env, transport, client = await _artifact_gateway(tmp_path)
+    try:
+        record = await _submit_terminal_headless(
+            env,
+            client,
+            workspace_scope="shared",
+            request_id="headless-shared-legacy-logs",
+        )
+        with_data = _with_data_selection(record)
+        env.gw._ensure_jobs().store.save_record(with_data)
+        fake_access = _Recheck([(False, "data_grant_revoked")])
+        env.gw._data_access = lambda: fake_access  # type: ignore[method-assign]
+        shared_calls = {"count": 0}
+
+        def shared_denied(principal, name):
+            shared_calls["count"] += 1
+            return False
+
+        env.gw._shared_use_allowed_for_principal = shared_denied  # type: ignore[method-assign]
+        response = await _get(client, with_data.job_id, "tok-alpaka", "/logs")
+        assert response.status == 200, await response.text()
+        body = await response.json()
+        assert body["available"] is True
+        assert body["stdout"] == "out\n"
+        assert fake_access.calls == []
+        assert shared_calls["count"] == 0
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+
+@pytest.mark.asyncio
+async def test_retrieval_rechecks_suspended_target_after_helper_await(tmp_path):
+    env, transport, client = await _artifact_gateway(tmp_path)
+    original_target = env.gw.config.targets["rosi"]
+    try:
+        record = await _submit_terminal_headless(env, client)
+
+        def suspend_target():
+            env.gw.config.targets["rosi"] = dataclasses.replace(
+                env.gw.config.targets["rosi"], enabled=False
+            )
+
+        def artifact_handler(request):
+            suspend_target()
+            return transport._default_artifact(request)
+
+        def logs_handler(request):
+            suspend_target()
+            return transport._default_logs(request)
+
+        transport.artifact_handler = artifact_handler
+        transport.logs_handler = logs_handler
+        for path, params in (
+            ("/artifacts", {"mount": "workspace", "path": ""}),
+            (
+                "/artifacts/read",
+                {"mount": "workspace", "path": "file.txt"},
+            ),
+            ("/logs", {"offset": "0", "limit": "100"}),
+        ):
+            env.gw.config.targets["rosi"] = original_target
+            response = await _get(
+                client, record.job_id, "tok-alpaka", path, params
+            )
+            assert response.status == 409, (path, await response.text())
+            assert (await response.json())["code"] == "target_suspended"
+    finally:
+        env.gw.config.targets["rosi"] = original_target
+        await client.close()
+        await env.gw.stop()
+
+
+@pytest.mark.asyncio
+async def test_artifact_missing_intermediate_path_returns_404(tmp_path):
+    env, transport, client = await _artifact_gateway(tmp_path)
+    try:
+        record = await _submit_terminal_headless(env, client)
+        transport.artifact_handler = lambda request: _RejectedOutcome(
+            "artifact_not_found"
+        )
+        for path, params in (
+            ("/artifacts", {"mount": "workspace", "path": "missing/sub"}),
+            (
+                "/artifacts/read",
+                {"mount": "workspace", "path": "missing/file.txt"},
+            ),
+        ):
+            response = await _get(
+                client, record.job_id, "tok-alpaka", path, params
+            )
+            assert response.status == 404, (path, await response.text())
+            assert (await response.json())["code"] == "artifact_not_found"
     finally:
         await client.close()
         await env.gw.stop()

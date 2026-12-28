@@ -290,13 +290,13 @@ inspection/TEST_ONLY/managed results, `test_only_estimate` for TEST_ONLY,
 probes, activation decisions and `COMPUTEMCP_DEPLOYMENT_GENERATION`/
 `COMPUTEMCP_DATA_ACTIVATION_TIMEOUT` settings, `job_artifacts_v1` for artifact
 list/download and log paging over the additive `OBSERVE` fields,
-`renderer_revision` and `inspect_kinds` equality, and
-`parser_version`/`parser_versions` plus response parser versions where
-applicable, including artifact list/read parser versions
+`renderer_revision` and `inspect_kinds` equality, and manifest
+`parser_version`/`parser_versions`; artifact list/read responses must carry
 `computemcp-slurm-artifact-list-v1` and
-`computemcp-slurm-artifact-read-v1` and paged-log
-`computemcp-slurm-logs-v1`); helper `--capabilities` remains an operator
-diagnostic. Legacy log tails do not require `job_artifacts_v1`. Artifact reads
+`computemcp-slurm-artifact-read-v1` respectively and paged-log responses
+`computemcp-slurm-logs-v1`, with these response parser checks separate from
+the manifest `parser_versions` mapping); helper `--capabilities` remains an
+operator diagnostic. Legacy log tails do not require `job_artifacts_v1`. Artifact reads
 are current-bytes reads over recorded workspace/data roots with descriptor-
 relative `O_NOFOLLOW` traversal, pre/post identity tokens and no job/endpoint/
 mutation; log paging uses raw byte offsets with bounded UTF-8/ANSI CSI safe

@@ -312,13 +312,16 @@ without running any scheduler command. `--version`, `--capabilities` and
   default `50`) apply to `list`; `artifact_offset`, `artifact_byte_limit`
   (`1..65536`, default `65536`) and `artifact_version` (64 lowercase hex)
   apply to `read`. Listing uses streaming directory-fd scans capped at 5000
-  entries and recursion depth 8, globally sorts full relative POSIX paths,
+  examined entries (including skipped symlinks and special files) and
+  recursion depth 8, globally sorts full relative POSIX paths,
   skips symlinks and special files, and uses canonical base64url cursor JSON
   `{"after":"<path>","v":1}` of at most 4096 chars. Reads use
   `O_NOFOLLOW`/`O_NONBLOCK`, component dev/ino checks, a pread loop for exact
   current bytes, and a pre/post `fstat` identity token (`sha256` of
   dev:ino:size:mtime_ns:ctime_ns) that rejects a supplied-version mismatch,
-  mid-read mutation or between-page change as `artifact_changed`. Roots come
+  mid-read mutation or between-page change as `artifact_changed`. A same-size
+  in-place write on a filesystem whose timestamps stay unchanged within a
+  coarse timestamp tick can go undetected until metadata changes. Roots come
   only from protected frozen settings and the persisted data plan validated
   against `expected_data_plan_digest` (64 lowercase hex without the `sha256:`
   prefix; null requires no plan file); roots overlapping state, storage,

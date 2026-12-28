@@ -4,7 +4,8 @@
 """Live-stack coverage for headless artifact and full-log retrieval.
 
 Every scenario runs against the provisioned real gateway, Slurm scheduler,
-SSH route and Docker/Apptainer runtime (both host-key modes).  The tests read
+SSH route and Docker/Podman/Apptainer runtime (all six host-key/runtime matrix
+cells).  The tests read
 and write only temporary fixture trees and clean up grants and jobs.
 """
 

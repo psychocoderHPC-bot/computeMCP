@@ -1754,8 +1754,9 @@ job; retrieval uses only the dedicated tools and routes below:
   globally by full relative POSIX path string for both flat and recursive
   listings, so resumption with a cursor is stable across sibling
   directories. A page cut by `limit` returns `next_cursor` with
-  `truncated=false` and `complete=false`; the bounded scan cap (5000 entries)
-  or recursion depth cap (8) returns the gathered entries with
+  `truncated=false` and `complete=false`; the bounded scan cap (5000 examined
+  entries including skipped symlinks and special files) or recursion depth cap
+  (8) returns the gathered entries with
   `truncated=true`, `complete=false`, `next_cursor=null`; `complete` is true
   only when `next_cursor` is null and not truncated. The response carries
   `job_id`, `target`, `run_mode="headless"`, `mount`, `path`, `recursive`,
@@ -1825,6 +1826,9 @@ Current-bytes semantics, route prerequisite and retention:
   new `sha256`. There is no completion snapshot, no gateway copy, no TTL and no
   gateway-managed artifact retention or cleanup. Changing a file during a page
   or between download pages returns `artifact_changed` instead of mixed bytes.
+  Change detection compares dev/inode/size/mtime_ns/ctime_ns around each read;
+  a same-size in-place write on a filesystem whose timestamps stay unchanged
+  within a coarse timestamp tick can go undetected until metadata changes.
   Sites own cleanup of cluster job state, workspaces and data directories;
   retrieval never deletes workspace, data files or job state. An owned
   terminal record whose cluster state, settings or data plan is missing returns
@@ -1854,20 +1858,24 @@ Authorization, mounts, path confinement and grants:
 - Workspace access requires the recorded `workspace_scope` and
   `workspace_mode`, the recorded `workspace_dir` matching the target layout and
   a deployed `target_workspace_v1`; missing or unrecorded selections return 409
-  `mount_not_selected`, while a layout mismatch or unavailable root returns 503
-  `job_unavailable`. A shared workspace scope additionally requires current
-  shared-use authorization before helper dispatch and again after the helper
-  result; absent or revoked authorization returns 403 `data_access_denied` and
-  discards any helper result. Private workspace scope has no shared-use check.
+  `mount_not_selected` for artifact workspace requests, while a layout mismatch
+  or unavailable root returns 503 `job_unavailable`. Paged log retrieval
+  applies the same recorded workspace layout check when the record has a
+  workspace selection and accepts a log record with no workspace selection. A
+  shared workspace scope additionally requires current shared-use authorization
+  before helper dispatch and again after the helper result; absent or revoked
+  authorization returns 403 `data_access_denied` and discards any helper
+  result. Private workspace scope has no shared-use check.
 - Data-handle access requires the exact handle in the record's recorded
   `data_handles`/`data_mounts`; an unrecorded handle returns 409
   `mount_not_selected`. The gateway requires a valid `sha256:<64hex>`
   `record.data_plan_digest` when data handles are recorded (otherwise 503
   `job_unavailable`), reconstructs the frozen plan and rechecks current grants
-  both before helper dispatch and after the helper result. Current grant or
-  source failures map to `data_grant_revoked` 409, `data_not_found` 404,
-  `data_access_denied` 403, `data_source_changed` 422 and
-  `shared_data_access_conflict` 409 (unknown failures map to
+  both before helper dispatch and after the helper result. Paged log retrieval
+  rechecks all recorded data handles this way even though logs do not select a
+  single mount. Current grant or source failures map to `data_grant_revoked`
+  409, `data_not_found` 404, `data_access_denied` 403, `data_source_changed`
+  422 and `shared_data_access_conflict` 409 (unknown failures map to
   `data_access_denied`), and discard helper bytes. The helper derives allowed
   roots only from protected frozen settings and the persisted `data-plan.json`,
   requires the plan digest to match the expected digest sent by the gateway and
@@ -1884,8 +1892,9 @@ Authorization, mounts, path confinement and grants:
   over 1024 UTF-8 bytes; static errors never echo submitted paths. A root
   overlapping protected state, storage, environment, image, writable, host
   home or bundle paths, or root `/`, is rejected. Symlinks return 400
-  `symlink_rejected`, traversal or wrong types return 400 `invalid_request`,
-  and missing final files return 404 `artifact_not_found`.
+  `symlink_rejected`, traversal or existing wrong types return 400
+  `invalid_request`, and missing components (intermediate directory or final
+  entry) return 404 `artifact_not_found`.
 - Retrieval writes nothing: no workspace or data writes even when the recorded
   mount is `rw`, no chmod, rename, unlink, remount, data activation, container
   start, job submission, cancellation or job-record mutation. Audit records
@@ -1909,11 +1918,11 @@ Safe code and status contract:
 | Missing required deployed capability, or old helper `unknown_field`/`unsupported_operation` | 409 `unsupported_capability` | 409 structured `unsupported_capability` pre-dispatch; HTTP 200 `code="unsupported_capability"` post-dispatch | existing codes; legacy tail requires no `job_artifacts_v1` |
 | Helper transport failure, timeout, truncated or malformed output/parser post-dispatch | 503 `job_unavailable` | HTTP 200 `available=false, code="job_unavailable"` | existing `logs_unavailable` / `malformed_logs_response` |
 | Unrecorded workspace/handle | 409 `mount_not_selected` | n/a | n/a |
-| Shared workspace shared-use absent/revoked | 403 `data_access_denied` | n/a | n/a |
-| Data grant/source revoked, missing, changed or denied | 409 `data_grant_revoked` / 404 `data_not_found` / 422 `data_source_changed` / 403 `data_access_denied` | same mapping when data plan is checked | existing |
+| Shared workspace shared-use absent/revoked | 403 `data_access_denied` | 403 `data_access_denied` (when workspace scope is shared) | n/a |
+| Data grant/source revoked, missing, changed or denied | 409 `data_grant_revoked` / 404 `data_not_found` / 422 `data_source_changed` / 403 `data_access_denied` / 409 `shared_data_access_conflict` | same mapping for all recorded data handles | existing |
 | Path traversal, absolute, control or wrong type | 400 `invalid_request` | n/a | n/a |
 | Symlink root/component/final | 400 `symlink_rejected` | n/a | n/a |
-| Missing artifact file | 404 `artifact_not_found` | n/a | n/a |
+| Missing artifact file or intermediate directory | 404 `artifact_not_found` | n/a | n/a |
 | Mid-read mutation or page version mismatch | 409 `artifact_changed` | n/a | n/a |
 | Non-canonical or malformed cursor | 400 `invalid_cursor` | n/a | n/a |
 | List scan/depth cap | HTTP 200 `truncated=true, complete=false, next_cursor=null` | n/a | n/a |
@@ -1927,10 +1936,11 @@ Capability compatibility and deploy order:
   unchanged; the existing `OBSERVE` operation accepts additive request fields
   and returns new artifact list/read and log-paging records). The manifest
   `bundle_revision` is 3; the helper advertises `job_artifacts_v1` in
-  `--capabilities`. Parser versions add
+  `--capabilities`. Artifact list/read responses use
   `computemcp-slurm-artifact-list-v1` and
   `computemcp-slurm-artifact-read-v1`; paged logs keep
-  `computemcp-slurm-logs-v1`.
+  `computemcp-slurm-logs-v1`. These response parser checks are separate from
+  the manifest `parser_versions` mapping.
 - Upgrade the gateway first, then deploy the bundle. An old gateway rejects
   the unknown `job_artifacts_v1` manifest key fail-closed and reports the
   helper unavailable; never rely on it ignoring the key. A new gateway reading
@@ -1949,7 +1959,8 @@ Retrieval response and helper bounds stay below the existing limits: helper
 request 65536 bytes and response 256 KiB; gateway response 262144 bytes with
 `ensure_ascii=False` (an unexpected overflow maps to `response_too_large` 503);
 artifact page bytes 1..65536; artifact list page 1..100 default 50; scan cap
-5000 entries and depth cap 8; relative path at most 1024 UTF-8 bytes and each
+5000 examined entries including skipped entries and depth cap 8; relative path
+at most 1024 UTF-8 bytes and each
 component at most 255 bytes; canonical cursor at most 4096 characters; log page
 4..32768 default 32768 with at most 1024 extra raw bytes only to complete a
 bounded CSI sequence starting at the page offset; log page text at most 65536
@@ -2508,10 +2519,11 @@ failures map to `data_access_denied`). The helper derives data roots only from
 validated frozen settings and the persisted `data-plan.json`, requires the plan
 digest to match `sha256:` plus the expected digest and rejects missing,
 malformed or mismatched plans; a workspace-only job sends null and rejects an
-unexpected plan. Workspace mount retrievals also verify the recorded workspace
-layout, and a shared workspace scope rechecks current shared-use authorization
-before and after the helper result (403 `data_access_denied` when absent or
-revoked). Retrieval never mounts, activates, remounts or mutates data.
+unexpected plan. Retrieval also verifies the recorded workspace layout when a
+workspace selection is recorded, and a shared workspace scope rechecks current
+shared-use authorization before and after the helper result (403
+`data_access_denied` when absent or revoked). Retrieval never mounts,
+activates, remounts or mutates data.
 
 #### Errors, audit and limitations
 
@@ -3642,8 +3654,8 @@ Operator-only site checklist, separate from automated tests:
   old deployed manifest capability gate, owner-only no administrator bypass for
   headless logs and artifacts, and confirmation that retrieval allocates no
   second job or new scheduler id (`job_list`/Slurm ids unchanged). Cover
-  Docker and Apptainer with `host_key_check` `off` and `secured` in the live
-  route matrix.
+  Docker/Podman/Apptainer × host-key `off`/`secured` (all six live-stack
+  matrix cells).
 - Verify pool coverage: every target using the same physical capacity, including
   aliases, is enrolled in the pool; confirm membership and native scheduler
   limits. Do not claim a site-wide bound if coverage is
