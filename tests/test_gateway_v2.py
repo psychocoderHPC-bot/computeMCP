@@ -3510,6 +3510,212 @@ async def test_adopt_pending_job_host_key_uses_frozen_root_mode_override(
         await gw.stop()
 
 
+async def test_adopt_pending_job_host_key_keeps_other_queue_env_job(
+    tmp_path, monkeypatch
+):
+    """Adoption invalidates only the adopted job, never sibling queue-env jobs."""
+    from compute_mcp.auth import Client
+    from compute_mcp.gateway import Gateway
+    from compute_mcp.ssh_backend import SSHBackend
+
+    raw = gateway_raw()
+    target_raw = raw["targets"]["rosi"]
+    target_raw.pop("known_hosts", None)
+    target_raw.pop("route_host_key_sha256", None)
+    target_raw["host_key_check"] = "accept-new"
+    target_raw["user"] = "tester"
+    # Queue A keeps its pin; queue B's environment is pending trust.
+    raw["targets"]["rosi"]["queues"]["q-v100"]["environments"]["development"][
+        "host_key_sha256"
+    ] = PIN_A
+    raw["targets"]["rosi"]["queues"]["q-h100"]["environments"][
+        "development"
+    ].pop("host_key_sha256", None)
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(_render_generic_toml(raw), encoding="utf-8")
+    config_path.chmod(0o600)
+    cfg = load_config(config_path)
+    gw = Gateway(
+        cfg,
+        state_root=tmp_path / "state",
+        slurm_transport=FakeTransport(),
+    )
+
+    class _FakeConn:
+        def __init__(self) -> None:
+            self._closed = False
+
+        def is_closed(self) -> bool:
+            return self._closed
+
+        def close(self) -> None:
+            self._closed = True
+
+        async def wait_closed(self) -> None:
+            return None
+
+    class _BlockingStdout:
+        async def read(self, _size: int = -1) -> bytes:
+            await asyncio.Event().wait()
+            return b""
+
+    class _FakeProcess:
+        def __init__(self) -> None:
+            self.stdout = _BlockingStdout()
+            self.stdin = SimpleNamespace(write=lambda _data: None)
+            self.channel = SimpleNamespace(
+                change_terminal_size=lambda _c, _r: None
+            )
+            self.exit_status = None
+            self.terminated = 0
+            self._closed = asyncio.Event()
+
+        def terminate(self) -> None:
+            self.terminated += 1
+            self._closed.set()
+
+        async def wait_closed(self) -> None:
+            await self._closed.wait()
+
+    async def fake_dial(self, tgt, host, port, *args, **kwargs):
+        return _FakeConn()
+
+    monkeypatch.setattr(SSHBackend, "_dial", fake_dial)
+    try:
+        policy = cfg.policy_snapshot.targets["rosi"]
+        profile_a = policy.queues["q-v100"]
+        profile_b = policy.queues["q-h100"]
+        identity_a = dict(
+            deployment_identity_for(
+                cfg.targets["rosi"], profile_a, "development"
+            )
+        )
+        identity_b = dict(
+            deployment_identity_for(
+                cfg.targets["rosi"], profile_b, "development"
+            )
+        )
+        assert identity_a["host_key_sha256"] == PIN_A
+        assert identity_b["host_key_sha256"] is None
+        record_a = jobcore.JobRecord(
+            job_id=jobcore.new_job_id(),
+            request_id="pending-scope-a",
+            owner_client_id="alpaka",
+            target="rosi",
+            kind="private",
+            schema_version=3,
+            pool_id="rosi-site",
+            partition=profile_a.partition,
+            queue="q-v100",
+            environment="development",
+            deployment_id=str(identity_a["deployment_id"]),
+            deployment_identity=identity_a,
+            recipe_build_revision=str(identity_a["recipe_build_revision"]),
+            plan_digest="sha256:" + "4" * 64,
+            policy_revision=str(cfg.policy_snapshot.revision),
+            correlation_token="cmcp-pending-scope-a",
+            slurm_job_id="45",
+            state=jobcore.READY,
+            created_at=1.0,
+            updated_at=1.0,
+        )
+        record_b = jobcore.JobRecord(
+            job_id=jobcore.new_job_id(),
+            request_id="pending-scope-b",
+            owner_client_id="alpaka",
+            target="rosi",
+            kind="private",
+            schema_version=3,
+            pool_id="rosi-site",
+            partition=profile_b.partition,
+            queue="q-h100",
+            environment="development",
+            deployment_id=str(identity_b["deployment_id"]),
+            deployment_identity=identity_b,
+            recipe_build_revision=str(identity_b["recipe_build_revision"]),
+            plan_digest="sha256:" + "5" * 64,
+            policy_revision=str(cfg.policy_snapshot.revision),
+            correlation_token="cmcp-pending-scope-b",
+            slurm_job_id="46",
+            state=jobcore.PENDING,
+            created_at=1.0,
+            updated_at=1.0,
+        )
+        store = jobcore.JobStore(tmp_path / "state")
+        store.save_record(record_a)
+        store.save_record(record_b)
+
+        dial_target_a = dataclasses.replace(
+            cfg.targets["rosi"],
+            container_user=identity_a["container_user"],
+            host_key_sha256=PIN_A,
+            host_key_check="on",
+            known_hosts=None,
+        )
+        legacy_conn = await gw.backend.connection(
+            dial_target_a, "127.0.0.1", 2222
+        )
+        job_conn_a = await gw.backend.job_connection(
+            dial_target_a,
+            record_a.job_id,
+            "127.0.0.1",
+            2222,
+            generation=1,
+        )
+
+        process_a = _FakeProcess()
+
+        async def create_session(conn, cwd, columns, rows):
+            return process_a
+
+        async def job_provider(name, job_id):
+            assert job_id == record_a.job_id
+            return dial_target_a, job_conn_a
+
+        async def job_authorizer(target, job_id):
+            return job_id == record_a.job_id
+
+        gw.backend.create_session = create_session
+        gw.sessions.job_provider = job_provider
+        gw.sessions.job_authorizer = job_authorizer
+        session_a = await gw.sessions.create(
+            "alpaka",
+            dial_target_a,
+            None,
+            80,
+            24,
+            job_id=record_a.job_id,
+        )
+        generation_before = gw.backend.target_generation("rosi")
+        fingerprint = "SHA256:" + "H" * 43
+        admin = Client(
+            client_id=jobcore.OPERATOR_PRINCIPAL,
+            allow_all=True,
+            targets=frozenset({"rosi"}),
+            admin=True,
+        )
+        updated = await gw.adopt_pending_job_host_key(
+            "rosi",
+            "q-h100",
+            "development",
+            record_b.job_id,
+            fingerprint,
+            client=admin,
+        )
+        assert updated.deployment_identity["host_key_sha256"] == fingerprint
+        # The adopted job's policy update drops only the legacy target-keyed
+        # entry; the target generation/sibling job/session stay intact.
+        assert legacy_conn.is_closed() is True
+        assert gw.backend.known_targets() == []
+        assert gw.backend.target_generation("rosi") == generation_before
+        assert job_conn_a.is_closed() is False
+        assert gw.backend.known_jobs() == [(record_a.job_id, 1)]
+        assert session_a.id in gw.sessions._sessions
+        assert process_a.terminated == 0
+    finally:
+        await gw.stop()
+
+
 async def test_adopt_pending_job_host_key_rolls_back_pin_on_bind_race(
     tmp_path, monkeypatch
 ):

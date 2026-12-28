@@ -1722,6 +1722,26 @@ class SSHBackend:
                 target, generation=generation, reason="target disconnected"
             )
 
+    async def drop_legacy_target_connection(self, target: str) -> None:
+        """Drop only the legacy target-keyed cache entry for *target*.
+
+        Used when the container trust policy changes for a single job while
+        the target generation and every other job-keyed connection must stay
+        intact.  No generation is bumped, so in-flight dials and cached job
+        connections are unaffected.
+        """
+        async with self._lock(target):
+            entry = self._connections.pop(target, None)
+            self._connection_generations.pop(target, None)
+            self._connection_signatures.pop(target, None)
+            if entry is None:
+                return
+            conn = entry[0]
+            self._release_sftp_state(conn)
+            conn.close()
+            with contextlib.suppress(Exception):
+                await conn.wait_closed()
+
     async def discard_connection(
         self, name_or_conn: str | asyncssh.SSHClientConnection
     ) -> None:

@@ -9679,9 +9679,11 @@ class Gateway:
                     queue,
                     environment,
                 )
-                # Never reuse a connection cached under a previous trust policy
-                # after the new pin and durable binding are both committed.
-                await self.backend.disconnect(name)
+                # Never reuse a legacy target-keyed connection cached under a
+                # previous trust policy after the new pin and durable binding
+                # are both committed.  Do not bump the target generation: other
+                # jobs on this target keep their job-keyed connections.
+                await self.backend.drop_legacy_target_connection(name)
             # Drop only this job's cached connection/forwards/sessions/files;
             # never touch another job, the route pin, or the scheduler.
             with contextlib.suppress(Exception):
