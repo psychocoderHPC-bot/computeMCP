@@ -975,3 +975,15 @@ def test_compatibility_fixtures_from_existing_tests_and_docs() -> None:
     # rejected by the boundary model too.
     _invalid(TargetSharedRequest, {"queue": "q"})
     _invalid(ConnectRequest, {"set": {"bogus": 1}})
+
+
+def test_every_policy_status_code_is_a_known_gateway_error_code() -> None:
+    """Codes the gateway emits must be in the documented stable vocabulary."""
+    from compute_mcp.gateway import POLICY_STATUS_CODES
+    from compute_mcp.schemas.responses import is_known_error_code
+
+    unknown = sorted(
+        code for code in POLICY_STATUS_CODES if not is_known_error_code(code)
+    )
+    assert unknown == []
+    assert is_known_error_code("route_not_connected")
