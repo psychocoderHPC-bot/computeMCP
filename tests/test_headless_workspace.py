@@ -2080,12 +2080,18 @@ HOST_HOME="{tmp_path}/home"
 SSH_USER=ubuntu
 WORKSPACE_DIR=""
 STATE="{state}"
+DATA_START_BIND=()
+DATA_DOCKER_MOUNT=()
+DATA_MOUNT_PATHS=()
+DATA_MOUNT_SOURCES=()
+DATA_MOUNT_ACCESS=()
 load_run_spec() {{ RUN_ARGV=(/bin/true); RUN_CWD=/home/ubuntu; }}
 validate_workspace_mount() {{ :; }}
 setup_gpu_args() {{ GPU_ARGS=(); }}
 build_run_env_args() {{ RUN_ENV_ARGS=("HOME=/home/ubuntu"); }}
 check_sandbox_arch() {{ :; }}
 check_sandbox_runtime_contract() {{ :; }}
+prepare_data_mount_destinations() {{ :; }}
 {function}
 apptainer_run
 """
