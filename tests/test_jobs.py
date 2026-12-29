@@ -1614,7 +1614,7 @@ def test_cr2_managed_binding_and_settings_are_persisted_before_dispatch(tmp_path
             )
             assert "--parsable" in disk.rendered_sbatch_argv
             assert disk.rendered_srun_argv == tuple(plan.rendered.srun_argv)
-            assert disk.rendered_renderer_revision == "computemcp-slurm-renderer-v2"
+            assert disk.rendered_renderer_revision == "computemcp-slurm-renderer-v3"
             assert disk.rendered_sbatch_script_digest.startswith("sha256:")
             job_dir = store.job_dir(record.job_id)
             assert (job_dir / "job.json").stat().st_mode & 0o077 == 0

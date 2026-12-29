@@ -647,7 +647,7 @@ async def test_login_compute_hooks_build_paths_preview_test_never_runs_hooks(
             "request_id": "test-1",
             "op": "TEST_ONLY",
             "plan_digest": D.PLAN_DIGEST,
-            "renderer_revision": "computemcp-slurm-renderer-v2",
+            "renderer_revision": "computemcp-slurm-renderer-v3",
             "sbatch_argv": list(D.TEST_ONLY_ARGV),
             "sbatch_script": base64.b64encode(b"#!/bin/bash\ntrue\n").decode(
                 "ascii"

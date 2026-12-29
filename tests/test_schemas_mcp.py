@@ -1106,6 +1106,9 @@ def test_wire_field_names_and_closed_json_schemas() -> None:
         "cpus-per-node",
         "mem-per-node",
         "mode",
+        "constraint",
+        "exclude",
+        "nodelist",
     }
     assert overrides_schema.get("additionalProperties") is False
 
@@ -1638,6 +1641,9 @@ def test_aliased_mcp_model_schemas_publish_only_wire_names() -> None:
             "cpus-per-node",
             "mem-per-node",
             "mode",
+            "constraint",
+            "exclude",
+            "nodelist",
         },
         DraftOverrides: {
             "nodes",

@@ -63,7 +63,7 @@ FAKE_TOOLS = (
 )
 
 PLAN_DIGEST = "sha256:" + "a" * 64
-RENDERER_REVISION = "computemcp-slurm-renderer-v2"
+RENDERER_REVISION = "computemcp-slurm-renderer-v3"
 BINDING_JOB_NAME = "computemcp-3f780462ba7cf120cccb"
 BINDING_JOB_NAME_2 = "computemcp-eba17a01097a2a7b6840"
 TRUSTED_SCRIPT = b"#!/bin/bash\necho trusted-test-only-script\n"
@@ -4600,7 +4600,7 @@ def test_bundle_manifest_matches_helper_capabilities_and_files():
     assert payload["inspect_kinds"] == manifest["inspect_kinds"]
     assert payload["parser_version"] == manifest["parser_version"]
     assert payload["parser_versions"] == manifest["parser_versions"]
-    assert manifest["bundle_revision"] == 4
+    assert manifest["bundle_revision"] == 5
     assert manifest["job_artifacts_v1"] is True
     assert manifest["data_source_create_v1"] is True
     assert manifest["remote_costs"]["OBSERVE"] == 1
@@ -5910,7 +5910,7 @@ def test_job_name_token_format_length_and_gateway_helper_parity():
     assert module.SQUEUE_BINDING_PARSER == "squeue-binding-v4"
     assert module.SACCT_BINDING_PARSER == "sacct-binding-v4"
     assert module.PARSER_VERSION == "computemcp-slurm-ops-parser-v5"
-    assert module.RENDERER_REVISION == "computemcp-slurm-renderer-v2"
+    assert module.RENDERER_REVISION == "computemcp-slurm-renderer-v3"
     assert module.SQUEUE_BINDING_FORMAT == "%i\x1f%T\x1f%P\x1f%j\x1f%u"
     assert module.SACCT_BINDING_FORMAT == (
         "JobID,State,Partition,Account,User,JobName,Cluster,Submit,Start,End"
@@ -6798,7 +6798,7 @@ def test_job_artifacts_manifest_and_capabilities_contract():
     ]
     assert caps["parser_version"] == "computemcp-slurm-ops-parser-v5"
     manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
-    assert manifest["bundle_revision"] == 4
+    assert manifest["bundle_revision"] == 5
     assert manifest["job_artifacts_v1"] is True
     assert manifest["data_source_create_v1"] is True
     assert manifest["operations"] == caps["operations"]
@@ -9321,3 +9321,240 @@ def test_artifact_fd_cleanup_on_success_and_errors(tmp_path):
         _run_helper_request(module, request)
     after = len(os.listdir("/proc/self/fd"))
     assert after == before
+
+
+def test_placement_helper_full_dispatch_and_srun_rejection(scheduler):
+    scheduler.set_behavior("sbatch", stdout="12345;testcluster\n", exit_code=0)
+    constraints = {
+        **TEST_CONSTRAINTS,
+        "constraint": "gpu&v100",
+        "exclude": "gv003,gv004",
+    }
+    base_argv = submit_request()["sbatch_argv"]
+    job_name_index = next(
+        i for i, arg in enumerate(base_argv) if arg.startswith("--job-name=")
+    )
+    placement_argv = (
+        base_argv[:job_name_index]
+        + ["--constraint=gpu&v100", "--exclude=gv003,gv004"]
+        + base_argv[job_name_index:]
+    )
+
+    _proc, result = scheduler.call(
+        submit_request(argv=placement_argv, constraints=constraints)
+    )
+    assert result["status"] == "ok", result
+    assert len(scheduler.invocations("sbatch")) == 1
+
+    # TEST_ONLY with valid placement reaches fixed sbatch --test-only.
+    test_argv = TEST_ONLY_ARGV[:-1] + [
+        "--constraint=gpu&v100",
+        "--exclude=gv003,gv004",
+        "--test-only",
+    ]
+    scheduler.reset_log()
+    _proc, result = scheduler.call(
+        make_test_only_request(argv=test_argv, constraints=constraints)
+    )
+    assert result["status"] == "ok", result
+    assert len(scheduler.invocations("sbatch")) == 1
+    invocation = scheduler.invocations("sbatch")[0]
+    assert "--test-only" in invocation["argv"]
+    assert "--constraint=gpu&v100" in invocation["argv"]
+
+    # Mutated constraints/argv fail before sbatch.
+    bad_cases = [
+        (submit_request(argv=placement_argv, constraints={**constraints, "constraint": "gpu"}), "constraint_mismatch"),
+        (submit_request(argv=placement_argv, constraints={**constraints, "exclude": "gv003"}), "constraint_mismatch"),
+        (
+            submit_request(
+                argv=[
+                    "--constraint=v100" if arg == "--constraint=gpu&v100" else arg
+                    for arg in placement_argv
+                ],
+                constraints=constraints,
+            ),
+            "constraint_mismatch",
+        ),
+        (submit_request(argv=base_argv, constraints=constraints), "constraint_mismatch"),
+        (
+            submit_request(
+                argv=placement_argv,
+                constraints=TEST_CONSTRAINTS,
+            ),
+            "constraint_mismatch",
+        ),
+        (
+            submit_request(
+                argv=[
+                    "--exclude=none" if arg == "--exclude=gv003,gv004" else arg
+                    for arg in placement_argv
+                ],
+                constraints=constraints,
+            ),
+            "invalid_option_value",
+        ),
+        (
+            make_test_only_request(
+                argv=test_argv, constraints={**constraints, "constraint": "gpu"}
+            ),
+            "constraint_mismatch",
+        ),
+        (
+            make_test_only_request(
+                argv=[
+                    "--constraint=gpu" if arg == "--constraint=gpu&v100" else arg
+                    for arg in test_argv
+                ],
+                constraints=constraints,
+            ),
+            "constraint_mismatch",
+        ),
+    ]
+    for request, expected_code in bad_cases:
+        scheduler.reset_log()
+        _proc, result = scheduler.call(request)
+        assert result["status"] == "rejected", (request, result)
+        assert result["code"] == expected_code, (request, result)
+        assert scheduler.invocations("sbatch") == []
+
+    # Placement copied into srun settings is rejected before sbatch.
+    for srun_lines, expected_code in (
+        ("--ntasks-per-node=1\n--exclude=gv003", "forbidden_option"),
+        ("--ntasks-per-node=1\n--nodelist=gv001", "forbidden_option"),
+        ("--ntasks-per-node=1\n--constraint=gpu&v100", "constraint_mismatch"),
+    ):
+        scheduler.reset_log()
+        request = submit_request(argv=placement_argv, constraints=constraints)
+        scheduler._managed_defaults(request)
+        request["settings"]["COMPUTEMCP_SRUN_ARGS"] = srun_lines
+        _proc, result = scheduler.call(request)
+        assert result["status"] == "rejected", (srun_lines, result)
+        assert result["code"] == expected_code, (srun_lines, result)
+        assert scheduler.invocations("sbatch") == []
+
+
+def test_operator_srun_constraint_helper_full_dispatch_and_leak_rejection(scheduler):
+    scheduler.set_behavior("sbatch", stdout="12345;testcluster\n", exit_code=0)
+    base_argv = submit_request()["sbatch_argv"]
+    job_name_index = next(
+        i for i, arg in enumerate(base_argv) if arg.startswith("--job-name=")
+    )
+
+    def build_request(sbatch_constraint, srun_constraints, constraints):
+        argv = (
+            base_argv[:job_name_index]
+            + [f"--constraint={sbatch_constraint}"]
+            + base_argv[job_name_index:]
+        )
+        request = submit_request(argv=argv, constraints=constraints)
+        scheduler._managed_defaults(request)
+        if srun_constraints is None:
+            request["settings"]["COMPUTEMCP_SRUN_ARGS"] = "--ntasks-per-node=1"
+        else:
+            request["settings"]["COMPUTEMCP_SRUN_ARGS"] = "\n".join(
+                ["--ntasks-per-node=1"] + srun_constraints
+            )
+        return request
+
+    # Identical operator constraint on sbatch and srun succeeds.
+    identical = build_request(
+        "gpu",
+        ["--constraint=gpu"],
+        {
+            **TEST_CONSTRAINTS,
+            "constraint": "gpu",
+            "srun_constraint": "gpu",
+        },
+    )
+    _proc, result = scheduler.call(identical)
+    assert result["status"] == "ok", result
+    assert len(scheduler.invocations("sbatch")) == 1
+
+    # Composed sbatch constraint with retained operator srun constraint works.
+    scheduler.reset_log()
+    scheduler.set_behavior("sbatch", stdout="12346;testcluster\n", exit_code=0)
+    composed = build_request(
+        "(gpu)&(v100)",
+        ["--constraint=gpu"],
+        {
+            **TEST_CONSTRAINTS,
+            "constraint": "(gpu)&(v100)",
+            "srun_constraint": "gpu",
+        },
+    )
+    _proc, result = scheduler.call(composed)
+    assert result["status"] == "ok", result
+    assert len(scheduler.invocations("sbatch")) == 1
+
+    # Leaked agent-only/effective expression, duplicate, missing or hostlist
+    # placement in srun is rejected before sbatch.
+    composed_constraints = {
+        **TEST_CONSTRAINTS,
+        "constraint": "(gpu)&(v100)",
+        "srun_constraint": "gpu",
+    }
+    rejected_cases = [
+        (
+            build_request(
+                "(gpu)&(v100)",
+                ["--constraint=v100"],
+                composed_constraints,
+            ),
+            "constraint_mismatch",
+        ),
+        (
+            build_request(
+                "(gpu)&(v100)",
+                ["--constraint=(gpu)&(v100)"],
+                composed_constraints,
+            ),
+            "constraint_mismatch",
+        ),
+        (
+            build_request(
+                "(gpu)&(v100)",
+                ["--constraint=gpu", "--constraint=v100"],
+                composed_constraints,
+            ),
+            "constraint_mismatch",
+        ),
+        (
+            build_request(
+                "(gpu)&(v100)",
+                None,
+                composed_constraints,
+            ),
+            "constraint_mismatch",
+        ),
+        (
+            build_request(
+                "(gpu)&(v100)",
+                ["--exclude=gv003"],
+                composed_constraints,
+            ),
+            "forbidden_option",
+        ),
+        (
+            build_request(
+                "(gpu)&(v100)",
+                ["--nodelist=gv001"],
+                composed_constraints,
+            ),
+            "forbidden_option",
+        ),
+        (
+            build_request(
+                "gpu",
+                ["--constraint=gpu"],
+                {**TEST_CONSTRAINTS, "constraint": "gpu"},
+            ),
+            "constraint_mismatch",
+        ),
+    ]
+    for request, expected_code in rejected_cases:
+        scheduler.reset_log()
+        _proc, result = scheduler.call(request)
+        assert result["status"] == "rejected", (request, result)
+        assert result["code"] == expected_code, (request, result)
+        assert scheduler.invocations("sbatch") == []

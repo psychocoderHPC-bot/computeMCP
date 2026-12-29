@@ -707,7 +707,7 @@ def test_bundle_lifecycle_observe_logs_payload():
     )
     payload = _build_lifecycle_payload(
         request,
-        SimpleNamespace(renderer_revision="computemcp-slurm-renderer-v2"),
+        SimpleNamespace(renderer_revision="computemcp-slurm-renderer-v3"),
     )
     assert payload["include_logs"] is True
     assert payload["settings_path"] == settings_path
@@ -721,7 +721,7 @@ def test_bundle_lifecycle_observe_logs_payload():
             partition="p1",
             site_user="site-login",
         ),
-        SimpleNamespace(renderer_revision="computemcp-slurm-renderer-v2"),
+        SimpleNamespace(renderer_revision="computemcp-slurm-renderer-v3"),
     )
     assert "include_logs" not in regular
     assert "settings_path" not in regular

@@ -418,6 +418,27 @@ class StubTransport:
     async def test_only(self, target, request):
         self.test_calls.append((target, request))
         constraints = request.constraints
+        constraint_payload = {
+            "account": constraints.account,
+            "partition": constraints.partition,
+            "qos": constraints.qos,
+            "time_minutes": constraints.time_minutes,
+            "nodes": constraints.nodes,
+            "gpus_per_node": constraints.gpus_per_node,
+            "cpus_per_node": constraints.cpus_per_node,
+            "mem_mib_per_node": constraints.mem_mib_per_node,
+            "use_site_account": constraints.use_site_account,
+            "use_site_qos": constraints.use_site_qos,
+        }
+        for placement_key in (
+            "constraint",
+            "exclude",
+            "nodelist",
+            "srun_constraint",
+        ):
+            placement_value = getattr(constraints, placement_key, None)
+            if placement_value is not None:
+                constraint_payload[placement_key] = placement_value
         payload = {
             "protocol_version": 1,
             "request_id": request.request_id,
@@ -426,18 +447,7 @@ class StubTransport:
             "renderer_revision": request.renderer_revision,
             "sbatch_argv": list(request.sbatch_argv),
             "sbatch_script": "",
-            "constraints": {
-                "account": constraints.account,
-                "partition": constraints.partition,
-                "qos": constraints.qos,
-                "time_minutes": constraints.time_minutes,
-                "nodes": constraints.nodes,
-                "gpus_per_node": constraints.gpus_per_node,
-                "cpus_per_node": constraints.cpus_per_node,
-                "mem_mib_per_node": constraints.mem_mib_per_node,
-                "use_site_account": constraints.use_site_account,
-                "use_site_qos": constraints.use_site_qos,
-            },
+            "constraints": constraint_payload,
         }
         response = self.helper.handle_json(payload)
         return SimpleNamespace(
@@ -1980,6 +1990,15 @@ class RealHelperVerifyingTestOnlyTransport:
             "use_site_account": constraints.use_site_account,
             "use_site_qos": constraints.use_site_qos,
         }
+        for placement_key in (
+            "constraint",
+            "exclude",
+            "nodelist",
+            "srun_constraint",
+        ):
+            placement_value = getattr(constraints, placement_key, None)
+            if placement_value is not None:
+                raw_constraints[placement_key] = placement_value
         try:
             options = self.helper.parse_sbatch_options(
                 list(request.sbatch_argv),
@@ -4348,3 +4367,149 @@ async def test_backward_clock_step_rate_limit_uses_clamped_last(tmp_path):
         queue_snapshot, "alpaka", "rosi", "q-v100", now=t_back + 15
     )
     assert queue_retried.status == "passed"
+
+
+async def test_queue_test_operator_placement_inherits_and_rejects_agent_override(
+    tmp_path,
+):
+    raw = base_v2_raw()
+    raw["targets"]["rosi"]["slurm"]["sbatch"]["constraint"] = "gpu&v100"
+    raw["targets"]["rosi"]["slurm"]["sbatch"]["exclude"] = "gv[003-004]"
+    env = make_v2_env(tmp_path, raw=raw)
+    helper = _load_real_ops_helper()
+    transport = RealHelperVerifyingTestOnlyTransport(helper)
+    service = SlurmDraftService(
+        transport=transport,
+        job_store=env.store,
+        rate_limiter=env.limiter,
+        request_factory=request_factory,
+        state_root=tmp_path / "state",
+        clock=env.clock.now,
+    )
+    passed = await service.test_queue(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        environment="development",
+        now=env.clock.now(),
+    )
+    assert passed.status == "passed", passed
+    assert len(transport.requests) == 1
+    _target, request = transport.requests[0]
+    assert "--constraint=gpu&v100" in request.sbatch_argv
+    assert "--exclude=gv[003-004]" in request.sbatch_argv
+    assert request.constraints.constraint == "gpu&v100"
+    assert request.constraints.exclude == "gv[003-004]"
+    assert request.constraints.nodelist is None
+    assert env.helper.test_only_requests == 0
+
+    with pytest.raises(PolicyError) as excinfo:
+        await service.test_queue(
+            env.snapshot,
+            "alpaka",
+            "rosi",
+            "q-v100",
+            environment="development",
+            overrides={"constraint": "gpu"},
+            now=env.clock.now(),
+        )
+    assert excinfo.value.code == "invalid_request"
+    assert len(transport.requests) == 1
+
+
+async def test_draft_source_revision_and_fragment_include_queue_placement(
+    tmp_path,
+):
+    association = {"account": "project123", "qos": "normal"}
+    base_raw = raw_without_hooks()
+    base_env = make_v2_env(tmp_path / "base", raw=base_raw)
+    base_draft = await base_env.service.create(
+        base_env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-placement",
+        association=association,
+        association_confirmed=True,
+        now=base_env.clock.now(),
+    )
+
+    # Adding an explicit empty placement table changes nothing.
+    empty_raw = raw_without_hooks()
+    empty_raw["targets"]["rosi"]["queues"]["q-v100"]["placement"] = {}
+    empty_env = make_v2_env(tmp_path / "empty", raw=empty_raw)
+    empty_draft = await empty_env.service.create(
+        empty_env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-placement",
+        association=association,
+        association_confirmed=True,
+        now=empty_env.clock.now(),
+    )
+    assert empty_draft.source_revision == base_draft.source_revision
+    empty_parsed = tomllib.loads(empty_draft.artifacts.toml_fragment)
+    assert "placement" not in empty_parsed["targets"]["rosi-placement"]["queues"][
+        "q-v100"
+    ]
+
+    raw = raw_without_hooks()
+    raw["targets"]["rosi"]["queues"]["q-v100"]["placement"] = {
+        "allowed-constraints": ["v100", "gpu"],
+        "nodelist-nodes": ["gv002", "gv001"],
+        "excludable-nodes": ["gv003"],
+    }
+    env = make_v2_env(tmp_path / "placement", raw=raw)
+    draft = await env.service.create(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-placement",
+        association=association,
+        association_confirmed=True,
+        now=env.clock.now(),
+    )
+    assert draft.source_revision != base_draft.source_revision
+    parsed = tomllib.loads(draft.artifacts.toml_fragment)
+    placement = parsed["targets"]["rosi-placement"]["queues"]["q-v100"][
+        "placement"
+    ]
+    assert placement == {
+        "allowed-constraints": ["gpu", "v100"],
+        "nodelist-nodes": ["gv001", "gv002"],
+        "excludable-nodes": ["gv003"],
+    }
+    merged = validate_merged_artifact(
+        tmp_path,
+        raw,
+        draft.artifacts.toml_fragment,
+        draft.artifacts.acl_patch,
+        "rosi-placement",
+    )
+    merged_queue = merged.targets["rosi-placement"].slurm_policy.queues["q-v100"]
+    assert merged_queue.placement.allowed_constraints == ("gpu", "v100")
+    assert merged_queue.placement.nodelist_nodes == ("gv001", "gv002")
+    assert merged_queue.placement.excludable_nodes == ("gv003",)
+
+    changed_raw = raw_without_hooks()
+    changed_raw["targets"]["rosi"]["queues"]["q-v100"]["placement"] = {
+        "allowed-constraints": ["gpu"],
+        "nodelist-nodes": ["gv001"],
+        "excludable-nodes": ["gv003"],
+    }
+    changed_env = make_v2_env(tmp_path / "changed", raw=changed_raw)
+    changed_draft = await changed_env.service.create(
+        changed_env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-placement",
+        association=association,
+        association_confirmed=True,
+        now=changed_env.clock.now(),
+    )
+    assert changed_draft.source_revision != draft.source_revision
+    assert changed_draft.source_revision != base_draft.source_revision

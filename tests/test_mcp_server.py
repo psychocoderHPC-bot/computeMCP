@@ -2522,3 +2522,49 @@ async def test_mcp_preview_passes_preset_fields_and_structured_path():
     assert "slurm.sbatch.time" in text
     assert "value_conflict" in text
     assert "00:10:00" not in text
+
+
+async def test_job_start_and_preview_forward_placement_overrides_identically():
+    from compute_mcp.mcp_server import build_server
+
+    overrides = {
+        "constraint": "gpu&v100",
+        "exclude": "gv[003-004]",
+        "nodelist": "123",
+    }
+    client = RecordingClient({"job_id": "J9", "state": "pending"})
+    server = build_server(client)
+    started = await server.call_tool(
+        "computeMCP_job_start",
+        {
+            "target": "rosi",
+            "kind": "private",
+            "queue": "q-v100",
+            "environment": "development",
+            "request_id": "placement-mcp-1",
+            "overrides": overrides,
+        },
+    )
+    assert _content(started)["job_id"] == "J9"
+    start_method, start_path, start_body, _, _ = client.calls[-1]
+    assert (start_method, start_path) == ("POST", "/v1/targets/rosi/sbatch")
+    assert start_body["set"] == overrides
+    assert isinstance(start_body["set"]["nodelist"], str)
+
+    client.response = {"plan_digest": "sha256:" + "a" * 64, "planned": {}}
+    previewed = await server.call_tool(
+        "computeMCP_job_preview",
+        {
+            "target": "rosi",
+            "kind": "private",
+            "queue": "q-v100",
+            "environment": "development",
+            "overrides": overrides,
+        },
+    )
+    assert _content(previewed)["plan_digest"] == "sha256:" + "a" * 64
+    preview_method, preview_path, preview_body, _, _ = client.calls[-1]
+    assert (preview_method, preview_path) == ("POST", "/v1/targets/rosi/preview")
+    assert preview_body["set"] == start_body["set"]
+    assert preview_body["queue"] == start_body["queue"]
+    assert preview_body["environment"] == start_body["environment"]

@@ -173,6 +173,7 @@ from .schemas.gateway import (
     SessionWriteRequest,
     TargetsListQuery,
 )
+from . import placement as placement_module
 from .validation import boundary_to_policy_error, parse_gateway_request
 from .slurm_policy import (
     PlanInput,
@@ -193,6 +194,7 @@ from .slurm_policy import (
     environment_limit,
     load_policy_snapshot,
     managed_settings_path as slurm_managed_settings_path,
+    plan_placement_constraints,
     plan_summary as slurm_plan_summary,
     workspace_dir_for_principal,
     policy_enables_managed_submit,
@@ -4354,7 +4356,7 @@ class Gateway:
                     if record.kind == "private"
                     and record.owner_client_id == principal
                     and record.target == plan.target
-                    and getattr(record, "schema_version", 0) in (4, 5, 6)
+                    and getattr(record, "schema_version", 0) in (4, 5, 6, 7)
                     and getattr(record, "preset_alias", None)
                     == preset_alias
                 )
@@ -5000,6 +5002,32 @@ class Gateway:
                 )
             ):
                 return None
+        record_placement_raw = getattr(record, "placement_overrides", {}) or {}
+        if not isinstance(record_placement_raw, Mapping):
+            return None
+        record_placement: dict[str, str] = {}
+        for placement_key, placement_value in record_placement_raw.items():
+            if (
+                not isinstance(placement_key, str)
+                or placement_key not in placement_module.PLACEMENT_OVERRIDE_KEYS
+                or not isinstance(placement_value, str)
+                or not placement_value
+            ):
+                return None
+            try:
+                if placement_key == "constraint":
+                    placement_module.validate_constraint_expression(
+                        placement_value, None
+                    )
+                else:
+                    placement_module.canonical_hostlist(
+                        placement_value, field=placement_key
+                    )
+            except placement_module.PlacementError:
+                return None
+            record_placement[placement_key] = placement_value
+        if record_placement and (record.kind == "shared" or is_preset_record):
+            return None
         resources = record.resources
         if resources is None:
             return None
@@ -5050,6 +5078,9 @@ class Gateway:
                 variant = dict(base_overrides)
                 variant["mode"] = allocation_mode
                 override_variants.append(variant)
+            if record_placement:
+                for variant in override_variants:
+                    variant.update(record_placement)
             mode = "submit"
         else:
             return None
@@ -5187,6 +5218,8 @@ class Gateway:
                     dict(item)
                     for item in (getattr(record, "data_mounts", ()) or ())
                 ]
+                or dict(getattr(candidate, "placement_overrides", {}) or {})
+                != record_placement
             ):
                 continue
             if is_preset_record and (
@@ -5401,6 +5434,7 @@ class Gateway:
         time_minutes = strict_int(getattr(plan, "walltime_minutes", None))
         if time_minutes is None:
             return None
+        placement = plan_placement_constraints(plan)
         return {
             "account": account,
             "partition": partition,
@@ -5412,6 +5446,10 @@ class Gateway:
             "mem_mib_per_node": mem_mib_per_node,
             "use_site_account": use_site_account,
             "use_site_qos": use_site_qos,
+            "constraint": placement["constraint"],
+            "exclude": placement["exclude"],
+            "nodelist": placement["nodelist"],
+            "srun_constraint": placement["srun_constraint"],
         }
 
     @staticmethod
@@ -5444,6 +5482,7 @@ class Gateway:
             raise jobcore.SchedulerRejected("stale_policy")
         try:
             await self._require_environment_support(record.target, plan)
+            await self._require_placement_capability(record.target, plan)
             if self._settings_require_build_manifest_v2(record.settings):
                 await self._require_build_manifest_support(
                     record.target, plan
@@ -12063,6 +12102,9 @@ class Gateway:
             "cpus-per-node",
             "mem-per-node",
             "mode",
+            "constraint",
+            "exclude",
+            "nodelist",
         }
         for key, value in values.items():
             if not isinstance(key, str) or key not in allowed_keys:
@@ -12485,6 +12527,7 @@ class Gateway:
         )
         if not replay_candidate:
             await self._require_environment_support(physical_name, plan)
+            await self._require_placement_capability(physical_name, plan)
             await self._require_build_manifest_support(physical_name, plan)
             await self._require_stdout_stderr_capability(physical_name)
             if (
@@ -13547,6 +13590,9 @@ class Gateway:
             "cpus-per-node",
             "mem-per-node",
             "mode",
+            "constraint",
+            "exclude",
+            "nodelist",
         }
         for override_key, override_value in raw.items():
             if not isinstance(override_key, str) or override_key not in allowed_keys:
@@ -13607,6 +13653,7 @@ class Gateway:
             "data_mounts_v1": False,
             "job_artifacts_v1": False,
             "data_source_create_v1": False,
+            "placement_overrides_v1": False,
             "parser_version": "",
             "parser_versions": {},
         }
@@ -13678,6 +13725,10 @@ class Gateway:
                     caps, "data_source_create_v1", False
                 )
                 is True,
+                "placement_overrides_v1": getattr(
+                    caps, "placement_overrides_v1", False
+                )
+                is True,
                 "parser_version": getattr(caps, "parser_version", ""),
                 "renderer_revision": getattr(caps, "renderer_revision", ""),
                 "bundle_revision": getattr(caps, "bundle_revision", ""),
@@ -13713,6 +13764,7 @@ class Gateway:
             "data_mounts_v1",
             "job_artifacts_v1",
             "data_source_create_v1",
+            "placement_overrides_v1",
         ):
             if capability_key not in raw:
                 raw[capability_key] = (
@@ -13725,6 +13777,27 @@ class Gateway:
             else {}
         )
         return raw
+
+    async def _require_placement_capability(
+        self, name: str, plan: Any
+    ) -> None:
+        """Reject placement overrides when the deployed helper lacks them."""
+        placement_overrides = getattr(plan, "placement_overrides", None)
+        if not placement_overrides:
+            return
+        target = self.config.targets.get(name)
+        if target is None:
+            raise PolicyError(
+                "stale_policy",
+                "target is no longer configured; reload and retry",
+            )
+        helper = await self._transport_capability_dict(target)
+        if not self._helper_supports(helper, "placement_overrides_v1"):
+            raise PolicyError(
+                "unsupported_capability",
+                "target helper does not support placement overrides; "
+                "update the installed helper before submitting placement jobs",
+            )
 
     async def _require_environment_support(
         self, name: str, plan: Any
@@ -14088,6 +14161,9 @@ class Gateway:
             "job_artifacts_v1": bool(helper.get("job_artifacts_v1")),
             "data_source_create_v1": bool(
                 helper.get("data_source_create_v1")
+            ),
+            "placement_overrides_v1": bool(
+                helper.get("placement_overrides_v1")
             ),
         }
         payload["data"] = {

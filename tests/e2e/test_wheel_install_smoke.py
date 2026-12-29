@@ -159,9 +159,9 @@ def test_t04_clean_venv_install_built_wheel_entry_points_help_packaged_helpers_r
     manifest = json.loads(
         (bundle_dir / "bundle-manifest.json").read_text(encoding="utf-8")
     )
-    assert manifest["bundle_revision"] == 4
+    assert manifest["bundle_revision"] == 5
     assert manifest["helper_protocol"] == 1
-    assert manifest["renderer_revision"] == "computemcp-slurm-renderer-v2"
+    assert manifest["renderer_revision"] == "computemcp-slurm-renderer-v3"
     assert manifest["operations"] == [
         "INSPECT",
         "TEST_ONLY",
@@ -188,7 +188,7 @@ def test_t04_clean_venv_install_built_wheel_entry_points_help_packaged_helpers_r
     helper_text = (bundle_dir / "computemcp-slurm-ops.py").read_text(
         encoding="utf-8"
     )
-    assert 'RENDERER_REVISION = "computemcp-slurm-renderer-v2"' in helper_text
+    assert 'RENDERER_REVISION = "computemcp-slurm-renderer-v3"' in helper_text
     assert "PROTOCOL_VERSION = 1" in helper_text
     mux_text = (bundle_dir / "computemcp-mux.py").read_text(encoding="utf-8")
     assert "PROTOCOL_VERSION = 3" in mux_text

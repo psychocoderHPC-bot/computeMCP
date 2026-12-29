@@ -900,7 +900,7 @@ async def test_incomplete_binding_and_missing_settings_fail_closed(
 
 async def test_manifest_and_capabilities_expose_attach_detach(tmp_path):
     manifest = load_bundle_manifest("computemcp-container")
-    assert manifest.bundle_revision == 4
+    assert manifest.bundle_revision == 5
     assert manifest.helper_protocol == 1
     assert "ATTACH" in manifest.operations
     assert "DETACH" in manifest.operations

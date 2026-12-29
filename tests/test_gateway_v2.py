@@ -194,8 +194,10 @@ class FakeTransport:
         env_support: bool = True,
         delay: float = 0.0,
         fail_submit: object = None,
+        placement_overrides_v1: bool = True,
     ) -> None:
         self.env_support = env_support
+        self.placement_overrides_v1 = placement_overrides_v1
         self.delay = delay
         self.fail_submit = fail_submit
         self.submits: list[tuple[object, object, str, str]] = []
@@ -239,6 +241,7 @@ class FakeTransport:
             "headless_jobs_v1": True,
             "target_workspace_v1": True,
             "job_artifacts_v1": True,
+            "placement_overrides_v1": self.placement_overrides_v1,
             "parser_versions": {
                 "sinfo": "fake-v2",
                 "squeue": "fake-v2",
@@ -455,6 +458,7 @@ async def test_gateway_capabilities_status_default_env_and_hidden_names(
         assert body["queue_environments"] is True
         assert body["config_versions"] == [2]
         assert body["environment_support"] is True
+        assert body["helper_protocol_capabilities"]["placement_overrides_v1"] is True
         assert set(body["queue_profiles"]) == {
             "q-v100",
             "q-h100",
@@ -7331,6 +7335,228 @@ async def test_helper_inconclusive_cluster_mismatch_cancel_proof_bound_to_schedu
         assert record.slurm_job_id == "77780"
         assert record.cluster == "othercluster"
         assert record.uncertainty_code == "cluster_mismatch"
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+
+def _placement_gateway_raw():
+    raw = gateway_raw()
+    raw["targets"]["rosi"]["queues"]["q-v100"]["placement"] = {
+        "allowed-constraints": ["gpu", "v100"],
+        "nodelist-nodes": ["gv001", "gv002"],
+        "excludable-nodes": ["gv001", "gv003", "gv004"],
+    }
+    return raw
+
+
+async def test_gateway_placement_preview_start_parity_replay_and_restart(tmp_path):
+    from compute_mcp.control import _parse_overrides
+    from compute_mcp.slurm_cli import build_plan_body
+
+    raw = _placement_gateway_raw()
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(_render_generic_toml(raw), encoding="utf-8")
+    config_path.chmod(0o600)
+    env = await open_gateway(
+        tmp_path,
+        cfg=load_config(config_path),
+        transport=FakeTransport(),
+        config_path=config_path,
+    )
+    client = await http_client(env.gw, env.gw.create_app())
+    overrides = {
+        "constraint": "gpu&v100",
+        "exclude": "gv[003-004]",
+    }
+    try:
+        base_preview = await client.post(
+            "/v1/targets/rosi/preview",
+            headers=auth("tok-alpaka"),
+            json={"queue": "q-v100", "environment": "development"},
+        )
+        assert base_preview.status == 200, await base_preview.text()
+        base_body = await base_preview.json()
+        preview = await client.post(
+            "/v1/targets/rosi/preview",
+            headers=auth("tok-alpaka"),
+            json={
+                "queue": "q-v100",
+                "environment": "development",
+                "overrides": overrides,
+            },
+        )
+        assert preview.status == 200, await preview.text()
+        preview_body = await preview.json()
+        assert preview_body["resources"] == base_body["resources"]
+        assert preview_body["queue_limits"] == base_body["queue_limits"]
+        assert "--constraint=gpu&v100" in preview_body["sbatch_args"]
+        assert "--exclude=gv003,gv004" in preview_body["sbatch_args"]
+        assert all(
+            "constraint" not in arg
+            and "exclude" not in arg
+            and "nodelist" not in arg
+            for arg in preview_body["srun_args"]
+        )
+        assert "--constraint=gpu&v100" in preview_body["rendered"]["sbatch_argv"]
+        assert preview_body["plan_digest"] != base_body["plan_digest"]
+
+        # CLI --set parsing and build_plan_body produce the same closed body
+        # and render forwarding across preview/start.
+        cli_overrides = _parse_overrides(
+            ["constraint=gpu&v100", "exclude=gv[003-004]"]
+        )
+        cli_body = build_plan_body(
+            overrides=cli_overrides,
+            queue="q-v100",
+            environment="development",
+            request_id="placement-http-1",
+            preserve_overrides=True,
+        )
+        assert cli_body is not None
+        assert cli_body["set"] == overrides
+        cli_preview_body = build_plan_body(
+            overrides=cli_overrides,
+            queue="q-v100",
+            environment="development",
+            preserve_overrides=True,
+        )
+        assert cli_preview_body is not None
+        cli_preview = await client.post(
+            "/v1/targets/rosi/preview",
+            headers=auth("tok-alpaka"),
+            json=cli_preview_body,
+        )
+        assert cli_preview.status == 200, await cli_preview.text()
+        assert (await cli_preview.json())["plan_digest"] == preview_body["plan_digest"]
+
+        started = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers=auth("tok-alpaka"),
+            json=cli_body,
+        )
+        assert started.status == 200, await started.text()
+        job = await started.json()
+        assert len(env.transport.submits) == 1
+        plan, settings, status, code = env.transport.submits[0]
+        assert (status, code) == ("ok", "accepted")
+        assert plan.plan_digest == preview_body["plan_digest"]
+        assert "--constraint=gpu&v100" in plan.rendered.sbatch_argv
+        assert "--exclude=gv003,gv004" in plan.rendered.sbatch_argv
+        assert settings["COMPUTEMCP_SBATCH_ARGS"].split("\n") == list(
+            preview_body["sbatch_args"]
+        )
+        assert "constraint" not in settings["COMPUTEMCP_SRUN_ARGS"]
+        assert "exclude" not in settings["COMPUTEMCP_SRUN_ARGS"]
+        assert settings["COMPUTEMCP_NODES"] == "1"
+        preview_env = env.gw._sanitized_preview_env(env.cfg.targets["rosi"], plan)
+        assert preview_body["provision_env"] == preview_env
+        record = env.gw.job_store.load_record(job["job_id"])
+        assert record.schema_version == 7
+        assert record.placement_overrides == {
+            "constraint": "gpu&v100",
+            "exclude": "gv003,gv004",
+        }
+        assert [
+            arg
+            for arg in record.rendered_sbatch_argv
+            if arg != "--parsable" and not arg.startswith("--job-name=")
+        ] == [
+            arg for arg in plan.rendered.sbatch_argv if arg != "--parsable"
+        ]
+        assert record.plan_digest == plan.plan_digest
+        assert Gateway._managed_submit_constraints(plan)["constraint"] == "gpu&v100"
+        assert Gateway._managed_submit_constraints(plan)["exclude"] == "gv003,gv004"
+
+        # Same request_id and placement replays the durable record without a
+        # second submit; changed placement conflicts.
+        replay = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers=auth("tok-alpaka"),
+            json=cli_body,
+        )
+        assert replay.status == 200, await replay.text()
+        assert (await replay.json())["job_id"] == job["job_id"]
+        assert len(env.transport.submits) == 1
+        conflict = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers=auth("tok-alpaka"),
+            json={
+                **cli_body,
+                "set": {"constraint": "v100", "exclude": "gv003"},
+            },
+        )
+        assert conflict.status == 409, await conflict.text()
+        assert (await conflict.json())["code"] == "request_id_conflict"
+        assert len(env.transport.submits) == 1
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+    # Restart reconstructs the identical plan, argv, digests, constraints and
+    # placement capability signal; an old helper fails closed before dispatch.
+    restarted = await open_gateway(
+        tmp_path,
+        cfg=load_config(config_path),
+        transport=FakeTransport(),
+        state_name="state",
+    )
+    try:
+        restarted.gw._ensure_jobs()
+        restored = restarted.gw.job_store.load_record(job["job_id"])
+        assert restored.schema_version == 7
+        assert restored.placement_overrides == {
+            "constraint": "gpu&v100",
+            "exclude": "gv003,gv004",
+        }
+        rebuilt = restarted.gw._reconstruct_managed_plan_from_record(restored)
+        assert rebuilt is not None
+        assert rebuilt.placement_overrides == restored.placement_overrides
+        assert rebuilt.plan_digest == restored.plan_digest
+        assert rebuilt.intent_digest == restored.intent_digest
+        assert Gateway._managed_submit_constraints(rebuilt)["constraint"] == "gpu&v100"
+        tampered_clear = dataclasses.replace(restored, placement_overrides={})
+        assert restarted.gw._reconstruct_managed_plan_from_record(
+            tampered_clear
+        ) is None
+        tampered_change = dataclasses.replace(
+            restored, placement_overrides={"constraint": "gpu"}
+        )
+        assert restarted.gw._reconstruct_managed_plan_from_record(
+            tampered_change
+        ) is None
+        await restarted.gw._require_placement_capability("rosi", rebuilt)
+        restarted.transport.placement_overrides_v1 = False
+        with pytest.raises(jobcore.SchedulerRejected) as rejected:
+            await restarted.gw._dispatch_managed_submit_plan(restored, rebuilt)
+        assert str(rejected.value) == "operator_action_required"
+        assert restarted.transport.submits == []
+    finally:
+        await restarted.gw.stop()
+
+
+async def test_gateway_placement_submit_fails_closed_without_helper_capability(
+    tmp_path,
+):
+    raw = _placement_gateway_raw()
+    env = await open_gateway(
+        tmp_path, raw=raw, transport=FakeTransport(placement_overrides_v1=False)
+    )
+    client = await http_client(env.gw, env.gw.create_app())
+    try:
+        resp = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers=auth("tok-alpaka"),
+            json={
+                "queue": "q-v100",
+                "environment": "development",
+                "request_id": "placement-old-helper",
+                "overrides": {"constraint": "gpu"},
+            },
+        )
+        assert resp.status == 409, await resp.text()
+        assert (await resp.json())["code"] == "unsupported_capability"
+        assert env.transport.submits == []
     finally:
         await client.close()
         await env.gw.stop()

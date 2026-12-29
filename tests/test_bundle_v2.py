@@ -345,10 +345,10 @@ def test_manifest_environment_support_required(monkeypatch):
     manifest = load_bundle_manifest("computemcp-container")
     assert manifest.environment_support is True
     assert manifest.build_manifest_v2 is True
-    assert manifest.bundle_revision == 4
+    assert manifest.bundle_revision == 5
     assert manifest.helper_protocol == 1
     assert manifest.min_helper_protocol == 1
-    assert manifest.renderer_revision == "computemcp-slurm-renderer-v2"
+    assert manifest.renderer_revision == "computemcp-slurm-renderer-v3"
 
     raw = json.loads(
         (

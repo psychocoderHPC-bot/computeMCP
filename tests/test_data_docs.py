@@ -671,7 +671,7 @@ def test_documented_data_error_codes_match_known_vocabulary() -> None:
 def test_data_docs_cover_review_contract_points() -> None:
     expected = {
         SKILL: (
-            "current reader accepts schema 3, 4, 5 and 6",
+            "current reader accepts schema 3, 4, 5, 6 and 7",
             "older readers reject newer schemas including schema 6 fail closed",
             "shared previews and job metadata expose your own grant ids",
             "preview is offline: it opens no route",
@@ -680,7 +680,7 @@ def test_data_docs_cover_review_contract_points() -> None:
             "missing, malformed or digest-mismatched plan file fails closed",
         ),
         README: (
-            "current durable job records accept schema versions 3, 4, 5 and 6",
+            "current durable job records accept schema versions 3, 4, 5, 6 and 7",
             "client-independent facts only",
             "preview is strictly offline",
             "shared preview projects the caller's own grant ids",
@@ -736,51 +736,51 @@ def test_data_docs_cover_pending_approval_source_creation() -> None:
             "only pending request approval may create a missing source",
             "data_source_create_v1",
             "no recursive parent",
-            "bundle revision 4",
+            "bundle revision 5",
         ),
         DOCS / "slurm-managed-queues.md": (
             "admin approval of a pending data request is the only path that creates a missing source",
             "creates that single-level directory",
             "data_source_create_v1",
             "data_create_source",
-            "bundle revision 4",
+            "bundle revision 5",
         ),
         DOCS / "operations.md": (
             "when the approved source directory is missing",
             "creates that single-level directory",
             "data_source_create_v1",
             "data_create_source",
-            "bundle revision 4",
+            "bundle revision 5",
         ),
         DOCS / "configuration.md": (
             "pending-request approval creates that single-level directory",
             "data_source_create_v1",
             "data_create_source",
-            "bundle revision 4",
+            "bundle revision 5",
         ),
         DOCS / "config-v2.md": (
             "only admin approval of a pending data request whose source directory is missing creates that single-level directory",
             "data_source_create_v1",
             "data_create_source",
-            "bundle revision 4",
+            "bundle revision 5",
         ),
         DOCS / "architecture.md": (
             "only pending-request approval creates",
             "data_source_create_v1",
             "data_create_source",
-            "bundle revision 4",
+            "bundle revision 5",
         ),
         DOCS / "troubleshooting.md": (
             "pending request approval may create a missing single-level source directory",
             "data_source_create_v1",
             "data_create_source",
-            "bundle revision 4",
+            "bundle revision 5",
         ),
         SKILL: (
             "pending-request approval of a missing source directory creates that single-level directory",
             "data_source_create_v1",
             "data_create_source",
-            "revision is 4",
+            "revision is 5",
         ),
     }
     for path, phrases in expected.items():

@@ -225,11 +225,12 @@ def test_manifest_advertises_data_mounts_capability_and_operations():
     assert manifest.data_mounts_v1 is True
     assert manifest.job_artifacts_v1 is True
     assert manifest.data_source_create_v1 is True
+    assert manifest.placement_overrides_v1 is True
     assert set(manifest.operations) == set(TYPED_HELPER_OPERATIONS)
     assert {"DATA_PROBE", "DATA_CREATE_SOURCE", "DATA_ACTIVATE"} <= set(
         manifest.operations
     )
-    assert manifest.bundle_revision == 4
+    assert manifest.bundle_revision == 5
     assert manifest.remote_costs["DATA_CREATE_SOURCE"] == 0
 
     caps = CapabilitySet(
@@ -269,6 +270,7 @@ def test_manifest_advertises_data_mounts_capability_and_operations():
     assert helper_caps["data_mounts_v1"] is True
     assert helper_caps["job_artifacts_v1"] is True
     assert helper_caps["data_source_create_v1"] is True
+    assert helper_caps["placement_overrides_v1"] is True
 
     raw = json.loads((BUNDLE_DIR / "bundle-manifest.json").read_text())
     old_raw = dict(raw)
@@ -1724,7 +1726,7 @@ def test_data_activate_transport_builder_validates_and_dispatches(tmp_path):
 
 def test_data_source_create_manifest_legacy_deployed_and_packaged_strictness():
     manifest = load_bundle_manifest("computemcp-container")
-    assert manifest.bundle_revision == 4
+    assert manifest.bundle_revision == 5
     assert manifest.data_source_create_v1 is True
     assert "DATA_CREATE_SOURCE" in manifest.operations
     assert manifest.remote_costs["DATA_CREATE_SOURCE"] == 0

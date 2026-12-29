@@ -3274,8 +3274,12 @@ def test_v2_sbatch_allowlist_matches_helper_and_rejects_unsupported_options():
     )
     assert (
         config_module.MANAGED_SBATCH_OPTIONS
-        == helper.ALLOCATION_SBATCH_OPTIONS
+        == helper.SBATCH_ALLOCATION_OPTIONS
     )
+    assert "exclude" not in config_module.ALLOCATION_SBATCH_OPTIONS
+    assert "nodelist" not in config_module.ALLOCATION_SBATCH_OPTIONS
+    assert "exclude" not in helper.ALLOCATION_SBATCH_OPTIONS
+    assert "nodelist" not in helper.ALLOCATION_SBATCH_OPTIONS
     assert not (
         config_module.SUPPORTED_SBATCH_OPTIONS
         & helper.FORBIDDEN_SBATCH_OPTIONS

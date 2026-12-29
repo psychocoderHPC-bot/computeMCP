@@ -16,6 +16,8 @@ from compute_mcp.schemas.records import (
     JobRecordV3,
     JobRecordV4,
     JobRecordV5,
+    JobRecordV6,
+    JobRecordV7,
     dump_record_model,
     load_envelope,
     load_ready_model,
@@ -116,6 +118,7 @@ EXPECTED_RECORD_KEYS: frozenset[str] = frozenset(
         "rendered_srun_argv",
         "rendered_sbatch_script_digest",
         "rendered_renderer_revision",
+        "placement_overrides",
         "environment",
         "deployment_id",
         "deployment_identity",
@@ -213,6 +216,7 @@ def _base_payload(schema_version: int) -> dict[str, object]:
         "rendered_srun_argv": [],
         "rendered_sbatch_script_digest": None,
         "rendered_renderer_revision": None,
+        "placement_overrides": {},
         "environment": "dev",
         "deployment_id": "dep",
         "deployment_identity": {
@@ -283,6 +287,23 @@ def _valid_v5_payload() -> dict[str, object]:
     return payload
 
 
+def _valid_v6_payload() -> dict[str, object]:
+    return _base_payload(6)
+
+
+def _valid_v7_payload() -> dict[str, object]:
+    payload = _base_payload(7)
+    payload.update(
+        {
+            "placement_overrides": {
+                "constraint": "gpu&v100",
+                "exclude": "gv003",
+            }
+        }
+    )
+    return payload
+
+
 def _assert_record_error(
     data: object, *, loc: str, type_: str
 ) -> list[FieldIssue]:
@@ -310,6 +331,8 @@ def _assert_record_error(
         (_valid_v3_payload, JobRecordV3),
         (_valid_v4_payload, JobRecordV4),
         (_valid_v5_payload, JobRecordV5),
+        (_valid_v6_payload, JobRecordV6),
+        (_valid_v7_payload, JobRecordV7),
     ],
 )
 def test_job_record_versions_round_trip_exact_keys(
@@ -354,6 +377,68 @@ def test_v5_execution_fields_are_preserved() -> None:
     assert dumped["run_command"] == ["echo", "hi"]
     assert dumped["run_env"] == [["A", "B"]]
     assert dumped["workspace_dir"] == "/tmp/workspace"
+
+
+def test_v7_placement_overrides_require_schema_7_and_survive_rewrite() -> None:
+    model = load_record_model(_valid_v7_payload())
+    assert isinstance(model, JobRecordV7)
+    dumped = dump_record_model(model)
+    assert dumped["schema_version"] == 7
+    assert dumped["placement_overrides"] == {
+        "constraint": "gpu&v100",
+        "exclude": "gv003",
+    }
+    assert load_record_model(dumped) == model
+
+    # Schema 3/4/5/6 readers must not silently accept nonempty placement
+    # overrides; the newer record fails closed unless schema 7 is supported.
+    for schema_version, factory in (
+        (3, _valid_v3_payload),
+        (4, _valid_v4_payload),
+        (5, _valid_v5_payload),
+        (6, _valid_v6_payload),
+    ):
+        payload = factory()
+        payload["schema_version"] = schema_version
+        payload["placement_overrides"] = {"constraint": "gpu"}
+        issues = _assert_record_error(payload, loc="", type_="value_error")
+        assert any(
+            "placement_overrides require schema_version 7" in item["msg"]
+            for item in issues
+        )
+
+    # Rewriting a schema-7 record with placement data through an older
+    # schema-6 envelope is rejected rather than dropping the field.
+    downgraded = _valid_v7_payload()
+    downgraded["schema_version"] = 6
+    issues = _assert_record_error(downgraded, loc="", type_="value_error")
+    assert any("schema_version 7" in item["msg"] for item in issues)
+
+    # Schema 7 also composes with schema-6 data fields.
+    combined = _valid_v7_payload()
+    combined.update(
+        {
+            "data_handles": ["data_" + "a" * 16],
+            "data_mounts": [
+                {
+                    "handle": "data_" + "a" * 16,
+                    "grant_id": "dgrant_" + "b" * 16,
+                    "native_path": "/scratch/data",
+                    "mount_path": "/mnt/data",
+                    "access": "ro",
+                    "resource_revision": 1,
+                    "grant_revision": 1,
+                }
+            ],
+            "data_audience": ["alpaka"],
+            "data_plan_digest": "sha256:" + "c" * 64,
+        }
+    )
+    combined_model = load_record_model(combined)
+    assert isinstance(combined_model, JobRecordV7)
+    assert dump_record_model(combined_model)["data_handles"] == [
+        "data_" + "a" * 16
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -745,7 +830,7 @@ def test_persisted_record_fixtures_from_jobs_tests_validate() -> None:
             "/scratch/computemcp/site/state/jobs/job-x/srun-site.settings"
         ),
         rendered_sbatch_argv=("--parsable",),
-        rendered_renderer_revision="computemcp-slurm-renderer-v2",
+        rendered_renderer_revision="computemcp-slurm-renderer-v3",
         rendered_sbatch_script_digest="sha256:" + "0" * 64,
         environment="dev",
         deployment_id="site/queues/q1/environments/dev",
