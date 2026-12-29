@@ -137,6 +137,74 @@ elif [ "$RUNTIME" = "podman" ]; then
     as_route_user "$ROUTE_USER" podman pull docker.io/library/ubuntu:24.04
 else
     bash "${SCRIPT_DIR}/install-apptainer.sh" "$LIVE_DEBS"
+    log "installing host module system and OpenMPI for clean-container live test"
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        environment-modules \
+        openmpi-bin \
+        libopenmpi-dev
+    require_cmd mpirun
+    [ -r /etc/profile.d/modules.sh ] || [ -r /usr/share/modules/init/bash ] \
+        || die "environment-modules installed without a shell initialization file"
+    sudo install -d -m 0755 "$LIVE_MPI_PREFIX" "$LIVE_MPI_PREFIX/bin" "$LIVE_MODULEPATH"
+    sudo tee "$LIVE_MPI_PREFIX/bin/mpirun" >/dev/null <<'EOF'
+#!/bin/sh
+exec /usr/bin/mpirun "$@"
+EOF
+    sudo chmod 0755 "$LIVE_MPI_PREFIX/bin/mpirun"
+    OPENMPI_LIB_DIRS="/usr/lib/x86_64-linux-gnu"
+    for lib_dir in /usr/lib/x86_64-linux-gnu/openmpi/lib /usr/lib/x86_64-linux-gnu/openmpi/lib/openmpi3; do
+        if [ -d "$lib_dir" ]; then
+            OPENMPI_LIB_DIRS="${lib_dir}:${OPENMPI_LIB_DIRS}"
+        fi
+    done
+    OPENMPI_INCLUDE_DIR=""
+    if command -v dpkg >/dev/null 2>&1; then
+        OPENMPI_INCLUDE_DIR="$(dpkg -L libopenmpi-dev 2>/dev/null \
+            | while IFS= read -r header; do
+                case "$header" in
+                    */mpi.h) dirname "$header"; break ;;
+                esac
+            done || true)"
+    fi
+    if [ -z "$OPENMPI_INCLUDE_DIR" ]; then
+        for include_dir in /usr/lib/x86_64-linux-gnu/openmpi/include /usr/include/x86_64-linux-gnu/openmpi /usr/include/openmpi; do
+            if [ -d "$include_dir" ]; then
+                OPENMPI_INCLUDE_DIR="$include_dir"
+                break
+            fi
+        done
+    fi
+    [ -d "$OPENMPI_INCLUDE_DIR" ] || die "OpenMPI include directory not found"
+    OPENMPI_PATH_DIRS="/opt/cmcp-live-openmpi/bin"
+    if [ -d /usr/lib/x86_64-linux-gnu/openmpi/bin ]; then
+        # Modulefiles prepend in execution order, so list internal helpers
+        # before the /opt wrapper to keep the wrapper first on PATH.
+        OPENMPI_PATH_DIRS="/usr/lib/x86_64-linux-gnu/openmpi/bin:/opt/cmcp-live-openmpi/bin"
+    fi
+    {
+        printf '%s\n' '#%Module1.0'
+        saved_ifs="$IFS"
+        IFS=':'
+        for bin_dir in $OPENMPI_PATH_DIRS; do
+            [ -n "$bin_dir" ] || continue
+            printf '%s\n' "prepend-path PATH $bin_dir"
+        done
+        for lib_dir in $OPENMPI_LIB_DIRS; do
+            [ -n "$lib_dir" ] || continue
+            printf '%s\n' \
+                "prepend-path LD_LIBRARY_PATH $lib_dir" \
+                "prepend-path LIBRARY_PATH $lib_dir"
+        done
+        IFS="$saved_ifs"
+        printf '%s\n' \
+            "prepend-path CPATH $OPENMPI_INCLUDE_DIR" \
+            'setenv OMPI_ALLOW_RUN_AS_ROOT 1' \
+            'setenv OMPI_ALLOW_RUN_AS_ROOT_CONFIRM 1' \
+            'setenv OMPI_MCA_btl_vader_single_copy_mechanism none' \
+            'setenv OMPI_MCA_rmaps_base_oversubscribe 1'
+    } | sudo tee "$LIVE_MODULEPATH/openmpi" >/dev/null
+    sudo chmod 0644 "$LIVE_MODULEPATH/openmpi"
+    log "host OpenMPI module fixture ready under ${LIVE_MODULEPATH}"
 fi
 
 log "creating isolated state directories under /tmp/cmcp-live-*"
@@ -949,6 +1017,24 @@ for stale in key_dir.iterdir():
     if stale.is_file() or stale.is_symlink():
         stale.unlink()
 PYCLEANPREP
+    log "installing OpenMPI into the clean SIF sandbox"
+    if ! as_route_user "$ROUTE_USER" env \
+        APPTAINER_TMPDIR="${LIVE_ROOT}/clean/tmp" \
+        TMPDIR="${LIVE_ROOT}/clean/tmp" \
+        timeout 900 apptainer exec --fakeroot --writable --pwd / \
+        --no-mount "home,cwd,hostfs,bind-paths" \
+        --bind /etc/resolv.conf:/etc/resolv.conf:ro \
+        "${stage}/sandbox" /bin/sh -c \
+        'set -eu; export DEBIAN_FRONTEND=noninteractive; apt-get update -qq; apt-get install -y --no-install-recommends openmpi-bin libopenmpi-dev' \
+        > "${LIVE_LOGS}/clean-sif-mpi.log" 2>&1; then
+        tail -n 100 "${LIVE_LOGS}/clean-sif-mpi.log" >&2 || true
+        die "installing OpenMPI into clean SIF sandbox failed (see ${LIVE_LOGS}/clean-sif-mpi.log)"
+    fi
+    as_route_user "$ROUTE_USER" install -d -m 0755 \
+        "${stage}/sandbox/opt/cmcp-live-openmpi/bin"
+    as_route_user "$ROUTE_USER" install -m 0755 \
+        "${LIVE_MPI_PREFIX}/bin/mpirun" \
+        "${stage}/sandbox/opt/cmcp-live-openmpi/bin/mpirun"
     as_route_user "$ROUTE_USER" dropbearkey -t ed25519 \
         -f "${stage}/sandbox/etc/dropbear/dropbear_ed25519_host_key" >/dev/null
     as_route_user "$ROUTE_USER" chmod 600 \

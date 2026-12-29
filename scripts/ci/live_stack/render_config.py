@@ -648,6 +648,7 @@ def main() -> int:
         "COMPUTEMCP_LIVE_DIRECT_BUNDLE": args.direct_bundle_dir,
         "COMPUTEMCP_LIVE_DIRECT_BIN": args.direct_bin,
         "COMPUTEMCP_LIVE_ROOT": args.root,
+        "COMPUTEMCP_LIVE_MODULEPATH": str(Path(args.root) / "modulefiles"),
         "COMPUTEMCP_LIVE_LOGS": args.logs,
         "COMPUTEMCP_LIVE_GATEWAY": f"http://127.0.0.1:{args.gateway_port}",
         "COMPUTEMCP_LIVE_GATEWAY_LOG": str(Path(args.logs) / "gateway.log"),

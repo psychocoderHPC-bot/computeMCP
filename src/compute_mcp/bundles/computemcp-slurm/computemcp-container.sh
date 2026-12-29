@@ -1302,6 +1302,33 @@ has_vendor() {
     return 1
 }
 
+VENDOR_VISIBILITY_VARS=(
+    CUDA_VISIBLE_DEVICES
+    HIP_VISIBLE_DEVICES
+    ROCR_VISIBLE_DEVICES
+    GPU_DEVICE_ORDINAL
+    ZE_AFFINITY_MASK
+    ONEAPI_DEVICE_SELECTOR
+    SYCL_DEVICE_FILTER
+)
+
+host_has_char_device() {
+    [ -c "$1" ]
+}
+
+host_has_dir() {
+    [ -d "$1" ]
+}
+
+export_vendor_visibility_env() {
+    local VAR
+    for VAR in "${VENDOR_VISIBILITY_VARS[@]}"; do
+        if [[ -v "$VAR" ]]; then
+            export "APPTAINERENV_$VAR=${!VAR}"
+        fi
+    done
+}
+
 # Wait until a TCP endpoint serves an SSH banner; used by start.  One
 # wall-clock deadline bounds the whole wait, including reads: a server that
 # dribbles bytes without completing a valid banner cannot keep the read alive
@@ -2202,10 +2229,24 @@ setup_gpu_args() {
         GPU_ARGS+=(--nv)
     fi
     if has_vendor amd; then
-        if [ -c /dev/kfd ]; then GPU_ARGS+=(--bind /dev/kfd); else echo 'AMD selected but /dev/kfd is absent; skipping it.' >&2; fi
+        if host_has_char_device /dev/kfd; then
+            # Apptainer's --rocm binds the host ROCm runtime libraries and
+            # GPU device nodes; keep the explicit binds for older/site setups
+            # that only provide the character devices.
+            GPU_ARGS+=(--rocm --bind /dev/kfd)
+        else
+            echo 'AMD selected but /dev/kfd is absent; skipping it.' >&2
+        fi
     fi
     if has_vendor amd || has_vendor intel; then
-        if [ -d /dev/dri ]; then GPU_ARGS+=(--bind /dev/dri); else echo 'AMD/Intel selected but /dev/dri is absent; skipping it.' >&2; fi
+        if host_has_dir /dev/dri; then
+            GPU_ARGS+=(--bind /dev/dri)
+        else
+            echo 'AMD/Intel selected but /dev/dri is absent; skipping it.' >&2
+        fi
+    fi
+    if has_vendor intel && host_has_dir /opt/intel/oneapi; then
+        GPU_ARGS+=(--bind /opt/intel/oneapi:/opt/intel/oneapi:ro)
     fi
 }
 
@@ -3123,6 +3164,12 @@ data_mount_verify_script_content() {
     cat <<'DATA_VERIFY_SH'
 #!/bin/sh
 set -eu
+VERIFY_SAVED_LD_SET=0
+VERIFY_SAVED_LD=""
+if [ "${LD_LIBRARY_PATH+x}" = x ]; then
+    VERIFY_SAVED_LD_SET=1
+    VERIFY_SAVED_LD="$LD_LIBRARY_PATH"
+fi
 unset LD_LIBRARY_PATH LD_PRELOAD LD_AUDIT LD_DEBUG 2>/dev/null || true
 if [ "$#" -lt 2 ]; then
     echo 'data mount rejected [mount_verify_unavailable]: invalid mount verifier invocation' >&2
@@ -3240,6 +3287,13 @@ if [ "$VERIFY_MODE" = exec ]; then
     if ! CDPATH= cd "$VERIFY_CWD" 2>/dev/null; then
         echo "data mount rejected [headless_cwd_unavailable]: headless cwd unavailable: $VERIFY_CWD" >&2
         exit 2
+    fi
+    # Verification runs without loader variables; restore the clean container
+    # base LD_LIBRARY_PATH only at the user-command exec boundary so the
+    # wrapper can merge it with explicit job and GPU runtime paths.
+    if [ "$VERIFY_SAVED_LD_SET" = 1 ]; then
+        LD_LIBRARY_PATH="$VERIFY_SAVED_LD"
+        export LD_LIBRARY_PATH
     fi
     exec "$@"
 fi
@@ -6114,18 +6168,229 @@ if not any(cwd == p or cwd.startswith(p + "/") for p in allowed):
 PYCWD
 }
 
+build_run_path_value() {
+    local JOB_PATH="$1" DEFAULT_PATH="$2" PART ITEM DUP=0 RESULT=""
+    local -a PARTS=() OUT=()
+    IFS=':' read -r -a PARTS <<< "$JOB_PATH:$DEFAULT_PATH"
+    for PART in "${PARTS[@]}"; do
+        case "$PART" in
+            /*) ;;
+            *) continue ;;
+        esac
+        DUP=0
+        for ITEM in ${OUT[@]+"${OUT[@]}"}; do
+            if [ "$ITEM" = "$PART" ]; then
+                DUP=1
+                break
+            fi
+        done
+        [ "$DUP" = 1 ] && continue
+        OUT+=("$PART")
+    done
+    local IFS=':'
+    RESULT="${OUT[*]}"
+    printf '%s' "$RESULT"
+}
+
 build_run_env_args() {
+    local DEFAULT_PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
     RUN_ENV_ARGS=()
     RUN_ENV_ARGS+=("HOME=/home/$SSH_USER" "USER=$SSH_USER" "LOGNAME=$SSH_USER")
     RUN_ENV_ARGS+=("LANG=C.UTF-8" "LC_ALL=C.UTF-8")
-    RUN_ENV_ARGS+=("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
-    if [ "${CUDA_VISIBLE_DEVICES+x}" = x ]; then
-        RUN_ENV_ARGS+=("CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES")
-    fi
-    local ITEM
+    local ITEM VAR JOB_PATH=""
     for ITEM in ${RUN_ENV[@]+"${RUN_ENV[@]}"}; do
+        case "$ITEM" in
+            PATH=*) JOB_PATH="${ITEM#PATH=}" ;;
+        esac
+    done
+    if [ -n "$JOB_PATH" ]; then
+        # Module/MPI PATH entries come first; fixed container system dirs stay
+        # available for the shell, wrapper diagnostics and ordinary tools.
+        RUN_ENV_ARGS+=("PATH=$(build_run_path_value "$JOB_PATH" "$DEFAULT_PATH")")
+    else
+        RUN_ENV_ARGS+=("PATH=$DEFAULT_PATH")
+    fi
+    for VAR in "${VENDOR_VISIBILITY_VARS[@]}"; do
+        if [[ -v "$VAR" ]]; then
+            RUN_ENV_ARGS+=("$VAR=${!VAR}")
+        fi
+    done
+    for ITEM in ${RUN_ENV[@]+"${RUN_ENV[@]}"}; do
+        case "$ITEM" in
+            PATH=*) continue ;;
+        esac
         RUN_ENV_ARGS+=("$ITEM")
     done
+}
+
+build_gpu_lib_dir_candidates() {
+    GPU_LIB_DIR_CANDIDATES=(
+        "/.singularity.d/libs"
+        "/usr/local/nvidia/lib"
+        "/usr/local/nvidia/lib64"
+        "/usr/local/cuda/lib64"
+        "/opt/rocm/lib"
+        "/opt/rocm/lib64"
+        "/opt/intel/oneapi/compiler/latest/lib"
+        "/opt/intel/oneapi/compiler/latest/lib/intel64"
+        "/opt/intel/oneapi/mpi/latest/lib"
+        "/opt/intel/oneapi/mpi/latest/lib/release"
+        "/opt/intel/oneapi/tbb/latest/lib"
+        "/opt/intel/oneapi/mkl/latest/lib"
+    )
+}
+
+apptainer_user_cmd_prelude_content() {
+    cat <<'APPTAINER_RUN_ENV_PRELUDE'
+#!/bin/sh
+if [ "$#" -lt 2 ]; then
+    echo 'computemcp: invalid headless environment wrapper invocation' >&2
+    exit 2
+fi
+CMCP_ENV_COUNT="$1"
+CMCP_DIR_COUNT="$2"
+shift 2
+case "$CMCP_ENV_COUNT" in
+    ''|*[!0-9]*)
+        echo 'computemcp: invalid headless environment count' >&2
+        exit 2
+        ;;
+esac
+case "$CMCP_DIR_COUNT" in
+    ''|*[!0-9]*)
+        echo 'computemcp: invalid headless library directory count' >&2
+        exit 2
+        ;;
+esac
+if [ "$#" -lt $((CMCP_ENV_COUNT + CMCP_DIR_COUNT + 1)) ]; then
+    echo 'computemcp: incomplete headless environment wrapper invocation' >&2
+    exit 2
+fi
+CMCP_BASE_LD=""
+if [ "${LD_LIBRARY_PATH+x}" = x ]; then
+    CMCP_BASE_LD="$LD_LIBRARY_PATH"
+fi
+CMCP_GPU_DIRS=""
+CMCP_INDEX=0
+while [ "$CMCP_INDEX" -lt "$CMCP_DIR_COUNT" ]; do
+    CMCP_DIR="$1"
+    shift
+    CMCP_INDEX=$((CMCP_INDEX + 1))
+    CMCP_GPU_DIRS="$CMCP_GPU_DIRS$CMCP_DIR
+"
+done
+unset LD_PRELOAD LD_AUDIT FAKEROOTKEY FAKEROOTUID FAKEROOTGID \
+    FAKEROOTEUID FAKEROOTEGID FAKEROOTFUID FAKEROOTFGID FAKEROOTSUID \
+    FAKEROOTSGID FAKEROOTDONTTRYCHOWN FAKEROOTNOCHOWN FAKEROOT_FD_BASE \
+    FAKED_MODE COMPUTEMCP_SUDO_FAKEROOT_ACTIVE 2>/dev/null || true
+CMCP_JOB_LD=""
+CMCP_INDEX=0
+while [ "$CMCP_INDEX" -lt "$CMCP_ENV_COUNT" ]; do
+    CMCP_ITEM="$1"
+    shift
+    CMCP_INDEX=$((CMCP_INDEX + 1))
+    case "$CMCP_ITEM" in
+        *=*) ;;
+        *)
+            echo 'computemcp: invalid headless environment entry' >&2
+            exit 2
+            ;;
+    esac
+    CMCP_KEY="${CMCP_ITEM%%=*}"
+    CMCP_VALUE="${CMCP_ITEM#*=}"
+    case "$CMCP_KEY" in
+        ''|[!A-Za-z_]*|*[!A-Za-z0-9_]*)
+            echo 'computemcp: invalid headless environment key' >&2
+            exit 2
+            ;;
+        LD_PRELOAD|LD_AUDIT|FAKED_MODE|COMPUTEMCP_SUDO_FAKEROOT_ACTIVE|COMPUTEMCP_*|FAKEROOT*)
+            continue
+            ;;
+        LD_LIBRARY_PATH)
+            CMCP_JOB_LD="$CMCP_VALUE"
+            continue
+            ;;
+    esac
+    export "$CMCP_KEY=$CMCP_VALUE"
+done
+CMCP_MERGED_LD=""
+_cmcp_merge_ld_entry() {
+    case "$1" in
+        /*) ;;
+        *) return 0 ;;
+    esac
+    _cmcp_seen="$CMCP_MERGED_LD"
+    while [ -n "$_cmcp_seen" ]; do
+        case "$_cmcp_seen" in
+            *:*)
+                _cmcp_existing="${_cmcp_seen%%:*}"
+                _cmcp_seen="${_cmcp_seen#*:}"
+                ;;
+            *)
+                _cmcp_existing="$_cmcp_seen"
+                _cmcp_seen=""
+                ;;
+        esac
+        if [ "$_cmcp_existing" = "$1" ]; then
+            return 0
+        fi
+    done
+    if [ -z "$CMCP_MERGED_LD" ]; then
+        CMCP_MERGED_LD="$1"
+    else
+        CMCP_MERGED_LD="$CMCP_MERGED_LD:$1"
+    fi
+}
+_cmcp_merge_ld_list() {
+    _cmcp_rest="$1"
+    while [ -n "$_cmcp_rest" ]; do
+        case "$_cmcp_rest" in
+            *:*)
+                _cmcp_part="${_cmcp_rest%%:*}"
+                _cmcp_rest="${_cmcp_rest#*:}"
+                ;;
+            *)
+                _cmcp_part="$_cmcp_rest"
+                _cmcp_rest=""
+                ;;
+        esac
+        _cmcp_merge_ld_entry "$_cmcp_part"
+    done
+}
+_cmcp_merge_ld_list "$CMCP_JOB_LD"
+while IFS= read -r _cmcp_dir; do
+    [ -n "$_cmcp_dir" ] || continue
+    [ -d "$_cmcp_dir" ] || continue
+    _cmcp_merge_ld_entry "$_cmcp_dir"
+done <<EOF_GPU_LIB_DIRS
+$CMCP_GPU_DIRS
+EOF_GPU_LIB_DIRS
+if [ -n "${ONEAPI_ROOT:-}" ]; then
+    case "$ONEAPI_ROOT" in
+        /*)
+            for _cmcp_rel in \
+                compiler/latest/lib \
+                compiler/latest/lib/intel64 \
+                mpi/latest/lib \
+                mpi/latest/lib/release \
+                tbb/latest/lib \
+                mkl/latest/lib; do
+                _cmcp_dir="$ONEAPI_ROOT/$_cmcp_rel"
+                if [ -d "$_cmcp_dir" ]; then
+                    _cmcp_merge_ld_entry "$_cmcp_dir"
+                fi
+            done
+            ;;
+    esac
+fi
+_cmcp_merge_ld_list "$CMCP_BASE_LD"
+if [ -n "$CMCP_MERGED_LD" ]; then
+    export LD_LIBRARY_PATH="$CMCP_MERGED_LD"
+else
+    unset LD_LIBRARY_PATH 2>/dev/null || true
+fi
+exec "$@"
+APPTAINER_RUN_ENV_PRELUDE
 }
 
 apptainer_run() {
@@ -6145,21 +6410,27 @@ apptainer_run() {
     if [ -r /etc/resolv.conf ]; then
         RESOLV_BIND=(--bind /etc/resolv.conf:/etc/resolv.conf:ro)
     fi
-    # Pass the explicit headless environment through the command wrapper
-    # instead of Apptainer --cleanenv/--env APPTAINERENV_ translation, which
-    # refuses HOME/PATH overrides and can drop user variables.  This preserves
-    # runtime-injected (e.g. GPU) container environment while stripping stale
-    # fakeroot state.
+    # Pass the explicit headless environment through a fixed POSIX shell
+    # prelude instead of Apptainer --cleanenv/--env APPTAINERENV_ translation,
+    # which refuses HOME/PATH overrides and can drop user variables.  Because
+    # --cleanenv also drops the container LD_LIBRARY_PATH (including GPU
+    # runtime staging such as /.singularity.d/libs), the prelude rebuilds it
+    # from explicit job entries, existing container GPU directories and the
+    # clean container base value, while stripping stale fakeroot state.
     local USER_CMD_ENV=()
     local -a APPTAINER_PWD_ARGS=()
     local -a APPTAINER_EXEC_CMD=()
     build_apptainer_user_cmd_env() {
         build_run_env_args
+        build_gpu_lib_dir_candidates
+        local PRELUDE
+        PRELUDE="$(apptainer_user_cmd_prelude_content)"
         USER_CMD_ENV=(
-            env -u LD_PRELOAD -u FAKEROOTKEY -u FAKEROOTUID -u FAKEROOTGID
-            -u FAKEROOTEUID -u FAKEROOTEGID -u FAKEROOTFUID -u FAKEROOTFGID -u FAKEROOTSUID -u FAKEROOTSGID -u FAKEROOTDONTTRYCHOWN
-            -u FAKEROOTNOCHOWN -u FAKEROOT_FD_BASE -u FAKED_MODE
-            -u COMPUTEMCP_SUDO_FAKEROOT_ACTIVE
+            /bin/sh -c "$PRELUDE"
+            computemcp-run-env
+            "${#RUN_ENV_ARGS[@]}"
+            "${#GPU_LIB_DIR_CANDIDATES[@]}"
+            ${GPU_LIB_DIR_CANDIDATES[@]+"${GPU_LIB_DIR_CANDIDATES[@]}"}
             ${RUN_ENV_ARGS[@]+"${RUN_ENV_ARGS[@]}"}
         )
     }
@@ -6455,9 +6726,7 @@ apptainer_start() {
     select_container_port
     setup_gpu_args
     check_port_free
-    if [ "${CUDA_VISIBLE_DEVICES+x}" = x ]; then
-        export APPTAINERENV_CUDA_VISIBLE_DEVICES="$CUDA_VISIBLE_DEVICES"
-    fi
+    export_vendor_visibility_env
     # A sandbox built for another architecture cannot start here; fail with an
     # actionable message before Apptainer emits its opaque exec-format error.
     check_sandbox_arch
@@ -6536,9 +6805,7 @@ clean_start() {
     select_container_port
     setup_gpu_args
     check_port_free
-    if [ "${CUDA_VISIBLE_DEVICES+x}" = x ]; then
-        export APPTAINERENV_CUDA_VISIBLE_DEVICES="$CUDA_VISIBLE_DEVICES"
-    fi
+    export_vendor_visibility_env
     local RUNTIME_DIR="$STATE/runtime"
     mkdir -p "$RUNTIME_DIR/run" "$RUNTIME_DIR/tmp"
     publish_runtime_port "$RUNTIME_DIR"
@@ -6777,6 +7044,93 @@ while IFS= read -r -d '' ENTRY; do
     [ -n "$ENTRY" ] || continue
     ENV_PAIRS+=("$ENTRY")
 done < "$ENV_FILE"
+
+# env -i below discards the container runtime environment, including the
+# NVIDIA/ROCm/oneAPI library path injected for GPU containers.  Rebuild a
+# valid LD_LIBRARY_PATH from explicit job entries, existing GPU runtime
+# directories and the container base value before the clean environment is
+# applied.
+BASE_LD_LIBRARY_PATH="${LD_LIBRARY_PATH-}"
+MERGED_LD_LIBRARY_PATH=""
+merge_ld_entry() {
+    case "$1" in
+        /*) ;;
+        *) return 0 ;;
+    esac
+    local seen="$MERGED_LD_LIBRARY_PATH" item
+    while [ -n "$seen" ]; do
+        case "$seen" in
+            *:*) item="${seen%%:*}"; seen="${seen#*:}" ;;
+            *) item="$seen"; seen="" ;;
+        esac
+        [ "$item" = "$1" ] && return 0
+    done
+    if [ -z "$MERGED_LD_LIBRARY_PATH" ]; then
+        MERGED_LD_LIBRARY_PATH="$1"
+    else
+        MERGED_LD_LIBRARY_PATH="$MERGED_LD_LIBRARY_PATH:$1"
+    fi
+}
+merge_ld_list() {
+    local rest="$1" part
+    while [ -n "$rest" ]; do
+        case "$rest" in
+            *:*) part="${rest%%:*}"; rest="${rest#*:}" ;;
+            *) part="$rest"; rest="" ;;
+        esac
+        merge_ld_entry "$part"
+    done
+}
+for ENTRY in ${ENV_PAIRS[@]+"${ENV_PAIRS[@]}"}; do
+    case "$ENTRY" in
+        LD_LIBRARY_PATH=*) merge_ld_list "${ENTRY#LD_LIBRARY_PATH=}" ;;
+    esac
+done
+for DIR in \
+    /.singularity.d/libs \
+    /usr/local/nvidia/lib \
+    /usr/local/nvidia/lib64 \
+    /usr/local/cuda/lib64 \
+    /opt/rocm/lib \
+    /opt/rocm/lib64 \
+    /opt/intel/oneapi/compiler/latest/lib \
+    /opt/intel/oneapi/compiler/latest/lib/intel64 \
+    /opt/intel/oneapi/mpi/latest/lib \
+    /opt/intel/oneapi/mpi/latest/lib/release \
+    /opt/intel/oneapi/tbb/latest/lib \
+    /opt/intel/oneapi/mkl/latest/lib; do
+    [ -d "$DIR" ] || continue
+    merge_ld_entry "$DIR"
+done
+if [ -n "${ONEAPI_ROOT:-}" ]; then
+    case "$ONEAPI_ROOT" in
+        /*)
+            for REL in \
+                compiler/latest/lib \
+                compiler/latest/lib/intel64 \
+                mpi/latest/lib \
+                mpi/latest/lib/release \
+                tbb/latest/lib \
+                mkl/latest/lib; do
+                if [ -d "$ONEAPI_ROOT/$REL" ]; then
+                    merge_ld_entry "$ONEAPI_ROOT/$REL"
+                fi
+            done
+            ;;
+    esac
+fi
+merge_ld_list "$BASE_LD_LIBRARY_PATH"
+declare -a FILTERED_ENV_PAIRS=()
+for ENTRY in ${ENV_PAIRS[@]+"${ENV_PAIRS[@]}"}; do
+    case "$ENTRY" in
+        LD_LIBRARY_PATH=*) continue ;;
+    esac
+    FILTERED_ENV_PAIRS+=("$ENTRY")
+done
+if [ -n "$MERGED_LD_LIBRARY_PATH" ]; then
+    FILTERED_ENV_PAIRS+=("LD_LIBRARY_PATH=$MERGED_LD_LIBRARY_PATH")
+fi
+ENV_PAIRS=(${FILTERED_ENV_PAIRS[@]+"${FILTERED_ENV_PAIRS[@]}"})
 
 HEARTBEAT_FILE="/run/computemcp-heartbeat"
 JOB_LOCK_FILE="/run/computemcp-job.lock"
@@ -9000,9 +9354,7 @@ v2_clean_start() {
     select_container_port
     setup_gpu_args
     check_port_free
-    if [ "${CUDA_VISIBLE_DEVICES+x}" = x ]; then
-        export APPTAINERENV_CUDA_VISIBLE_DEVICES="$CUDA_VISIBLE_DEVICES"
-    fi
+    export_vendor_visibility_env
     local RUNTIME_DIR="$STATE/runtime"
     mkdir -p "$RUNTIME_DIR/run" "$RUNTIME_DIR/tmp"
     publish_runtime_port "$RUNTIME_DIR"
@@ -9080,9 +9432,7 @@ v2_fakeroot_start() {
     select_container_port
     setup_gpu_args
     check_port_free
-    if [ "${CUDA_VISIBLE_DEVICES+x}" = x ]; then
-        export APPTAINERENV_CUDA_VISIBLE_DEVICES="$CUDA_VISIBLE_DEVICES"
-    fi
+    export_vendor_visibility_env
     check_sandbox_arch "$WRITABLE_SANDBOX"
     local RUNTIME_DIR="$STATE/runtime"
     mkdir -p "$RUNTIME_DIR/run"

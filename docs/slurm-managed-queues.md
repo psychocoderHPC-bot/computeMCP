@@ -1665,20 +1665,38 @@ The additive request fields are available on private managed
   the image or the mounted workspace/home. There is no command registry and no
   TOML change. The canonical base64 run payload is bounded to 16 KiB.
 - `env`: optional string map applied only to the command. Keys starting with
-  `COMPUTEMCP_`, keys `PATH`, `BASH_ENV`, `ENV`, `BASHOPTS`, `SHELLOPTS`,
+  `COMPUTEMCP_`, keys `BASH_ENV`, `ENV`, `BASHOPTS`, `SHELLOPTS`,
   `IFS`, `CDPATH`, `GLOBIGNORE`, `PS4`, `PROMPT_COMMAND`, `LD_PRELOAD` and
   `LD_AUDIT`, and NUL/CR values are rejected; `LD_LIBRARY_PATH` remains
-  allowed for staged shared libraries. Docker headless runs stage the remaining
-  variables and apply them only after dropping to the container user.
-  Apptainer fakeroot headless runs execute as UID 0 inside the fakeroot user
-  namespace; the data-mount verifier runs in the clean container environment,
-  then the saved command environment is applied only for the user process,
-  stripping any
-  Apptainer-injected `LD_PRELOAD`, `FAKEROOT*` (including `FAKEROOTFUID`, `FAKEROOTFGID`, `FAKEROOTSUID`, `FAKEROOTSGID`), `FAKED_MODE` and stale
-  sudo-fakeroot marker variables while preserving `PATH`,
-  `CUDA_VISIBLE_DEVICES` and a valid `LD_LIBRARY_PATH`; writes under the
-  container root persist in the writable sandbox, so use clean root mode when
-  disposable container writes are required.  Dropbear starts under a minimal
+  allowed for staged shared libraries. `PATH` is allowed only as a
+  colon-separated list of absolute normalized directories (empty, relative,
+  `.`/`..`, duplicate-slash and trailing-slash entries are rejected); module
+  entries are prepended to the fixed container system directories so shell and
+  wrapper tools stay reachable. Module/MPI variables such as `LIBRARY_PATH`,
+  `CPATH`, `CMAKE_PREFIX_PATH`, `PKG_CONFIG_PATH`, `MANPATH`, `MODULEPATH`,
+  `OMPI_*`, `PMI_*` and `SLURM_*` are accepted, so host module-system setup
+  (including MPI) can be passed explicitly without copying the whole host
+  environment. Docker/Podman headless runs stage the remaining variables and
+  apply them only after dropping to the container user; their clean `env -i`
+  exec rebuilds `LD_LIBRARY_PATH` with the same explicit-entry, existing GPU
+  directory and container-base merge order. Apptainer fakeroot and clean
+  headless runs execute as UID 0 inside the fakeroot user namespace and always
+  pass `--cleanenv`; the data-mount verifier runs first in the clean container
+  environment, then the saved command environment is applied only for the user
+  process through a fixed POSIX `/bin/sh` launcher, stripping any
+  Apptainer-injected `LD_PRELOAD`, `LD_AUDIT`, `FAKEROOT*` (including `FAKEROOTFUID`, `FAKEROOTFGID`, `FAKEROOTSUID`, `FAKEROOTSGID`), `FAKED_MODE` and stale
+  sudo-fakeroot marker variables. Because `--cleanenv` discards
+  `LD_LIBRARY_PATH`, the launcher rebuilds it at exec time by merging explicit
+  job entries first, then existing container GPU runtime directories
+  (`/.singularity.d/libs`, NVIDIA `/usr/local/nvidia/lib*` and
+  `/usr/local/cuda/lib64`, AMD `/opt/rocm/lib*`, Intel oneAPI directories under
+  `/opt/intel/oneapi` or `$ONEAPI_ROOT`) and finally the clean container base
+  value, dropping empty/relative entries and deduplicating. Host device
+  visibility variables `CUDA_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES`,
+  `ROCR_VISIBLE_DEVICES`, `GPU_DEVICE_ORDINAL`, `ZE_AFFINITY_MASK`,
+  `ONEAPI_DEVICE_SELECTOR` and `SYCL_DEVICE_FILTER` are forwarded when set;
+  writes under the container root persist in the writable sandbox, so use clean
+  root mode when disposable container writes are required.  Dropbear starts under a minimal
   `/usr/bin/fakeroot` wrapper for login/setuid/account switching in the
   root-mapped user namespace without subuid mappings; the configured login
   shell and SFTP subsystem wrapper strip fakeroot variables and run clean.

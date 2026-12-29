@@ -4461,7 +4461,6 @@ def _verify_environment_manifest(settings, *, require_exists):
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}\Z")
 _RUN_ENV_FORBIDDEN_KEYS = frozenset(
     {
-        "PATH",
         "BASH_ENV",
         "ENV",
         "BASHOPTS",
@@ -4475,6 +4474,20 @@ _RUN_ENV_FORBIDDEN_KEYS = frozenset(
         "LD_AUDIT",
     }
 )
+def _run_env_path_value_valid(value: str) -> bool:
+    """Validate a module-derived PATH as absolute, normalized directories."""
+    if not value or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        return False
+    for part in value.split(":"):
+        if not part.startswith("/") or part == "/" or part.endswith("/"):
+            return False
+        if "//" in part or any(
+            segment in (".", "..") for segment in part.split("/")[1:]
+        ):
+            return False
+    return True
+
+
 _LOG_TAIL_BYTES = 32768
 _RUN_PAYLOAD_B64_MAX = 16384
 _LOG_RESULT_BYTES = 4096
@@ -4658,6 +4671,7 @@ def _validate_workspace_and_run_settings(settings, *, data_mounts=None):
                 or not isinstance(value, str)
                 or "\x00" in value
                 or "\r" in value
+                or (key == "PATH" and not _run_env_path_value_valid(value))
             ):
                 raise RequestRejected("invalid_settings")
         cwd = payload.get("cwd")

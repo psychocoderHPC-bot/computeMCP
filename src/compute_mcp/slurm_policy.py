@@ -115,7 +115,6 @@ WORKSPACE_MOUNT_PATH = "/computemcp/workspace"
 _RUN_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 _RUN_ENV_FORBIDDEN_KEYS = frozenset(
     {
-        "PATH",
         "BASH_ENV",
         "ENV",
         "BASHOPTS",
@@ -129,6 +128,22 @@ _RUN_ENV_FORBIDDEN_KEYS = frozenset(
         "LD_AUDIT",
     }
 )
+
+
+def _run_env_path_value_valid(value: str) -> bool:
+    """Validate a module-derived PATH as absolute, normalized directories."""
+    if not value or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        return False
+    for part in value.split(":"):
+        if not part.startswith("/") or part == "/" or part.endswith("/"):
+            return False
+        if "//" in part or any(
+            segment in (".", "..") for segment in part.split("/")[1:]
+        ):
+            return False
+    return True
+
+
 _RUN_CWD_RE = re.compile(r"^/[A-Za-z0-9._/@+=-]*$")
 #: Base64-encoded RUN_PAYLOAD setting bound.  Keep it below the generic
 #: 32 KiB single-setting limit so other managed settings fit the 48 KiB total.
@@ -4162,6 +4177,10 @@ def _validate_run_features(request: PlanInput) -> dict[str, object]:
             raise _invalid_request("invalid env variable name")
         if not isinstance(value, str) or "\x00" in value or "\r" in value:
             raise _invalid_request("env values must be safe strings")
+        if key == "PATH" and not _run_env_path_value_valid(value):
+            raise _invalid_request(
+                "PATH must be a colon-separated list of absolute directories"
+            )
         total_env += len(key) + len(value)
         if len(value) > 2048 or total_env > 8192:
             raise _invalid_request("env is too large")

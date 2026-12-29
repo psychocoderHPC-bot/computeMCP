@@ -643,13 +643,29 @@ where present; inherited `APPTAINER_BIND`, `APPTAINER_BINDPATH`,
 `SINGULARITY_BIND` and `SINGULARITY_BINDPATH` are stripped before any
 Apptainer invocation, while required home, GPU, `/run`, `/tmp` and runtime
 mounts stay in place. Headless Apptainer runs load the validated run spec
-before building the environment and pass `HOME`, `PATH`, `CUDA_VISIBLE_DEVICES`
-and all user `run.env` entries (for example `STATUS_FILE` and `STATUS_TOKEN`)
-through the in-container `env -u ... KEY=VALUE ...` command wrapper instead of
-Apptainer `--env`/`APPTAINERENV_` translation; this preserves explicit
-variables under `--cleanenv` and avoids Apptainer's refused `HOME`/`PATH`
-override warnings. No `nosymfollow` option or extra bind environment is added;
-ordinary symlinks inside the dataset keep their container-visible semantics.
+before building the environment and pass `HOME`, `PATH`, forwarded host device
+visibility variables (`CUDA_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES`,
+`ROCR_VISIBLE_DEVICES`, `GPU_DEVICE_ORDINAL`, `ZE_AFFINITY_MASK`,
+`ONEAPI_DEVICE_SELECTOR`, `SYCL_DEVICE_FILTER`) and all user `run.env` entries
+(for example `STATUS_FILE`, `STATUS_TOKEN`, module/MPI variables and a
+validated absolute-directory `PATH`) through a fixed in-container POSIX
+`/bin/sh` launcher instead of Apptainer `--env`/`APPTAINERENV_` translation
+(Docker/Podman headless runs merge `LD_LIBRARY_PATH` in the same explicit,
+existing-GPU-directory, container-base order before applying their clean
+`env -i` environment). This preserves explicit variables under `--cleanenv`
+and avoids Apptainer's refused `HOME`/`PATH` override warnings. Because `--cleanenv` drops the
+container `LD_LIBRARY_PATH` (including `/.singularity.d/libs` and GPU runtime
+staging), the launcher rebuilds it at exec time: explicit job entries first,
+then existing container directories for `/.singularity.d/libs`, NVIDIA, AMD
+ROCm and Intel oneAPI, then the clean container base value, with empty/relative
+entries dropped and duplicates removed. Module `PATH` entries are prepended to
+the fixed system directories. The data-mount verifier runs before this
+environment is applied and strips loader/fakeroot variables; `LD_PRELOAD`,
+`LD_AUDIT`, `COMPUTEMCP_*` and shell-init keys stay rejected. Host
+`provision-env` environment is not inherited across `--cleanenv` unless passed
+in the job `env` map or installed in the image. No `nosymfollow` option or
+extra bind environment is added; ordinary symlinks inside the dataset keep
+their container-visible semantics.
 
 **Headless working directory.** `computemcp-container.sh run` accepts a
 headless `cwd` equal to or beneath `/home/<container_user>`,
@@ -1155,7 +1171,10 @@ the shared home, so `COMPUTEMCP_CLEAN_HOME` on a shared job is rejected.
   `LD_PRELOAD`, `FAKEROOT*` (including `FAKEROOTFUID`, `FAKEROOTFGID`, `FAKEROOTSUID`, `FAKEROOTSGID`), `FAKED_MODE` and stale sudo-fakeroot marker
   variables and run without a global libfakeroot preload while preserving
   `PATH`, `CUDA_VISIBLE_DEVICES` and a valid
-  `LD_LIBRARY_PATH`.  `configure` installs a non-setuid `/usr/local/bin/sudo`
+  `LD_LIBRARY_PATH`; Apptainer headless runs use `--cleanenv` and a fixed
+  `/bin/sh` launcher that rebuilds `LD_LIBRARY_PATH` from explicit job entries,
+  existing GPU runtime directories and the clean container base value (see the
+  data-mount and GPU vendor sections).  `configure` installs a non-setuid `/usr/local/bin/sudo`
   shim into the sandbox.  Normal commands such as `sudo apt-get ...`,
   `sudo dpkg ...`, `sudo gpg ...`, `sudo tee /etc/...` and `sudo chown ...`
   run under a short-lived `/usr/bin/fakeroot` environment.  The shim accepts
@@ -1306,8 +1325,10 @@ so a fakeroot instance is not torn down with a transient step.
 ## GPU vendors
 
 `gpus` is a comma list drawn from `nvidia`, `amd`, `intel`.  The Apptainer path
-adds `--nv` for NVIDIA and binds `/dev/kfd` (AMD) and `/dev/dri` (AMD/Intel).
-The Docker path adds `--gpus all` for NVIDIA, `/dev/kfd` plus
+adds `--nv` for NVIDIA, `--rocm` plus `/dev/kfd` (AMD when present), binds
+`/dev/dri` (AMD/Intel) and binds `/opt/intel/oneapi` read-only for Intel when
+present.  Headless `--cleanenv` runs reconstruct `LD_LIBRARY_PATH` with the
+container GPU runtime directories when they exist.  The Docker path adds `--gpus all` for NVIDIA, `/dev/kfd` plus
 `seccomp=unconfined` for AMD, and `/dev/dri` for AMD/Intel.  With Podman, NVIDIA
 devices come from CDI (`nvidia.com/gpu=all`).  The helper reports
 and skips a vendor whose device node is missing.  Devices are shared; these

@@ -2166,8 +2166,20 @@ def test_apptainer_headless_wrapper_propagates_run_env_without_apptainer_env(
         if item.startswith(("HOME=", "STATUS_FILE=", "STATUS_TOKEN="))
     ]
     wrapper = argv[image_index + 1 : -1]
-    assert wrapper[0] == "env", wrapper
-    assert "-u" in wrapper and "FAKEROOTKEY" in wrapper
+    assert wrapper[0:2] == ["/bin/sh", "-c"], wrapper
+    assert wrapper[3] == "computemcp-run-env", wrapper
+    prelude = wrapper[2]
+    assert "unset LD_PRELOAD" in prelude
+    assert "FAKEROOTKEY" in prelude
+    assert "unset LD_AUDIT" in prelude or "LD_AUDIT" in prelude
+    env_count = int(wrapper[4])
+    dir_count = int(wrapper[5])
+    dirs = wrapper[6 : 6 + dir_count]
+    env_args = wrapper[6 + dir_count :]
+    assert len(env_args) == env_count, (env_count, env_args)
+    assert "/.singularity.d/libs" in dirs
+    assert "/opt/rocm/lib" in dirs
+    assert "/opt/intel/oneapi/mpi/latest/lib" in dirs
     for item in (
         "HOME=/home/ubuntu",
         "USER=ubuntu",
@@ -2177,7 +2189,7 @@ def test_apptainer_headless_wrapper_propagates_run_env_without_apptainer_env(
         "STATUS_TOKEN=token-123",
         "CUSTOM=hello world",
     ):
-        assert item in wrapper, (item, wrapper)
+        assert item in env_args, (item, env_args)
     assert "APPTAINERENV_HOME" not in " ".join(argv)
 
 
@@ -2217,21 +2229,409 @@ def test_apptainer_headless_data_verifier_clean_env_preserves_ld_library_path(
     # saved user environment is applied only after its exec branch.
     assert user_cmd[0] == "/bin/sh"
     assert user_cmd[1] == "-c"
+    verifier = user_cmd[2]
+    assert "unset LD_LIBRARY_PATH LD_PRELOAD LD_AUDIT LD_DEBUG" in verifier
     verify_index = user_cmd.index("computemcp-verify-mounts")
     assert verify_index > 1
     assert user_cmd[verify_index + 1] == "exec"
-    env_index = user_cmd.index("env")
-    assert env_index > user_cmd.index(dest + "/subdir")
+    wrapper_index = user_cmd.index("computemcp-run-env")
+    assert wrapper_index > user_cmd.index(dest + "/subdir")
     for assignment in (
         "HOME=/home/ubuntu",
         "LD_LIBRARY_PATH=/computemcp/workspace/lib",
         "CUSTOM=hello world",
     ):
-        assert assignment not in user_cmd[:env_index]
-        assert assignment in user_cmd[env_index:]
-    assert "-u" in user_cmd[env_index:]
-    assert "FAKEROOTKEY" in user_cmd[env_index:]
+        assert assignment not in user_cmd[:wrapper_index]
+        assert assignment in user_cmd[wrapper_index:]
+    prelude = user_cmd[wrapper_index - 1]
+    assert "unset LD_PRELOAD" in prelude
+    assert "FAKEROOTKEY" in prelude
     assert user_cmd[-1] == "/bin/true"
+
+
+def _extract_bash_function(name: str) -> str:
+    text = CONTAINER.read_text(encoding="utf-8")
+    start = text.index(f"{name}() {{\n")
+    end = text.index("\n}\n", start) + 3
+    return text[start:end]
+
+
+def _run_apptainer_prelude(
+    dirs: list[Path | str],
+    env_args: list[str],
+    command: list[str],
+    *,
+    base_env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess:
+    prelude = _extract_shell_block(
+        CONTAINER, "APPTAINER_RUN_ENV_PRELUDE"
+    )
+    argv = [
+        "/bin/sh",
+        "-c",
+        prelude,
+        "computemcp-run-env",
+        str(len(env_args)),
+        str(len(dirs)),
+        *[str(item) for item in dirs],
+        *env_args,
+        *command,
+    ]
+    env = {"PATH": "/usr/bin:/bin"}
+    if base_env:
+        env.update(base_env)
+    return subprocess.run(
+        argv,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+
+
+def _env_output(result: subprocess.CompletedProcess) -> dict[str, str]:
+    assert result.returncode == 0, result.stderr
+    parsed: dict[str, str] = {}
+    for line in result.stdout.splitlines():
+        if "=" in line:
+            key, value = line.split("=", 1)
+            parsed[key] = value
+    return parsed
+
+
+def test_apptainer_headless_prelude_merges_ld_library_path(tmp_path):
+    gpu_dir = tmp_path / "gpu-lib"
+    gpu_dir.mkdir()
+    second_dir = tmp_path / "second-lib"
+    second_dir.mkdir()
+    missing_dir = tmp_path / "missing-lib"
+    file_candidate = tmp_path / "not-a-dir"
+    file_candidate.write_text("x", encoding="utf-8")
+    result = _run_apptainer_prelude(
+        [gpu_dir, missing_dir, file_candidate, second_dir, gpu_dir],
+        [
+            "LD_LIBRARY_PATH=/job/a::relative:/job/b:/job/a",
+            "CUSTOM=hello world",
+        ],
+        ["/usr/bin/env"],
+        base_env={"LD_LIBRARY_PATH": "/base/one:/job/b:/base/two"},
+    )
+    parsed = _env_output(result)
+    assert parsed["LD_LIBRARY_PATH"] == (
+        f"/job/a:/job/b:{gpu_dir}:{second_dir}:/base/one:/base/two"
+    )
+    assert parsed["CUSTOM"] == "hello world"
+
+
+def test_apptainer_headless_prelude_drops_relative_and_empty_base_entries(tmp_path):
+    gpu_dir = tmp_path / "gpu-lib"
+    gpu_dir.mkdir()
+    result = _run_apptainer_prelude(
+        [gpu_dir],
+        ["LD_LIBRARY_PATH=relative:/job/lib:"],
+        ["/usr/bin/env"],
+        base_env={"LD_LIBRARY_PATH": "relative/base::/base/lib"},
+    )
+    parsed = _env_output(result)
+    assert parsed["LD_LIBRARY_PATH"] == f"/job/lib:{gpu_dir}:/base/lib"
+
+
+def test_apptainer_headless_prelude_strips_forbidden_env(tmp_path):
+    result = _run_apptainer_prelude(
+        [],
+        [
+            "HOME=/home/ubuntu",
+            "STATUS=ok",
+            "LD_PRELOAD=/tmp/evil.so",
+            "LD_AUDIT=/tmp/evil-audit.so",
+            "FAKEROOTKEY=old",
+            "FAKEROOTFUID=1",
+            "FAKED_MODE=1",
+            "COMPUTEMCP_SUDO_FAKEROOT_ACTIVE=1",
+        ],
+        ["/usr/bin/env"],
+        base_env={
+            "LD_LIBRARY_PATH": "/base/lib",
+            "LD_PRELOAD": "/nonexistent-cleanenv-test.so",
+            "LD_AUDIT": "/nonexistent-cleanenv-audit.so",
+            "FAKEROOTSUID": "2",
+            "COMPUTEMCP_SUDO_FAKEROOT_ACTIVE": "1",
+        },
+    )
+    parsed = _env_output(result)
+    assert parsed["HOME"] == "/home/ubuntu"
+    assert parsed["STATUS"] == "ok"
+    assert parsed["LD_LIBRARY_PATH"] == "/base/lib"
+    for key in (
+        "LD_PRELOAD",
+        "LD_AUDIT",
+        "FAKEROOTKEY",
+        "FAKEROOTFUID",
+        "FAKEROOTSUID",
+        "FAKED_MODE",
+        "COMPUTEMCP_SUDO_FAKEROOT_ACTIVE",
+    ):
+        assert key not in parsed, (key, parsed)
+
+
+def test_apptainer_headless_prelude_propagates_module_mpi_env(tmp_path):
+    env_map = {
+        "PATH": "/opt/module/bin:/usr/bin",
+        "LD_LIBRARY_PATH": "/opt/module/lib",
+        "LIBRARY_PATH": "/opt/module/lib",
+        "CPATH": "/opt/module/include",
+        "CMAKE_PREFIX_PATH": "/opt/module",
+        "PKG_CONFIG_PATH": "/opt/module/lib/pkgconfig",
+        "MANPATH": "/opt/module/share/man",
+        "MODULEPATH": "/opt/module/modulefiles",
+        "OMPI_ALLOW_RUN_AS_ROOT": "1",
+        "PMIX_MCA_gds": "hash",
+        "SLURM_CPUS_PER_TASK": "2",
+    }
+    result = _run_apptainer_prelude(
+        [],
+        [f"{key}={value}" for key, value in env_map.items()],
+        ["/usr/bin/env"],
+    )
+    parsed = _env_output(result)
+    assert parsed["PATH"] == "/opt/module/bin:/usr/bin"
+    assert parsed["LD_LIBRARY_PATH"] == "/opt/module/lib"
+    for key, value in env_map.items():
+        if key in ("PATH", "LD_LIBRARY_PATH"):
+            continue
+        assert parsed[key] == value, (key, parsed)
+
+
+def test_gpu_lib_dir_candidates_cover_vendors():
+    function = _extract_bash_function("build_gpu_lib_dir_candidates")
+    script = (
+        "set -euo pipefail\n"
+        + function
+        + "\nbuild_gpu_lib_dir_candidates\n"
+        + "printf '%s\\n' \"${GPU_LIB_DIR_CANDIDATES[@]}\"\n"
+    )
+    result = subprocess.run(
+        ["bash", "-c", script], capture_output=True, text=True, timeout=10
+    )
+    assert result.returncode == 0, result.stderr
+    candidates = result.stdout.splitlines()
+    for expected in (
+        "/.singularity.d/libs",
+        "/usr/local/nvidia/lib",
+        "/usr/local/nvidia/lib64",
+        "/usr/local/cuda/lib64",
+        "/opt/rocm/lib",
+        "/opt/rocm/lib64",
+        "/opt/intel/oneapi/compiler/latest/lib",
+        "/opt/intel/oneapi/compiler/latest/lib/intel64",
+        "/opt/intel/oneapi/mpi/latest/lib",
+        "/opt/intel/oneapi/tbb/latest/lib",
+        "/opt/intel/oneapi/mkl/latest/lib",
+    ):
+        assert expected in candidates, (expected, candidates)
+
+
+def test_setup_gpu_args_vendor_flags_and_device_stubs(tmp_path):
+    host_helpers = (
+        _extract_bash_function("host_has_char_device")
+        + "\n"
+        + _extract_bash_function("host_has_dir")
+    )
+    setup = _extract_bash_function("setup_gpu_args")
+    real_probe = subprocess.run(
+        [
+            "bash",
+            "-c",
+            "set -euo pipefail\n"
+            + host_helpers
+            + "\nhost_has_char_device /dev/null && echo char-ok\n"
+            + "host_has_dir \"$1\" && echo dir-ok\n",
+            "_",
+            str(tmp_path),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert real_probe.returncode == 0, real_probe.stderr
+    assert real_probe.stdout.splitlines() == ["char-ok", "dir-ok"]
+
+    stubs = """
+host_has_char_device() { [ "$1" = /dev/kfd ] && [ "${STUB_KFD:-0}" = 1 ]; }
+host_has_dir() {
+    case "$1" in
+        /dev/dri) [ "${STUB_DRI:-0}" = 1 ] ;;
+        /opt/intel/oneapi) [ "${STUB_ONEAPI:-0}" = 1 ] ;;
+        *) [ -d "$1" ] ;;
+    esac
+}
+has_vendor() {
+    local wanted="$1" vendor
+    for vendor in ${VENDORS[@]+"${VENDORS[@]}"}; do
+        [ "$vendor" = "$wanted" ] && return 0
+    done
+    return 1
+}
+"""
+
+    def run_case(vendors, **stub_env):
+        vendor_tokens = " ".join(vendors)
+        script = (
+            "set -euo pipefail\n"
+            + stubs
+            + f"VENDORS=({vendor_tokens})\n"
+            + setup
+            + "\nsetup_gpu_args\n"
+            + 'if [ "${#GPU_ARGS[@]}" -gt 0 ]; then printf "%s\\n" "${GPU_ARGS[@]}"; fi\n'
+        )
+        env = {"PATH": "/usr/bin:/bin"}
+        env.update({key: str(value) for key, value in stub_env.items()})
+        result = subprocess.run(
+            ["bash", "-c", script],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert result.returncode == 0, result.stderr
+        return result.stdout.splitlines(), result.stderr
+
+    args, _ = run_case([])
+    assert args == []
+    args, _ = run_case(["nvidia"])
+    assert args == ["--nv"]
+    args, _ = run_case(["amd"], STUB_KFD=1, STUB_DRI=1)
+    assert args == ["--rocm", "--bind", "/dev/kfd", "--bind", "/dev/dri"]
+    args, stderr = run_case(["amd"], STUB_KFD=0, STUB_DRI=0)
+    assert args == []
+    assert "/dev/kfd is absent" in stderr
+    assert "/dev/dri is absent" in stderr
+    args, _ = run_case(["amd"], STUB_KFD=1, STUB_DRI=0)
+    assert args == ["--rocm", "--bind", "/dev/kfd"]
+    args, _ = run_case(["intel"], STUB_DRI=1, STUB_ONEAPI=1)
+    assert args == [
+        "--bind",
+        "/dev/dri",
+        "--bind",
+        "/opt/intel/oneapi:/opt/intel/oneapi:ro",
+    ]
+    args, _ = run_case(["intel"], STUB_DRI=1, STUB_ONEAPI=0)
+    assert args == ["--bind", "/dev/dri"]
+    args, _ = run_case(["intel"], STUB_DRI=0, STUB_ONEAPI=1)
+    assert args == ["--bind", "/opt/intel/oneapi:/opt/intel/oneapi:ro"]
+
+
+def test_apptainer_headless_run_env_merges_module_path_and_vendor_vars(tmp_path):
+    log = tmp_path / "apptainer.log"
+    env = _apptainer_env(tmp_path, log)
+    sandbox = _make_apptainer_headless_sandbox(tmp_path / "runtime")
+    state = Path(env["COMPUTEMCP_STATE_DIR"])
+    (state / "run.argv").write_bytes(b"/bin/true\x00")
+    (state / "run.env").write_bytes(
+        b"PATH=/opt/openmpi/bin:/usr/bin\x00"
+        b"LD_LIBRARY_PATH=/opt/openmpi/lib\x00"
+        b"OMPI_ALLOW_RUN_AS_ROOT=1\x00"
+    )
+    (state / "run.cwd").write_text("/home/ubuntu\n", encoding="utf-8")
+    env.update(
+        {
+            "COMPUTEMCP_SANDBOX_DIR": str(sandbox),
+            "COMPUTEMCP_RUN_MODE": "headless",
+            "COMPUTEMCP_JOB_KIND": "private",
+            "HIP_VISIBLE_DEVICES": "1",
+            "ROCR_VISIBLE_DEVICES": "0",
+            "GPU_DEVICE_ORDINAL": "0",
+            "ZE_AFFINITY_MASK": "0",
+            "ONEAPI_DEVICE_SELECTOR": "level_zero:0",
+            "SYCL_DEVICE_FILTER": "opencl:gpu",
+        }
+    )
+    env.pop("CUDA_VISIBLE_DEVICES", None)
+    result = subprocess.run(
+        ["bash", str(CONTAINER), "run"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    execs = [
+        entry
+        for entry in _runtime_log(log)
+        if entry["argv"] and entry["argv"][0] == "exec"
+    ]
+    assert len(execs) == 1, execs
+    argv = execs[0]["argv"]
+    assert "--cleanenv" in argv
+    image_index = argv.index(str(sandbox))
+    wrapper = argv[image_index + 1 : -1]
+    assert wrapper[3] == "computemcp-run-env", wrapper
+    dir_count = int(wrapper[5])
+    env_count = int(wrapper[4])
+    env_args = wrapper[6 + dir_count :]
+    assert len(env_args) == env_count
+    assert (
+        "PATH=/opt/openmpi/bin:/usr/bin:/usr/local/sbin:/usr/local/bin:"
+        "/usr/sbin:/sbin:/bin"
+    ) in env_args
+    for expected in (
+        "LD_LIBRARY_PATH=/opt/openmpi/lib",
+        "OMPI_ALLOW_RUN_AS_ROOT=1",
+        "HIP_VISIBLE_DEVICES=1",
+        "ROCR_VISIBLE_DEVICES=0",
+        "GPU_DEVICE_ORDINAL=0",
+        "ZE_AFFINITY_MASK=0",
+        "ONEAPI_DEVICE_SELECTOR=level_zero:0",
+        "SYCL_DEVICE_FILTER=opencl:gpu",
+    ):
+        assert expected in env_args, (expected, env_args)
+
+
+def test_verify_data_mount_script_restores_base_ld_only_on_exec(tmp_path):
+    mountinfo = tmp_path / "mountinfo"
+    script_text = _verifier_test_script(
+        tmp_path, mountinfo, tmp_path / "verify.sh"
+    )
+    stat_bin = _fake_stat_bin(tmp_path)
+    raw_dest = "/mnt/computemcp/input"
+    escaped = raw_dest
+    expected = "650:100"
+    mountinfo.write_text(
+        "10 1 8:1 / / rw - rootfs rootfs rw\n"
+        f"11 10 8:1 / {escaped} ro,relatime - ext4 /dev/loop0 ro\n",
+        encoding="utf-8",
+    )
+    env = {
+        "PATH": str(stat_bin) + ":/usr/bin:/bin",
+        "FAKE_STAT_VALUE": expected,
+        "LD_LIBRARY_PATH": "/base/container/lib",
+        "LD_PRELOAD": "/nonexistent-verifier-test.so",
+    }
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    result = subprocess.run(
+        [
+            "/bin/sh",
+            "-c",
+            script_text,
+            "computemcp-verify-mounts",
+            "exec",
+            "1",
+            "ro",
+            expected,
+            raw_dest,
+            escaped,
+            str(cwd),
+            "/usr/bin/env",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "LD_LIBRARY_PATH=/base/container/lib" in result.stdout.splitlines()
+    assert "LD_PRELOAD=" not in result.stdout
 
 
 def test_apptainer_writable_sandbox_prepares_missing_data_destinations(tmp_path):

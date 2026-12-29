@@ -91,8 +91,13 @@ def test_container_runtime_capabilities_match_config_and_shell() -> None:
     assert app_caps["root_mode_flag"] == "--fakeroot"
     assert app_caps["build_locations"] == ("login", "compute")
     assert app_caps["nvidia_gpu_args"] == ("--nv",)
-    assert app_caps["amd_gpu_args"] == ("--bind", "/dev/kfd")
-    assert app_caps["intel_gpu_args"] == ("--bind", "/dev/dri")
+    assert app_caps["amd_gpu_args"] == ("--rocm", "--bind", "/dev/kfd")
+    assert app_caps["intel_gpu_args"] == (
+        "--bind",
+        "/dev/dri",
+        "--bind",
+        "/opt/intel/oneapi:/opt/intel/oneapi:ro",
+    )
     assert app_caps["cpu_limit_flag"] is None
     assert app_caps["memory_limit_flag"] is None
     assert not app_caps["requires_concrete_container_port"]

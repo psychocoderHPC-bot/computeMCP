@@ -1149,10 +1149,19 @@ explicit local/recipe mode rejects conflicting request overrides.
   minimal `/usr/bin/fakeroot` wrapper for
   login/setuid/account switching in the root-mapped user namespace without
   subuid mappings; the configured login shell, SFTP subsystem wrapper and
-  headless commands strip `LD_PRELOAD`, `FAKEROOT*` (including `FAKEROOTFUID`, `FAKEROOTFGID`, `FAKEROOTSUID`, `FAKEROOTSGID`), `FAKED_MODE` and stale
+  headless commands strip `LD_PRELOAD`, `LD_AUDIT`, `FAKEROOT*` (including `FAKEROOTFUID`, `FAKEROOTFGID`, `FAKEROOTSUID`, `FAKEROOTSGID`), `FAKED_MODE` and stale
   sudo-fakeroot marker variables and run without a global libfakeroot preload
   while preserving `PATH`, `CUDA_VISIBLE_DEVICES` and a valid
-  `LD_LIBRARY_PATH`.
+  `LD_LIBRARY_PATH`. Apptainer headless jobs keep `--cleanenv` and use a fixed
+  POSIX `/bin/sh` launcher that rebuilds `LD_LIBRARY_PATH` at exec time from
+  explicit job entries, existing GPU runtime directories
+  (`/.singularity.d/libs`, NVIDIA, AMD ROCm and Intel oneAPI paths) and the
+  clean container base value; host module/MPI variables and a validated
+  absolute-directory `PATH` can be passed through the headless `env` map, and
+  host device visibility variables (`CUDA_VISIBLE_DEVICES`,
+  `HIP_VISIBLE_DEVICES`, `ROCR_VISIBLE_DEVICES`, `GPU_DEVICE_ORDINAL`,
+  `ZE_AFFINITY_MASK`, `ONEAPI_DEVICE_SELECTOR`, `SYCL_DEVICE_FILTER`) are
+  forwarded when set.
   `configure` installs a non-setuid `/usr/local/bin/sudo` shim for normal
   package and ownership commands (`sudo apt-get`, `sudo dpkg`, `sudo gpg`,
   `sudo tee /etc/...`, `sudo chown ...`), which run under a short-lived
