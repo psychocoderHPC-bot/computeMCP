@@ -9,20 +9,26 @@ semantic versioning.
 ### Fixed
 
 - Apptainer headless jobs now keep working GPU runtime paths under
-  `--cleanenv`: the in-container command launcher is a fixed POSIX `/bin/sh`
-  prelude that rebuilds `LD_LIBRARY_PATH` from explicit job entries, existing
-  container GPU directories (`/.singularity.d/libs`, NVIDIA, AMD ROCm and
-  Intel oneAPI) and the clean container base value; Docker/Podman headless
-  runs apply the same merge before their clean `env -i` exec. The wrapper
-  preserves `--pwd`/data-mount verifier ordering, stripping `LD_PRELOAD`,
-  `LD_AUDIT`,
-  `FAKEROOT*`, `FAKED_MODE` and the sudo-fakeroot marker, and forwarding host
-  device visibility variables for NVIDIA, AMD and Intel. Apptainer AMD now also
-  passes `--rocm`, Intel binds `/opt/intel/oneapi` read-only when present, and
-  the headless `env` map accepts module/MPI variables plus a validated
-  colon-separated absolute-directory `PATH` merged ahead of fixed container
-  system directories. The live Apptainer CI matrix verifies pulling a host
-  `environment-modules` OpenMPI environment into a clean container.
+  `--cleanenv` (which clears the host environment while preserving the
+  image/definition environment): the in-container command launcher is a fixed
+  POSIX `/bin/sh` prelude that rebuilds `LD_LIBRARY_PATH` from explicit job
+  entries, existing container GPU directories (`/.singularity.d/libs`, NVIDIA,
+  AMD ROCm and Intel oneAPI) and the preserved base value, and merges `PATH`
+  from module entries, existing GPU tool bin directories, base `PATH` and
+  fixed system directories; Docker/Podman headless runs apply the same merges,
+  strip forbidden loader/fakeroot keys, and honor an explicit job `ONEAPI_ROOT`
+  before their clean `env -i` exec. The wrapper preserves `--pwd`/data-mount
+  verifier ordering, stripping `LD_PRELOAD`, `LD_AUDIT`, `FAKEROOT*`,
+  `FAKED_MODE` and the sudo-fakeroot marker, and forwarding host device
+  visibility variables for NVIDIA, AMD and Intel (including Docker/Podman
+  interactive containers). Apptainer AMD uses `--rocm` without duplicate
+  device binds, Intel uses `/dev/dri` only (GPU libraries/tools come from the
+  image/workspace/data; no automatic host `/opt/intel/oneapi` bind that could
+  fail or mask image content), and the headless `env` map accepts module/MPI
+  variables (64 entries / 2048 bytes/value / 8192 bytes total) plus a validated
+  colon-separated absolute-directory `PATH`. The live Apptainer CI matrix
+  verifies pulling a host `environment-modules` OpenMPI environment into a
+  clean container.
 
 ### Changed
 

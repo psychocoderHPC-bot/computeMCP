@@ -2174,22 +2174,27 @@ def test_apptainer_headless_wrapper_propagates_run_env_without_apptainer_env(
     assert "unset LD_AUDIT" in prelude or "LD_AUDIT" in prelude
     env_count = int(wrapper[4])
     dir_count = int(wrapper[5])
-    dirs = wrapper[6 : 6 + dir_count]
-    env_args = wrapper[6 + dir_count :]
+    bin_count = int(wrapper[6])
+    dirs = wrapper[7 : 7 + dir_count]
+    bins = wrapper[7 + dir_count : 7 + dir_count + bin_count]
+    env_args = wrapper[7 + dir_count + bin_count :]
     assert len(env_args) == env_count, (env_count, env_args)
     assert "/.singularity.d/libs" in dirs
     assert "/opt/rocm/lib" in dirs
     assert "/opt/intel/oneapi/mpi/latest/lib" in dirs
+    assert "/usr/local/cuda/bin" in bins
+    assert "/opt/rocm/bin" in bins
+    assert "/opt/intel/oneapi/compiler/latest/bin" in bins
     for item in (
         "HOME=/home/ubuntu",
         "USER=ubuntu",
         "LOGNAME=ubuntu",
-        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
         "STATUS_FILE=/tmp/computemcp-status.json",
         "STATUS_TOKEN=token-123",
         "CUSTOM=hello world",
     ):
         assert item in env_args, (item, env_args)
+    assert not any(item.startswith("PATH=") for item in env_args)
     assert "APPTAINERENV_HOME" not in " ".join(argv)
 
 
@@ -2261,11 +2266,13 @@ def _run_apptainer_prelude(
     env_args: list[str],
     command: list[str],
     *,
+    bin_dirs: list[Path | str] | None = None,
     base_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess:
     prelude = _extract_shell_block(
         CONTAINER, "APPTAINER_RUN_ENV_PRELUDE"
     )
+    bins = list(bin_dirs or [])
     argv = [
         "/bin/sh",
         "-c",
@@ -2273,7 +2280,9 @@ def _run_apptainer_prelude(
         "computemcp-run-env",
         str(len(env_args)),
         str(len(dirs)),
+        str(len(bins)),
         *[str(item) for item in dirs],
+        *[str(item) for item in bins],
         *env_args,
         *command,
     ]
@@ -2394,12 +2403,115 @@ def test_apptainer_headless_prelude_propagates_module_mpi_env(tmp_path):
         ["/usr/bin/env"],
     )
     parsed = _env_output(result)
-    assert parsed["PATH"] == "/opt/module/bin:/usr/bin"
+    assert parsed["PATH"].startswith("/opt/module/bin:/usr/bin")
+    for directory in (
+        "/usr/local/sbin",
+        "/usr/local/bin",
+        "/usr/sbin",
+        "/sbin",
+    ):
+        assert directory in parsed["PATH"].split(":"), parsed["PATH"]
     assert parsed["LD_LIBRARY_PATH"] == "/opt/module/lib"
     for key, value in env_map.items():
         if key in ("PATH", "LD_LIBRARY_PATH"):
             continue
         assert parsed[key] == value, (key, parsed)
+
+
+def test_apptainer_headless_prelude_merges_vendor_path_and_base(tmp_path):
+    vendor_bin = tmp_path / "vendor-bin"
+    vendor_bin.mkdir()
+    second_vendor_bin = tmp_path / "second-vendor-bin"
+    second_vendor_bin.mkdir()
+    missing_bin = tmp_path / "missing-bin"
+    vendor_file = tmp_path / "not-a-bin-dir"
+    vendor_file.write_text("x", encoding="utf-8")
+    result = _run_apptainer_prelude(
+        [],
+        [
+            "PATH=/module/bin::relative:/module/bin2:/module/bin",
+            "CUSTOM=hello world",
+        ],
+        ["/usr/bin/env"],
+        bin_dirs=[
+            vendor_bin,
+            missing_bin,
+            vendor_file,
+            second_vendor_bin,
+            vendor_bin,
+        ],
+        base_env={"PATH": "/base/bin:/module/bin2"},
+    )
+    parsed = _env_output(result)
+    expected_prefix = (
+        f"/module/bin:/module/bin2:{vendor_bin}:{second_vendor_bin}"
+        ":/base/bin"
+    )
+    assert parsed["PATH"].startswith(expected_prefix), parsed["PATH"]
+    parts = parsed["PATH"].split(":")
+    for fixed in (
+        "/usr/local/sbin",
+        "/usr/local/bin",
+        "/usr/sbin",
+        "/usr/bin",
+        "/sbin",
+        "/bin",
+    ):
+        assert fixed in parts, (fixed, parsed["PATH"])
+    assert parts.count("/module/bin") == 1
+    assert parts.count("/module/bin2") == 1
+    assert "relative" not in parts
+    assert "" not in parts
+
+
+def test_apptainer_headless_prelude_unsets_ld_library_path_without_entries(
+    tmp_path,
+):
+    for base_env in (
+        {"PATH": "/usr/bin:/bin"},
+        {"PATH": "/usr/bin:/bin", "LD_LIBRARY_PATH": "relative:"},
+    ):
+        result = _run_apptainer_prelude(
+            [],
+            [],
+            ["/usr/bin/env"],
+            base_env=base_env,
+        )
+        parsed = _env_output(result)
+        assert "LD_LIBRARY_PATH" not in parsed, parsed
+
+
+def test_apptainer_headless_prelude_expands_job_oneapi_root(tmp_path):
+    oneapi_root = tmp_path / "oneapi"
+    lib_dir = oneapi_root / "compiler" / "latest" / "lib" / "intel64"
+    lib_dir.mkdir(parents=True)
+    bin_dir = oneapi_root / "compiler" / "latest" / "bin"
+    bin_dir.mkdir(parents=True)
+    result = _run_apptainer_prelude(
+        [],
+        [f"ONEAPI_ROOT={oneapi_root}", "LD_LIBRARY_PATH=/job/lib"],
+        ["/usr/bin/env"],
+        base_env={
+            "PATH": "/usr/bin:/bin",
+            "ONEAPI_ROOT": "/base-oneapi-root",
+        },
+    )
+    parsed = _env_output(result)
+    assert parsed["ONEAPI_ROOT"] == str(oneapi_root)
+    lib_base = oneapi_root / "compiler" / "latest" / "lib"
+    ld_parts = parsed["LD_LIBRARY_PATH"].split(":")
+    assert ld_parts[:3] == ["/job/lib", str(lib_base), str(lib_dir)]
+    assert parsed["PATH"].split(":")[0] == str(bin_dir)
+
+
+def test_apptainer_headless_prelude_custom_rel_oneapi_root_ignored(tmp_path):
+    result = _run_apptainer_prelude(
+        [],
+        ["ONEAPI_ROOT=relative/oneapi"],
+        ["/usr/bin/env"],
+    )
+    parsed = _env_output(result)
+    assert "LD_LIBRARY_PATH" not in parsed, parsed
 
 
 def test_gpu_lib_dir_candidates_cover_vendors():
@@ -2427,6 +2539,32 @@ def test_gpu_lib_dir_candidates_cover_vendors():
         "/opt/intel/oneapi/mpi/latest/lib",
         "/opt/intel/oneapi/tbb/latest/lib",
         "/opt/intel/oneapi/mkl/latest/lib",
+    ):
+        assert expected in candidates, (expected, candidates)
+
+
+def test_gpu_bin_dir_candidates_cover_vendors():
+    function = _extract_bash_function("build_gpu_bin_dir_candidates")
+    script = (
+        "set -euo pipefail\n"
+        + function
+        + "\nbuild_gpu_bin_dir_candidates\n"
+        + "printf '%s\\n' \"${GPU_BIN_DIR_CANDIDATES[@]}\"\n"
+    )
+    result = subprocess.run(
+        ["bash", "-c", script], capture_output=True, text=True, timeout=10
+    )
+    assert result.returncode == 0, result.stderr
+    candidates = result.stdout.splitlines()
+    for expected in (
+        "/usr/local/cuda/bin",
+        "/usr/local/nvidia/bin",
+        "/opt/rocm/bin",
+        "/opt/intel/oneapi/compiler/latest/bin",
+        "/opt/intel/oneapi/compiler/latest/linux/bin",
+        "/opt/intel/oneapi/mpi/latest/bin",
+        "/opt/intel/oneapi/tbb/latest/bin",
+        "/opt/intel/oneapi/mkl/latest/bin",
     ):
         assert expected in candidates, (expected, candidates)
 
@@ -2501,24 +2639,93 @@ has_vendor() {
     args, _ = run_case(["nvidia"])
     assert args == ["--nv"]
     args, _ = run_case(["amd"], STUB_KFD=1, STUB_DRI=1)
-    assert args == ["--rocm", "--bind", "/dev/kfd", "--bind", "/dev/dri"]
+    assert args == ["--rocm"]
     args, stderr = run_case(["amd"], STUB_KFD=0, STUB_DRI=0)
     assert args == []
     assert "/dev/kfd is absent" in stderr
-    assert "/dev/dri is absent" in stderr
+    assert "/dev/dri is absent" not in stderr
     args, _ = run_case(["amd"], STUB_KFD=1, STUB_DRI=0)
-    assert args == ["--rocm", "--bind", "/dev/kfd"]
+    assert args == ["--rocm"]
     args, _ = run_case(["intel"], STUB_DRI=1, STUB_ONEAPI=1)
-    assert args == [
-        "--bind",
-        "/dev/dri",
-        "--bind",
-        "/opt/intel/oneapi:/opt/intel/oneapi:ro",
-    ]
+    assert args == ["--bind", "/dev/dri"]
+    assert not any("oneapi" in item for item in args)
     args, _ = run_case(["intel"], STUB_DRI=1, STUB_ONEAPI=0)
     assert args == ["--bind", "/dev/dri"]
-    args, _ = run_case(["intel"], STUB_DRI=0, STUB_ONEAPI=1)
-    assert args == ["--bind", "/opt/intel/oneapi:/opt/intel/oneapi:ro"]
+    args, stderr = run_case(["intel"], STUB_DRI=0, STUB_ONEAPI=1)
+    assert args == []
+    assert "/dev/dri is absent" in stderr
+    assert not any("oneapi" in item for item in args)
+
+
+def test_setup_gpu_args_never_emits_oneapi_bind(tmp_path):
+    setup = _extract_bash_function("setup_gpu_args")
+    assert "/opt/intel/oneapi" not in setup
+    assert "--bind" in setup
+    script = """
+set -euo pipefail
+has_vendor() { [ "$1" = intel ]; }
+host_has_char_device() { return 1; }
+host_has_dir() { [ "$1" = /dev/dri ]; }
+""" + setup + """
+setup_gpu_args
+printf '%s\\n' "${GPU_ARGS[@]}"
+"""
+    result = subprocess.run(
+        ["bash", "-c", script], capture_output=True, text=True, timeout=10
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == ["--bind", "/dev/dri"]
+
+
+def test_apptainer_intel_run_does_not_bind_oneapi_destination(tmp_path):
+    script_text = CONTAINER.read_text(encoding="utf-8")
+    old = 'host_has_dir() {\n    [ -d "$1" ]\n}'
+    new = 'host_has_dir() {\n    return 0\n}'
+    assert old in script_text
+    for image_provided in (False, True):
+        case = tmp_path / ("image" if image_provided else "missing")
+        case.mkdir()
+        script = case / "computemcp-container.sh"
+        script.write_text(script_text.replace(old, new, 1), encoding="utf-8")
+        script.chmod(0o755)
+        log = case / "apptainer.log"
+        stub_bin = case / "apptainer-bin"
+        _write_executable(stub_bin / "apptainer", APPTAINER_STUB)
+        env = _container_env(case, "apptainer", stub_bin, log)
+        sandbox = _make_apptainer_headless_sandbox(case / "runtime")
+        image_oneapi = sandbox / "opt/intel/oneapi/compiler/latest/lib"
+        if image_provided:
+            image_oneapi.mkdir(parents=True)
+        else:
+            assert not (sandbox / "opt/intel").exists()
+        state = Path(env["COMPUTEMCP_STATE_DIR"])
+        _write_headless_spec(state, "/home/ubuntu")
+        env.update(
+            {
+                "COMPUTEMCP_SANDBOX_DIR": str(sandbox),
+                "COMPUTEMCP_RUN_MODE": "headless",
+                "COMPUTEMCP_JOB_KIND": "private",
+                "COMPUTEMCP_GPU_VENDORS": "intel",
+            }
+        )
+        result = subprocess.run(
+            ["bash", str(script), "run"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert result.returncode == 0, (case.name, result.stderr)
+        execs = [
+            entry
+            for entry in _runtime_log(log)
+            if entry["argv"] and entry["argv"][0] == "exec"
+        ]
+        assert len(execs) == 1, (case.name, execs)
+        argv = execs[0]["argv"]
+        binds = _arg_after(argv, "--bind")
+        assert not any("/opt/intel/oneapi" in bind for bind in binds), binds
+        assert image_oneapi.is_dir() == image_provided
 
 
 def test_apptainer_headless_run_env_merges_module_path_and_vendor_vars(tmp_path):
@@ -2566,14 +2773,18 @@ def test_apptainer_headless_run_env_merges_module_path_and_vendor_vars(tmp_path)
     image_index = argv.index(str(sandbox))
     wrapper = argv[image_index + 1 : -1]
     assert wrapper[3] == "computemcp-run-env", wrapper
-    dir_count = int(wrapper[5])
     env_count = int(wrapper[4])
-    env_args = wrapper[6 + dir_count :]
+    lib_count = int(wrapper[5])
+    bin_count = int(wrapper[6])
+    libs = wrapper[7 : 7 + lib_count]
+    bins = wrapper[7 + lib_count : 7 + lib_count + bin_count]
+    env_args = wrapper[7 + lib_count + bin_count :]
     assert len(env_args) == env_count
-    assert (
-        "PATH=/opt/openmpi/bin:/usr/bin:/usr/local/sbin:/usr/local/bin:"
-        "/usr/sbin:/sbin:/bin"
-    ) in env_args
+    assert "PATH=/opt/openmpi/bin:/usr/bin" in env_args
+    assert "/usr/local/cuda/bin" in bins
+    assert "/opt/rocm/bin" in bins
+    assert "/opt/intel/oneapi/compiler/latest/bin" in bins
+    assert "/.singularity.d/libs" in libs
     for expected in (
         "LD_LIBRARY_PATH=/opt/openmpi/lib",
         "OMPI_ALLOW_RUN_AS_ROOT=1",

@@ -125,7 +125,14 @@ def _write_fake_devices(root: Path) -> None:
     (root / "nvidiactl").symlink_to("/dev/null")
 
 
-def _run_build(tmp_path: Path, vendors: str, *, devices: bool, runtime: str = "docker"):
+def _run_build(
+    tmp_path: Path,
+    vendors: str,
+    *,
+    devices: bool,
+    runtime: str = "docker",
+    extra_env: dict[str, str] | None = None,
+):
     case = tmp_path / f"case-{vendors.replace(',', '_') or 'none'}-{'dev' if devices else 'nodev'}"
     case.mkdir()
     stubbin = case / "bin"
@@ -169,6 +176,8 @@ def _run_build(tmp_path: Path, vendors: str, *, devices: bool, runtime: str = "d
             "DOCKER_STUB_CP_LOG": str(entrypoint_log),
         }
     )
+    if extra_env:
+        env.update(extra_env)
     result = subprocess.run(
         ["bash", str(script), "build"],
         capture_output=True,
@@ -280,6 +289,24 @@ def test_docker_mixed_vendor_keeps_deterministic_both_flag_sets(tmp_path):
         [VIDEO_GID, RENDER_GID, NVIDIA_GID, NVIDIA_CTL_GID]
     )
     assert "absent; skipping" not in stderr
+
+
+def test_docker_interactive_forwards_vendor_visibility_env(tmp_path):
+    expected = {
+        "CUDA_VISIBLE_DEVICES": "0",
+        "HIP_VISIBLE_DEVICES": "1",
+        "ROCR_VISIBLE_DEVICES": "0",
+        "GPU_DEVICE_ORDINAL": "0",
+        "ZE_AFFINITY_MASK": "0",
+        "ONEAPI_DEVICE_SELECTOR": "level_zero:0",
+        "SYCL_DEVICE_FILTER": "opencl:gpu",
+    }
+    argv, _stderr, _entrypoint = _run_build(
+        tmp_path, "nvidia,amd", devices=True, extra_env=expected
+    )
+    env_values = _flag_values(argv, "--env")
+    for key, value in expected.items():
+        assert f"{key}={value}" in env_values, (key, env_values)
 
 
 FAKE_ACCOUNT_TOOL = r'''#!/usr/bin/env python3

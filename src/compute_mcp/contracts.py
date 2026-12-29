@@ -305,9 +305,11 @@ class ContainerRuntimeCapabilities(TypedDict):
 
     Derived from ``config.ContainerConfig`` validation and the shipped
     ``computemcp-container.sh`` (including GPU device handling and published
-    port rules).  ``build_locations`` applies to fakeroot builds; clean root
-    mode is forced to a login build in both the config-v2 layout helpers and
-    the shell.
+    port rules).  GPU runtime libraries and tool binaries (NVIDIA, AMD ROCm,
+    Intel oneAPI) are taken from the image or mounted workspace/data paths;
+    only device exposure flags are part of the runtime contract.
+    ``build_locations`` applies to fakeroot builds; clean root mode is forced
+    to a login build in both the config-v2 layout helpers and the shell.
     """
 
     runtime: ContainerRuntimeName
@@ -332,13 +334,8 @@ def container_runtime_capabilities(runtime: str) -> ContainerRuntimeCapabilities
             "root_mode_flag": "--fakeroot",
             "build_locations": ("login", "compute"),
             "nvidia_gpu_args": ("--nv",),
-            "amd_gpu_args": ("--rocm", "--bind", "/dev/kfd"),
-            "intel_gpu_args": (
-                "--bind",
-                "/dev/dri",
-                "--bind",
-                "/opt/intel/oneapi:/opt/intel/oneapi:ro",
-            ),
+            "amd_gpu_args": ("--rocm",),
+            "intel_gpu_args": ("--bind", "/dev/dri"),
             "cpu_limit_flag": None,
             "memory_limit_flag": None,
             "requires_concrete_container_port": False,

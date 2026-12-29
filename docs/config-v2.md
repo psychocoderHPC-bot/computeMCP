@@ -1152,16 +1152,26 @@ explicit local/recipe mode rejects conflicting request overrides.
   headless commands strip `LD_PRELOAD`, `LD_AUDIT`, `FAKEROOT*` (including `FAKEROOTFUID`, `FAKEROOTFGID`, `FAKEROOTSUID`, `FAKEROOTSGID`), `FAKED_MODE` and stale
   sudo-fakeroot marker variables and run without a global libfakeroot preload
   while preserving `PATH`, `CUDA_VISIBLE_DEVICES` and a valid
-  `LD_LIBRARY_PATH`. Apptainer headless jobs keep `--cleanenv` and use a fixed
+  `LD_LIBRARY_PATH`. Apptainer headless jobs keep `--cleanenv` (host
+  environment cleared, image/definition environment preserved) and use a fixed
   POSIX `/bin/sh` launcher that rebuilds `LD_LIBRARY_PATH` at exec time from
   explicit job entries, existing GPU runtime directories
   (`/.singularity.d/libs`, NVIDIA, AMD ROCm and Intel oneAPI paths) and the
-  clean container base value; host module/MPI variables and a validated
-  absolute-directory `PATH` can be passed through the headless `env` map, and
-  host device visibility variables (`CUDA_VISIBLE_DEVICES`,
-  `HIP_VISIBLE_DEVICES`, `ROCR_VISIBLE_DEVICES`, `GPU_DEVICE_ORDINAL`,
-  `ZE_AFFINITY_MASK`, `ONEAPI_DEVICE_SELECTOR`, `SYCL_DEVICE_FILTER`) are
-  forwarded when set.
+  preserved base value, and merges `PATH` from module entries, existing GPU
+  tool bin directories, base `PATH` and fixed system directories. Host
+  module/MPI variables and a validated absolute-directory `PATH` can be passed
+  through the headless `env` map (64 entries / 2048 bytes/value / 8192 bytes
+  total); host module trees are not auto-bound, so module binaries/libraries
+  must exist in the image, workspace or data mounts. GPU libraries/tools
+  (CUDA, ROCm, oneAPI) are image/workspace/data provided; Apptainer exposes
+  devices with `--nv` (NVIDIA), `--rocm` (AMD when `/dev/kfd` exists) and
+  `/dev/dri` (Intel), without duplicate AMD binds or an automatic
+  `/opt/intel/oneapi` host bind. Host device visibility variables
+  (`CUDA_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES`, `ROCR_VISIBLE_DEVICES`,
+  `GPU_DEVICE_ORDINAL`, `ZE_AFFINITY_MASK`, `ONEAPI_DEVICE_SELECTOR`,
+  `SYCL_DEVICE_FILTER`) are forwarded when set, including Docker/Podman
+  interactive containers; Docker/Podman headless runs merge `LD_LIBRARY_PATH`
+  and `PATH` with the same order and strip forbidden loader/fakeroot keys.
   `configure` installs a non-setuid `/usr/local/bin/sudo` shim for normal
   package and ownership commands (`sudo apt-get`, `sudo dpkg`, `sudo gpg`,
   `sudo tee /etc/...`, `sudo chown ...`), which run under a short-lived

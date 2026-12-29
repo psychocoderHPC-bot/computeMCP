@@ -1285,8 +1285,11 @@ computeMCP_exec(target="myTargetHost", command="cmake --build build -j", cwd="/w
   `CUDA_VISIBLE_DEVICES`, `LD_LIBRARY_PATH`). They are exported in the remote
   shell, so they work even when the container sshd does not accept env. For
   private headless Slurm jobs, the same map reaches the run payload and accepts
-  module/MPI variables and a validated absolute-directory `PATH`; `LD_PRELOAD`,
-  `LD_AUDIT`, `COMPUTEMCP_*` and shell-init keys are rejected.
+  module/MPI variables and a validated absolute-directory `PATH` (up to 64
+  entries, 2048 bytes/value, 8192 bytes total); `LD_PRELOAD`, `LD_AUDIT`,
+  `COMPUTEMCP_*` and shell-init keys are rejected. Host module trees are not
+  auto-bound: pass module-derived variables in `env` and ensure binaries/libs
+  exist in the image, workspace or data mounts.
 - `stdin` pipes text to the command's standard input.
 - `timeout` is in seconds; use it for commands that may hang.
 - For anything that may run for minutes (builds, tests, debuggers, servers),
@@ -1513,30 +1516,37 @@ and headless commands strip Apptainer/fakeroot-injected `LD_PRELOAD`,
 the root-mapped namespace without a global libfakeroot preload, so background
 builds do not inherit a fragile `LD_PRELOAD=libfakeroot-sysv.so`, `FAKEROOTKEY`
 or `faked` daemon.  They preserve `PATH`, `CUDA_VISIBLE_DEVICES` and a valid
-`LD_LIBRARY_PATH`. Apptainer headless jobs run with `--cleanenv`, which
-discards the container environment including `LD_LIBRARY_PATH`; the fixed
-in-container `/bin/sh` launcher rebuilds it at exec time by merging explicit
-job entries first, then existing container GPU runtime directories
-(`/.singularity.d/libs`, NVIDIA `/usr/local/nvidia/lib*` and
-`/usr/local/cuda/lib64`, AMD `/opt/rocm/lib*`, Intel oneAPI directories under
-`/opt/intel/oneapi` or `$ONEAPI_ROOT`) and finally the clean container base
-value, dropping empty/relative entries and deduplicating. Docker/Podman
-headless runs apply the same explicit-entry, existing GPU directory and
-container-base merge before their clean `env -i` exec. Headless env maps can
-forward host module-system/MPI variables such as `LD_LIBRARY_PATH`,
-`LIBRARY_PATH`, `CPATH`, `CMAKE_PREFIX_PATH`, `PKG_CONFIG_PATH`, `MANPATH`,
-`MODULEPATH`, `OMPI_*`, `PMI_*` and `SLURM_*`, plus a validated colon-separated
-absolute-directory `PATH`; module `PATH` entries are prepended to the fixed
-container system directories so shell and wrapper tools stay reachable.
+`LD_LIBRARY_PATH`. Apptainer headless jobs run with `--cleanenv`, which clears
+the invoking host environment (the image/definition environment is preserved)
+including host `LD_LIBRARY_PATH`; the fixed in-container `/bin/sh` launcher
+rebuilds `LD_LIBRARY_PATH` at exec time by merging explicit job entries first,
+then existing container GPU runtime directories (`/.singularity.d/libs`,
+NVIDIA `/usr/local/nvidia/lib*` and `/usr/local/cuda/lib64`, AMD
+`/opt/rocm/lib*`, Intel oneAPI directories under `/opt/intel/oneapi` or
+`$ONEAPI_ROOT`) and finally the preserved base value, dropping empty/relative
+entries and deduplicating. It also merges `PATH` from module/job entries
+first, then existing vendor bin directories (`/usr/local/cuda/bin`,
+`/usr/local/cuda-*/bin`, `/usr/local/nvidia/bin`, `/opt/rocm/bin`, oneAPI bin
+dirs or `$ONEAPI_ROOT`), then the base container `PATH` and fixed system
+directories. Docker/Podman headless runs apply the same `LD_LIBRARY_PATH` and
+`PATH` merge and load-strip rules before their clean `env -i` exec, and
+Docker/Podman interactive containers forward the same device visibility
+variables as Apptainer. Headless env maps can forward host module-system/MPI
+variables such as `LD_LIBRARY_PATH`, `LIBRARY_PATH`, `CPATH`,
+`CMAKE_PREFIX_PATH`, `PKG_CONFIG_PATH`, `MANPATH`, `MODULEPATH`, `OMPI_*`,
+`PMI_*` and `SLURM_*`, plus a validated colon-separated absolute-directory
+`PATH` (map limits: 64 entries, 2048 bytes/value, 8192 bytes total).
 `LD_PRELOAD`, `LD_AUDIT`, `COMPUTEMCP_*` and shell-init keys remain rejected.
 Host device visibility variables `CUDA_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES`,
 `ROCR_VISIBLE_DEVICES`, `GPU_DEVICE_ORDINAL`, `ZE_AFFINITY_MASK`,
-`ONEAPI_DEVICE_SELECTOR` and `SYCL_DEVICE_FILTER` are forwarded when set;
-Apptainer passes `--nv` (NVIDIA), `--rocm` plus `/dev/kfd` (AMD), `/dev/dri`
-(AMD/Intel) and read-only `/opt/intel/oneapi` when present (Intel). Host
-`provision-env` hooks run on the host before the runtime; their environment is
-not inherited under `--cleanenv` unless passed explicitly in the job `env` map
-or installed into the image.
+`ONEAPI_DEVICE_SELECTOR` and `SYCL_DEVICE_FILTER` are forwarded when set.
+Apptainer passes `--nv` (NVIDIA), `--rocm` (AMD when `/dev/kfd` exists; no
+duplicate device binds) and `/dev/dri` (Intel). GPU runtime libraries and
+tools (CUDA, ROCm, oneAPI) must come from the image, workspace or selected data
+mounts; host module trees are not auto-bound and no automatic
+`/opt/intel/oneapi` host bind is added. Host `provision-env` hooks run on the
+host before the runtime; their environment is not inherited under `--cleanenv`
+unless passed explicitly in the job `env` map or installed into the image.
 
 Use normal `sudo` for root operations; a non-setuid `/usr/local/bin/sudo` shim
 starts a short-lived `/usr/bin/fakeroot` environment for that command only:

@@ -1063,7 +1063,33 @@ async def test_apptainer_clean_headless_gpu_probe(
     await ensure_route(ctx, http, "live")
     token = ctx.token("live")
     await cancel_all_active_jobs(http, ctx.token("operator"))
+    probes: list[str] = []
+    vendor_tokens: list[str] = []
+    if "nvidia" in enabled:
+        probes.append(
+            "if command -v nvidia-smi >/dev/null 2>&1; then nvidia-smi -L; "
+            "else ls /.singularity.d/libs/libcuda.so* "
+            "/.singularity.d/libs/libnvidia-ml.so* >/dev/null; fi\n"
+        )
+        vendor_tokens.extend(("GPU", "libcuda", "libnvidia-ml"))
+    if "amd" in enabled:
+        probes.append(
+            "if command -v rocm-smi >/dev/null 2>&1; then rocm-smi --showid; "
+            "elif command -v rocminfo >/dev/null 2>&1; then rocminfo | head -n 20; "
+            "else ls /.singularity.d/libs/libamdhip64.so* "
+            "/.singularity.d/libs/libhsa-runtime64.so* >/dev/null; fi\n"
+        )
+        vendor_tokens.extend(("GPU", "libamdhip64", "libhsa-runtime64"))
+    if "intel" in enabled:
+        probes.append(
+            "if command -v sycl-ls >/dev/null 2>&1; then sycl-ls; "
+            "elif command -v ocloc >/dev/null 2>&1; then ocloc --version; "
+            "elif command -v clinfo >/dev/null 2>&1; then clinfo | head -n 20; "
+            "else ls /opt/intel/oneapi/compiler/latest/lib/libOpenCL.so* >/dev/null; fi\n"
+        )
+        vendor_tokens.extend(("Device", "Intel", "libOpenCL", "ocl"))
     script = (
+        "set -eu\n"
         "printf 'ld=%s\\n' \"${LD_LIBRARY_PATH-}\"\n"
         "printf 'cuda=%s\\n' \"${CUDA_VISIBLE_DEVICES-}\"\n"
         "printf 'hip=%s\\n' \"${HIP_VISIBLE_DEVICES-}\"\n"
@@ -1071,6 +1097,7 @@ async def test_apptainer_clean_headless_gpu_probe(
         "printf 'ze=%s\\n' \"${ZE_AFFINITY_MASK-}\"\n"
         "printf 'oneapi=%s\\n' \"${ONEAPI_DEVICE_SELECTOR-}\"\n"
         "if [ -d /.singularity.d/libs ]; then echo gpu_libs=yes; else echo gpu_libs=no; fi\n"
+        + "".join(probes)
     )
     job_id: str | None = None
     try:
@@ -1108,6 +1135,7 @@ async def test_apptainer_clean_headless_gpu_probe(
         assert "rocr=0" in stdout and "ze=0" in stdout, stdout
         assert "oneapi=level_zero:0" in stdout, stdout
         assert "gpu_libs=yes" in stdout, stdout
+        assert any(token in stdout for token in vendor_tokens), stdout
         ld_line = next(
             line for line in stdout.splitlines() if line.startswith("ld=")
         )

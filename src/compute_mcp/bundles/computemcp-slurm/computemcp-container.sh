@@ -2230,23 +2230,19 @@ setup_gpu_args() {
     fi
     if has_vendor amd; then
         if host_has_char_device /dev/kfd; then
-            # Apptainer's --rocm binds the host ROCm runtime libraries and
-            # GPU device nodes; keep the explicit binds for older/site setups
-            # that only provide the character devices.
-            GPU_ARGS+=(--rocm --bind /dev/kfd)
+            # --rocm binds the host ROCm runtime libraries and GPU nodes; no
+            # duplicate /dev/kfd or /dev/dri binds are added.
+            GPU_ARGS+=(--rocm)
         else
             echo 'AMD selected but /dev/kfd is absent; skipping it.' >&2
         fi
     fi
-    if has_vendor amd || has_vendor intel; then
+    if has_vendor intel; then
         if host_has_dir /dev/dri; then
             GPU_ARGS+=(--bind /dev/dri)
         else
-            echo 'AMD/Intel selected but /dev/dri is absent; skipping it.' >&2
+            echo 'Intel selected but /dev/dri is absent; skipping it.' >&2
         fi
-    fi
-    if has_vendor intel && host_has_dir /opt/intel/oneapi; then
-        GPU_ARGS+=(--bind /opt/intel/oneapi:/opt/intel/oneapi:ro)
     fi
 }
 
@@ -6193,7 +6189,6 @@ build_run_path_value() {
 }
 
 build_run_env_args() {
-    local DEFAULT_PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
     RUN_ENV_ARGS=()
     RUN_ENV_ARGS+=("HOME=/home/$SSH_USER" "USER=$SSH_USER" "LOGNAME=$SSH_USER")
     RUN_ENV_ARGS+=("LANG=C.UTF-8" "LC_ALL=C.UTF-8")
@@ -6204,11 +6199,13 @@ build_run_env_args() {
         esac
     done
     if [ -n "$JOB_PATH" ]; then
-        # Module/MPI PATH entries come first; fixed container system dirs stay
-        # available for the shell, wrapper diagnostics and ordinary tools.
-        RUN_ENV_ARGS+=("PATH=$(build_run_path_value "$JOB_PATH" "$DEFAULT_PATH")")
-    else
-        RUN_ENV_ARGS+=("PATH=$DEFAULT_PATH")
+        local CLEANED_PATH
+        CLEANED_PATH="$(build_run_path_value "$JOB_PATH" "")"
+        if [ -n "$CLEANED_PATH" ]; then
+            # Containers merge this module PATH ahead of existing GPU tool bin
+            # directories, the base PATH and fixed system directories.
+            RUN_ENV_ARGS+=("PATH=$CLEANED_PATH")
+        fi
     fi
     for VAR in "${VENDOR_VISIBILITY_VARS[@]}"; do
         if [[ -v "$VAR" ]]; then
@@ -6240,16 +6237,30 @@ build_gpu_lib_dir_candidates() {
     )
 }
 
+build_gpu_bin_dir_candidates() {
+    GPU_BIN_DIR_CANDIDATES=(
+        "/usr/local/cuda/bin"
+        "/usr/local/nvidia/bin"
+        "/opt/rocm/bin"
+        "/opt/intel/oneapi/compiler/latest/bin"
+        "/opt/intel/oneapi/compiler/latest/linux/bin"
+        "/opt/intel/oneapi/mpi/latest/bin"
+        "/opt/intel/oneapi/tbb/latest/bin"
+        "/opt/intel/oneapi/mkl/latest/bin"
+    )
+}
+
 apptainer_user_cmd_prelude_content() {
     cat <<'APPTAINER_RUN_ENV_PRELUDE'
 #!/bin/sh
-if [ "$#" -lt 2 ]; then
+if [ "$#" -lt 3 ]; then
     echo 'computemcp: invalid headless environment wrapper invocation' >&2
     exit 2
 fi
 CMCP_ENV_COUNT="$1"
 CMCP_DIR_COUNT="$2"
-shift 2
+CMCP_BIN_COUNT="$3"
+shift 3
 case "$CMCP_ENV_COUNT" in
     ''|*[!0-9]*)
         echo 'computemcp: invalid headless environment count' >&2
@@ -6262,13 +6273,23 @@ case "$CMCP_DIR_COUNT" in
         exit 2
         ;;
 esac
-if [ "$#" -lt $((CMCP_ENV_COUNT + CMCP_DIR_COUNT + 1)) ]; then
+case "$CMCP_BIN_COUNT" in
+    ''|*[!0-9]*)
+        echo 'computemcp: invalid headless binary directory count' >&2
+        exit 2
+        ;;
+esac
+if [ "$#" -lt $((CMCP_ENV_COUNT + CMCP_DIR_COUNT + CMCP_BIN_COUNT + 1)) ]; then
     echo 'computemcp: incomplete headless environment wrapper invocation' >&2
     exit 2
 fi
 CMCP_BASE_LD=""
 if [ "${LD_LIBRARY_PATH+x}" = x ]; then
     CMCP_BASE_LD="$LD_LIBRARY_PATH"
+fi
+CMCP_BASE_PATH=""
+if [ "${PATH+x}" = x ]; then
+    CMCP_BASE_PATH="$PATH"
 fi
 CMCP_GPU_DIRS=""
 CMCP_INDEX=0
@@ -6279,11 +6300,21 @@ while [ "$CMCP_INDEX" -lt "$CMCP_DIR_COUNT" ]; do
     CMCP_GPU_DIRS="$CMCP_GPU_DIRS$CMCP_DIR
 "
 done
+CMCP_GPU_BINS=""
+CMCP_INDEX=0
+while [ "$CMCP_INDEX" -lt "$CMCP_BIN_COUNT" ]; do
+    CMCP_BIN="${1:-}"
+    shift
+    CMCP_INDEX=$((CMCP_INDEX + 1))
+    CMCP_GPU_BINS="$CMCP_GPU_BINS$CMCP_BIN
+"
+done
 unset LD_PRELOAD LD_AUDIT FAKEROOTKEY FAKEROOTUID FAKEROOTGID \
     FAKEROOTEUID FAKEROOTEGID FAKEROOTFUID FAKEROOTFGID FAKEROOTSUID \
     FAKEROOTSGID FAKEROOTDONTTRYCHOWN FAKEROOTNOCHOWN FAKEROOT_FD_BASE \
     FAKED_MODE COMPUTEMCP_SUDO_FAKEROOT_ACTIVE 2>/dev/null || true
 CMCP_JOB_LD=""
+CMCP_JOB_PATH=""
 CMCP_INDEX=0
 while [ "$CMCP_INDEX" -lt "$CMCP_ENV_COUNT" ]; do
     CMCP_ITEM="$1"
@@ -6308,6 +6339,10 @@ while [ "$CMCP_INDEX" -lt "$CMCP_ENV_COUNT" ]; do
             ;;
         LD_LIBRARY_PATH)
             CMCP_JOB_LD="$CMCP_VALUE"
+            continue
+            ;;
+        PATH)
+            CMCP_JOB_PATH="$CMCP_VALUE"
             continue
             ;;
     esac
@@ -6389,6 +6424,82 @@ if [ -n "$CMCP_MERGED_LD" ]; then
 else
     unset LD_LIBRARY_PATH 2>/dev/null || true
 fi
+CMCP_MERGED_PATH=""
+_cmcp_merge_path_entry() {
+    case "$1" in
+        /*) ;;
+        *) return 0 ;;
+    esac
+    _cmcp_seen="$CMCP_MERGED_PATH"
+    while [ -n "$_cmcp_seen" ]; do
+        case "$_cmcp_seen" in
+            *:*)
+                _cmcp_existing="${_cmcp_seen%%:*}"
+                _cmcp_seen="${_cmcp_seen#*:}"
+                ;;
+            *)
+                _cmcp_existing="$_cmcp_seen"
+                _cmcp_seen=""
+                ;;
+        esac
+        if [ "$_cmcp_existing" = "$1" ]; then
+            return 0
+        fi
+    done
+    if [ -z "$CMCP_MERGED_PATH" ]; then
+        CMCP_MERGED_PATH="$1"
+    else
+        CMCP_MERGED_PATH="$CMCP_MERGED_PATH:$1"
+    fi
+}
+_cmcp_merge_path_list() {
+    _cmcp_rest="$1"
+    while [ -n "$_cmcp_rest" ]; do
+        case "$_cmcp_rest" in
+            *:*)
+                _cmcp_part="${_cmcp_rest%%:*}"
+                _cmcp_rest="${_cmcp_rest#*:}"
+                ;;
+            *)
+                _cmcp_part="$_cmcp_rest"
+                _cmcp_rest=""
+                ;;
+        esac
+        _cmcp_merge_path_entry "$_cmcp_part"
+    done
+}
+_cmcp_merge_path_list "$CMCP_JOB_PATH"
+while IFS= read -r _cmcp_bin; do
+    [ -n "$_cmcp_bin" ] || continue
+    [ -d "$_cmcp_bin" ] || continue
+    _cmcp_merge_path_entry "$_cmcp_bin"
+done <<EOF_GPU_BIN_DIRS
+$CMCP_GPU_BINS
+EOF_GPU_BIN_DIRS
+if [ -n "${ONEAPI_ROOT:-}" ]; then
+    case "$ONEAPI_ROOT" in
+        /*)
+            for _cmcp_rel in \
+                compiler/latest/bin \
+                compiler/latest/linux/bin \
+                mpi/latest/bin \
+                tbb/latest/bin \
+                mkl/latest/bin; do
+                _cmcp_bin="$ONEAPI_ROOT/$_cmcp_rel"
+                if [ -d "$_cmcp_bin" ]; then
+                    _cmcp_merge_path_entry "$_cmcp_bin"
+                fi
+            done
+            ;;
+    esac
+fi
+for _cmcp_bin in /usr/local/cuda-*/bin; do
+    [ -d "$_cmcp_bin" ] || continue
+    _cmcp_merge_path_entry "$_cmcp_bin"
+done
+_cmcp_merge_path_list "$CMCP_BASE_PATH"
+_cmcp_merge_path_list "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export PATH="$CMCP_MERGED_PATH"
 exec "$@"
 APPTAINER_RUN_ENV_PRELUDE
 }
@@ -6423,6 +6534,7 @@ apptainer_run() {
     build_apptainer_user_cmd_env() {
         build_run_env_args
         build_gpu_lib_dir_candidates
+        build_gpu_bin_dir_candidates
         local PRELUDE
         PRELUDE="$(apptainer_user_cmd_prelude_content)"
         USER_CMD_ENV=(
@@ -6430,7 +6542,9 @@ apptainer_run() {
             computemcp-run-env
             "${#RUN_ENV_ARGS[@]}"
             "${#GPU_LIB_DIR_CANDIDATES[@]}"
+            "${#GPU_BIN_DIR_CANDIDATES[@]}"
             ${GPU_LIB_DIR_CANDIDATES[@]+"${GPU_LIB_DIR_CANDIDATES[@]}"}
+            ${GPU_BIN_DIR_CANDIDATES[@]+"${GPU_BIN_DIR_CANDIDATES[@]}"}
             ${RUN_ENV_ARGS[@]+"${RUN_ENV_ARGS[@]}"}
         )
     }
@@ -7046,12 +7160,17 @@ while IFS= read -r -d '' ENTRY; do
 done < "$ENV_FILE"
 
 # env -i below discards the container runtime environment, including the
-# NVIDIA/ROCm/oneAPI library path injected for GPU containers.  Rebuild a
-# valid LD_LIBRARY_PATH from explicit job entries, existing GPU runtime
-# directories and the container base value before the clean environment is
-# applied.
+# NVIDIA/ROCm/oneAPI library path injected for GPU containers.  Rebuild valid
+# LD_LIBRARY_PATH and PATH values from explicit job entries, existing GPU
+# runtime directories and the container base value before the clean
+# environment is applied, and strip forbidden loader/fakeroot variables.
 BASE_LD_LIBRARY_PATH="${LD_LIBRARY_PATH-}"
+BASE_PATH_WRAPPER="${PATH-}"
 MERGED_LD_LIBRARY_PATH=""
+MERGED_WRAPPER_PATH=""
+JOB_WRAPPER_PATH=""
+JOB_ONEAPI_SET=0
+JOB_ONEAPI_ROOT=""
 merge_ld_entry() {
     case "$1" in
         /*) ;;
@@ -7081,9 +7200,47 @@ merge_ld_list() {
         merge_ld_entry "$part"
     done
 }
+merge_wrapper_path_entry() {
+    case "$1" in
+        /*) ;;
+        *) return 0 ;;
+    esac
+    local seen="$MERGED_WRAPPER_PATH" item
+    while [ -n "$seen" ]; do
+        case "$seen" in
+            *:*) item="${seen%%:*}"; seen="${seen#*:}" ;;
+            *) item="$seen"; seen="" ;;
+        esac
+        [ "$item" = "$1" ] && return 0
+    done
+    if [ -z "$MERGED_WRAPPER_PATH" ]; then
+        MERGED_WRAPPER_PATH="$1"
+    else
+        MERGED_WRAPPER_PATH="$MERGED_WRAPPER_PATH:$1"
+    fi
+}
+merge_wrapper_path_list() {
+    local rest="$1" part
+    while [ -n "$rest" ]; do
+        case "$rest" in
+            *:*) part="${rest%%:*}"; rest="${rest#*:}" ;;
+            *) part="$rest"; rest="" ;;
+        esac
+        merge_wrapper_path_entry "$part"
+    done
+}
 for ENTRY in ${ENV_PAIRS[@]+"${ENV_PAIRS[@]}"}; do
     case "$ENTRY" in
-        LD_LIBRARY_PATH=*) merge_ld_list "${ENTRY#LD_LIBRARY_PATH=}" ;;
+        *=*) KEY="${ENTRY%%=*}"; VALUE="${ENTRY#*=}" ;;
+        *) continue ;;
+    esac
+    case "$KEY" in
+        LD_LIBRARY_PATH) merge_ld_list "$VALUE" ;;
+        PATH) JOB_WRAPPER_PATH="$VALUE" ;;
+        ONEAPI_ROOT)
+            JOB_ONEAPI_ROOT="$VALUE"
+            JOB_ONEAPI_SET=1
+            ;;
     esac
 done
 for DIR in \
@@ -7102,8 +7259,13 @@ for DIR in \
     [ -d "$DIR" ] || continue
     merge_ld_entry "$DIR"
 done
-if [ -n "${ONEAPI_ROOT:-}" ]; then
-    case "$ONEAPI_ROOT" in
+if [ "$JOB_ONEAPI_SET" = 1 ]; then
+    ONEAPI_ROOT_FOR_LD="$JOB_ONEAPI_ROOT"
+else
+    ONEAPI_ROOT_FOR_LD="${ONEAPI_ROOT-}"
+fi
+if [ -n "$ONEAPI_ROOT_FOR_LD" ]; then
+    case "$ONEAPI_ROOT_FOR_LD" in
         /*)
             for REL in \
                 compiler/latest/lib \
@@ -7112,23 +7274,68 @@ if [ -n "${ONEAPI_ROOT:-}" ]; then
                 mpi/latest/lib/release \
                 tbb/latest/lib \
                 mkl/latest/lib; do
-                if [ -d "$ONEAPI_ROOT/$REL" ]; then
-                    merge_ld_entry "$ONEAPI_ROOT/$REL"
+                if [ -d "$ONEAPI_ROOT_FOR_LD/$REL" ]; then
+                    merge_ld_entry "$ONEAPI_ROOT_FOR_LD/$REL"
                 fi
             done
             ;;
     esac
 fi
 merge_ld_list "$BASE_LD_LIBRARY_PATH"
+merge_wrapper_path_list "$JOB_WRAPPER_PATH"
+for DIR in \
+    /usr/local/cuda/bin \
+    /usr/local/nvidia/bin \
+    /opt/rocm/bin \
+    /opt/intel/oneapi/compiler/latest/bin \
+    /opt/intel/oneapi/compiler/latest/linux/bin \
+    /opt/intel/oneapi/mpi/latest/bin \
+    /opt/intel/oneapi/tbb/latest/bin \
+    /opt/intel/oneapi/mkl/latest/bin \
+    /usr/local/cuda-*/bin; do
+    [ -d "$DIR" ] || continue
+    merge_wrapper_path_entry "$DIR"
+done
+if [ -n "$ONEAPI_ROOT_FOR_LD" ]; then
+    case "$ONEAPI_ROOT_FOR_LD" in
+        /*)
+            for REL in \
+                compiler/latest/bin \
+                compiler/latest/linux/bin \
+                mpi/latest/bin \
+                tbb/latest/bin \
+                mkl/latest/bin; do
+                if [ -d "$ONEAPI_ROOT_FOR_LD/$REL" ]; then
+                    merge_wrapper_path_entry "$ONEAPI_ROOT_FOR_LD/$REL"
+                fi
+            done
+            ;;
+    esac
+fi
+merge_wrapper_path_list "$BASE_PATH_WRAPPER"
+merge_wrapper_path_list \
+    "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 declare -a FILTERED_ENV_PAIRS=()
 for ENTRY in ${ENV_PAIRS[@]+"${ENV_PAIRS[@]}"}; do
     case "$ENTRY" in
-        LD_LIBRARY_PATH=*) continue ;;
+        *=*) KEY="${ENTRY%%=*}" ;;
+        *) KEY="$ENTRY" ;;
+    esac
+    case "$KEY" in
+        LD_PRELOAD|LD_AUDIT|FAKED_MODE|COMPUTEMCP_SUDO_FAKEROOT_ACTIVE|COMPUTEMCP_*|FAKEROOT*)
+            continue
+            ;;
+        PATH|LD_LIBRARY_PATH)
+            continue
+            ;;
     esac
     FILTERED_ENV_PAIRS+=("$ENTRY")
 done
 if [ -n "$MERGED_LD_LIBRARY_PATH" ]; then
     FILTERED_ENV_PAIRS+=("LD_LIBRARY_PATH=$MERGED_LD_LIBRARY_PATH")
+fi
+if [ -n "$MERGED_WRAPPER_PATH" ]; then
+    FILTERED_ENV_PAIRS+=("PATH=$MERGED_WRAPPER_PATH")
 fi
 ENV_PAIRS=(${FILTERED_ENV_PAIRS[@]+"${FILTERED_ENV_PAIRS[@]}"})
 
@@ -7648,6 +7855,12 @@ docker_create_container() {
         --mount "type=bind,src=$HOST_HOME,dst=/home/$SSH_USER$RELABEL"
         --env "AGENT_UID=$AGENT_UID" --env "AGENT_GID=$AGENT_GID"
         --env "SSH_USER=$SSH_USER" --env "CONTAINER_PORT=$CONTAINER_PORT")
+    local VAR
+    for VAR in "${VENDOR_VISIBILITY_VARS[@]}"; do
+        if [[ -v "$VAR" ]]; then
+            ARGS+=(--env "$VAR=${!VAR}")
+        fi
+    done
     if [ "$V2_ENV" = 1 ]; then
         docker_ensure_host_key || return 1
         ARGS+=(--mount "type=bind,src=$IMAGE_DIR/identity,dst=/run/computemcp-identity,readonly")

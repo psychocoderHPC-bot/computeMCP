@@ -173,7 +173,19 @@ installs pinned official v1.6.1 packages (`apptainer` and `apptainer-suid` for
 Ubuntu 24.04 amd64) with SHA-256 verification in
 `scripts/ci/live_stack/install-apptainer.sh`, verifies the version, and runs a
 real `apptainer exec --fakeroot` probe; missing dependencies or unsupported
-hosts fail visibly rather than skipping.
+hosts fail visibly rather than skipping. For the clean-container module/MPI
+test, Apptainer provisioning also installs `environment-modules`,
+`openmpi-bin` and `libopenmpi-dev`, writes a host `openmpi` modulefile fixture
+under `/tmp/cmcp-live-stack/modulefiles` with a small `/opt/cmcp-live-openmpi`
+wrapper prefix, and installs matching OpenMPI packages plus the wrapper inside
+the clean SIF sandbox before building `ubuntu-clean.sif`; `cleanup.sh` removes
+the `/opt/cmcp-live-openmpi` prefix.
+
+The GitHub-hosted live-stack runners are CPU-only (no NVIDIA/AMD/Intel GPU
+devices): hardware-specific GPU scenarios are covered by offline contract/unit
+tests and must be validated in targeted hardware runs. The live GPU probe test
+therefore skips explicitly when no GPU device/prefix or GPU-enabled live
+environment is present.
 
 ## Test coverage
 
@@ -238,6 +250,18 @@ drives the public HTTP API and asserts:
   `off`/`secured` cell;
 - on Apptainer, a bounded fakeroot apt test using the supported `sudo` shim to
   install the tiny `hello` package, verify `/usr/bin/hello`, and run it;
+- on Apptainer, a clean-root headless module/MPI test that loads the host
+  `environment-modules` `openmpi` fixture, forwards the module-derived env map
+  (validated absolute `PATH`, `LD_LIBRARY_PATH`, `LIBRARY_PATH`, `CPATH` and
+  `OMPI_*` root/oversubscribe variables; `env` map limits 64 entries, 2048
+  bytes/value, 8192 bytes total) into a headless `ubuntu-clean` job, verifies
+  the merged `PATH`/`LD_LIBRARY_PATH` and `/.singularity.d/libs` inside the
+  clean container, and runs a two-rank `mpirun` smoke test there. Host
+  module trees are not auto-bound; only module-derived environment plus
+  binaries/libraries present in the image, workspace or data mounts are used;
+- on Apptainer, a conditional GPU probe that runs explicit vendor tools or
+  runtime-library/path checks when GPU devices and a GPU-enabled `ubuntu-clean`
+  environment are present and skips explicitly on CPU-only runners;
 - Apptainer fakeroot writable-sandbox lock serialization: one lock-holding
   headless job plus two concurrently submitted same-client headless jobs all
   return exit code 0 without exiting 75, log wait/acquire evidence, and record

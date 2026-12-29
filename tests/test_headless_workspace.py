@@ -2219,6 +2219,7 @@ def test_headless_exec_wrapper_applies_staged_env_as_user(tmp_path):
     lines = result.stdout.splitlines()
     assert "FOO=bar" in lines
     assert not any(line.startswith("PARENT_SHOULD_NOT_LEAK=") for line in lines)
+    assert not any(line.startswith("LD_LIBRARY_PATH=") for line in lines)
 
     sentinel = subprocess.run(
         [
@@ -2242,10 +2243,24 @@ def test_headless_exec_wrapper_merges_staged_and_base_ld_library_path(tmp_path):
     container = (
         BUNDLE_DIR / "computemcp-container.sh"
     ).read_text(encoding="utf-8")
+    oneapi_root = tmp_path / "oneapi"
+    oneapi_lib = oneapi_root / "compiler" / "latest" / "lib"
+    oneapi_lib.mkdir(parents=True)
+    oneapi_bin = oneapi_root / "compiler" / "latest" / "bin"
+    oneapi_bin.mkdir(parents=True)
     env_file = tmp_path / "run.env"
     env_file.write_bytes(
         b"LD_LIBRARY_PATH=/job/lib::relative:/job/lib2\0"
+        b"PATH=/module/bin::relative:/usr/bin\0"
         b"FOO=bar\0"
+        b"LD_PRELOAD=/tmp/evil.so\0"
+        b"LD_AUDIT=/tmp/evil-audit.so\0"
+        b"FAKEROOTKEY=stale\0"
+        b"FAKEROOTFUID=1\0"
+        b"FAKED_MODE=1\0"
+        b"COMPUTEMCP_SUDO_FAKEROOT_ACTIVE=1\0"
+        b"COMPUTEMCP_OTHER=1\0"
+        + f"ONEAPI_ROOT={oneapi_root}\0".encode("utf-8")
     )
     wrapper = tmp_path / "computemcp-headless-exec"
     wrapper.write_text(
@@ -2256,8 +2271,9 @@ def test_headless_exec_wrapper_merges_staged_and_base_ld_library_path(tmp_path):
         encoding="utf-8",
     )
     env = {
-        "PATH": "/usr/bin:/bin",
+        "PATH": "/base/bin:/usr/bin",
         "LD_LIBRARY_PATH": "/base/lib:/job/lib2",
+        "ONEAPI_ROOT": "/base-oneapi-root",
     }
     result = subprocess.run(
         [
@@ -2281,12 +2297,33 @@ def test_headless_exec_wrapper_merges_staged_and_base_ld_library_path(tmp_path):
     parts = ld_value.split(":")
     assert parts[0] == "/job/lib"
     assert parts[1] == "/job/lib2"
+    assert str(oneapi_lib) in parts
     assert "/base/lib" in parts
     assert parts.index("/base/lib") > parts.index("/job/lib2")
     assert "relative" not in parts
     assert "" not in parts
+    path_parts = values["PATH"].split(":")
+    assert path_parts[0] == "/module/bin"
+    assert path_parts[1] == "/usr/bin"
+    assert str(oneapi_bin) in path_parts
+    assert "/base/bin" in path_parts
+    assert path_parts.index(str(oneapi_bin)) < path_parts.index("/base/bin")
+    assert "/usr/local/sbin" in path_parts
+    assert path_parts.count("/usr/bin") == 1
+    assert "relative" not in path_parts
+    assert "" not in path_parts
     assert values["FOO"] == "bar"
-    assert not any(key.startswith("LD_PRELOAD") for key in values)
+    assert values["ONEAPI_ROOT"] == str(oneapi_root)
+    for key in (
+        "LD_PRELOAD",
+        "LD_AUDIT",
+        "FAKEROOTKEY",
+        "FAKEROOTFUID",
+        "FAKED_MODE",
+        "COMPUTEMCP_SUDO_FAKEROOT_ACTIVE",
+        "COMPUTEMCP_OTHER",
+    ):
+        assert key not in values, (key, values)
 
 
 def test_config_rejects_deploy_dir_overlapping_workspace_root():
@@ -2486,6 +2523,7 @@ apptainer_headless_pwd_and_cmd() {{
 validate_workspace_mount() {{ :; }}
 setup_gpu_args() {{ GPU_ARGS=(); }}
 build_gpu_lib_dir_candidates() {{ GPU_LIB_DIR_CANDIDATES=(); }}
+build_gpu_bin_dir_candidates() {{ GPU_BIN_DIR_CANDIDATES=(); }}
 apptainer_user_cmd_prelude_content() {{
     printf '%s\\n' '#!/bin/sh' 'unset LD_PRELOAD LD_AUDIT FAKEROOTKEY FAKEROOTFUID FAKEROOTFGID FAKEROOTSUID FAKEROOTSGID FAKED_MODE FAKEROOT_FD_BASE COMPUTEMCP_SUDO_FAKEROOT_ACTIVE'
 }}
