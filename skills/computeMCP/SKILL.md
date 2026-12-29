@@ -915,9 +915,9 @@ Rules:
   a job-enabled Slurm target; a non-Slurm target rejects it with `400`
   `'job_id' is only valid on a Slurm job target` rather than silently using its
   container. Older v2-only docs described durable job records as schema 3/4
-  only; the current reader accepts schema 3, 4, 5 and 6 (schema 5 adds
+  only; the current reader accepts schema 3, 4, 5, 6 and 7 (schema 5 adds
   headless/workspace fields, schema 6 adds explicit data-mount selection and
-  shared attach state) and schema 7 adds canonical agent placement overrides.
+  shared attach state, schema 7 adds canonical agent placement overrides).
   Schema 1/2 records fail closed, and older readers
   reject newer schemas including schema 6 fail closed; schema 7 likewise fails
   closed. On session operations, a supplied `job_id` must match the

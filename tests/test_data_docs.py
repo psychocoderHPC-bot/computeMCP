@@ -671,7 +671,7 @@ def test_documented_data_error_codes_match_known_vocabulary() -> None:
 def test_data_docs_cover_review_contract_points() -> None:
     expected = {
         SKILL: (
-            "current reader accepts schema 3, 4, 5 and 6",
+            "current reader accepts schema 3, 4, 5, 6 and 7",
             "older readers reject newer schemas including schema 6 fail closed",
             "shared previews and job metadata expose your own grant ids",
             "preview is offline: it opens no route",
@@ -680,7 +680,7 @@ def test_data_docs_cover_review_contract_points() -> None:
             "missing, malformed or digest-mismatched plan file fails closed",
         ),
         README: (
-            "current durable job records accept schema versions 3, 4, 5 and 6",
+            "current durable job records accept schema versions 3, 4, 5, 6 and 7",
             "client-independent facts only",
             "preview is strictly offline",
             "shared preview projects the caller's own grant ids",

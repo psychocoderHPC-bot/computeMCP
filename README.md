@@ -592,9 +592,9 @@ computeMCP-gatewayctl job-stop job-<id>              # explicit cancel
   `unsupported_protocol` and there is no fallback relay.
 - Older v2-only builds accepted schema versions 3 and 4 (schema 4 adds
   locked-preset provenance); current durable job records accept schema versions
-  3, 4, 5 and 6 (schema 5 adds headless/workspace fields, schema 6 adds explicit
-  data-mount selection and shared attach state) and schema 7 adds canonical
-  agent placement overrides; the cluster-side state
+  3, 4, 5, 6 and 7 (schema 5 adds headless/workspace fields, schema 6 adds
+  explicit data-mount selection and shared attach state, schema 7 adds canonical
+  agent placement overrides); the cluster-side state
   layout (`remote_state = "target"`) is unchanged. Schema 1/2 records and newer
   unknown schemas fail closed at load; older readers reject schema 5/6 fail
   closed and schema 7 likewise fails closed, and gateway-side remote state

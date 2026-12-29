@@ -974,9 +974,7 @@ owner bucket and shared flag. Canonical records use schema 3 and add
 and requested/omitted selectors. Schema-6 records add frozen explicit data-mount selection (`data_handles`,
 `data_mounts`), shared `data_audience`/`data_audience_grants`,
 `data_plan_digest`, per-client `data_attached_clients` attach ledger and
-`data_activated_at`; schema 3/4/5 records remain readable with empty data,
-and schema 7 adds canonical agent `placement_overrides` (nonempty overrides
-require schema 7); older readers reject newer schema versions including schema 6 fail closed; schema 7 likewise fails closed. Schema-4 records for locked-preset alias jobs
+`data_activated_at`; readable records are schema 3, 4, 5, 6 and 7, with schema 3/4/5/6 loading empty data and placement defaults and schema 7 adding canonical agent `placement_overrides` (nonempty overrides require schema 7); older readers reject newer schema versions including schema 6 and schema 7 fail closed. Schema-4 records for locked-preset alias jobs
 add `selector`, `preset_alias`, `preset_binding_digest`, `preset_lock_digest`
 and `preset_parent_chain` while keeping the physical target and resource keys.
 Additive lifecycle fields include `revision`
