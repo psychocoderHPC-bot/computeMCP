@@ -4900,6 +4900,80 @@ def effective_queue_max_jobs(
     return min(entry.max_jobs, parent)
 
 
+def _effective_runtime_and_root_mode(
+    snapshot: "PolicySnapshot | None",
+    target: str,
+    queue: str | None,
+    environment: str | None,
+) -> tuple[str | None, str | None]:
+    if snapshot is None:
+        return None, None
+    target_cfg = getattr(getattr(snapshot, "config", None), "targets", {}).get(target)
+    runtime = None
+    root_mode = None
+    if target_cfg is not None:
+        container = getattr(target_cfg, "container", None)
+        runtime = getattr(container, "runtime", None) if container is not None else None
+        root_mode = getattr(target_cfg, "root_mode", None)
+    target_policy = getattr(snapshot, "targets", {}).get(target)
+    profile = (
+        getattr(target_policy, "queues", {}).get(queue)
+        if target_policy is not None and queue
+        else None
+    )
+    if isinstance(profile, QueueProfile) and environment:
+        env = profile.environments.get(environment)
+        if env is not None and env.root_mode is not None:
+            root_mode = env.root_mode
+    return runtime, root_mode
+
+
+def writable_concurrency_for(
+    snapshot: "PolicySnapshot | None",
+    target: str,
+    queue: str | None,
+    environment: str | None,
+    *,
+    kind: str = "private",
+    runtime: str | None = None,
+    root_mode: str | None = None,
+) -> int | None:
+    """Effective persistent-writable-sandbox concurrency for one selection.
+
+    Apptainer ``fakeroot`` private clients serialize one writer per
+    client/environment/generation sandbox (shared jobs serialize on the one
+    shared sandbox); clean root mode and non-Apptainer runtimes have no
+    persistent writable sandbox and return ``None`` (unlimited for this
+    capacity).  ``kind`` is accepted so callers can query both private and
+    shared sandboxes; both report one writer slot per sandbox key.
+    """
+    del kind
+    resolved_runtime, resolved_root = _effective_runtime_and_root_mode(
+        snapshot, target, queue, environment
+    )
+    if runtime is None:
+        runtime = resolved_runtime
+    if root_mode is None:
+        root_mode = resolved_root
+    if runtime == "apptainer" and root_mode == "fakeroot":
+        return 1
+    return None
+
+
+def writable_concurrency_for_plan(
+    snapshot: "PolicySnapshot | None", plan: object
+) -> int | None:
+    return writable_concurrency_for(
+        snapshot,
+        getattr(plan, "target", ""),
+        getattr(plan, "queue", None),
+        getattr(plan, "environment", None),
+        kind=getattr(plan, "kind", "private") or "private",
+        runtime=getattr(plan, "runtime", None),
+        root_mode=getattr(plan, "root_mode", None),
+    )
+
+
 def queue_environments_granted(
     policy: ClientSlurmPolicy, target: str, queue: str
 ) -> frozenset[str]:

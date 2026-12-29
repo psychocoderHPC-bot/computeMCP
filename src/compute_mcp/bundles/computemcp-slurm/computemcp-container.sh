@@ -480,12 +480,14 @@ for mount in mounts:
     validate_source(mount["native_path"], mount["access"])
 
 decision_path = os.path.join(state, "data-activation-decision.json")
-try:
-    os.unlink(decision_path)
-except FileNotFoundError:
-    pass
-except OSError as exc:
-    die("data_activation_invalid", "cannot clear stale activation decision: %s" % exc)
+lease_path = os.path.join(state, "data-activation-consumed.json")
+for stale_path in (decision_path, lease_path):
+    try:
+        os.unlink(stale_path)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        die("data_activation_invalid", "cannot clear stale activation state: %s" % exc)
 
 request = {
     "job_id": job_id,
@@ -595,6 +597,24 @@ while True:
                 except OSError:
                     pass
                 die("data_activation_mismatch", "activation decision was replaced during validation")
+            lease_path = os.path.join(state, "data-activation-consumed.json")
+            lease = {
+                "version": 1,
+                "job_id": job_id,
+                "deployment_generation": deployment_generation,
+                "plan_digest": plan_digest,
+                "issued_at": decision["issued_at"],
+                "expires_at": decision["expires_at"],
+                "consumed_at": time.time(),
+            }
+            try:
+                atomic_write(lease_path, lease)
+            except OSError as exc:
+                try:
+                    os.unlink(consumed)
+                except OSError:
+                    pass
+                die("data_activation_invalid", "cannot persist consumed activation lease: %s" % exc)
             try:
                 os.unlink(consumed)
             except OSError as exc:
@@ -818,6 +838,10 @@ DATA_DOCKER_MOUNT=()
 DATA_MOUNT_PATHS=()
 DATA_MOUNT_SOURCES=()
 DATA_MOUNT_ACCESS=()
+DATA_MOUNT_EXPECTED_DEVID=()
+DATA_MOUNT_ESCAPED=()
+VERIFY_RECORDS=()
+DATA_VERIFY_SH=""
 RUN_MODE="${COMPUTEMCP_RUN_MODE:-}"
 LOCK_WAIT_SECONDS="${COMPUTEMCP_LOCK_WAIT_SECONDS:-10}"
 
@@ -2462,24 +2486,34 @@ validate_data_mount_destinations() {
             return 0
         fi
         local SURFACES=()
-        local SURFACE
+        local SURFACE_FLAGS=()
+        local SURFACE ALLOW_NONEMPTY
         for SURFACE in "${SANDBOX:-}" "${WRITABLE_SANDBOX:-}"; do
             [ -n "$SURFACE" ] || continue
             if [ -d "$SURFACE" ] && [ ! -L "$SURFACE" ]; then
                 SURFACES+=("$SURFACE")
+                ALLOW_NONEMPTY=0
+                if [ "${V2_ENV:-0}" != 1 ]; then
+                    ALLOW_NONEMPTY=1
+                elif [ "$SURFACE" = "${WRITABLE_SANDBOX:-}" ]; then
+                    ALLOW_NONEMPTY=1
+                fi
+                SURFACE_FLAGS+=("$ALLOW_NONEMPTY")
             fi
         done
         if [ "${#SURFACES[@]}" -eq 0 ]; then
             return 0
         fi
-        python3 - "${#SURFACES[@]}" "${SURFACES[@]}" "${DATA_MOUNT_PATHS[@]}" <<'PYDATASURFACE'
+        python3 - "${#SURFACES[@]}" "${SURFACES[@]}" "${SURFACE_FLAGS[@]}" \
+            "${DATA_MOUNT_PATHS[@]}" <<'PYDATASURFACE'
 import os
 import stat
 import sys
 
 count = int(sys.argv[1])
 surfaces = sys.argv[2:2 + count]
-destinations = sys.argv[2 + count:]
+flags = sys.argv[2 + count:2 + 2 * count]
+destinations = sys.argv[2 + 2 * count:]
 
 
 def fail(conflict, destination, surface):
@@ -2493,7 +2527,15 @@ def fail(conflict, destination, surface):
 
 for destination in destinations:
     parts = destination.split("/")[1:]
-    for surface in surfaces:
+    for surface, flag in zip(surfaces, flags):
+        allow_nonempty_leaf = flag == "1"
+        try:
+            surface_stat = os.lstat(surface)
+        except OSError:
+            fail("unreadable", destination, surface)
+        if stat.S_ISLNK(surface_stat.st_mode) or not stat.S_ISDIR(surface_stat.st_mode):
+            fail("not_directory", destination, surface)
+        surface_dev = surface_stat.st_dev
         current = surface
         for index, part in enumerate(parts):
             current = current + "/" + part
@@ -2503,17 +2545,26 @@ for destination in destinations:
                 break
             except OSError:
                 fail("unreadable", destination, surface)
+            if st.st_dev != surface_dev:
+                fail("filesystem_boundary", destination, surface)
             if stat.S_ISLNK(st.st_mode):
                 fail("symlink", destination, surface)
-            if not stat.S_ISDIR(st.st_mode):
-                fail("not_directory", destination, surface)
-            if index == len(parts) - 1:
+            last = index == len(parts) - 1
+            if last:
+                if stat.S_ISREG(st.st_mode):
+                    if allow_nonempty_leaf:
+                        break
+                    fail("not_directory", destination, surface)
+                if not stat.S_ISDIR(st.st_mode):
+                    fail("not_directory", destination, surface)
                 try:
                     with os.scandir(current) as entries:
-                        if next(entries, None) is not None:
+                        if next(entries, None) is not None and not allow_nonempty_leaf:
                             fail("non_empty_directory", destination, surface)
                 except OSError:
                     fail("unreadable", destination, surface)
+            elif not stat.S_ISDIR(st.st_mode):
+                fail("not_directory", destination, surface)
 PYDATASURFACE
         return 0
     fi
@@ -2530,6 +2581,10 @@ load_data_mounts() {
     DATA_MOUNT_PATHS=()
     DATA_MOUNT_SOURCES=()
     DATA_MOUNT_ACCESS=()
+    DATA_MOUNT_EXPECTED_DEVID=()
+    DATA_MOUNT_ESCAPED=()
+    VERIFY_RECORDS=()
+    DATA_VERIFY_SH=""
     local PLAN_FILE="${COMPUTEMCP_DATA_PLAN_FILE:-}"
     [ -n "$PLAN_FILE" ] || return 0
     local MOUNT_LINES
@@ -2537,13 +2592,27 @@ load_data_mounts() {
         "${WORKSPACE_MODE:-rw}" "${HOST_HOME:-}" <<'PYDATA_MOUNTS'
 import hashlib
 import json
+import math
 import os
 import re
 import stat
 import sys
+import time
 import unicodedata
 
 plan_path, ssh_user, workspace_dir, workspace_mode, host_home = sys.argv[1:6]
+JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+LEASE_KEYS = frozenset(
+    {
+        "version",
+        "job_id",
+        "deployment_generation",
+        "plan_digest",
+        "issued_at",
+        "expires_at",
+        "consumed_at",
+    }
+)
 
 MAX_PLAN_BYTES = 65536
 MAX_MOUNTS = 32
@@ -2712,6 +2781,15 @@ def decode_mountinfo_field(value):
         return chr(int(match.group(1), 8))
 
     return re.sub(r"\\([0-7]{3})", repl, value)
+
+
+def encode_mountinfo_field(value):
+    return (
+        value.replace("\\", "\\134")
+        .replace(" ", "\\040")
+        .replace("\t", "\\011")
+        .replace("\n", "\\012")
+    )
 
 
 def nested_mountpoints(source):
@@ -2888,6 +2966,79 @@ if not isinstance(ssh_user, str) or not USER_RE.fullmatch(ssh_user) or ssh_user 
 
 _plan_digest, _shared, mounts = validate_plan(load_json_bytes(read_plan(plan_path)))
 
+
+def validate_consumed_activation_lease(expected_digest):
+    if os.environ.get("COMPUTEMCP_DATA_ACTIVATION_LEASE_REQUIRED") != "1":
+        return
+    lease_path = os.path.join(os.path.dirname(plan_path), "data-activation-consumed.json")
+    try:
+        lst = os.lstat(lease_path)
+    except OSError as exc:
+        die("data_activation_invalid", "consumed activation lease is missing or inaccessible: %s" % exc)
+    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+        die("data_activation_invalid", "consumed activation lease is not a regular file")
+    if lst.st_uid != os.getuid() or stat.S_IMODE(lst.st_mode) & 0o077:
+        die("data_activation_invalid", "consumed activation lease has unsafe owner or mode")
+    if lst.st_size <= 0 or lst.st_size > 4096:
+        die("data_activation_invalid", "consumed activation lease size is invalid")
+    try:
+        fd = os.open(lease_path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError as exc:
+        die("data_activation_invalid", "consumed activation lease cannot be opened safely: %s" % exc)
+    try:
+        fst = os.fstat(fd)
+        if (
+            not stat.S_ISREG(fst.st_mode)
+            or fst.st_uid != os.getuid()
+            or stat.S_IMODE(fst.st_mode) & 0o077
+            or fst.st_size <= 0
+            or fst.st_size > 4096
+        ):
+            die("data_activation_invalid", "consumed activation lease changed during validation")
+        raw = os.read(fd, 4097)
+    finally:
+        os.close(fd)
+    try:
+        doc = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=reject_duplicate_keys,
+            parse_constant=reject_constant,
+        )
+    except (UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
+        die("data_activation_invalid", "consumed activation lease is invalid JSON: %s" % exc)
+    if not isinstance(doc, dict) or set(doc) != LEASE_KEYS:
+        die("data_activation_invalid", "consumed activation lease has an invalid shape")
+    if type(doc.get("version")) is not int or doc.get("version") != 1:
+        die("data_activation_invalid", "consumed activation lease version is invalid")
+    job_id = os.environ.get("COMPUTEMCP_JOB_ID", "")
+    generation = os.environ.get("COMPUTEMCP_DEPLOYMENT_GENERATION", "")
+    if (
+        not isinstance(doc.get("job_id"), str)
+        or not JOB_ID_RE.fullmatch(doc["job_id"])
+        or doc["job_id"] != job_id
+    ):
+        die("data_activation_invalid", "consumed activation lease job identity mismatch")
+    if (
+        type(doc.get("deployment_generation")) is not int
+        or doc["deployment_generation"] < 0
+        or not re.fullmatch(r"[0-9]{1,18}", generation or "")
+        or doc["deployment_generation"] != int(generation)
+    ):
+        die("data_activation_invalid", "consumed activation lease generation mismatch")
+    if doc.get("plan_digest") != expected_digest:
+        die("data_activation_invalid", "consumed activation lease plan digest mismatch")
+    for label in ("issued_at", "expires_at", "consumed_at"):
+        value = doc.get(label)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            die("data_activation_invalid", "consumed activation lease %s is invalid" % label)
+    if doc["expires_at"] < doc["issued_at"]:
+        die("data_activation_invalid", "consumed activation lease expiry precedes issuance")
+    if doc["expires_at"] < time.time():
+        die("data_activation_expired", "consumed activation lease expired while waiting for the writable-sandbox lock")
+
+
+validate_consumed_activation_lease(_plan_digest)
+
 other_binds = []
 if host_home:
     other_binds.append((normalize_path(host_home, "host home", allow_root=True), "rw"))
@@ -2916,14 +3067,22 @@ for mount in mounts:
 
 for mount in mounts:
     validate_source(mount["native_path"], mount["access"])
+    source_stat = os.lstat(mount["native_path"])
     sys.stdout.write(
-        "%s\t%s\t%s\n"
-        % (mount["access"], mount["native_path"], mount["mount_path"])
+        "%s\t%s\t%s\t%d:%d\t%s\n"
+        % (
+            mount["access"],
+            mount["native_path"],
+            mount["mount_path"],
+            int(source_stat.st_dev),
+            int(source_stat.st_ino),
+            encode_mountinfo_field(mount["mount_path"]),
+        )
     )
 PYDATA_MOUNTS
 )"
-    local ACCESS SRC DST
-    while IFS=$'\t' read -r ACCESS SRC DST; do
+    local ACCESS SRC DST EXPECTED ESCAPED
+    while IFS=$'\t' read -r ACCESS SRC DST EXPECTED ESCAPED; do
         [ -n "$ACCESS" ] || continue
         case "$ACCESS" in
             ro)
@@ -2942,12 +3101,207 @@ PYDATA_MOUNTS
         DATA_MOUNT_PATHS+=("$DST")
         DATA_MOUNT_SOURCES+=("$SRC")
         DATA_MOUNT_ACCESS+=("$ACCESS")
+        DATA_MOUNT_EXPECTED_DEVID+=("$EXPECTED")
+        DATA_MOUNT_ESCAPED+=("$ESCAPED")
+        VERIFY_RECORDS+=("$ACCESS" "$EXPECTED" "$DST" "$ESCAPED")
     done <<< "$MOUNT_LINES"
     if [ "${#DATA_MOUNT_PATHS[@]}" -eq 0 ]; then
         echo "data mount rejected [data_source_invalid]: data plan contains no mounts" >&2
         exit 2
     fi
+    DATA_VERIFY_SH="$(data_mount_verify_script_content)"
     validate_data_mount_destinations
+}
+
+# POSIX shell verifier for active data bind mounts.  The host passes records
+# as argv groups (access, expected source dev:ino, raw destination, mountinfo
+# escaped destination); in exec mode the next arguments are the working
+# directory and the user command.  It fails closed when mountinfo or stat is
+# unavailable, when the mountpoint is absent/duplicated, when access differs,
+# or when the destination inode is not the validated host source directory.
+data_mount_verify_script_content() {
+    cat <<'DATA_VERIFY_SH'
+#!/bin/sh
+set -eu
+unset LD_LIBRARY_PATH LD_PRELOAD LD_AUDIT LD_DEBUG 2>/dev/null || true
+if [ "$#" -lt 2 ]; then
+    echo 'data mount rejected [mount_verify_unavailable]: invalid mount verifier invocation' >&2
+    exit 2
+fi
+VERIFY_MODE="$1"
+VERIFY_COUNT="$2"
+shift 2
+case "$VERIFY_MODE" in
+    verify|exec) ;;
+    *)
+        echo 'data mount rejected [mount_verify_unavailable]: invalid mount verifier mode' >&2
+        exit 2
+        ;;
+esac
+case "$VERIFY_COUNT" in
+    ''|*[!0-9]*)
+        echo 'data mount rejected [mount_verify_unavailable]: invalid mount count' >&2
+        exit 2
+        ;;
+esac
+if [ "$VERIFY_COUNT" -lt 1 ] || [ "$VERIFY_COUNT" -gt 32 ]; then
+    echo 'data mount rejected [mount_verify_unavailable]: invalid mount count' >&2
+    exit 2
+fi
+VERIFY_NEEDED=$((VERIFY_COUNT * 4))
+if [ "$#" -lt "$VERIFY_NEEDED" ]; then
+    echo 'data mount rejected [mount_verify_unavailable]: incomplete mount verification records' >&2
+    exit 2
+fi
+if ! command -v stat >/dev/null 2>&1; then
+    echo 'data mount rejected [mount_verify_unavailable]: stat is unavailable' >&2
+    exit 2
+fi
+if [ ! -r /proc/self/mountinfo ]; then
+    echo 'data mount rejected [mount_verify_unavailable]: /proc/self/mountinfo is unavailable' >&2
+    exit 2
+fi
+VERIFY_INDEX=0
+while [ "$VERIFY_INDEX" -lt "$VERIFY_COUNT" ]; do
+    VERIFY_ACCESS="$1"
+    VERIFY_EXPECTED="$2"
+    VERIFY_DEST="$3"
+    VERIFY_ESCAPED="$4"
+    shift 4
+    if [ -z "$VERIFY_DEST" ] || [ -z "$VERIFY_ESCAPED" ] || [ -z "$VERIFY_EXPECTED" ]; then
+        echo 'data mount rejected [mount_verify_unavailable]: empty mount verification record' >&2
+        exit 2
+    fi
+    case "$VERIFY_ACCESS" in
+        ro|rw) ;;
+        *)
+            echo 'data mount rejected [mount_verify_unavailable]: invalid mount access record' >&2
+            exit 2
+            ;;
+    esac
+    case "$VERIFY_EXPECTED" in
+        *[!0-9:]*|''|:*|*:|*:*:*)
+            echo 'data mount rejected [mount_verify_unavailable]: invalid expected source identity' >&2
+            exit 2
+            ;;
+    esac
+    VERIFY_MATCH_COUNT=0
+    VERIFY_MATCH_OPTS=""
+    while IFS=' ' read -r VF1 VF2 VF3 VF4 VERIFY_MP VERIFY_OPTS VF_REST; do
+        if [ -z "${VERIFY_MP:-}" ] || [ -z "${VERIFY_OPTS:-}" ]; then
+            continue
+        fi
+        if [ "$VERIFY_MP" = "$VERIFY_ESCAPED" ]; then
+            VERIFY_MATCH_COUNT=$((VERIFY_MATCH_COUNT + 1))
+            VERIFY_MATCH_OPTS="$VERIFY_OPTS"
+        fi
+    done < /proc/self/mountinfo
+    if [ "$VERIFY_MATCH_COUNT" -ne 1 ]; then
+        if [ "$VERIFY_MATCH_COUNT" -eq 0 ]; then
+            echo "data mount rejected [mount_not_active]: destination is not an active bind mount: $VERIFY_DEST" >&2
+        else
+            echo "data mount rejected [mount_not_active]: duplicate mount entries for destination: $VERIFY_DEST" >&2
+        fi
+        exit 2
+    fi
+    VERIFY_IS_RO=0
+    case ",$VERIFY_MATCH_OPTS," in
+        *,ro,*) VERIFY_IS_RO=1 ;;
+    esac
+    if [ "$VERIFY_ACCESS" = ro ] && [ "$VERIFY_IS_RO" -ne 1 ]; then
+        echo "data mount rejected [mount_access_mismatch]: expected read-only mount for destination: $VERIFY_DEST" >&2
+        exit 2
+    fi
+    if [ "$VERIFY_ACCESS" = rw ] && [ "$VERIFY_IS_RO" -eq 1 ]; then
+        echo "data mount rejected [mount_access_mismatch]: expected read-write mount for destination: $VERIFY_DEST" >&2
+        exit 2
+    fi
+    if ! VERIFY_ACTUAL="$(stat -Lc '%d:%i' -- "$VERIFY_DEST" 2>/dev/null)"; then
+        echo "data mount rejected [mount_verify_unavailable]: cannot stat destination: $VERIFY_DEST" >&2
+        exit 2
+    fi
+    if [ "$VERIFY_ACTUAL" != "$VERIFY_EXPECTED" ]; then
+        echo "data mount rejected [mount_not_active]: destination inode does not match the validated source: $VERIFY_DEST ($VERIFY_ACTUAL != $VERIFY_EXPECTED)" >&2
+        exit 2
+    fi
+    VERIFY_INDEX=$((VERIFY_INDEX + 1))
+done
+if [ "$VERIFY_MODE" = exec ]; then
+    if [ "$#" -lt 2 ]; then
+        echo 'data mount rejected [mount_verify_unavailable]: missing exec cwd or command' >&2
+        exit 2
+    fi
+    VERIFY_CWD="$1"
+    shift
+    if [ -z "$VERIFY_CWD" ]; then
+        echo 'data mount rejected [headless_cwd_unavailable]: headless cwd unavailable' >&2
+        exit 2
+    fi
+    if ! CDPATH= cd "$VERIFY_CWD" 2>/dev/null; then
+        echo "data mount rejected [headless_cwd_unavailable]: headless cwd unavailable: $VERIFY_CWD" >&2
+        exit 2
+    fi
+    exec "$@"
+fi
+if [ "$#" -ne 0 ]; then
+    echo 'data mount rejected [mount_verify_unavailable]: unexpected verifier arguments' >&2
+    exit 2
+fi
+exit 0
+DATA_VERIFY_SH
+}
+
+verify_apptainer_instance_data_mounts() {
+    local INSTANCE_NAME="$1" CLEANUP_ROOT="$2"
+    [ "${#DATA_MOUNT_PATHS[@]}" -gt 0 ] || return 0
+    local VERIFY_RC=0
+    # Join the user-namespace instance with --userns.  --fakeroot is ignored
+    # on instance joins and makes setuid Apptainer select the suid starter,
+    # which refuses to join a user namespace.
+    apptainer exec --userns --cleanenv "instance://$INSTANCE_NAME" \
+        /bin/sh -c "$DATA_VERIFY_SH" computemcp-verify-mounts verify \
+        "${#DATA_MOUNT_PATHS[@]}" "${VERIFY_RECORDS[@]}" || VERIFY_RC=$?
+    if [ "$VERIFY_RC" -ne 0 ]; then
+        apptainer instance stop "$INSTANCE_NAME" >/dev/null 2>&1 || true
+        if [ -n "$CLEANUP_ROOT" ]; then
+            cleanup_data_mount_destinations "$CLEANUP_ROOT" || true
+        fi
+        stop_writable_lock_holder || true
+        exit 1
+    fi
+}
+
+verify_docker_interactive_data_mounts() {
+    [ "${#DATA_MOUNT_PATHS[@]}" -gt 0 ] || return 0
+    local VERIFY_RC=0
+    "${DOCKER_CMD[@]}" exec "$NAME" /bin/sh -c "$DATA_VERIFY_SH" \
+        computemcp-verify-mounts verify "${#DATA_MOUNT_PATHS[@]}" \
+        "${VERIFY_RECORDS[@]}" || VERIFY_RC=$?
+    if [ "$VERIFY_RC" -ne 0 ]; then
+        "${DOCKER_CMD[@]}" logs --tail 60 "$NAME" >&2 || true
+        "${DOCKER_CMD[@]}" stop "$NAME" >&2 || true
+        return 1
+    fi
+}
+
+apptainer_headless_pwd_and_cmd() {
+    local RUN_CWD_ARG="$1"
+    if [ "${#DATA_MOUNT_PATHS[@]}" -gt 0 ]; then
+        APPTAINER_PWD_ARGS=(--pwd /)
+        # Run the mount verifier with the clean container environment, then
+        # apply the saved user environment (including LD_LIBRARY_PATH) only
+        # for the user command.  The verifier unsets loader variables before
+        # exec, so the environment must be applied after verification.
+        APPTAINER_EXEC_CMD=(
+            /bin/sh -c "$DATA_VERIFY_SH"
+            computemcp-verify-mounts exec "${#DATA_MOUNT_PATHS[@]}"
+            "${VERIFY_RECORDS[@]}" "$RUN_CWD_ARG"
+            "${USER_CMD_ENV[@]}" "${RUN_ARGV[@]}"
+        )
+    else
+        APPTAINER_PWD_ARGS=(--pwd "$RUN_CWD_ARG")
+        APPTAINER_EXEC_CMD=("${USER_CMD_ENV[@]}" "${RUN_ARGV[@]}")
+    fi
 }
 
 # Track and clean mountpoint directories created inside a writable Apptainer
@@ -3795,6 +4149,7 @@ import os
 import re
 import stat
 import sys
+import time
 
 root = sys.argv[1]
 deployment_id = sys.argv[2]
@@ -3813,6 +4168,35 @@ MARKER_KEYS = {"version", "job", "sandbox", "host", "pid", "start_time"}
 MAX_TRACKING_BYTES = 262144
 MAX_TRACKED_PATHS = 1024
 MAX_INT_PLACEHOLDER = 99999999999999999999
+QUARANTINE_DIR_NAME = "data-mount-quarantine"
+MANIFEST_NAME = "manifest.json"
+QUARANTINE_VERSION = 1
+MAX_QUARANTINE_ENTRIES = 1024
+MAX_MANIFEST_BYTES = 65536
+QUARANTINE_ID_RE = re.compile(r"^q-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}-[0-9a-f]{8}\Z")
+MANIFEST_KEYS = frozenset(
+    {
+        "version",
+        "state",
+        "quarantine_id",
+        "created_at",
+        "sandbox",
+        "sandbox_dev",
+        "sandbox_ino",
+        "deployment_id",
+        "generation",
+        "job_id",
+        "owner_token",
+        "destination",
+        "relative_path",
+        "content_type",
+        "source_dev",
+        "source_ino",
+        "payload",
+        "tracking_paths_removed",
+        "reason",
+    }
+)
 JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,1023}\Z")
 TOKEN_RE = re.compile(r"^[0-9a-f]{32}\Z")
 PROTECTED = (
@@ -4361,17 +4745,74 @@ def preflight_destination(parts, destination):
                     if rel not in planned_seen:
                         planned_seen.add(rel)
                         planned_paths.append(rel)
-                return
+                return None
             except OSError as exc:
                 fail(
                     "mount_path_conflict",
                     "cannot inspect destination %s: %s" % (destination, exc),
+                )
+            if int(st.st_dev) != int(root_fstat.st_dev):
+                fail(
+                    "mount_path_conflict",
+                    "destination crosses a filesystem boundary: %s"
+                    % destination,
                 )
             if stat.S_ISLNK(st.st_mode):
                 fail(
                     "mount_path_conflict",
                     "destination contains a symlink component: %s" % destination,
                 )
+            if last:
+                rel = "/".join(parts)
+                if stat.S_ISREG(st.st_mode):
+                    return {
+                        "destination": destination,
+                        "rel": rel,
+                        "content_type": "file",
+                        "dev": int(st.st_dev),
+                        "ino": int(st.st_ino),
+                    }
+                if not stat.S_ISDIR(st.st_mode):
+                    fail(
+                        "mount_path_conflict",
+                        "destination contains a non-directory component: %s"
+                        % destination,
+                    )
+                try:
+                    next_fd = os.open(part, flags, dir_fd=fd)
+                except OSError as exc:
+                    fail(
+                        "mount_path_conflict",
+                        "cannot open destination component safely: %s (%s)"
+                        % (destination, exc),
+                    )
+                os.close(fd)
+                fd = next_fd
+                nst = os.fstat(fd)
+                if int(nst.st_dev) != int(root_fstat.st_dev):
+                    fail(
+                        "mount_path_conflict",
+                        "destination crosses a filesystem boundary: %s"
+                        % destination,
+                    )
+                try:
+                    with os.scandir(fd) as entries:
+                        nonempty = next(entries, None) is not None
+                except OSError as exc:
+                    fail(
+                        "mount_path_conflict",
+                        "cannot inspect destination %s: %s"
+                        % (destination, exc),
+                    )
+                if not nonempty:
+                    return None
+                return {
+                    "destination": destination,
+                    "rel": rel,
+                    "content_type": "directory",
+                    "dev": int(nst.st_dev),
+                    "ino": int(nst.st_ino),
+                }
             if not stat.S_ISDIR(st.st_mode):
                 fail(
                     "mount_path_conflict",
@@ -4388,24 +4829,664 @@ def preflight_destination(parts, destination):
                 )
             os.close(fd)
             fd = next_fd
-            if last:
-                try:
-                    with os.scandir(fd) as entries:
-                        if next(entries, None) is not None:
-                            fail(
-                                "mount_path_conflict",
-                                "destination exists and is not empty: %s"
-                                % destination,
-                            )
-                except OSError as exc:
-                    fail(
-                        "mount_path_conflict",
-                        "cannot inspect destination %s: %s"
-                        % (destination, exc),
-                    )
+            nst = os.fstat(fd)
+            if int(nst.st_dev) != int(root_fstat.st_dev):
+                fail(
+                    "mount_path_conflict",
+                    "destination crosses a filesystem boundary: %s"
+                    % destination,
+                )
+        return None
     finally:
         os.close(fd)
 
+
+def fsync_fd(fd, what):
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        fail("quarantine_failed", "cannot fsync %s: %s" % (what, exc))
+
+
+def valid_relative_path(rel):
+    if (
+        not isinstance(rel, str)
+        or not rel
+        or len(rel.encode("utf-8")) > 1024
+        or rel.startswith("/")
+        or rel.endswith("/")
+        or "//" in rel
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in rel)
+    ):
+        return False
+    parts = rel.split("/")
+    return not any(part in ("", ".", "..") for part in parts)
+
+
+def reject_manifest_duplicate_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def reject_manifest_constant(value):
+    raise ValueError("non-finite JSON number")
+
+
+def open_quarantine_base(create):
+    parent = os.path.dirname(root)
+    if not parent or parent == "/" or parent == root:
+        fail("quarantine_failed", "invalid sandbox parent for quarantine")
+    base_path = os.path.join(parent, QUARANTINE_DIR_NAME)
+    if not create:
+        try:
+            os.lstat(base_path)
+        except FileNotFoundError:
+            return base_path, None
+        except OSError as exc:
+            fail("quarantine_failed", "cannot inspect quarantine base: %s" % exc)
+    try:
+        pst = os.lstat(parent)
+    except OSError as exc:
+        fail("quarantine_failed", "cannot inspect quarantine parent: %s" % exc)
+    if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode):
+        fail("quarantine_failed", "quarantine parent is not a real directory")
+    if pst.st_uid != os.getuid():
+        fail("quarantine_failed", "quarantine parent is not owned by the container user")
+    if int(pst.st_dev) != int(root_fstat.st_dev):
+        fail(
+            "quarantine_failed",
+            "quarantine parent is on a different filesystem than the sandbox",
+        )
+    pflags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    try:
+        parent_fd = os.open(parent, pflags)
+    except OSError as exc:
+        fail("quarantine_failed", "cannot open quarantine parent safely: %s" % exc)
+    try:
+        pfst = os.fstat(parent_fd)
+        if (
+            stat.S_ISLNK(pfst.st_mode)
+            or not stat.S_ISDIR(pfst.st_mode)
+            or pfst.st_uid != os.getuid()
+            or int(pfst.st_dev) != int(root_fstat.st_dev)
+        ):
+            fail("quarantine_failed", "quarantine parent changed during validation")
+        try:
+            bst = os.lstat(QUARANTINE_DIR_NAME, dir_fd=parent_fd)
+        except FileNotFoundError:
+            bst = None
+        except OSError as exc:
+            fail("quarantine_failed", "cannot inspect quarantine base: %s" % exc)
+        if bst is None:
+            if not create:
+                return base_path, None
+            try:
+                os.mkdir(QUARANTINE_DIR_NAME, 0o700, dir_fd=parent_fd)
+                fsync_fd(parent_fd, "quarantine base parent")
+            except FileExistsError:
+                pass
+            except OSError as exc:
+                fail("quarantine_failed", "cannot create quarantine base: %s" % exc)
+            try:
+                bst = os.lstat(QUARANTINE_DIR_NAME, dir_fd=parent_fd)
+            except OSError as exc:
+                fail(
+                    "quarantine_failed",
+                    "cannot inspect quarantine base after creation: %s" % exc,
+                )
+        if stat.S_ISLNK(bst.st_mode) or not stat.S_ISDIR(bst.st_mode):
+            fail("quarantine_failed", "quarantine base is not a real directory")
+        if bst.st_uid != os.getuid():
+            fail("quarantine_failed", "quarantine base is not owned by the container user")
+        if stat.S_IMODE(bst.st_mode) != 0o700:
+            fail("quarantine_failed", "quarantine base permissions must be 0700")
+        if int(bst.st_dev) != int(root_fstat.st_dev):
+            fail(
+                "quarantine_failed",
+                "quarantine base is on a different filesystem than the sandbox",
+            )
+        try:
+            base_fd = os.open(QUARANTINE_DIR_NAME, pflags, dir_fd=parent_fd)
+        except OSError as exc:
+            fail("quarantine_failed", "cannot open quarantine base safely: %s" % exc)
+        try:
+            bfst = os.fstat(base_fd)
+            if (
+                not stat.S_ISDIR(bfst.st_mode)
+                or bfst.st_uid != os.getuid()
+                or stat.S_IMODE(bfst.st_mode) != 0o700
+                or int(bfst.st_dev) != int(root_fstat.st_dev)
+            ):
+                fail("quarantine_failed", "quarantine base changed during validation")
+        except BaseException:
+            os.close(base_fd)
+            raise
+        return base_path, base_fd
+    finally:
+        os.close(parent_fd)
+
+
+def write_quarantine_manifest(qdir_fd, doc, qpath):
+    data = (
+        json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        + "\n"
+    ).encode("utf-8")
+    if len(data) > MAX_MANIFEST_BYTES:
+        fail("quarantine_failed", "quarantine manifest is too large in %s" % qpath)
+    tmp = "%s.tmp.%d.%s" % (MANIFEST_NAME, os.getpid(), os.urandom(8).hex())
+    fd = None
+    try:
+        fd = os.open(
+            tmp,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=qdir_fd,
+        )
+        os.fchmod(fd, 0o600)
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise OSError("short write")
+            view = view[written:]
+        os.fsync(fd)
+        os.close(fd)
+        fd = None
+        os.replace(
+            tmp,
+            MANIFEST_NAME,
+            src_dir_fd=qdir_fd,
+            dst_dir_fd=qdir_fd,
+        )
+        fsync_fd(qdir_fd, "quarantine directory")
+    except OSError as exc:
+        fail("quarantine_failed", "cannot write quarantine manifest in %s: %s" % (qpath, exc))
+    finally:
+        if fd is not None:
+            os.close(fd)
+        try:
+            os.unlink(tmp, dir_fd=qdir_fd)
+        except OSError:
+            pass
+
+
+def read_quarantine_manifest(qdir_fd, qpath):
+    try:
+        lst = os.lstat(MANIFEST_NAME, dir_fd=qdir_fd)
+    except OSError as exc:
+        fail("quarantine_state_invalid", "cannot inspect quarantine manifest in %s: %s" % (qpath, exc))
+    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+        fail("quarantine_state_invalid", "quarantine manifest is not a regular file in %s" % qpath)
+    if lst.st_uid != os.getuid() or stat.S_IMODE(lst.st_mode) != 0o600:
+        fail("quarantine_state_invalid", "quarantine manifest owner or mode is invalid in %s" % qpath)
+    if lst.st_size <= 0 or lst.st_size > MAX_MANIFEST_BYTES:
+        fail("quarantine_state_invalid", "quarantine manifest size is invalid in %s" % qpath)
+    try:
+        fd = os.open(MANIFEST_NAME, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=qdir_fd)
+    except OSError as exc:
+        fail("quarantine_state_invalid", "cannot open quarantine manifest in %s: %s" % (qpath, exc))
+    try:
+        fst = os.fstat(fd)
+        if (
+            not stat.S_ISREG(fst.st_mode)
+            or fst.st_uid != os.getuid()
+            or stat.S_IMODE(fst.st_mode) != 0o600
+            or fst.st_size <= 0
+            or fst.st_size > MAX_MANIFEST_BYTES
+        ):
+            fail("quarantine_state_invalid", "quarantine manifest changed during validation in %s" % qpath)
+        raw = os.read(fd, MAX_MANIFEST_BYTES + 1)
+    finally:
+        os.close(fd)
+    if len(raw) > MAX_MANIFEST_BYTES:
+        fail("quarantine_state_invalid", "quarantine manifest is too large in %s" % qpath)
+    try:
+        return json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=reject_manifest_duplicate_keys,
+            parse_constant=reject_manifest_constant,
+        )
+    except (UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
+        fail("quarantine_state_invalid", "quarantine manifest is invalid JSON in %s: %s" % (qpath, exc))
+
+
+def validate_quarantine_manifest(doc, qid, qpath):
+    if not isinstance(doc, dict) or set(doc) != MANIFEST_KEYS:
+        fail("quarantine_state_invalid", "quarantine manifest shape is invalid in %s" % qpath)
+    if type(doc.get("version")) is not int or doc.get("version") != QUARANTINE_VERSION:
+        fail("quarantine_state_invalid", "quarantine manifest version is invalid in %s" % qpath)
+    state = doc.get("state")
+    if state not in ("prepared", "complete", "aborted"):
+        fail("quarantine_state_invalid", "quarantine manifest state is invalid in %s" % qpath)
+    if doc.get("quarantine_id") != qid:
+        fail("quarantine_state_invalid", "quarantine manifest id mismatch in %s" % qpath)
+    created_at = doc.get("created_at")
+    if (
+        not isinstance(created_at, str)
+        or not created_at
+        or len(created_at) > 64
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in created_at)
+    ):
+        fail("quarantine_state_invalid", "quarantine manifest timestamp is invalid in %s" % qpath)
+    if doc.get("sandbox") != root:
+        fail("quarantine_state_invalid", "quarantine manifest sandbox mismatch in %s" % qpath)
+    for label in ("sandbox_dev", "sandbox_ino"):
+        if type(doc.get(label)) is not int or doc.get(label) < 0:
+            fail("quarantine_state_invalid", "quarantine manifest %s is invalid in %s" % (label, qpath))
+    if doc.get("deployment_id") != deployment_id or doc.get("generation") != generation:
+        fail("quarantine_state_invalid", "quarantine manifest identity mismatch in %s" % qpath)
+    if not isinstance(doc.get("job_id"), str) or not JOB_ID_RE.fullmatch(doc.get("job_id")):
+        fail("quarantine_state_invalid", "quarantine manifest job identity is invalid in %s" % qpath)
+    if not isinstance(doc.get("owner_token"), str) or not TOKEN_RE.fullmatch(doc.get("owner_token")):
+        fail("quarantine_state_invalid", "quarantine manifest owner token is invalid in %s" % qpath)
+    rel = doc.get("relative_path")
+    destination = doc.get("destination")
+    if not valid_relative_path(rel) or destination != "/" + rel:
+        fail("quarantine_state_invalid", "quarantine manifest destination is invalid in %s" % qpath)
+    for protected in PROTECTED:
+        if overlaps(destination, protected):
+            fail("quarantine_state_invalid", "quarantine manifest destination overlaps protected path in %s" % qpath)
+    if doc.get("content_type") not in ("directory", "file"):
+        fail("quarantine_state_invalid", "quarantine manifest content type is invalid in %s" % qpath)
+    for label in ("source_dev", "source_ino"):
+        value = doc.get(label)
+        if type(value) is not int or value < 0:
+            fail("quarantine_state_invalid", "quarantine manifest %s is invalid in %s" % (label, qpath))
+    if doc.get("payload") != "payload":
+        fail("quarantine_state_invalid", "quarantine manifest payload field is invalid in %s" % qpath)
+    removed = doc.get("tracking_paths_removed")
+    if (
+        not isinstance(removed, list)
+        or len(removed) > MAX_TRACKED_PATHS
+        or any(not valid_relative_path(item) for item in removed)
+    ):
+        fail("quarantine_state_invalid", "quarantine manifest tracking list is invalid in %s" % qpath)
+    reason = doc.get("reason")
+    if (
+        not isinstance(reason, str)
+        or not reason
+        or len(reason) > 1024
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in reason)
+    ):
+        fail("quarantine_state_invalid", "quarantine manifest reason is invalid in %s" % qpath)
+    return doc
+
+
+def inspect_quarantine_directory(qdir_fd, qpath):
+    tmp_names = []
+    payload_stat = None
+    try:
+        with os.scandir(qdir_fd) as entries:
+            for entry in entries:
+                name = entry.name
+                if name == MANIFEST_NAME:
+                    continue
+                if name == "payload":
+                    lst = os.lstat(name, dir_fd=qdir_fd)
+                    if stat.S_ISLNK(lst.st_mode):
+                        fail("quarantine_state_invalid", "quarantine payload is a symlink in %s" % qpath)
+                    if not (stat.S_ISDIR(lst.st_mode) or stat.S_ISREG(lst.st_mode)):
+                        fail("quarantine_state_invalid", "quarantine payload has an invalid type in %s" % qpath)
+                    payload_stat = lst
+                    continue
+                if name.startswith(MANIFEST_NAME + ".tmp."):
+                    lst = os.lstat(name, dir_fd=qdir_fd)
+                    if (
+                        stat.S_ISLNK(lst.st_mode)
+                        or not stat.S_ISREG(lst.st_mode)
+                        or lst.st_uid != os.getuid()
+                        or stat.S_IMODE(lst.st_mode) != 0o600
+                        or lst.st_size > MAX_MANIFEST_BYTES
+                    ):
+                        fail("quarantine_state_invalid", "quarantine temp manifest is invalid in %s" % qpath)
+                    tmp_names.append(name)
+                    continue
+                fail("quarantine_state_invalid", "unexpected entry in quarantine directory %s: %s" % (qpath, name))
+    except OSError as exc:
+        fail("quarantine_state_invalid", "cannot inspect quarantine directory %s: %s" % (qpath, exc))
+    return tmp_names, payload_stat
+
+
+def inspect_existing_destination(destination):
+    parts = destination.split("/")[1:]
+    fd = os.dup(root_fd)
+    try:
+        for index, part in enumerate(parts):
+            last = index == len(parts) - 1
+            try:
+                st = os.lstat(part, dir_fd=fd)
+            except FileNotFoundError:
+                return None
+            except OSError as exc:
+                fail("quarantine_state_invalid", "cannot inspect quarantine destination %s: %s" % (destination, exc))
+            if int(st.st_dev) != int(root_fstat.st_dev):
+                fail("quarantine_state_invalid", "quarantine destination crosses filesystem boundary: %s" % destination)
+            if stat.S_ISLNK(st.st_mode):
+                fail("quarantine_state_invalid", "quarantine destination contains a symlink: %s" % destination)
+            if last:
+                if stat.S_ISREG(st.st_mode):
+                    return {"type": "file", "dev": int(st.st_dev), "ino": int(st.st_ino), "empty": False}
+                if not stat.S_ISDIR(st.st_mode):
+                    fail("quarantine_state_invalid", "quarantine destination has an invalid type: %s" % destination)
+                try:
+                    next_fd = os.open(part, flags, dir_fd=fd)
+                except OSError as exc:
+                    fail("quarantine_state_invalid", "cannot open quarantine destination %s: %s" % (destination, exc))
+                os.close(fd)
+                fd = next_fd
+                fst = os.fstat(fd)
+                if int(fst.st_dev) != int(root_fstat.st_dev):
+                    fail("quarantine_state_invalid", "quarantine destination crosses filesystem boundary: %s" % destination)
+                try:
+                    with os.scandir(fd) as entries:
+                        empty = next(entries, None) is None
+                except OSError as exc:
+                    fail("quarantine_state_invalid", "cannot inspect quarantine destination %s: %s" % (destination, exc))
+                return {"type": "directory", "dev": int(fst.st_dev), "ino": int(fst.st_ino), "empty": empty}
+            if not stat.S_ISDIR(st.st_mode):
+                fail("quarantine_state_invalid", "quarantine destination ancestor is not a directory: %s" % destination)
+            try:
+                next_fd = os.open(part, flags, dir_fd=fd)
+            except OSError as exc:
+                fail("quarantine_state_invalid", "cannot open quarantine destination %s: %s" % (destination, exc))
+            os.close(fd)
+            fd = next_fd
+            fst = os.fstat(fd)
+            if int(fst.st_dev) != int(root_fstat.st_dev):
+                fail("quarantine_state_invalid", "quarantine destination crosses filesystem boundary: %s" % destination)
+        return None
+    finally:
+        os.close(fd)
+
+
+def remove_aborted_quarantine_dir(base_fd, base_path, name, qdir_fd, tmp_names, qpath):
+    for tmp in tmp_names:
+        try:
+            os.unlink(tmp, dir_fd=qdir_fd)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            fail("quarantine_state_invalid", "cannot remove quarantine temp file in %s: %s" % (qpath, exc))
+    try:
+        os.unlink(MANIFEST_NAME, dir_fd=qdir_fd)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        fail("quarantine_state_invalid", "cannot remove quarantine manifest in %s: %s" % (qpath, exc))
+    fsync_fd(qdir_fd, "quarantine directory")
+
+
+def remove_empty_quarantine_dir(base_fd, name, qpath):
+    try:
+        os.rmdir(name, dir_fd=base_fd)
+    except OSError as exc:
+        fail("quarantine_state_invalid", "cannot remove empty quarantine directory %s: %s" % (qpath, exc))
+    fsync_fd(base_fd, "quarantine base")
+
+
+def recover_quarantine(base_fd, base_path):
+    names = []
+    try:
+        with os.scandir(base_fd) as entries:
+            for entry in entries:
+                names.append(entry.name)
+                if len(names) > MAX_QUARANTINE_ENTRIES:
+                    fail(
+                        "quarantine_state_invalid",
+                        "quarantine base %s exceeds %d entries"
+                        % (base_path, MAX_QUARANTINE_ENTRIES),
+                    )
+    except OSError as exc:
+        fail("quarantine_state_invalid", "cannot scan quarantine base %s: %s" % (base_path, exc))
+    qflags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    for name in sorted(names):
+        qpath = os.path.join(base_path, name)
+        if not QUARANTINE_ID_RE.fullmatch(name):
+            fail("quarantine_state_invalid", "unexpected quarantine entry in %s: %s" % (base_path, name))
+        try:
+            qst = os.lstat(name, dir_fd=base_fd)
+        except OSError as exc:
+            fail("quarantine_state_invalid", "cannot inspect quarantine directory %s: %s" % (qpath, exc))
+        if stat.S_ISLNK(qst.st_mode) or not stat.S_ISDIR(qst.st_mode):
+            fail("quarantine_state_invalid", "quarantine entry is not a real directory: %s" % qpath)
+        if qst.st_uid != os.getuid() or stat.S_IMODE(qst.st_mode) != 0o700:
+            fail("quarantine_state_invalid", "quarantine directory owner or mode is invalid: %s" % qpath)
+        if int(qst.st_dev) != int(root_fstat.st_dev):
+            fail("quarantine_state_invalid", "quarantine directory is on a different filesystem: %s" % qpath)
+        try:
+            qdir_fd = os.open(name, qflags, dir_fd=base_fd)
+        except OSError as exc:
+            fail("quarantine_state_invalid", "cannot open quarantine directory %s: %s" % (qpath, exc))
+        try:
+            qfst = os.fstat(qdir_fd)
+            if (
+                not stat.S_ISDIR(qfst.st_mode)
+                or qfst.st_uid != os.getuid()
+                or stat.S_IMODE(qfst.st_mode) != 0o700
+                or int(qfst.st_dev) != int(root_fstat.st_dev)
+            ):
+                fail("quarantine_state_invalid", "quarantine directory changed during validation: %s" % qpath)
+            tmp_names, payload_stat = inspect_quarantine_directory(qdir_fd, qpath)
+            try:
+                os.lstat(MANIFEST_NAME, dir_fd=qdir_fd)
+                manifest_present = True
+            except FileNotFoundError:
+                manifest_present = False
+            except OSError as exc:
+                fail("quarantine_state_invalid", "cannot inspect quarantine manifest in %s: %s" % (qpath, exc))
+            if not manifest_present:
+                if payload_stat is not None:
+                    fail("quarantine_state_invalid", "quarantine payload exists without manifest in %s" % qpath)
+                remove_aborted_quarantine_dir(base_fd, base_path, name, qdir_fd, tmp_names, qpath)
+                os.close(qdir_fd)
+                qdir_fd = None
+                remove_empty_quarantine_dir(base_fd, name, qpath)
+                continue
+            doc = validate_quarantine_manifest(
+                read_quarantine_manifest(qdir_fd, qpath), name, qpath
+            )
+            content_type = doc["content_type"]
+            source_dev = doc["source_dev"]
+            source_ino = doc["source_ino"]
+            if payload_stat is not None:
+                is_dir = stat.S_ISDIR(payload_stat.st_mode)
+                actual_type = "directory" if is_dir else "file"
+                if (
+                    actual_type != content_type
+                    or int(payload_stat.st_dev) != source_dev
+                    or int(payload_stat.st_ino) != source_ino
+                ):
+                    fail("quarantine_state_invalid", "quarantine payload metadata mismatch in %s" % qpath)
+            state = doc["state"]
+            sandbox_changed = (
+                doc["sandbox_dev"] != int(root_fstat.st_dev)
+                or doc["sandbox_ino"] != int(root_fstat.st_ino)
+            )
+            if sandbox_changed:
+                if state == "aborted":
+                    if payload_stat is not None:
+                        fail("quarantine_state_invalid", "aborted quarantine still contains payload in %s" % qpath)
+                    remove_aborted_quarantine_dir(base_fd, base_path, name, qdir_fd, tmp_names, qpath)
+                    os.close(qdir_fd)
+                    qdir_fd = None
+                    remove_empty_quarantine_dir(base_fd, name, qpath)
+                    continue
+                if payload_stat is None:
+                    # Old sandbox generation aborted before moving content; no
+                    # payload exists and the old destination is gone, so the
+                    # abandoned transaction directory can be removed safely.
+                    remove_aborted_quarantine_dir(base_fd, base_path, name, qdir_fd, tmp_names, qpath)
+                    os.close(qdir_fd)
+                    qdir_fd = None
+                    remove_empty_quarantine_dir(base_fd, name, qpath)
+                    continue
+                if state == "prepared":
+                    doc = dict(doc)
+                    doc["state"] = "complete"
+                    write_quarantine_manifest(qdir_fd, doc, qpath)
+                continue
+            dest_info = inspect_existing_destination(doc["destination"])
+            dest_matches_source = bool(
+                dest_info is not None
+                and dest_info["type"] == content_type
+                and dest_info["dev"] == source_dev
+                and dest_info["ino"] == source_ino
+            )
+            if state == "complete":
+                if payload_stat is None:
+                    fail("quarantine_state_invalid", "complete quarantine is missing payload in %s" % qpath)
+                if dest_matches_source:
+                    fail("quarantine_state_invalid", "quarantine destination still matches preserved payload in %s" % qpath)
+                continue
+            if state == "aborted":
+                if payload_stat is not None:
+                    fail("quarantine_state_invalid", "aborted quarantine still contains payload in %s" % qpath)
+                if not dest_matches_source:
+                    fail("quarantine_state_invalid", "aborted quarantine destination is ambiguous in %s" % qpath)
+                remove_aborted_quarantine_dir(base_fd, base_path, name, qdir_fd, tmp_names, qpath)
+                os.close(qdir_fd)
+                qdir_fd = None
+                remove_empty_quarantine_dir(base_fd, name, qpath)
+                continue
+            if payload_stat is not None:
+                if dest_info is not None and not (dest_info["type"] == "directory" and dest_info["empty"]):
+                    fail("quarantine_state_invalid", "quarantine payload and non-empty destination both exist in %s" % qpath)
+                doc = dict(doc)
+                doc["state"] = "complete"
+                write_quarantine_manifest(qdir_fd, doc, qpath)
+                continue
+            if not dest_matches_source:
+                fail("quarantine_state_invalid", "prepared quarantine has no payload and ambiguous destination in %s" % qpath)
+            remove_aborted_quarantine_dir(base_fd, base_path, name, qdir_fd, tmp_names, qpath)
+            os.close(qdir_fd)
+            qdir_fd = None
+            remove_empty_quarantine_dir(base_fd, name, qpath)
+        finally:
+            if qdir_fd is not None:
+                os.close(qdir_fd)
+
+
+def quarantine_destination(candidate, base_fd, base_path):
+    destination = candidate["destination"]
+    rel = candidate["rel"]
+    parts = rel.split("/")
+    parent_fd = os.dup(root_fd)
+    qdir_fd = None
+    try:
+        try:
+            for component in parts[:-1]:
+                next_fd = os.open(component, flags, dir_fd=parent_fd)
+                os.close(parent_fd)
+                parent_fd = next_fd
+            lst = os.lstat(parts[-1], dir_fd=parent_fd)
+        except OSError as exc:
+            fail("quarantine_failed", "cannot re-open destination %s: %s" % (destination, exc))
+        if (
+            stat.S_ISLNK(lst.st_mode)
+            or int(lst.st_dev) != candidate["dev"]
+            or int(lst.st_ino) != candidate["ino"]
+        ):
+            fail("mount_path_conflict", "destination changed during preparation: %s" % destination)
+        if candidate["content_type"] == "file":
+            if not stat.S_ISREG(lst.st_mode):
+                fail("mount_path_conflict", "destination changed during preparation: %s" % destination)
+        else:
+            if not stat.S_ISDIR(lst.st_mode):
+                fail("mount_path_conflict", "destination changed during preparation: %s" % destination)
+            try:
+                leaf_fd = os.open(parts[-1], flags, dir_fd=parent_fd)
+            except OSError as exc:
+                fail("mount_path_conflict", "cannot inspect destination %s: %s" % (destination, exc))
+            try:
+                with os.scandir(leaf_fd) as entries:
+                    still_nonempty = next(entries, None) is not None
+            finally:
+                os.close(leaf_fd)
+            if not still_nonempty:
+                fail("mount_path_conflict", "destination changed during preparation: %s" % destination)
+        qid = None
+        for attempt in range(16):
+            candidate_id = "q-%s-%s-%s" % (
+                time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()),
+                current_token[:12],
+                os.urandom(4).hex(),
+            )
+            try:
+                os.mkdir(candidate_id, 0o700, dir_fd=base_fd)
+                fsync_fd(base_fd, "quarantine base")
+                qid = candidate_id
+                break
+            except FileExistsError:
+                continue
+            except OSError as exc:
+                fail("quarantine_failed", "cannot create quarantine directory: %s" % exc)
+        if qid is None:
+            fail("quarantine_failed", "cannot allocate unique quarantine directory")
+        qpath = os.path.join(base_path, qid)
+        try:
+            qdir_fd = os.open(
+                qid,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
+                dir_fd=base_fd,
+            )
+        except OSError as exc:
+            fail("quarantine_failed", "cannot open quarantine directory %s: %s" % (qpath, exc))
+        qfst = os.fstat(qdir_fd)
+        if (
+            not stat.S_ISDIR(qfst.st_mode)
+            or qfst.st_uid != os.getuid()
+            or stat.S_IMODE(qfst.st_mode) != 0o700
+            or int(qfst.st_dev) != int(root_fstat.st_dev)
+        ):
+            fail("quarantine_failed", "quarantine directory validation failed: %s" % qpath)
+        doc = {
+            "version": QUARANTINE_VERSION,
+            "state": "prepared",
+            "quarantine_id": qid,
+            "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "sandbox": root,
+            "sandbox_dev": int(root_fstat.st_dev),
+            "sandbox_ino": int(root_fstat.st_ino),
+            "deployment_id": deployment_id,
+            "generation": generation,
+            "job_id": job_id,
+            "owner_token": current_token,
+            "destination": destination,
+            "relative_path": rel,
+            "content_type": candidate["content_type"],
+            "source_dev": candidate["dev"],
+            "source_ino": candidate["ino"],
+            "payload": "payload",
+            "tracking_paths_removed": list(candidate["tracking_paths_removed"]),
+            "reason": "pre-existing sandbox destination content",
+        }
+        write_quarantine_manifest(qdir_fd, doc, qpath)
+        try:
+            os.rename(parts[-1], "payload", src_dir_fd=parent_fd, dst_dir_fd=qdir_fd)
+        except OSError as exc:
+            fail(
+                "quarantine_failed",
+                "cannot move destination %s into quarantine %s: %s"
+                % (destination, qpath, exc),
+            )
+        fsync_fd(parent_fd, "sandbox destination parent")
+        fsync_fd(qdir_fd, "quarantine directory")
+        complete = dict(doc)
+        complete["state"] = "complete"
+        write_quarantine_manifest(qdir_fd, complete, qpath)
+        sys.stderr.write(
+            "data mount warning [destination_quarantined]: preserved pre-existing "
+            "sandbox content for %s at %s (manifest %s)\n"
+            % (destination, qpath, os.path.join(qpath, MANIFEST_NAME))
+        )
+    finally:
+        os.close(parent_fd)
+        if qdir_fd is not None:
+            os.close(qdir_fd)
 
 def rollback_created(entries):
     ordered = sorted(
@@ -4683,9 +5764,49 @@ try:
 
     planned_paths = []
     planned_seen = set()
+    quarantine_candidates = []
     for destination in destinations:
         parts = validate_destination(destination)
-        preflight_destination(parts, destination)
+        candidate = preflight_destination(parts, destination)
+        if candidate is not None:
+            rel = candidate["rel"]
+            if rel not in planned_seen:
+                planned_seen.add(rel)
+                planned_paths.append(rel)
+            quarantine_candidates.append(candidate)
+
+    removed_tracking = set()
+    for candidate in quarantine_candidates:
+        rel = candidate["rel"]
+        removed = []
+        for erel in sorted(existing_entries):
+            if erel == rel or erel.startswith(rel + "/"):
+                removed.append(erel)
+                for token in existing_entries[erel]["owners"]:
+                    if token != current_token:
+                        fail(
+                            "mount_path_conflict",
+                            "destination is in use by a live job: %s"
+                            % candidate["destination"],
+                        )
+        candidate["tracking_paths_removed"] = removed
+        removed_tracking.update(removed)
+    if removed_tracking:
+        existing_entries = {
+            rel: entry
+            for rel, entry in existing_entries.items()
+            if rel not in removed_tracking
+        }
+
+    # Reconcile any interrupted quarantine transaction before validating or
+    # mutating destinations.  Opening without create leaves the quarantine base
+    # absent on fail-closed validation errors and clean runs.
+    _recovery_base_path, recovery_base_fd = open_quarantine_base(False)
+    if recovery_base_fd is not None:
+        try:
+            recover_quarantine(recovery_base_fd, _recovery_base_path)
+        finally:
+            os.close(recovery_base_fd)
 
     claimed_existing = set()
     for destination in destinations:
@@ -4771,6 +5892,18 @@ try:
 
     created_entries = {}
     try:
+        if quarantine_candidates:
+            quarantine_base_path, quarantine_base_fd = open_quarantine_base(True)
+            if quarantine_base_fd is None:
+                fail("quarantine_failed", "quarantine base is unavailable")
+            try:
+                for candidate in quarantine_candidates:
+                    quarantine_destination(
+                        candidate, quarantine_base_fd, quarantine_base_path
+                    )
+                fsync_fd(quarantine_base_fd, "quarantine base")
+            finally:
+                os.close(quarantine_base_fd)
         for destination in destinations:
             parts = destination.split("/")[1:]
             fd = os.dup(root_fd)
@@ -5018,6 +6151,8 @@ apptainer_run() {
     # runtime-injected (e.g. GPU) container environment while stripping stale
     # fakeroot state.
     local USER_CMD_ENV=()
+    local -a APPTAINER_PWD_ARGS=()
+    local -a APPTAINER_EXEC_CMD=()
     build_apptainer_user_cmd_env() {
         build_run_env_args
         USER_CMD_ENV=(
@@ -5051,13 +6186,14 @@ apptainer_run() {
             # disposable overlay without touching the base image.
             load_run_spec
             build_apptainer_user_cmd_env
+            apptainer_headless_pwd_and_cmd "$RUN_CWD"
             local RUNTIME_DIR="$STATE/runtime"
             mkdir -p "$RUNTIME_DIR/run" "$RUNTIME_DIR/tmp"
             cd /
             exec 5>&- 6>&- 7>&- 8>&-
             exec apptainer exec --fakeroot --containall --cleanenv \
                 --no-mount "home,cwd,hostfs,bind-paths" --writable-tmpfs \
-                --pwd "$RUN_CWD" \
+                "${APPTAINER_PWD_ARGS[@]}" \
                 --bind "$HOST_HOME:/root" \
                 --bind "$HOST_HOME:/home/$SSH_USER" \
                 --bind "$RUNTIME_DIR/run:/run" \
@@ -5066,7 +6202,7 @@ apptainer_run() {
                 ${DATA_START_BIND[@]+"${DATA_START_BIND[@]}"} \
                 ${RESOLV_BIND[@]+"${RESOLV_BIND[@]}"} \
                 ${GPU_ARGS[@]+"${GPU_ARGS[@]}"} \
-                "$BASE" "${USER_CMD_ENV[@]}" "${RUN_ARGV[@]}"
+                "$BASE" "${APPTAINER_EXEC_CMD[@]}"
         else
             [ -d "$SANDBOX" ] && [ ! -L "$SANDBOX" ] || { echo 'Missing sandbox template.' >&2; exit 1; }
             [ -d "$WRITABLE_SANDBOX" ] && [ ! -L "$WRITABLE_SANDBOX" ] || { echo 'Missing writable sandbox.' >&2; exit 1; }
@@ -5090,11 +6226,12 @@ apptainer_run() {
             fi
             load_run_spec
             build_apptainer_user_cmd_env
+            apptainer_headless_pwd_and_cmd "$RUN_CWD"
             cd /
             exec 5>&- 6>&- 7>&- 8>&-
             exec apptainer exec --fakeroot --writable --containall --cleanenv \
                 --no-mount "home,cwd,hostfs,bind-paths" \
-                --pwd "$RUN_CWD" \
+                "${APPTAINER_PWD_ARGS[@]}" \
                 --bind "$HOST_HOME:/root" \
                 --bind "$HOST_HOME:/home/$SSH_USER" \
                 ${WS_BIND[@]+"${WS_BIND[@]}"} \
@@ -5102,7 +6239,7 @@ apptainer_run() {
                 ${RESOLV_BIND[@]+"${RESOLV_BIND[@]}"} \
                 ${GPU_ARGS[@]+"${GPU_ARGS[@]}"} \
                 "$WRITABLE_SANDBOX" \
-                "${USER_CMD_ENV[@]}" "${RUN_ARGV[@]}"
+                "${APPTAINER_EXEC_CMD[@]}"
         fi
     else
         [ -d "$SANDBOX" ] || { echo 'Missing sandbox.' >&2; exit 1; }
@@ -5123,18 +6260,19 @@ apptainer_run() {
         fi
         load_run_spec
         build_apptainer_user_cmd_env
+        apptainer_headless_pwd_and_cmd "$RUN_CWD"
         cd /
         exec 5>&- 6>&- 7>&- 8>&-
         exec apptainer exec --fakeroot --writable --containall --cleanenv \
             --no-mount "home,cwd,hostfs,bind-paths" \
-            --pwd "$RUN_CWD" \
+            "${APPTAINER_PWD_ARGS[@]}" \
             --bind "$HOST_HOME:/root" \
             --bind "$HOST_HOME:/home/$SSH_USER" \
             ${WS_BIND[@]+"${WS_BIND[@]}"} \
             ${DATA_START_BIND[@]+"${DATA_START_BIND[@]}"} \
             ${RESOLV_BIND[@]+"${RESOLV_BIND[@]}"} \
             ${GPU_ARGS[@]+"${GPU_ARGS[@]}"} \
-            "$SANDBOX" "${USER_CMD_ENV[@]}" "${RUN_ARGV[@]}"
+            "$SANDBOX" "${APPTAINER_EXEC_CMD[@]}"
     fi
 }
 
@@ -5149,6 +6287,24 @@ docker_run() {
         load_data_mounts
     fi
     load_run_spec
+    local VERIFY_SPEC_FILE="$STATE/data-mount-verify-spec"
+    local VERIFY_SPEC_MOUNTED=0
+    if [ "${#DATA_MOUNT_PATHS[@]}" -gt 0 ]; then
+        rm -f -- "$VERIFY_SPEC_FILE"
+        : > "$VERIFY_SPEC_FILE"
+        chmod 600 "$VERIFY_SPEC_FILE"
+        local IDX
+        for ((IDX = 0; IDX < ${#DATA_MOUNT_PATHS[@]}; IDX++)); do
+            printf '%s\0%s\0%s\0%s\0' \
+                "${DATA_MOUNT_ACCESS[$IDX]}" \
+                "${DATA_MOUNT_EXPECTED_DEVID[$IDX]}" \
+                "${DATA_MOUNT_PATHS[$IDX]}" \
+                "${DATA_MOUNT_ESCAPED[$IDX]}" >> "$VERIFY_SPEC_FILE"
+        done
+        VERIFY_SPEC_MOUNTED=1
+    else
+        rm -f -- "$VERIFY_SPEC_FILE"
+    fi
     ensure_safe_dir "$HOST_HOME" 700 || exit 2
     local AGENT_UID AGENT_GID CPUS
     CPUS="$(docker_cpu_limit)" || exit 2
@@ -5164,9 +6320,10 @@ docker_run() {
     local ARGS=(run --rm --name "$NAME" --cidfile "$STATE/headless.cid")
     ARGS+=(--label "org.computemcp.owner-uid=$(id -u)" --label "org.computemcp.system=$SYSTEM")
     ARGS+=(${PODMAN_ARGS[@]+"${PODMAN_ARGS[@]}"})
-    if [ "$RUNTIME" = podman ]; then
-        # The runtime enters it as the container's root, which a private home on
-        # a network file system refuses.  The headless wrapper enters RUN_CWD.
+    if [ "$RUNTIME" = podman ] || [ "${#DATA_MOUNT_PATHS[@]}" -gt 0 ]; then
+        # Keep container startup outside the requested cwd until the wrapper
+        # verifies data mounts; Podman also enters as root, which a private
+        # home on a network file system refuses.
         ARGS+=(--workdir /)
     else
         ARGS+=(--workdir "$RUN_CWD")
@@ -5193,6 +6350,10 @@ docker_run() {
     fi
     if [ "${#DATA_DOCKER_MOUNT[@]}" -gt 0 ]; then
         ARGS+=("${DATA_DOCKER_MOUNT[@]}")
+    fi
+    if [ "$VERIFY_SPEC_MOUNTED" = 1 ]; then
+        ARGS+=(--mount "type=bind,src=$VERIFY_SPEC_FILE,dst=/run/computemcp-mount-spec,readonly")
+        ARGS+=(--env "COMPUTEMCP_DATA_MOUNT_SPEC=/run/computemcp-mount-spec")
     fi
     build_run_env_args
     local ENV_FILE="$STATE/headless-env"
@@ -5348,6 +6509,7 @@ apptainer_start() {
         stop_writable_lock_holder || true
         exit 1
     fi
+    verify_apptainer_instance_data_mounts "$NAME" "$SANDBOX"
     wait_for_banner 127.0.0.1 "$CONTAINER_PORT" || {
         echo 'Apptainer SSH endpoint did not become ready.' >&2
         apptainer instance stop "$NAME" >/dev/null 2>&1 || true
@@ -5405,6 +6567,7 @@ clean_start() {
         ${DATA_START_BIND[@]+"${DATA_START_BIND[@]}"} \
         ${RESOLV_BIND[@]+"${RESOLV_BIND[@]}"} \
         ${GPU_ARGS[@]+"${GPU_ARGS[@]}"} "$CLEAN_IMAGE" "$NAME"
+    verify_apptainer_instance_data_mounts "$NAME" ""
     wait_for_banner 127.0.0.1 "$CONTAINER_PORT" || {
         echo 'Apptainer SSH endpoint did not become ready.' >&2
         apptainer instance stop "$NAME" >/dev/null 2>&1 || true
@@ -5494,7 +6657,9 @@ PYSTOPHOLD
 }
 
 apptainer_shell() {
-    exec apptainer exec --pwd "/home/$SSH_USER" "instance://$NAME" \
+    # Instances are started with --fakeroot in a user namespace; join with
+    # --userns so a setuid Apptainer install uses the non-suid starter.
+    exec apptainer exec --userns --pwd "/home/$SSH_USER" "instance://$NAME" \
         "$(printf '/usr/local/bin/computemcp-%s-shell' "$SSH_USER")" -l
 }
 
@@ -5505,7 +6670,7 @@ apptainer_fingerprint() {
     else
         KEY_PATH="$(host_key_runtime_path)"
     fi
-    exec apptainer exec --pwd / "instance://$NAME" \
+    exec apptainer exec --userns --pwd / "instance://$NAME" \
         /usr/bin/dropbearkey -y -f "$KEY_PATH"
 }
 
@@ -5578,7 +6743,35 @@ if [ -z "$RUN_CWD_WRAPPER" ]; then
     echo 'Missing headless working directory.' >&2
     exit 1
 fi
-cd "$RUN_CWD_WRAPPER"
+VERIFY_SCRIPT=$(cat <<'VERIFY_SH_EOF'
+WRAPPER
+    data_mount_verify_script_content
+    cat <<'WRAPPER_MIDDLE'
+VERIFY_SH_EOF
+)
+if [ -n "${COMPUTEMCP_DATA_MOUNT_SPEC:-}" ]; then
+    SPEC_FILE="$COMPUTEMCP_DATA_MOUNT_SPEC"
+    if [ "$SPEC_FILE" != "/run/computemcp-mount-spec" ] || [ ! -f "$SPEC_FILE" ] || [ -L "$SPEC_FILE" ]; then
+        echo 'data mount rejected [mount_verify_unavailable]: missing or invalid mount verification spec.' >&2
+        exit 2
+    fi
+    declare -a SPEC_ARGS=()
+    while IFS= read -r -d '' ITEM; do
+        SPEC_ARGS+=("$ITEM")
+    done < "$SPEC_FILE"
+    if [ "${#SPEC_ARGS[@]}" -eq 0 ] || [ $(( ${#SPEC_ARGS[@]} % 4 )) -ne 0 ]; then
+        echo 'data mount rejected [mount_verify_unavailable]: invalid mount verification spec.' >&2
+        exit 2
+    fi
+    SPEC_COUNT=$(( ${#SPEC_ARGS[@]} / 4 ))
+    /bin/sh -c "$VERIFY_SCRIPT" computemcp-verify-mounts verify "$SPEC_COUNT" "${SPEC_ARGS[@]}"
+fi
+if ! cd -- "$RUN_CWD_WRAPPER"; then
+    echo "headless cwd unavailable: $RUN_CWD_WRAPPER" >&2
+    exit 1
+fi
+WRAPPER_MIDDLE
+    cat <<'WRAPPER_TAIL'
 declare -a ENV_PAIRS=()
 while IFS= read -r -d '' ENTRY; do
     [ -n "$ENTRY" ] || continue
@@ -5655,7 +6848,7 @@ while kill -0 "$CHILD" 2>/dev/null; do
 done
 wait "$CHILD"
 exit $?
-WRAPPER
+WRAPPER_TAIL
 }
 
 docker_entrypoint_content() {
@@ -6329,6 +7522,9 @@ docker_ensure_started() {
             "${DOCKER_CMD[@]}" stop "$NAME" >&2 || true
             return 1
         fi
+    fi
+    if ! verify_docker_interactive_data_mounts; then
+        return 1
     fi
     local HOSTENDPOINT HOSTPORT
     if ! HOSTENDPOINT="$(docker_endpoint)"; then
@@ -7474,6 +8670,41 @@ v2_ensure_manifest() {
     fi
 }
 
+write_writable_deferred_marker() {
+    python3 - "$STATE" "$STATE/writable-deferred" <<'PYDEFER'
+import os
+import stat
+import sys
+
+state, path = sys.argv[1:3]
+try:
+    st = os.lstat(state)
+except OSError as exc:
+    raise SystemExit("cannot inspect job state directory for deferred configure: %s" % exc)
+if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+    raise SystemExit("deferred configuration state path is not a real directory")
+if st.st_uid != os.getuid():
+    raise SystemExit("deferred configuration state directory is not owned by the container user")
+try:
+    current = os.lstat(path)
+except FileNotFoundError:
+    current = None
+except OSError as exc:
+    raise SystemExit("cannot inspect writable-deferred marker: %s" % exc)
+if current is not None and (stat.S_ISLNK(current.st_mode) or not stat.S_ISREG(current.st_mode)):
+    raise SystemExit("writable-deferred marker is not a regular non-symlink file")
+try:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+except OSError as exc:
+    raise SystemExit("cannot write writable-deferred marker: %s" % exc)
+try:
+    os.fchmod(fd, 0o600)
+    os.fsync(fd)
+finally:
+    os.close(fd)
+PYDEFER
+}
+
 v2_fakeroot_prepare() {
     local MODE="$1"
     [ -n "$IMAGE" ] || { echo 'COMPUTEMCP_IMAGE is required.' >&2; exit 1; }
@@ -7589,7 +8820,9 @@ v2_fakeroot_prepare() {
     fi
     if [ "$DEFER_WRITABLE" = 1 ]; then
         # Immutable template is verified/built; the compute node configures the
-        # shared writable sandbox and host home only after the activation gate.
+        # shared writable sandbox and host home after acquiring the writable
+        # sandbox lock (and after the data activation gate for data jobs).
+        write_writable_deferred_marker || exit 1
         return 0
     fi
     local WRITABLE_PARENT="${WRITABLE_SANDBOX%/*}"
@@ -7616,6 +8849,7 @@ v2_fakeroot_prepare() {
     chmod 700 "$WRITABLE_SANDBOX"
     SANDBOX="$WRITABLE_SANDBOX" apptainer_configure
     chmod 700 "$HOST_HOME"
+    rm -f -- "$STATE/writable-deferred" 2>/dev/null || true
 }
 
 v2_clean_verify_account() {
@@ -7794,6 +9028,7 @@ v2_clean_start() {
         ${DATA_START_BIND[@]+"${DATA_START_BIND[@]}"} \
         ${RESOLV_BIND[@]+"${RESOLV_BIND[@]}"} \
         ${GPU_ARGS[@]+"${GPU_ARGS[@]}"} "$BASE" "$NAME"
+    verify_apptainer_instance_data_mounts "$NAME" ""
     wait_for_banner 127.0.0.1 "$CONTAINER_PORT" || {
         echo 'Apptainer SSH endpoint did not become ready.' >&2
         apptainer instance stop "$NAME" >/dev/null 2>&1 || true
@@ -7898,6 +9133,7 @@ v2_fakeroot_start() {
         stop_writable_lock_holder || true
         exit 1
     fi
+    verify_apptainer_instance_data_mounts "$NAME" "$WRITABLE_SANDBOX"
     wait_for_banner 127.0.0.1 "$CONTAINER_PORT" || {
         echo 'Apptainer SSH endpoint did not become ready.' >&2
         apptainer instance stop "$NAME" >/dev/null 2>&1 || true

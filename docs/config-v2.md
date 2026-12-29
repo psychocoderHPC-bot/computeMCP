@@ -1113,8 +1113,15 @@ explicit local/recipe mode rejects conflicting request overrides.
 - **`fakeroot`** uses a persistent writable sandbox. The protected generation
   template is built once under a generation lock and never modified. Each
   private client (or the shared job) gets its own persistent writable copy from
-  the template; concurrent writers to the same copy are serialized or rejected
-  (a second job exits 75 before build/start). The selected home is mounted at
+  the template; concurrent managed writers to the same copy are queued and run
+  serially under a bounded interruptible wait (honoring `SLURM_JOB_END_TIME`
+  minus a margin and/or `COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS`, default
+  3600 s and maximum 86400 s; empty/0 uses the default and unparseable Slurm
+  end time is ignored; an expired deadline still exits 75 with a timeout
+  message), while manual/direct
+  configure/start contention remains exit 75. Clean root mode and non-Apptainer
+  runtimes (Docker/Podman, interactive and headless) have no persistent
+  Apptainer writable sandbox and run concurrently. The selected home is mounted at
   `/home/<container_user>`. The Dropbear host key is generated inside the
   staging build sandbox, immediately moved to the protected operator-only
   `<image-dir>/identity/dropbear_ed25519_host_key` (directory `0700`, key
@@ -1561,11 +1568,18 @@ change the allocation charge.
 
 - Login `prepare` and `configure` acquire the writable-sandbox and generation
   locks before any generation, build, configure or home mutation; a concurrent
-  writer exits 75 without changing writable/home/template files. A direct v2
-  container start acquires the writable lock and holds it through a detached
-  lock holder that inherits the open descriptor until the container exits or
-  `stop` runs. The holder is recorded in the job state directory and exits
-  when the instance disappears or the runtime pid file shows exit.
+  manual/direct writer exits 75 without changing writable/home/template files.
+  Managed Apptainer fakeroot jobs defer login-side writable/home configuration
+  (login writes a `writable-deferred` marker after template verification) and
+  wait for the writable-sandbox lock on the compute node with a bounded
+  interruptible deadline (default 3600 s, maximum 86400 s) before
+  configuring/starting; a timeout exits 75. The setting is allowlisted and
+  validated in managed settings and emitted by `write_settings` when present
+  (for example exported by a login provision-env hook).
+  A direct v2 container start acquires the writable lock and holds it through a
+  detached lock holder that inherits the open descriptor until the container
+  exits or `stop` runs. The holder is recorded in the job state directory and
+  exits when the instance disappears or the runtime pid file shows exit.
 - `INSPECT` runs `sinfo -a` and `squeue --all` so hidden partitions and states
   stay visible; `sinfo` partition filters are applied client-side because Slurm
   rejects `-a` combined with `-p`. A configured `cluster_id` scopes `sacct`
@@ -2332,10 +2346,12 @@ protocol 2 and legacy mux aliases/actions are rejected or removed.
   configuration or policy.
 - `fakeroot` templates are protected from writable copies; private writable
   roots and homes are per client; a shared writable root is distinct. Concurrent
-  writers are serialized or rejected, including login prepare and configure
-  steps that acquire the same writable-sandbox lock before generation, build,
-  configure or home writes. `clean` uses an operator-verified SIF and
-  digest and never downgrades to a writable build. Host-key pins live only in
+  managed writers wait and serialize (preview/usage report `writable_concurrency=1`
+  and active/queued writer counts; a bounded wait timeout still exits 75),
+  including deferred login prepare/configure acquiring the same lock on compute;
+  manual/direct contention is refused. `clean` uses an operator-verified SIF and
+  digest, has `writable_concurrency=null`, runs concurrently without the lock,
+  and never downgrades to a writable build. Host-key pins live only in
   the declaring queue-local environment table; never copy target pins into
   recipes or new queues, and never expose or clone a host key embedded in a SIF.
 - Protected container host identity is outside writable layers: the fakeroot
@@ -2632,9 +2648,10 @@ Operator-only site validation, separate from repository tests:
   `parser_versions` (v5 overall; binding v4), `renderer_revision`/`inspect_kinds` equality,
   protected settings and manifest v2 verification, clean SIF/account
   verification, generation and writable locks, and that a second concurrent
-  writer is refused or serialized, including login prepare and configure
+  writer waits/serializes for managed Apptainer fakeroot jobs (or is refused
+  on manual/direct contention), including login prepare and configure
   acquiring the writable-sandbox lock before generation, build, configure or
-  home writes. Confirm an old deployed manifest fails
+  home writes; clean root and non-Apptainer modes remain parallel. Confirm an old deployed manifest fails
   closed for typed inspection/TEST_ONLY, managed known-ID observe/cancel and
   new builds (and fails headless artifact/log-paging retrieval with
   `unsupported_capability` while legacy logs work), and that a custom

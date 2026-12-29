@@ -1641,10 +1641,20 @@ and detach return `headless_no_endpoint`. The job result is written to
 `state`, `job_id`, `slurm_job_id` and `finished_at`. Operators keep the normal
 quota, pool and cancellation rules. Apptainer fakeroot headless jobs still
 acquire the persistent writable-sandbox lock shared with interactive jobs for
-the same client and environment, so a concurrent job exits 75 before starting.
-Headless Docker runs skip that persistent-sandbox lock and may run
-concurrently. Clean root mode uses disposable tmpfs writes and can run
-concurrently.
+the same client and environment, waiting with a bounded interruptible deadline
+(`SLURM_JOB_END_TIME` minus margin and/or
+`COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS`, default 3600 s, maximum 86400 s;
+empty/0 uses the default and unparseable Slurm end time is ignored) so
+concurrent managed submissions run serially instead of failing fast (deadline
+expiry exits 75). The setting is allowlisted/validated in managed settings and
+emitted by `write_settings`. Login prepare for every managed Apptainer fakeroot
+job defers writable/home configuration to the compute node via the per-job
+`writable-deferred` marker. Docker and Podman runs (interactive and headless)
+have no persistent Apptainer writable sandbox, skip that lock, and may run
+concurrently. Clean root mode uses disposable tmpfs writes, has no persistent
+writable sandbox, and can run concurrently; preview/usage report additive
+`writable_concurrency` (1 for Apptainer fakeroot, null otherwise) and
+active/queued writer counts without changing max-jobs admission.
 
 The additive request fields are available on private managed
 `computeMCP_job_preview`, `computeMCP_job_start` and HTTP `/preview`/`/sbatch`:
@@ -1661,7 +1671,9 @@ The additive request fields are available on private managed
   allowed for staged shared libraries. Docker headless runs stage the remaining
   variables and apply them only after dropping to the container user.
   Apptainer fakeroot headless runs execute as UID 0 inside the fakeroot user
-  namespace and apply the environment directly to that process, stripping any
+  namespace; the data-mount verifier runs in the clean container environment,
+  then the saved command environment is applied only for the user process,
+  stripping any
   Apptainer-injected `LD_PRELOAD`, `FAKEROOT*` (including `FAKEROOTFUID`, `FAKEROOTFGID`, `FAKEROOTSUID`, `FAKEROOTSGID`), `FAKED_MODE` and stale
   sudo-fakeroot marker variables while preserving `PATH`,
   `CUDA_VISIBLE_DEVICES` and a valid `LD_LIBRARY_PATH`; writes under the
@@ -2429,6 +2441,32 @@ unmounted host-only paths do not import them, and links may reach another
 already-authorized visible mount (per-grant symlink confinement is not
 promised). A destination symlinked to an unapproved path or writable alias is a
 conflict.
+
+For persistent writable Apptainer sandboxes, a non-empty real directory or
+regular-file destination leaf is quarantined instead of rejected: after full
+plan/source/security validation, an atomic same-filesystem rename moves it to
+`<sandbox-parent>/data-mount-quarantine/q-<UTC>-<owner>-<random>/payload` with a
+bounded strict 0600 `manifest.json` (destination, job/deployment/sandbox
+identity, payload inode/dev, removed tracking paths), a structured
+`data mount warning [destination_quarantined]` report, and a fresh tracked
+0755 empty mountpoint. Recovery reconciles prepared/aborted/complete manifests idempotently,
+including manifest-less empty/temp-only crash windows and preserved entries
+from an older recreated sandbox inode; symlinks, non-directory ancestors,
+special files, filesystem boundaries, live tracking owners, tampered
+quarantine state and all clean-SIF or Docker existing content remain
+fail-closed `mount_path_conflict` or
+`quarantine_state_invalid`/`quarantine_failed` without deleting or copying
+content. Quarantine directories require manual operator inspection/cleanup.
+Before any interactive endpoint/ready publication or headless user command,
+each data destination is verified active in the runtime namespace: exact
+`/proc/self/mountinfo` mountpoint match, matching `ro`/`rw` options, and
+destination `stat -Lc '%d:%i'` equal to the validated host source directory;
+failures (`mount_not_active`, `mount_access_mismatch`,
+`mount_verify_unavailable`, `headless_cwd_unavailable`) stop the instance/container
+or fail the headless job before ready or user execution. Data-enabled headless
+Apptainer runs use `--pwd /` and verify before entering the requested cwd;
+Docker headless wrappers verify a read-only `/run/computemcp-mount-spec` mount
+before `cd`/exec.
 
 #### Shared jobs: audience intersection, frozen plan and attach ledger
 
@@ -3303,9 +3341,15 @@ a denied managed request.
   closed on a key in a writable layer, unsafe modes/ownership, symlinks,
   overlap with writable roots or unprotected storage. Login prepare and
   configure acquire the writable-sandbox lock before generation, build,
-  configure or home writes (honoring an inherited held-lock descriptor), so a
-  concurrent writer exits 75 and leaves writable, home and template files
-  unchanged. A direct v2 container start holds the writable lock through a
+  configure or home writes (honoring an inherited held-lock descriptor);
+  managed Apptainer fakeroot jobs defer login-side writable/home mutation
+  (`writable-deferred` marker) and wait with a bounded interruptible deadline
+  on the compute node so concurrent managed jobs serialize (timeout exits 75),
+  while manual/direct contention still exits 75 and leaves files unchanged.
+  Clean root mode and non-Apptainer runtimes have no persistent writable
+  sandbox and run concurrently. Additive usage/preview `writable_concurrency`
+  and active/queued writer fields report serialization without lowering
+  max_jobs. A direct v2 container start holds the writable lock through a
   detached lock holder that inherits the open descriptor for the container
   lifetime and exits when the instance ends or `stop` runs. Clean mode uses the
   operator-prepared immutable SIF identity. Module hooks run in minimal

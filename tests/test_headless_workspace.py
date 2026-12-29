@@ -47,6 +47,28 @@ BUNDLE_DIR = (
 HELPER = BUNDLE_DIR / "computemcp-slurm-ops.py"
 
 
+def _wrapper_source(container_text: str) -> str:
+    def segment(tag: str) -> str:
+        marker = "cat <<'%s'\n" % tag
+        start = container_text.index(marker) + len(marker)
+        end = container_text.index("\n%s\n" % tag, start)
+        return container_text[start:end]
+
+    verify_marker = "cat <<'DATA_VERIFY_SH'\n"
+    vstart = container_text.index(verify_marker) + len(verify_marker)
+    vend = container_text.index("\nDATA_VERIFY_SH\n", vstart)
+    verify = container_text[vstart:vend]
+    return (
+        segment("WRAPPER")
+        + "\n"
+        + verify
+        + "\n"
+        + segment("WRAPPER_MIDDLE")
+        + "\n"
+        + segment("WRAPPER_TAIL")
+    )
+
+
 def _headless_input(
     *,
     queue: str = "q1",
@@ -1033,11 +1055,7 @@ def test_headless_script_paths_skip_interactive_container_and_preserve_signal_rc
     assert "exit $?" in headless_block
     assert "headless-wrapper" in docker_run
     assert "docker_headless_wrapper_content" in container
-    wrapper_marker = "cat <<'WRAPPER'\n"
-    wrapper_start = container.index(wrapper_marker) + len(wrapper_marker)
-    wrapper = container[
-        wrapper_start : container.index("\nWRAPPER\n", wrapper_start)
-    ]
+    wrapper = _wrapper_source(container)
     assert "id -u" in wrapper
     assert "/run/computemcp-run.env" in wrapper
     assert "/run/computemcp-heartbeat" in wrapper
@@ -1691,6 +1709,230 @@ def test_job_sh_headless_docker_skips_writable_sandbox_lock(tmp_path, runtime):
         os.close(fd)
 
 
+def test_job_sh_headless_apptainer_waits_for_writable_lock_then_runs(tmp_path):
+    import contextlib
+    import fcntl
+    import os
+    import signal
+    import subprocess
+    import time
+
+    (tmp_path / "success").mkdir()
+    env, state, log = _fake_headless_bundle(tmp_path / "success")
+    writable = tmp_path / "success" / "writable"
+    writable.mkdir()
+    lock_path = Path(str(writable) + ".lock")
+    env.update(
+        {
+            "COMPUTEMCP_CONTAINER_RUNTIME": "apptainer",
+            "COMPUTEMCP_DEPLOYMENT_ID": "dep-headless-wait",
+            "COMPUTEMCP_ROOT_MODE": "fakeroot",
+            "COMPUTEMCP_WRITABLE_SANDBOX_DIR": str(writable),
+            "COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS": "5",
+        }
+    )
+    stderr_file = tmp_path / "success.stderr"
+    with lock_path.open("a+") as held:
+        fcntl.flock(held.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with stderr_file.open("w", encoding="utf-8") as err:
+            proc = subprocess.Popen(
+                ["bash", str(BUNDLE_DIR / "computemcp-job.sh")],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=err,
+                env=env,
+                start_new_session=True,
+            )
+            try:
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    if "waiting" in stderr_file.read_text(encoding="utf-8"):
+                        break
+                    if proc.poll() is not None:
+                        break
+                    time.sleep(0.05)
+                assert proc.poll() is None, stderr_file.read_text(encoding="utf-8")
+                assert not log.exists()
+                fcntl.flock(held.fileno(), fcntl.LOCK_UN)
+                proc.wait(timeout=15)
+            finally:
+                with contextlib.suppress(OSError):
+                    os.killpg(proc.pid, signal.SIGTERM)
+                with contextlib.suppress(Exception):
+                    proc.wait(timeout=5)
+    assert proc.returncode == 0, stderr_file.read_text(encoding="utf-8")
+    payload = json.loads((state / "result.json").read_text(encoding="utf-8"))
+    assert payload["exit_code"] == 0
+    assert "Acquired writable sandbox lock" in stderr_file.read_text(encoding="utf-8")
+    calls = log.read_text(encoding="utf-8").splitlines()
+    assert any(line.startswith("prepare-run ") for line in calls)
+    assert any(line.startswith("run ") for line in calls)
+
+
+def test_job_sh_headless_apptainer_wait_cancel_writes_143(tmp_path):
+    import contextlib
+    import fcntl
+    import os
+    import signal
+    import subprocess
+    import time
+
+    (tmp_path / "cancel").mkdir()
+    env, state, log = _fake_headless_bundle(tmp_path / "cancel")
+    writable = tmp_path / "cancel" / "writable"
+    writable.mkdir()
+    lock_path = Path(str(writable) + ".lock")
+    env.update(
+        {
+            "COMPUTEMCP_CONTAINER_RUNTIME": "apptainer",
+            "COMPUTEMCP_DEPLOYMENT_ID": "dep-headless-cancel",
+            "COMPUTEMCP_ROOT_MODE": "fakeroot",
+            "COMPUTEMCP_WRITABLE_SANDBOX_DIR": str(writable),
+            "COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS": "30",
+        }
+    )
+    stderr_file = tmp_path / "cancel.stderr"
+    with lock_path.open("a+") as held:
+        fcntl.flock(held.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with stderr_file.open("w", encoding="utf-8") as err:
+            proc = subprocess.Popen(
+                ["bash", str(BUNDLE_DIR / "computemcp-job.sh")],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=err,
+                env=env,
+                start_new_session=True,
+            )
+            try:
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    if "waiting" in stderr_file.read_text(encoding="utf-8"):
+                        break
+                    if proc.poll() is not None:
+                        break
+                    time.sleep(0.05)
+                assert proc.poll() is None, stderr_file.read_text(encoding="utf-8")
+                os.kill(proc.pid, signal.SIGTERM)
+                proc.wait(timeout=5)
+            finally:
+                with contextlib.suppress(OSError):
+                    os.killpg(proc.pid, signal.SIGTERM)
+                with contextlib.suppress(Exception):
+                    proc.wait(timeout=5)
+    assert proc.returncode == 143
+    payload = json.loads((state / "result.json").read_text(encoding="utf-8"))
+    assert payload["exit_code"] == 143
+    assert payload["state"] == "failed"
+    assert not log.exists(), "headless container ran after cancelled lock wait"
+    with lock_path.open("a+") as check:
+        fcntl.flock(check.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(check.fileno(), fcntl.LOCK_UN)
+
+
+def test_job_sh_headless_apptainer_lock_timeout_writes_75(tmp_path):
+    import fcntl
+    import os
+    import subprocess
+
+    (tmp_path / "timeout").mkdir()
+    env, state, log = _fake_headless_bundle(tmp_path / "timeout")
+    writable = tmp_path / "timeout" / "writable"
+    writable.mkdir()
+    lock_path = Path(str(writable) + ".lock")
+    env.update(
+        {
+            "COMPUTEMCP_CONTAINER_RUNTIME": "apptainer",
+            "COMPUTEMCP_DEPLOYMENT_ID": "dep-headless-timeout",
+            "COMPUTEMCP_ROOT_MODE": "fakeroot",
+            "COMPUTEMCP_WRITABLE_SANDBOX_DIR": str(writable),
+            "COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS": "0.5",
+        }
+    )
+    with lock_path.open("a+") as held:
+        fcntl.flock(held.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            result = subprocess.run(
+                ["bash", str(BUNDLE_DIR / "computemcp-job.sh")],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                start_new_session=True,
+            )
+        finally:
+            fcntl.flock(held.fileno(), fcntl.LOCK_UN)
+    assert result.returncode == 75, result.stderr
+    assert "remained busy" in result.stderr
+    payload = json.loads((state / "result.json").read_text(encoding="utf-8"))
+    assert payload["exit_code"] == 75
+    assert payload["state"] == "failed"
+    assert not log.exists(), "headless container ran after lock wait timeout"
+
+
+def test_job_sh_headless_apptainer_wait_int_writes_130(tmp_path):
+    import contextlib
+    import fcntl
+    import os
+    import signal
+    import subprocess
+    import time
+
+    (tmp_path / "intwait").mkdir()
+    env, state, log = _fake_headless_bundle(tmp_path / "intwait")
+    writable = tmp_path / "intwait" / "writable"
+    writable.mkdir()
+    lock_path = Path(str(writable) + ".lock")
+    env.update(
+        {
+            "COMPUTEMCP_CONTAINER_RUNTIME": "apptainer",
+            "COMPUTEMCP_DEPLOYMENT_ID": "dep-headless-int",
+            "COMPUTEMCP_ROOT_MODE": "fakeroot",
+            "COMPUTEMCP_WRITABLE_SANDBOX_DIR": str(writable),
+            "COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS": "30",
+        }
+    )
+    stderr_file = tmp_path / "intwait.stderr"
+    with lock_path.open("a+") as held:
+        fcntl.flock(held.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with stderr_file.open("w", encoding="utf-8") as err:
+            def _default_sigint():
+                signal.signal(signal.SIGINT, signal.SIG_DFL)
+
+            proc = subprocess.Popen(
+                ["bash", str(BUNDLE_DIR / "computemcp-job.sh")],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=err,
+                env=env,
+                start_new_session=True,
+                preexec_fn=_default_sigint,
+            )
+            try:
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    if "waiting" in stderr_file.read_text(encoding="utf-8"):
+                        break
+                    if proc.poll() is not None:
+                        break
+                    time.sleep(0.05)
+                assert proc.poll() is None, stderr_file.read_text(encoding="utf-8")
+                os.kill(proc.pid, signal.SIGINT)
+                proc.wait(timeout=5)
+            finally:
+                with contextlib.suppress(OSError):
+                    os.killpg(proc.pid, signal.SIGTERM)
+                with contextlib.suppress(Exception):
+                    proc.wait(timeout=5)
+    assert proc.returncode == 130
+    payload = json.loads((state / "result.json").read_text(encoding="utf-8"))
+    assert payload["exit_code"] == 130
+    assert payload["state"] == "failed"
+    assert not log.exists(), "headless container ran after INT during wait"
+    with lock_path.open("a+") as check:
+        fcntl.flock(check.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(check.fileno(), fcntl.LOCK_UN)
+
+
 def test_job_sh_headless_hook_failure_writes_result(tmp_path):
     import subprocess
 
@@ -1869,14 +2111,11 @@ def test_headless_exec_wrapper_applies_staged_env_as_user(tmp_path):
     container = (
         BUNDLE_DIR / "computemcp-container.sh"
     ).read_text(encoding="utf-8")
-    marker = "cat <<'WRAPPER'\n"
-    start = container.index(marker) + len(marker)
-    end = container.index("\nWRAPPER\n", start)
     env_file = tmp_path / "run.env"
     env_file.write_bytes(b"FOO=bar\0PATH=/usr/bin:/bin\0")
     wrapper = tmp_path / "computemcp-headless-exec"
     wrapper.write_text(
-        container[start:end].replace(
+        _wrapper_source(container).replace(
             "/run/computemcp-run.env", str(env_file)
         )
         + "\n",
@@ -2109,6 +2348,10 @@ DATA_MOUNT_PATHS=()
 DATA_MOUNT_SOURCES=()
 DATA_MOUNT_ACCESS=()
 load_run_spec() {{ RUN_ARGV=(/bin/true); RUN_CWD=/home/ubuntu; }}
+apptainer_headless_pwd_and_cmd() {{
+    APPTAINER_PWD_ARGS=(--pwd "$1")
+    APPTAINER_EXEC_CMD=("${{USER_CMD_ENV[@]}}" "${{RUN_ARGV[@]}}")
+}}
 validate_workspace_mount() {{ :; }}
 setup_gpu_args() {{ GPU_ARGS=(); }}
 build_run_env_args() {{ RUN_ENV_ARGS=("HOME=/home/ubuntu"); }}
@@ -2159,10 +2402,7 @@ def _headless_wrapper_script(tmp_path):
     container = (
         BUNDLE_DIR / "computemcp-container.sh"
     ).read_text(encoding="utf-8")
-    marker = "cat <<'WRAPPER'\n"
-    start = container.index(marker) + len(marker)
-    end = container.index("\nWRAPPER\n", start)
-    wrapper_text = container[start:end]
+    wrapper_text = _wrapper_source(container)
     env_file = tmp_path / "run.env"
     heartbeat = tmp_path / "heartbeat"
     lock = tmp_path / "job.lock"

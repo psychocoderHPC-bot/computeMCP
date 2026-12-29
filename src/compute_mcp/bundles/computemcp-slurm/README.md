@@ -408,9 +408,24 @@ creates or mutates `HOST_HOME` even when the template is built from scratch.
 The compute node configures the private/shared writable sandbox, host home and
 authorized key after the activation gate and before `start` (interactive) or
 through `prepare-run` (headless); login submission therefore does not contend
-with a live job holding that writable-sandbox lock. Non-data jobs keep the
-existing login-side writable lock and configure behavior; clean root mode is
-unchanged (no writable sandbox). `COMPUTEMCP_DEPLOYMENT_GENERATION` and
+with a live job holding that writable-sandbox lock. The same deferral applies
+to every managed Apptainer fakeroot job (interactive or headless, data or no
+data): login `prepare` verifies/builds the immutable template and writes the
+per-job `writable-deferred` marker; the compute job configures the writable
+sandbox and home under the acquired writable-sandbox lock. Managed jobs wait
+for that lock with a bounded, interruptible deadline (`SLURM_JOB_END_TIME`
+minus a 30 s margin and/or `COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS`, default
+3600 s and maximum 86400 s; empty/0 uses the default and an unparseable
+`SLURM_JOB_END_TIME` is ignored) and serialize instead of failing fast; a
+bounded deadline expiry still exits 75 with a clear timeout message. The setting
+is allowlisted/validated in managed settings and persisted by
+`computemcp-provision.sh write_settings` when exported by a login provision-env
+hook or supplied in managed settings. Clean root mode keeps disposable
+per-job writes and remains parallel without the lock, and Docker/Podman runs
+(interactive and headless) skip the persistent sandbox lock. `usage` and preview report
+additive `writable_concurrency` (1 for Apptainer fakeroot, null otherwise) and
+active/queued writer counts while `max_jobs` remains the in-flight admission
+quota. `COMPUTEMCP_DEPLOYMENT_GENERATION` and
 `COMPUTEMCP_DATA_ACTIVATION_TIMEOUT` are validated and carried through the
 per-job settings file when present.
 
@@ -450,12 +465,30 @@ the exact `job_id`, `deployment_generation`, `nonce` and `plan_digest`, have
 `COMPUTEMCP_DATA_ACTIVATION_TIMEOUT` (default 600 s, allowed range 1..3600 s).
 A denied, expired, malformed, mismatched or timed-out decision exits nonzero
 before any container runtime or user command. An accepted decision is consumed
-atomically (rename + inode check + unlink) before continuing; the source
-directories are validated again immediately before the runtime starts. The
+atomically (rename + inode check + unlink) and its bounded 0600 lease metadata
+(`data-activation-consumed.json`) is persisted before continuing; after any
+writable-sandbox lock wait the lease expiry is rechecked and the source
+directories are validated again immediately before mounting. The
 gateway observes the request through `OBSERVE` and answers through the typed
 `DATA_ACTIVATE` helper operation. Pending-request approval of a missing source
 uses the typed `DATA_CREATE_SOURCE` helper operation over the same route when
 `data_source_create_v1` is advertised.
+
+**Active-mount verification.** Before any interactive container endpoint/ready
+publication (after Apptainer instance start or Docker start, before the SSH
+banner) and before a headless user command runs, each expected data mount is
+verified in the runtime namespace: `/proc/self/mountinfo` must contain exactly
+one exact mountpoint entry for the destination with matching `ro`/`rw` options,
+and `stat -Lc '%d:%i'` on the destination must equal the validated host source
+directory's device/inode. Missing/duplicate mountpoints, sandbox-local inode
+mismatches, access-mode mismatches, unreadable mountinfo/stat, or a missing
+headless working directory fail closed (`mount_not_active`,
+`mount_access_mismatch`, `mount_verify_unavailable`,
+`headless_cwd_unavailable`) before ready or user execution; data-enabled
+headless Apptainer runs start with `--pwd /` and verify before changing to the
+requested cwd. Docker headless runs receive a bounded 0600 verification spec
+mount at `/run/computemcp-mount-spec` and check it in the wrapper before `cd`
+or `exec`.
 
 **Source checks on the compute node.** After gateway approval canonicalizes
 a target root symlink and stores the canonical path, every source must exist,
@@ -499,17 +532,31 @@ not overlap `/root`, `/home/<container_user>`, `/computemcp`,
 destinations are rejected, as are selected sources overlapping each other or
 the home/workspace binds in contradictory modes (a read-only mount is not
 weakened by an overlapping read-write bind). A destination that already exists
-as a symlink, file, symlink ancestor or non-empty directory in the image or
-sandbox fails closed with `mount_path_conflict`. Docker images are inspected
-with a bounded `docker run --rm --network none --entrypoint /bin/sh` check;
-Apptainer sandbox trees are checked directly and clean SIFs with a bounded
-`apptainer exec` check. The helper never auto-relocates a conflicting
-destination. After validation, a writable Apptainer sandbox (`--writable`,
-which uses Apptainer's default layer without an overlay) gets only missing
-empty mountpoint directories created (including missing parents) through
-directory file descriptors with `O_NOFOLLOW`; existing empty directories are
-accepted and existing non-empty directories, files and symlinks remain
-`mount_path_conflict`. Created directories are recorded in a container-owned
+as a symlink, symlink ancestor or special file fails closed with
+`mount_path_conflict`; Docker images and clean SIFs also fail closed on any
+existing file, symlink or non-empty directory. Apptainer sandbox trees are
+checked directly and clean SIFs with a bounded `apptainer exec` check. For a
+persistent writable Apptainer sandbox (`--writable`, default layer without an
+overlay), a non-empty real directory or regular-file leaf at a data destination
+is treated as sandbox-local residue after all plan/source/destination/security
+validation passes: under the shared tracking lock it is atomically renamed
+(never copied or deleted) into `<sandbox-parent>/data-mount-quarantine/q-<UTC
+timestamp>-<owner>-<random>/payload`, with a strict 0600 `manifest.json`
+recording destination, job/deployment/sandbox identity and payload inode/dev.
+A new empty 0755 directory is then tracked and mounted; a structured
+`data mount warning [destination_quarantined]` reports the preserved path.
+Recovery reconciles interrupted manifest transactions idempotently, including
+manifest-less empty or temp-only transaction directories left by a crash before
+manifest publication, and does not block future prepares on preserved entries
+from an older recreated sandbox inode; it fails closed with
+`quarantine_state_invalid` on ambiguous content or tampered state. Symlink
+components, non-directory ancestors, nested filesystem boundaries, special
+files, cross-device bases and live tracking owners fail closed without moving
+content. Quarantine directories are never auto-deleted. The helper never
+auto-relocates a conflicting destination. After validation, a writable
+Apptainer sandbox gets missing empty mountpoint directories created (including
+missing parents) through directory file descriptors with `O_NOFOLLOW`;
+existing empty directories are accepted. Created directories are recorded in a container-owned
 sibling tracking file (`<sandbox>.data-mount-dirs.json`, mode 0600) bound to
 the sandbox path, deployment identity and generation, with strictly validated
 relative paths, owner/mode/size/shape checks and directory-fd `O_NOFOLLOW`
@@ -687,16 +734,24 @@ the frozen identity keys are mandatory and there is no legacy layout fallback.
   closed on an incomplete or incompatible generation rather than reusing it.
   Writable copies are created per client (private) or one shared copy and are
   never shared across clients.  Login configure and the compute-node
-  build/start use the same selected paths; the batch job holds an exclusive
-  non-blocking lock on its writable sandbox for the allocation lifetime, and
-  login `prepare`/`configure` acquire that same writable-sandbox lock before
-  generation, build, configure or writable/home writes (honoring an inherited
-  `COMPUTEMCP_WRITABLE_LOCK_HELD=1` descriptor).  A concurrent writer exits 75
-  with a busy message and leaves writable, home and template files unchanged.
-  For every Apptainer data job the login-side `prepare` acquires only the
-  generation lock and verifies/builds the immutable template without touching
-  `HOST_HOME`; the writable copy, host home and authorized key are configured
-  on the compute node after the activation gate and before start/run.
+  build/start use the same selected paths; the managed batch job holds an
+  exclusive lock on its writable sandbox for the allocation lifetime, waiting
+  with a bounded interruptible deadline instead of failing fast on capacity
+  contention (three concurrent submissions are accepted and run serially; a
+  deadline expiry still exits 75 with a timeout message).  Login
+  `prepare`/`configure` and direct starts acquire that same writable-sandbox
+  lock before generation, build, configure or writable/home writes (honoring
+  an inherited `COMPUTEMCP_WRITABLE_LOCK_HELD=1` descriptor); manual/direct
+  contention still exits 75 with a busy message and leaves writable, home and
+  template files unchanged.  Every managed Apptainer fakeroot job defers
+  login-side writable/home mutation: login `prepare` acquires only the
+  generation lock, verifies/builds the immutable template without touching
+  `HOST_HOME`, and writes the `writable-deferred` marker; the compute node
+  configures the writable copy, host home and authorized key under the
+  acquired writable-sandbox lock after the activation gate (for data jobs)
+  and before start/run.  Clean root mode runs concurrently without the lock;
+  preview/usage expose additive `writable_concurrency` and active/queued
+  writer counts without lowering max-jobs admission.
   Direct-v2 `stop` keeps a live detached holder's writable-sandbox lock during
   mountpoint cleanup via a PID-checked stop-hold marker (stale markers from a
   dead stop process are ignored), avoiding a cleanup/start race without

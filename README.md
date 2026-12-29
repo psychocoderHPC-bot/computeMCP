@@ -641,7 +641,12 @@ computeMCP-gatewayctl job-stop job-<id>              # explicit cancel
   the container lifetime and releases it on stop (or when the instance/runtime
   pid disappears), failing closed when the runtime is not observable; the
   container start path also cleans up a started runtime object after
-  post-start banner failure.
+  post-start banner failure. Managed Apptainer fakeroot jobs wait/queue on the
+  writable-sandbox lock with a bounded interruptible deadline instead of
+  failing fast; clean root mode remains concurrent, and preview/usage expose
+  `writable_concurrency` and active/queued writer counts alongside max_jobs;
+  lock-wait budget defaults to 3600 s (maximum 86400 s, configurable through
+  `COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS`).
 
 Agent tools: `computeMCP_job_start`, `computeMCP_job_list`,
 `computeMCP_job_status`, `computeMCP_job_wait`, `computeMCP_job_stop`,
@@ -986,8 +991,13 @@ computeMCP-slurm --target rosi sacct --job-id job-example
   `state_corrupt`, `state_inconsistent`, `stale_policy`) retain quota and never
   fall back to a less restricted path. Fakeroot login prepare and configure
   acquire the writable-sandbox lock before generation, build, configure and
-  home writes so a concurrent writer exits 75 and leaves writable/home/template
-  files unchanged.
+  home writes; managed Apptainer fakeroot jobs defer login writable/home
+  configuration and wait with a bounded interruptible deadline on the compute
+  node so concurrent submissions run serially (timeout exits 75), while
+  manual/direct contention exits 75 and leaves files unchanged. Clean root
+  mode runs concurrently. Usage/preview report additive `writable_concurrency`
+  (1 for Apptainer fakeroot, null for clean/non-Apptainer) and active/queued
+  writer counts without lowering max-jobs admission.
 - Config v2 is the only schema and uses strict closed-schema validation.
   `config-version = 2` is required in the entry file only; versionless and
   version 1 configs fail load, and there is no migration tool. Targets without
@@ -1160,6 +1170,28 @@ different selection returns a conflict and never inherits another client's
 mounts.
 
 Validation and runtime enforcement:
+
+- Persistent writable Apptainer sandboxes automatically quarantine pre-existing
+  sandbox-local residue at a data destination leaf (directory or regular file)
+  by atomic same-filesystem rename into
+  `<sandbox-parent>/data-mount-quarantine/q-*/payload` with a strict 0600
+  `manifest.json` recording destination, identity and inode/dev metadata, then
+  create and track an empty 0755 mountpoint. Content is preserved, never
+  copied or deleted, and a structured `destination_quarantined` warning names
+  the manifest; interrupted quarantine transactions (including manifest-less
+  empty/temp-only crash windows and preserved entries from an older recreated
+  sandbox inode) recover idempotently, while tampered/ambiguous state,
+  symlinks, special files, live owners, cross-device bases and clean-SIF/Docker
+  existing content fail closed. Operators inspect and clean quarantine
+  directories manually; nothing is auto-deleted.
+- Before container ready/endpoint publication or headless user execution,
+  every expected data mount is verified active inside the runtime namespace:
+  exact `/proc/self/mountinfo` mountpoint plus `ro`/`rw` match and destination
+  inode/dev equal to the validated host source directory (`mount_not_active`,
+  `mount_access_mismatch`, `mount_verify_unavailable`). Data-enabled headless
+  Apptainer runs use `--pwd /` and change to the requested cwd only after
+  verification; Docker headless wrappers verify `/run/computemcp-mount-spec`
+  before `cd`/exec.
 
 - Sources must be existing absolute canonical directories that are readable
   and searchable (`R_OK`/`X_OK`) by the actual remote account; `rw` approval and

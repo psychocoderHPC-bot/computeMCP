@@ -239,6 +239,7 @@ MANAGED_SETTINGS_KEYS = frozenset(
         "COMPUTEMCP_RUN_PAYLOAD",
         "COMPUTEMCP_DEPLOYMENT_GENERATION",
         "COMPUTEMCP_DATA_ACTIVATION_TIMEOUT",
+        "COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS",
     }
 )
 MANAGED_SETTINGS_REQUIRED = frozenset(
@@ -5292,6 +5293,18 @@ def _validate_retrieval_settings(
             raise RequestRejected("settings_invalid")
         if not 1 <= int(activation_timeout) <= 3600:
             raise RequestRejected("settings_invalid")
+    if "COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS" in result:
+        wait_value = result["COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS"]
+        if not isinstance(wait_value, str) or not re.match(
+            r"^[0-9]+(?:\.[0-9]+)?$", wait_value
+        ):
+            raise RequestRejected("settings_invalid")
+        try:
+            wait_seconds = float(wait_value)
+        except ValueError:
+            raise RequestRejected("settings_invalid")
+        if wait_seconds < 0 or wait_seconds > 86400:
+            raise RequestRejected("settings_invalid")
     try:
         _validate_v2_settings(result)
     except RequestRejected as exc:
@@ -6358,6 +6371,16 @@ def _validate_managed_settings(
         if not re.match(r"^[0-9]{1,5}$", activation_timeout):
             raise RequestRejected("invalid_settings")
         if not 1 <= int(activation_timeout) <= 3600:
+            raise RequestRejected("invalid_settings")
+    if "COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS" in result:
+        wait_value = result["COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS"]
+        if not re.match(r"^[0-9]+(?:\.[0-9]+)?$", wait_value):
+            raise RequestRejected("invalid_settings")
+        try:
+            wait_seconds = float(wait_value)
+        except ValueError:
+            raise RequestRejected("invalid_settings")
+        if wait_seconds < 0 or wait_seconds > 86400:
             raise RequestRejected("invalid_settings")
     _validate_v2_settings(result)
     data_selected = (
@@ -7673,17 +7696,18 @@ def _provision_path_for_child():
     return _configured_scheduler_path()
 
 
-def _defer_apptainer_writable_prepare(settings, data_mounts):
-    """True for login-side prepare of any Apptainer data job.
+def _defer_apptainer_writable_prepare(settings, data_mounts=None):
+    """True for login-side prepare of every managed Apptainer fakeroot job.
 
     Interactive private/shared and headless jobs may be queued while another
     job holds the persistent writable sandbox lock.  Only the immutable
     template is verified/built on login; the compute node configures the shared
-    writable sandbox and host home after the activation gate.
+    writable sandbox and host home under the acquired writable-sandbox lock
+    before container start or headless execution.  Clean root mode and other
+    runtimes never take the persistent writable-sandbox lock.
     """
     return (
-        data_mounts is not None
-        and settings.get("COMPUTEMCP_CONTAINER_RUNTIME") == "apptainer"
+        settings.get("COMPUTEMCP_CONTAINER_RUNTIME") == "apptainer"
         and settings.get("COMPUTEMCP_ROOT_MODE") == "fakeroot"
     )
 

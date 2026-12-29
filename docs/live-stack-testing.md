@@ -238,6 +238,14 @@ drives the public HTTP API and asserts:
   `off`/`secured` cell;
 - on Apptainer, a bounded fakeroot apt test using the supported `sudo` shim to
   install the tiny `hello` package, verify `/usr/bin/hello`, and run it;
+- Apptainer fakeroot writable-sandbox lock serialization: one lock-holding
+  headless job plus two concurrently submitted same-client headless jobs all
+  return exit code 0 without exiting 75, log wait/acquire evidence, and record
+  non-overlapping start/end events in the shared workspace;
+- preview and usage writer reporting across runtimes: Apptainer fakeroot
+  reports `writable_concurrency = 1` and `queue_behavior = serialized`,
+  Docker/Podman and Apptainer clean root mode report `null`/`parallel`, and
+  active/queued writer counts become non-zero while a lock-holding job runs;
 - structured `slurm_audit` log records (allowing global target-null
   pre-resolution denial records and target-bound records for both `live` and
   `direct`) and absence of bearer tokens in logs;
@@ -257,8 +265,12 @@ denial/isolation with structured not-found errors. It also checks the
 gateway, real Slurm submission, real Docker/Podman/Apptainer mounts and SSH/SFTP
 using `LiveStack`, `LiveHttp`, the operator/client fixtures, the
 `data_tree` per-test fixture, the production request/approval flow (never
-hand-written state) and the fixture tree above. `tests_live/live_helpers.py`
-adds real `compute_mcp.control` subprocess helpers (`run_gatewayctl`,
+hand-written state) and the fixture tree above. On Apptainer it also writes
+residue into the persistent writable fakeroot sandbox at a data-mount
+destination, then verifies an approved rw job quarantines the residue under
+the sandbox parent's `data-mount-quarantine` with a 0600 manifest and
+preserved payload while mounting and writing real host data.
+`tests_live/live_helpers.py` adds real `compute_mcp.control` subprocess helpers (`run_gatewayctl`,
 `gatewayctl_ok`, `gatewayctl_error`), `restart_gateway`, `/proc/self/mountinfo`
 parsers and job data-mount projection helpers. `tests_live/test_mcp_surface.py`
 also adds the stdio MCP flow for the seven data tools and `data_handles`, and
@@ -289,6 +301,9 @@ root-mode coverage where the provisioned environment supports it):
 | Queued revocation | Hold/saturate a real Slurm job, revoke before activation, release capacity; startup is refused and the user marker file is never written. Do not fake this solely by calling a validator. |
 | Restart | Restart the real gateway with approved grants and queued/running jobs; discover the same handles, preserve the same frozen selection with no duplicate `sbatch`; reattach the existing container without adding mounts. |
 | CLI/MCP parity | Invoke actual `computeMCP-gatewayctl` repeatable `--data-handle` flags and MCP stdio tools; compare preview/start metadata and observed filesystem behavior; exercise both private/shared start kinds, both dry-run paths and preset-alias private start. |
+| Apptainer sandbox quarantine | Apptainer only: write non-empty residue into the persistent writable fakeroot sandbox destination with a no-data headless job, then run an approved rw data job at that path; assert success, rw mountinfo, host sentinel and initial data, `q-*` quarantine directory under the sandbox parent with 0600 `manifest.json` and preserved payload content/inode/mode/mtime, structured `destination_quarantined` warning in logs, and cleanup. |
+| Writable-sandbox lock serialization | Apptainer fakeroot only: one lock-holding headless job plus two concurrently submitted same-client headless jobs all finish with exit code 0 (no exit 75), at least one log records waiting and acquiring the writable-sandbox lock, and shared-workspace start/end events are non-overlapping. |
+| Writer counts and preview/usage | All runtimes: private/shared previews and status/preview usage report `writable_concurrency = 1` and `queue_behavior = serialized` for Apptainer fakeroot and `null`/`parallel` for Docker, Podman and Apptainer clean root mode; while an Apptainer job holds the lock, `active_writers >= 1` and `queued_writers >= 1` are reported for target and cpu queue. |
 
 Approval-time creation of one missing source directory (`DATA_CREATE_SOURCE`,
 `data_source_create_v1`) is covered by the offline helper and gateway HTTP

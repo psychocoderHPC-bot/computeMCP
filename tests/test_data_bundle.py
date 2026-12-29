@@ -763,6 +763,16 @@ def test_submit_writes_data_plan_before_sbatch_and_absent_stays_baseline(
     assert result["status"] == "ok"
     assert prepare_calls[-1][1].get("defer_apptainer_writable") is True
 
+    # Non-data interactive Apptainer fakeroot jobs defer login-side
+    # writable/home configuration too, so concurrent submissions queue.
+    observed.clear()
+    prepare_calls.clear()
+    (state_dir / "data-plan.json").unlink(missing_ok=True)
+    result = submit()
+    assert result["status"] == "ok"
+    assert prepare_calls[-1][1].get("defer_docker_container") is False
+    assert prepare_calls[-1][1].get("defer_apptainer_writable") is True
+
     managed_settings["COMPUTEMCP_ROOT_MODE"] = "clean"
     observed.clear()
     prepare_calls.clear()
@@ -771,6 +781,76 @@ def test_submit_writes_data_plan_before_sbatch_and_absent_stays_baseline(
     assert result["status"] == "ok"
     assert prepare_calls[-1][1].get("defer_apptainer_writable") is False
 
+
+def test_managed_settings_writable_lock_wait_validation(tmp_path):
+    helper = _helper()
+    storage_root = tmp_path / "storage"
+    system, queue, environment = "site", "q1", "dev"
+    deployment_id = f"{system}/queues/{queue}/environments/{environment}"
+    generation = "a" * 64
+    environment_dir = storage_root / deployment_id
+    image_dir = environment_dir / "images" / generation
+    sandbox = image_dir / "sandbox"
+    writable = environment_dir / "writable" / generation / "agents" / "agent" / "sandbox"
+    home_base = tmp_path / "homes"
+    job_id = "job-wait-1"
+    state_dir = storage_root / system / "state" / "jobs" / job_id
+    state_dir.mkdir(parents=True, mode=0o700)
+    settings_path = state_dir / "srun-site.settings"
+    base = {
+        "COMPUTEMCP_SYSTEM": system,
+        "COMPUTEMCP_STORAGE_ROOT": str(storage_root),
+        "COMPUTEMCP_STATE_DIR": str(state_dir),
+        "COMPUTEMCP_JOB_ID": job_id,
+        "COMPUTEMCP_JOB_KIND": "private",
+        "COMPUTEMCP_CLIENT_ID": "agent",
+        "COMPUTEMCP_ROOT_MODE": "fakeroot",
+        "COMPUTEMCP_CONTAINER_RUNTIME": "docker",
+        "COMPUTEMCP_SANDBOX_DIR": str(sandbox),
+        "COMPUTEMCP_IMAGE": "docker://ubuntu:24.04",
+        "COMPUTEMCP_BUILD_LOCATION": "login",
+        "COMPUTEMCP_CONTAINER_PORT": "0",
+        "COMPUTEMCP_SSH_WAIT_SECONDS": "120",
+        "COMPUTEMCP_SSH_USER": "agent",
+        "COMPUTEMCP_SSH_PUBLIC_KEY": "",
+        "COMPUTEMCP_HOME_BASE": str(home_base),
+        "COMPUTEMCP_QUEUE": queue,
+        "COMPUTEMCP_ENVIRONMENT": environment,
+        "COMPUTEMCP_DEPLOYMENT_ID": deployment_id,
+        "COMPUTEMCP_RECIPE_BUILD_REVISION": "sha256:" + "a" * 64,
+        "COMPUTEMCP_ENVIRONMENT_DIR": str(environment_dir),
+        "COMPUTEMCP_IMAGE_DIR": str(image_dir),
+        "COMPUTEMCP_WRITABLE_SANDBOX_DIR": str(writable),
+    }
+    valid = dict(base, COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS="0.5")
+    validated = helper._validate_managed_settings(
+        valid,
+        managed_job_id=job_id,
+        settings_path=str(settings_path),
+    )
+    assert validated["COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS"] == "0.5"
+    parsed, parsed_path = bundle_module._validate_managed_binding_fields(
+        settings=validated,
+        settings_path=str(settings_path),
+        managed_job_id=job_id,
+    )
+    assert parsed["COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS"] == "0.5"
+    assert parsed_path == str(settings_path)
+    for bad in ("-1", "86401", "abc", "1e3", "1; true"):
+        with pytest.raises(helper.RequestRejected) as excinfo:
+            helper._validate_managed_settings(
+                dict(base, COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS=bad),
+                managed_job_id=job_id,
+                settings_path=str(settings_path),
+            )
+        assert excinfo.value.code == "invalid_settings", bad
+        with pytest.raises(bundle_module._RequestRejected) as bundle_exc:
+            bundle_module._validate_managed_binding_fields(
+                settings=dict(validated, COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS=bad),
+                settings_path=str(settings_path),
+                managed_job_id=job_id,
+            )
+        assert bundle_exc.value.code == "invalid_settings", bad
 
 def test_provision_environment_sets_defer_marker_only_when_requested():
     helper = _helper()
@@ -808,7 +888,10 @@ def test_defer_apptainer_writable_prepare_condition():
     assert helper._defer_apptainer_writable_prepare(settings, data_mounts) is True
     headless = dict(settings, COMPUTEMCP_RUN_MODE="headless")
     assert helper._defer_apptainer_writable_prepare(headless, data_mounts) is True
-    assert helper._defer_apptainer_writable_prepare(settings, None) is False
+    # Every managed Apptainer fakeroot prepare defers login-side writable/home
+    # configuration (including non-data interactive and headless jobs).
+    assert helper._defer_apptainer_writable_prepare(settings, None) is True
+    assert helper._defer_apptainer_writable_prepare(headless, None) is True
     for overrides in (
         {"COMPUTEMCP_CONTAINER_RUNTIME": "docker"},
         {"COMPUTEMCP_ROOT_MODE": "clean"},

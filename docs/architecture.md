@@ -747,8 +747,12 @@ for running jobs, and capability `build_manifest_v2` gates new builds. The
 shipped bundle enforces manifest/clean-SIF verification, protected templates,
 per-client writable copies and lifetime write locks, including the
 writable-sandbox lock acquired by login prepare and configure before generation,
-build, configure and home writes and a detached lock holder that retains the
-descriptor for direct container starts until stop/exit, protected fakeroot host
+build, configure and home writes, bounded managed wait/queue serialization
+(deferred login writable/home configure for every Apptainer fakeroot job,
+timeout exit 75) and a detached lock holder that retains the descriptor for
+direct container starts until stop/exit; clean root mode stays parallel and
+additive `writable_concurrency`/active/queued writer fields report effective
+fakeroot capacity without changing max_jobs, protected fakeroot host
 identity outside writable layers (bound read-only at `/computemcp-identity`,
 fail-closed if unsafe), login/compute hook separation with explicit module
 initialization preflight and once-per-process attach/shell application,
@@ -908,8 +912,16 @@ Data-directory access is a separate explicit flow from job/queue policy:
    variables for data-enabled starts. Protected destinations, managed
    home/workspace overlaps, duplicate/overlapping destinations and
    contradictory overlapping source modes are rejected (`mount_path_conflict`)
-   without auto-relocation. Headless `cwd` may be under selected mount
-   destinations.
+   without auto-relocation. Persistent writable Apptainer sandbox residue at a
+   destination leaf is atomically quarantined with a manifest (preserved, not
+   deleted) and a fresh empty tracked directory; crash recovery removes
+   manifest-less empty/temp-only transaction directories and does not block on
+   preserved entries from a recreated sandbox inode; Docker and clean SIF
+   content stay fail-closed. Before ready/endpoint or headless execution, each expected
+   mount is verified active in the namespace via `/proc/self/mountinfo`
+   mountpoint/access options and destination source inode/dev equality, so a
+   missing bind cannot silently use the sandbox-local path. Headless `cwd` may
+   be under selected mount destinations and is entered only after verification.
 5. Revocation/release is idempotent and reports affected `queued`,
    `in_flight` and `running` jobs separately. It blocks future submissions and
    pre-activation queued startup, denies new shared attaches and closes

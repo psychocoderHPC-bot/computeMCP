@@ -230,6 +230,7 @@ FEATURE_SETTINGS_KEYS = frozenset(
         "COMPUTEMCP_RUN_PAYLOAD",
         "COMPUTEMCP_DEPLOYMENT_GENERATION",
         "COMPUTEMCP_DATA_ACTIVATION_TIMEOUT",
+        "COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS",
     }
 )
 MANAGED_SETTINGS_ALLOWED_KEYS = (
@@ -3342,6 +3343,16 @@ def _validate_managed_binding_fields(
         if not re.match(r"^[0-9]{1,5}\Z", activation_timeout):
             raise _RequestRejected("invalid_settings")
         if not 1 <= int(activation_timeout) <= 3600:
+            raise _RequestRejected("invalid_settings")
+    writable_wait = parsed.get("COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS")
+    if writable_wait is not None:
+        if not re.match(r"^[0-9]+(?:\.[0-9]+)?\Z", writable_wait):
+            raise _RequestRejected("invalid_settings")
+        try:
+            wait_seconds = float(writable_wait)
+        except ValueError:
+            raise _RequestRejected("invalid_settings")
+        if wait_seconds < 0 or wait_seconds > 86400:
             raise _RequestRejected("invalid_settings")
     _validate_v2_settings_dict(parsed)
     return parsed, path

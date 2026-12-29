@@ -871,6 +871,9 @@ def test_usage_report_private_counts_hidden_names_and_revoked_read(tmp_path):
         "effective_max_jobs": 8,
         "used": 6,
         "remaining": 2,
+        "writable_concurrency": 1,
+        "active_writers": 4,
+        "queued_writers": 3,
     }
     assert report["queues"]["q1"] == {
         "max_jobs": 5,
@@ -879,13 +882,23 @@ def test_usage_report_private_counts_hidden_names_and_revoked_read(tmp_path):
         "remaining": 0,
         "runnable": True,
         "reasons": [],
+        "writable_concurrency": 1,
+        "active_writers": 4,
+        "queued_writers": 3,
     }
     assert report["queues"]["q2"]["used"] == 1
     assert report["queues"]["q2"]["remaining"] == 1
     assert report["queues"]["q-stub"]["runnable"] is False
     assert "stub_not_runnable" in report["queues"]["q-stub"]["reasons"]
     assert report["environments"] == {
-        "bench": {"limit": 1, "used": 1, "remaining": 0}
+        "bench": {
+            "limit": 1,
+            "used": 1,
+            "remaining": 0,
+            "writable_concurrency": 1,
+            "active_writers": 1,
+            "queued_writers": 0,
+        }
     }
     json.dumps(report, sort_keys=True)
 
@@ -898,6 +911,9 @@ def test_usage_report_private_counts_hidden_names_and_revoked_read(tmp_path):
         "effective_max_jobs": 1,
         "used": 1,
         "remaining": 0,
+        "writable_concurrency": 1,
+        "active_writers": 1,
+        "queued_writers": 0,
     }
     dumped_b = json.dumps(report_b, sort_keys=True)
     for hidden in ('"q2"', '"bench"', '"q-stub"'):
@@ -917,10 +933,210 @@ def test_usage_report_private_counts_hidden_names_and_revoked_read(tmp_path):
             "effective_max_jobs": 0,
             "used": 0,
             "remaining": 0,
+            "writable_concurrency": None,
+            "active_writers": 0,
+            "queued_writers": 0,
         },
         "queues": {},
         "environments": {},
     }
+
+
+def test_usage_report_writable_concurrency_private_shared_clean_and_docker(
+    tmp_path,
+):
+    from compute_mcp.slurm_policy import writable_concurrency_for
+
+    raw = v2_raw()
+    access = raw["clients"]["A"]["access"]["site"]
+    access["max-jobs"] = 4
+    access["queues"]["q1"]["max-jobs"] = 4
+    access["environment-limits"]["dev"] = 4
+    _, snapshot = snapshot_for(raw)
+    store = JobStore(tmp_path / "writers")
+    generation = "a" * 64
+    for _ in range(2):
+        record = _seed_record(
+            store, owner="A", state=jobs.READY, queue="q1", environment="dev"
+        )
+        record.recipe_build_revision = "sha256:" + generation
+        record.deployment_identity = {"generation": generation}
+        store.save_record(record)
+    records = store.scan()
+    report = usage_report(snapshot, records, "A", "site")
+    assert report["target"]["used"] == 2
+    assert report["target"]["max_jobs"] == 4
+    for entry in (
+        report["target"],
+        report["queues"]["q1"],
+        report["environments"]["dev"],
+    ):
+        assert entry["writable_concurrency"] == 1
+        assert entry["active_writers"] == 2
+        assert entry["queued_writers"] == 1
+
+    # Different generations use distinct sandbox keys and run independently;
+    # legacy records without a generation remain conservatively grouped.
+    record_c = _seed_record(
+        store, owner="A", state=jobs.READY, queue="q1", environment="dev"
+    )
+    record_c.recipe_build_revision = "sha256:" + "b" * 64
+    record_c.deployment_identity = {"generation": "b" * 64}
+    store.save_record(record_c)
+    report_gen = usage_report(snapshot, store.scan(), "A", "site")
+    assert report_gen["environments"]["dev"]["active_writers"] == 2
+    assert report_gen["environments"]["dev"]["queued_writers"] == 1
+
+    legacy = _seed_record(
+        store, owner="A", state=jobs.PENDING, queue="q1", environment="dev"
+    )
+    assert legacy.recipe_build_revision is None
+    report_legacy = usage_report(snapshot, store.scan(), "A", "site")
+    assert report_legacy["environments"]["dev"]["active_writers"] == 4
+    assert report_legacy["environments"]["dev"]["queued_writers"] == 3
+
+    # Shared sandbox writer counts are global across clients and do not change
+    # private max_jobs usage.
+    shared_store = JobStore(tmp_path / "shared-writers")
+    for owner in ("A", "B"):
+        shared_record = _seed_record(
+            shared_store,
+            owner=owner,
+            state=jobs.READY,
+            queue="q1",
+            environment="dev",
+            kind="shared",
+        )
+        shared_record.recipe_build_revision = "sha256:" + generation
+        shared_record.deployment_identity = {"generation": generation}
+        shared_store.save_record(shared_record)
+    shared_report = usage_report(snapshot, shared_store.scan(), "A", "site")
+    assert shared_report["target"]["used"] == 0
+    assert shared_report["environments"]["dev"]["writable_concurrency"] == 1
+    assert shared_report["environments"]["dev"]["active_writers"] == 2
+    assert shared_report["environments"]["dev"]["queued_writers"] == 1
+
+    # Explicit clean-root records and non-Apptainer records are not counted as
+    # persistent fakeroot writers even when the policy default is fakeroot.
+    mixed_store = JobStore(tmp_path / "mixed-writers")
+    fakeroot_record = _seed_record(
+        mixed_store, owner="A", state=jobs.READY, queue="q1", environment="dev"
+    )
+    fakeroot_record.root_mode = "fakeroot"
+    fakeroot_record.deployment_identity = {
+        "runtime": "apptainer",
+        "root_mode": "fakeroot",
+        "recipe_build_revision": "sha256:" + "d" * 64,
+    }
+    mixed_store.save_record(fakeroot_record)
+    for _ in range(2):
+        clean_record = _seed_record(
+            mixed_store, owner="A", state=jobs.READY, queue="q1", environment="dev"
+        )
+        clean_record.root_mode = "clean"
+        clean_record.deployment_identity = {
+            "runtime": "apptainer",
+            "root_mode": "clean",
+            "recipe_build_revision": "sha256:" + "e" * 64,
+        }
+        mixed_store.save_record(clean_record)
+    mixed_report = usage_report(snapshot, mixed_store.scan(), "A", "site")
+    assert mixed_report["environments"]["dev"]["active_writers"] == 1
+    assert mixed_report["environments"]["dev"]["queued_writers"] == 0
+    # Generation falls back to deployment_identity.recipe_build_revision when
+    # the top-level record field is absent.
+    generation_store = JobStore(tmp_path / "identity-generation")
+    for _ in range(2):
+        identity_record = _seed_record(
+            generation_store, owner="A", state=jobs.READY, queue="q1", environment="dev"
+        )
+        identity_record.root_mode = "fakeroot"
+        identity_record.deployment_identity = {
+            "runtime": "apptainer",
+            "root_mode": "fakeroot",
+            "recipe_build_revision": "sha256:" + "f" * 64,
+        }
+        generation_store.save_record(identity_record)
+    generation_report = usage_report(
+        snapshot, generation_store.scan(), "A", "site"
+    )
+    assert generation_report["environments"]["dev"]["active_writers"] == 2
+    assert generation_report["environments"]["dev"]["queued_writers"] == 1
+
+    # Environment concurrency ignores queues not visible/granted to the client:
+    # q1/dev is fakeroot (hidden from B), while B's granted q2/dev is clean.
+    restricted_raw = v2_raw()
+    q2_env = restricted_raw["targets"]["site"]["queues"]["q2"]["environments"]["dev"]
+    q2_env.pop("build-location", None)
+    q2_env["root_mode"] = "clean"
+    q2_env["clean-image"] = "/opt/computemcp-clean.sif"
+    q2_env["image-digest"] = "sha256:" + "d" * 64
+    restricted_raw["clients"]["B"]["access"]["site"] = {
+        "max-jobs": 2,
+        "environment-limits": {"dev": 2},
+        "queues": {"q2": {"environments": ["dev"], "max-jobs": 2}},
+    }
+    restricted_cfg = parse_config(restricted_raw)
+    restricted_snapshot = restricted_cfg.policy_snapshot
+    restricted_report = usage_report(restricted_snapshot, [], "B", "site")
+    assert "q1" not in restricted_report["queues"]
+    assert "dev" in restricted_report["environments"]
+    assert restricted_report["environments"]["dev"]["writable_concurrency"] is None
+
+    # Clean root mode has no persistent writable sandbox capacity.
+    clean_raw = v2_raw()
+    clean_raw["clients"]["A"]["access"]["site"]["environment-limits"]["dev"] = 4
+    target_raw = clean_raw["targets"]["site"]
+    target_raw["root_mode"] = "clean"
+    for queue_raw in target_raw["queues"].values():
+        for env_raw in queue_raw["environments"].values():
+            env_raw["root_mode"] = "clean"
+            env_raw["clean-image"] = "/opt/computemcp-clean.sif"
+            env_raw["image-digest"] = "sha256:" + "c" * 64
+            env_raw.pop("build-location", None)
+    clean_cfg = parse_config(clean_raw)
+    clean_snapshot = clean_cfg.policy_snapshot
+    assert writable_concurrency_for(clean_snapshot, "site", "q1", "dev") is None
+    clean_report = usage_report(clean_snapshot, [], "A", "site")
+    assert clean_report["target"]["writable_concurrency"] is None
+    assert clean_report["queues"]["q1"]["writable_concurrency"] is None
+    assert clean_report["environments"]["dev"]["writable_concurrency"] is None
+    assert clean_report["environments"]["dev"]["active_writers"] == 0
+    assert clean_report["environments"]["dev"]["queued_writers"] == 0
+
+    # Non-Apptainer runtime has no persistent writable sandbox capacity.
+    docker_raw = {
+        "config-version": 2,
+        "targets": {
+            "host": {
+                "ssh_targets": ["host"],
+                "user": "me",
+                "client_key": str(tmp_path / "key"),
+                "host_key_check": "off",
+                "container": {
+                    "runtime": "docker",
+                    "storage-root": "/srv/computemcp",
+                    "image": "ubuntu:24.04",
+                    "gpus": ["nvidia"],
+                },
+                "bundle": {"source": "computemcp-container"},
+                "environments": {"a": {}},
+            }
+        },
+        "clients": {
+            "one": {
+                "token": "one-token",
+                "access": {"host.a": {"max-jobs": 2}},
+            }
+        },
+    }
+    docker_cfg = parse_config(copy.deepcopy(docker_raw))
+    docker_snapshot = docker_cfg.policy_snapshot
+    assert writable_concurrency_for(docker_snapshot, "host.a", None, None) is None
+    docker_report = usage_report(docker_snapshot, [], "one", "host.a")
+    assert docker_report["target"]["writable_concurrency"] is None
+    assert docker_report["target"]["active_writers"] == 0
+    assert docker_report["target"]["queued_writers"] == 0
 
 
 # ---------------------------------------------------------------------------
@@ -1150,6 +1366,9 @@ def test_concurrent_envs_last_queue_slot_one_dispatch_bucket_same_pool_after_res
         "effective_max_jobs": 3,
         "used": 1,
         "remaining": 2,
+        "writable_concurrency": 1,
+        "active_writers": 1,
+        "queued_writers": 0,
     }
     assert report["queues"]["q1"]["used"] == 1
     assert report["queues"]["q1"]["remaining"] == 0
@@ -1867,7 +2086,14 @@ def test_environment_limit_is_target_wide_across_queues(tmp_path):
     assert len(store.scan()) == 1
     report = usage_report(snapshot, store.scan(), "A", "site")
     assert report["environments"] == {
-        "dev": {"limit": 1, "used": 1, "remaining": 0}
+        "dev": {
+            "limit": 1,
+            "used": 1,
+            "remaining": 0,
+            "writable_concurrency": 1,
+            "active_writers": 1,
+            "queued_writers": 0,
+        }
     }
     assert report["queues"]["q1"]["used"] == 1
     assert report["queues"]["q2"]["used"] == 0
@@ -2055,7 +2281,14 @@ def test_split_includes_dotted_grants_wildcards_aliases_unpriced(tmp_path):
     assert record.environment == "bench"
     report = usage_report(snapshot, store.scan(), "A", "site")
     assert report["environments"] == {
-        "bench": {"limit": 1, "used": 1, "remaining": 0}
+        "bench": {
+            "limit": 1,
+            "used": 1,
+            "remaining": 0,
+            "writable_concurrency": 1,
+            "active_writers": 1,
+            "queued_writers": 0,
+        }
     }
     dumped = json.dumps(
         {"record": record.to_dict(), "usage": report}, sort_keys=True
@@ -2106,6 +2339,9 @@ def test_split_includes_dotted_grants_wildcards_aliases_unpriced(tmp_path):
             "effective_max_jobs": 0,
             "used": 0,
             "remaining": 0,
+            "writable_concurrency": None,
+            "active_writers": 0,
+            "queued_writers": 0,
         },
         "queues": {},
         "environments": {},

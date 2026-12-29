@@ -266,6 +266,7 @@ if [ -e "$DATA_PLAN_FILE" ] || [ -L "$DATA_PLAN_FILE" ]; then
         "${COMPUTEMCP_JOB_ID:-}" "${COMPUTEMCP_DEPLOYMENT_GENERATION:-}" \
         "${COMPUTEMCP_SYSTEM:-}" "${COMPUTEMCP_DATA_ACTIVATION_TIMEOUT:-600}"
     export COMPUTEMCP_DATA_PLAN_FILE="$DATA_PLAN_FILE"
+    export COMPUTEMCP_DATA_ACTIVATION_LEASE_REQUIRED=1
 elif [ -n "${COMPUTEMCP_DEPLOYMENT_GENERATION:-}" ] || [ -n "${COMPUTEMCP_DATA_ACTIVATION_TIMEOUT:-}" ]; then
     echo "Data-enabled job is missing its mount plan: $DATA_PLAN_FILE" >&2
     exit 2
@@ -273,16 +274,9 @@ else
     unset COMPUTEMCP_DATA_PLAN_FILE
 fi
 
-# Canonical fakeroot deployments serialize writers with an exclusive lifetime
-# lock on the job's selected private/shared writable sandbox.  Acquire it after
-# the data activation gate so queued data jobs can fail closed or wait for their
-# activation decision without contending with an unrelated sandbox writer, and
-# before any runtime build, prepare-run, start or user command.  A second job
-# for the same client/environment (or shared copy) is refused before any
-# build/container write; different clients have distinct lock paths and run
-# safely in parallel.  Clean deployments use disposable tmpfs writes and need
-# no lock.
-if [ -n "${COMPUTEMCP_DEPLOYMENT_ID:-}" ] && [ "${COMPUTEMCP_ROOT_MODE:-fakeroot}" != clean ] && ! { [ "${COMPUTEMCP_RUN_MODE:-}" = headless ] && [ "${COMPUTEMCP_CONTAINER_RUNTIME:-apptainer}" != apptainer ]; }; then
+# Apptainer fakeroot writers serialize on the selected writable sandbox;
+# clean modes and Docker/Podman have no persistent sandbox and need no lock.
+if [ -n "${COMPUTEMCP_DEPLOYMENT_ID:-}" ] && [ "${COMPUTEMCP_ROOT_MODE:-fakeroot}" != clean ] && [ "${COMPUTEMCP_CONTAINER_RUNTIME:-apptainer}" = apptainer ]; then
     WRITABLE_SANDBOX="${COMPUTEMCP_WRITABLE_SANDBOX_DIR:?COMPUTEMCP_WRITABLE_SANDBOX_DIR is required}"
     WRITABLE_LOCK="${WRITABLE_SANDBOX}.lock"
     python3 - "$WRITABLE_LOCK" <<'PYLOCK'
@@ -327,9 +321,54 @@ else:
 os.chmod(parent, 0o700)
 PYLOCK
     exec 7>"$WRITABLE_LOCK"
+    current_ms() {
+        local N
+        N="$(date +%s%N 2>/dev/null || true)"
+        if [[ "$N" =~ ^[0-9]{19}$ ]]; then echo $((10#$N / 1000000)); else echo $(( $(date +%s) * 1000 )); fi
+    }
+    LOCK_DEADLINE="$(python3 - "${COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS:-}" "${SLURM_JOB_END_TIME:-}" <<'PYLOCKWAIT'
+import math, sys, time
+DEFAULT_WAIT_SECONDS = 3600.0
+MAX_WAIT_SECONDS = 86400.0
+budget, end = sys.argv[1:3]
+now = time.time()
+value = DEFAULT_WAIT_SECONDS
+if budget:
+    try:
+        value = float(budget)
+    except ValueError:
+        raise SystemExit("invalid COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS")
+    if not budget.replace(".", "", 1).isdigit() or budget.count(".") > 1 or value < 0 or not math.isfinite(value) or value > MAX_WAIT_SECONDS:
+        raise SystemExit("invalid COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS")
+    if value == 0:
+        value = DEFAULT_WAIT_SECONDS
+deadline = now + value
+if end and end.isdigit():
+    deadline = min(deadline, max(now, int(end) - 30))
+print(int(deadline * 1000))
+PYLOCKWAIT
+)" || { echo "Invalid writable-sandbox lock wait configuration." >&2; exit 2; }
     if ! flock -n 7; then
-        echo "Writable sandbox $WRITABLE_SANDBOX is already in use; refusing a concurrent writer." >&2
-        exit 75
+        WAIT_START="$(current_ms)"
+        lock_timeout() { printf 'Writable sandbox %s remained busy after %d.%03ds (timed out waiting for the writable-sandbox lock); refusing a concurrent writer.\n' "$WRITABLE_SANDBOX" "$((($1-WAIT_START)/1000))" "$((($1-WAIT_START)%1000))" >&2; exit 75; }
+        echo "Writable sandbox $WRITABLE_SANDBOX is busy; waiting for the current writer to finish." >&2
+        while :; do
+            NOW="$(current_ms)"
+            if [ "$LOCK_DEADLINE" != unlimited ] && [ "$NOW" -ge "$LOCK_DEADLINE" ]; then lock_timeout "$NOW"; fi
+            SLEEP_MS=1000
+            if [ "$LOCK_DEADLINE" != unlimited ]; then
+                LEFT=$((LOCK_DEADLINE - NOW))
+                [ "$LEFT" -gt 0 ] || LEFT=1
+                [ "$LEFT" -lt "$SLEEP_MS" ] && SLEEP_MS="$LEFT"
+            fi
+            sleep "$(printf '%d.%03d' "$((SLEEP_MS / 1000))" "$((SLEEP_MS % 1000))")" 7>&- 8>&- &
+            wait "$!" || true
+            NOW="$(current_ms)"
+            if [ "$LOCK_DEADLINE" != unlimited ] && [ "$NOW" -ge "$LOCK_DEADLINE" ]; then lock_timeout "$NOW"; fi
+            if flock -n 7; then break; fi
+        done
+        NOW="$(current_ms)"
+        printf 'Acquired writable sandbox lock for %s after %d.%03ds.\n' "$WRITABLE_SANDBOX" "$(((NOW-WAIT_START)/1000))" "$(((NOW-WAIT_START)%1000))" >&2
     fi
     export COMPUTEMCP_WRITABLE_LOCK_HELD=1
 fi
@@ -399,19 +438,16 @@ if [ "${COMPUTEMCP_RUN_MODE:-}" != headless ] && [ "${COMPUTEMCP_BUILD_LOCATION:
     fi
 fi
 
-# Data-enabled interactive Apptainer jobs defer writable-sandbox and host-home
-# preparation on login to the compute node after the activation gate.  Prepare
-# the private/shared writable copy here while the inherited writable-sandbox
-# lock is held and before start mounts data or runs the container.  Headless
-# jobs prepare the same state through prepare-run in the branch below.
+# Interactive Apptainer fakeroot jobs defer writable/home preparation to the
+# compute node; configure under the inherited lock before start when deferred.
 if [ "${COMPUTEMCP_RUN_MODE:-}" != headless ] \
     && [ "${COMPUTE_RUNTIME_CONFIGURED:-0}" != 1 ] \
     && [ "${COMPUTEMCP_CONTAINER_RUNTIME:-apptainer}" = apptainer ] \
     && [ "${COMPUTEMCP_ROOT_MODE:-fakeroot}" != clean ] \
-    && [ -n "${COMPUTEMCP_DATA_PLAN_FILE:-}" ] \
     && [ -n "${COMPUTEMCP_DEPLOYMENT_ID:-}" ] \
-    && [ -n "${COMPUTEMCP_WRITABLE_SANDBOX_DIR:-}" ]; then
-    echo "Preparing Apptainer writable sandbox and home on the compute node after the data activation gate." >&2
+    && [ -n "${COMPUTEMCP_WRITABLE_SANDBOX_DIR:-}" ] \
+    && { [ -f "$STATE/writable-deferred" ] || [ -n "${COMPUTEMCP_DATA_PLAN_FILE:-}" ] || [ ! -d "$COMPUTEMCP_WRITABLE_SANDBOX_DIR" ]; }; then
+    echo "Preparing Apptainer writable sandbox and home on the compute node under the writable-sandbox lock." >&2
     bash "$CONTAINER_SCRIPT" configure
 fi
 

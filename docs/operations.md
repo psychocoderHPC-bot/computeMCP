@@ -608,6 +608,25 @@ data mounts use the MCP/HTTP paths; no extra CLI headless mount flags are
 invented. The target route must be open for approval source probes and for
 submission; `computeMCP-slurm` remains read-only and rejects native submission.
 
+### Quarantine of sandbox-local data destinations
+
+Persistent writable Apptainer sandboxes atomically move pre-existing
+sandbox-local data-destination content into
+`<sandbox-parent>/data-mount-quarantine/q-<timestamp>-<owner>-<random>/` and
+preserve it at `payload` with a `manifest.json` (destination, sandbox/job
+identity, inode/dev metadata, removed tracking paths). The job log carries a
+structured `data mount warning [destination_quarantined]` line naming the
+quarantine directory and manifest. Nothing is copied or deleted, and quarantine
+directories are never auto-removed: inspect the manifest to recover files,
+then remove the `q-*` directory manually when retention is no longer needed
+and account for disk usage under the client sandbox parent. Interrupted
+transactions (including manifest-less empty/temp-only crash windows and
+preserved entries from an older recreated sandbox inode) are reconciled on the
+next prepare; ambiguous or tampered quarantine state, symlinks, special files
+and live owners fail closed without touching content. Before ready/endpoint or headless execution, every data
+destination must verify as an active bind mount with matching access mode and
+host source device/inode; failures stop the container before user code runs.
+
 ## Environments
 
 The environments of a target (see
@@ -2238,9 +2257,13 @@ shield:
   already-submitted pinless job requires the operator-only one-time
   `adopt_pending_job_host_key` flow (enrollment alone does not bind it). Clean images
   require an operator-verified SIF and SHA-256; fakeroot templates are protected
-  from per-client writable copies; concurrent writers are serialized or
-  rejected. `clean` is not a strictly read-only filesystem and never downgrades
-  fakeroot or builds a writable sandbox.
+  from per-client writable copies; managed concurrent writers wait and serialize
+  on the writable-sandbox lock with a bounded interruptible deadline (timeout
+  exits 75), while manual/direct contention is refused. `clean` is not a
+  strictly read-only filesystem, runs concurrently without a persistent
+  writable sandbox, and never downgrades fakeroot or builds a writable sandbox;
+  preview/usage expose additive `writable_concurrency` and active/queued writer
+  counts without changing max-jobs admission.
 - Isolation is site-verified: untrusted containers must not authenticate
   directly to Slurm, reach privileged scheduler sockets, modify trusted helpers
   or host-executed state. A PATH shim is not enforcement. Keep the
