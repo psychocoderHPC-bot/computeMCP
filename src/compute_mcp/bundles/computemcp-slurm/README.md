@@ -671,8 +671,9 @@ explicit-entry, existing-GPU-directory, base order before applying their clean
 `env -i` environment, and strip loader/fakeroot keys from staged env. An
 explicit job `ONEAPI_ROOT` is used for `LD_LIBRARY_PATH`/`PATH` expansion only
 when it is an absolute normalized path: an invalid job value is neither
-expanded nor replaced and it suppresses the container base `ONEAPI_ROOT`,
-which is exported unchanged instead. Without a job `ONEAPI_ROOT`, a container
+expanded nor replaced by the container base `ONEAPI_ROOT`; the invalid job
+value is exported unchanged and the base `ONEAPI_ROOT` is suppressed. Without
+a job `ONEAPI_ROOT`, a container
 base `ONEAPI_ROOT` is expanded when valid and preserved in the child
 environment. This preserves explicit variables under
 `--cleanenv` and avoids Apptainer's refused `HOME`/`PATH` override warnings.

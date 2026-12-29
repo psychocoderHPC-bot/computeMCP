@@ -1701,7 +1701,7 @@ The additive request fields are available on private managed
   the image or the mounted workspace/home. There is no command registry and no
   TOML change. The canonical base64 run payload is bounded to 16 KiB.
 - `env`: optional string map applied only to the command (limits: at most 64
-  entries, 2048 bytes per value, 8192 bytes total). Keys starting with
+  entries, 2048 characters per value, 8192 characters total). Keys starting with
   `COMPUTEMCP_`, keys `BASH_ENV`, `ENV`, `BASHOPTS`, `SHELLOPTS`,
   `IFS`, `CDPATH`, `GLOBIGNORE`, `PS4`, `PROMPT_COMMAND`, `LD_PRELOAD` and
   `LD_AUDIT`, and NUL/CR values are rejected; `LD_LIBRARY_PATH` remains

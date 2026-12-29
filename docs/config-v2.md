@@ -1247,9 +1247,9 @@ explicit local/recipe mode rejects conflicting request overrides.
   preserved base value, and merges `PATH` from module entries, existing GPU
   tool bin directories, base `PATH` and fixed system directories. Host
   module/MPI variables and a validated absolute-directory `PATH` can be passed
-  through the headless `env` map (64 entries / 2048 bytes/value / 8192 bytes
-  total); host module trees are not auto-bound, so module binaries/libraries
-  must exist in the image, workspace or data mounts. GPU libraries/tools
+  through the headless `env` map (64 entries / 2048 characters/value / 8192
+  characters total); host module trees are not auto-bound, so module
+  binaries/libraries must exist in the image, workspace or data mounts. GPU libraries/tools
   (CUDA, ROCm, oneAPI) are image/workspace/data provided; Apptainer exposes
   devices with `--nv` (NVIDIA), `--rocm` (AMD when `/dev/kfd` exists and
   Apptainer is 1.1 or newer) and `/dev/dri` (Intel), without duplicate AMD

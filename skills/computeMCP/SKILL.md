@@ -1298,7 +1298,8 @@ computeMCP_exec(target="myTargetHost", command="cmake --build build -j", cwd="/w
   shell, so they work even when the container sshd does not accept env. For
   private headless Slurm jobs, the same map reaches the run payload and accepts
   module/MPI variables and a validated absolute-directory `PATH` (up to 64
-  entries, 2048 bytes/value, 8192 bytes total); policy rejects `LD_PRELOAD`,
+  entries, 2048 characters/value, 8192 characters total); policy rejects
+  `LD_PRELOAD`,
   `LD_AUDIT`, `COMPUTEMCP_*` and shell-init keys, while launchers also strip
   container/fakeroot keys (`FAKEROOT*`, `FAKED_MODE`, marker). Host module
   trees are not auto-bound: pass module-derived variables in `env` and ensure
@@ -1553,7 +1554,8 @@ ignored by launchers. Headless env maps can forward host module-system/MPI
 variables such as `LD_LIBRARY_PATH`, `LIBRARY_PATH`, `CPATH`,
 `CMAKE_PREFIX_PATH`, `PKG_CONFIG_PATH`, `MANPATH`, `MODULEPATH`, `OMPI_*`,
 `PMI_*` and `SLURM_*`, plus a validated colon-separated absolute-directory
-`PATH` (map limits: 64 entries, 2048 bytes/value, 8192 bytes total). Policy
+`PATH` (map limits: 64 entries, 2048 characters/value, 8192 characters
+total). Policy
 rejects `LD_PRELOAD`, `LD_AUDIT`, `COMPUTEMCP_*` and shell-init keys from user
 env maps; launchers defensively strip those loader keys plus
 container/fakeroot-generated `FAKEROOT*`, `FAKED_MODE` and

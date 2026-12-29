@@ -261,9 +261,9 @@ drives the public HTTP API and asserts:
   `environment-modules` `openmpi` fixture, forwards the module-derived env map
   (validated absolute `PATH`, `LD_LIBRARY_PATH`, `LIBRARY_PATH`, `CPATH` and
   `OMPI_*` root/oversubscribe variables; `env` map limits 64 entries, 2048
-  bytes/value, 8192 bytes total) into a headless `ubuntu-clean` job, verifies
-  the merged `PATH`/`LD_LIBRARY_PATH` and `/.singularity.d/libs` inside the
-  clean container, and runs a two-rank `mpirun` smoke test there. Host
+  characters/value, 8192 characters total) into a headless `ubuntu-clean` job,
+  verifies the merged `PATH`/`LD_LIBRARY_PATH` and `/.singularity.d/libs` inside
+  the clean container, and runs a two-rank `mpirun` smoke test there. Host
   module trees are not auto-bound; only module-derived environment plus
   binaries/libraries present in the image, workspace or data mounts are used;
 - Apptainer fakeroot writable-sandbox lock serialization: one lock-holding
