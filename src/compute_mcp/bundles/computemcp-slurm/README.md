@@ -655,10 +655,13 @@ fixed system `PATH=/usr/local/sbin:...`, so the Docker/Podman headless wrapper
 base `PATH` is that fixed PATH, not arbitrary image ENV `PATH` entries).
 Docker/Podman headless runs merge `LD_LIBRARY_PATH` and `PATH` in the same
 explicit-entry, existing-GPU-directory, base order before applying their clean
-`env -i` environment, strip loader/fakeroot keys from staged env, validate
-`ONEAPI_ROOT` as an absolute normalized path, and honor an explicit job
-`ONEAPI_ROOT` over a container base `ONEAPI_ROOT` while preserving the base
-value in the child environment. This preserves explicit variables under
+`env -i` environment, and strip loader/fakeroot keys from staged env. An
+explicit job `ONEAPI_ROOT` is used for `LD_LIBRARY_PATH`/`PATH` expansion only
+when it is an absolute normalized path: an invalid job value is neither
+expanded nor replaced and it suppresses the container base `ONEAPI_ROOT`,
+which is exported unchanged instead. Without a job `ONEAPI_ROOT`, a container
+base `ONEAPI_ROOT` is expanded when valid and preserved in the child
+environment. This preserves explicit variables under
 `--cleanenv` and avoids Apptainer's refused `HOME`/`PATH` override warnings.
 Because `--cleanenv` clears the invoking host environment (image/definition
 environment is preserved) including host `LD_LIBRARY_PATH` (and GPU runtime
@@ -680,7 +683,7 @@ auto-bound (module-derived binaries/libraries must live in the image,
 workspace or data mounts). Host device visibility variables are forwarded for
 all headless runs and Apptainer interactive starts (`APPTAINERENV_*`);
 Docker/Podman interactive SSH sessions build their environment from sshd and
-do not inherit these container `--env` values. No `nosymfollow` option or
+do not receive these host visibility variables. No `nosymfollow` option or
 extra bind environment is added; ordinary symlinks inside the dataset keep
 their container-visible semantics.
 
@@ -940,7 +943,8 @@ opaque error:
 
 * **Apptainer 1.x or newer.**  Legacy Singularity (major version `0`) is
   rejected.  An unparseable `apptainer --version` output is only a warning,
-  because a site wrapper may hide it.
+  because a site wrapper may hide it.  Selecting AMD GPUs (`--rocm`) requires
+  Apptainer 1.1 or newer; the live CI installs pinned v1.6.1.
 * **Working `--fakeroot`.**  The probe runs a bounded
   `apptainer exec --fakeroot ... true` no-op, using the existing sandbox or
   clean SIF when one is present.  When that fails, a setuid install is accepted
@@ -1345,7 +1349,8 @@ so a fakeroot instance is not torn down with a transient step.
 
 `gpus` is a comma list drawn from `nvidia`, `amd`, `intel`.  The Apptainer path
 adds `--nv` for NVIDIA, `--rocm` for AMD when `/dev/kfd` exists (no duplicate
-`/dev/kfd`/`/dev/dri` binds), and binds `/dev/dri` for Intel.  CUDA, ROCm and
+`/dev/kfd`/`/dev/dri` binds; requires Apptainer 1.1 or newer), and binds
+`/dev/dri` for Intel.  CUDA, ROCm and
 Intel oneAPI libraries/tools are expected in the image, workspace or selected
 data mounts; no automatic host `/opt/intel/oneapi` bind is added, so
 image-provided oneAPI paths are never masked and missing sandbox destinations
@@ -1358,8 +1363,8 @@ Apptainer interactive starts (`APPTAINERENV_*`) forward host GPU visibility
 variables (`CUDA_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES`,
 `ROCR_VISIBLE_DEVICES`, `GPU_DEVICE_ORDINAL`, `ZE_AFFINITY_MASK`,
 `ONEAPI_DEVICE_SELECTOR`, `SYCL_DEVICE_FILTER`); Docker/Podman interactive
-SSH sessions build their environment from sshd and do not inherit these
-container `--env` values.  The helper pre-checks and skips AMD when `/dev/kfd`
+SSH sessions build their environment from sshd and do not receive these host
+visibility variables.  The helper pre-checks and skips AMD when `/dev/kfd`
 is missing and Intel when `/dev/dri` is missing; NVIDIA relies on the
 runtime's own host driver handling (`--nv`, `--gpus`, CDI) without a host
 device-node precheck.  Devices are shared; these flags do not reserve GPUs.

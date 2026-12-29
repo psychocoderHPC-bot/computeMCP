@@ -4666,6 +4666,7 @@ def _validate_workspace_and_run_settings(settings, *, data_mounts=None):
         env = payload.get("env")
         if not isinstance(env, dict) or len(env) > 64:
             raise RequestRejected("invalid_settings")
+        total_env = 0
         for key, value in env.items():
             if (
                 not isinstance(key, str)
@@ -4681,6 +4682,9 @@ def _validate_workspace_and_run_settings(settings, *, data_mounts=None):
                     and not _run_env_absolute_path_valid(value)
                 )
             ):
+                raise RequestRejected("invalid_settings")
+            total_env += len(key) + len(value)
+            if len(value) > 2048 or total_env > 8192:
                 raise RequestRejected("invalid_settings")
         cwd = payload.get("cwd")
         if cwd is not None:

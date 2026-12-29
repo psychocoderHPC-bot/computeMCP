@@ -6205,6 +6205,8 @@ build_run_env_args() {
             # Containers merge this module PATH ahead of existing GPU tool bin
             # directories, the base PATH and fixed system directories.
             RUN_ENV_ARGS+=("PATH=$CLEANED_PATH")
+        else
+            echo 'WARNING: ignoring headless PATH without absolute directories.' >&2
         fi
     fi
     for VAR in "${VENDOR_VISIBILITY_VARS[@]}"; do
@@ -6253,14 +6255,15 @@ build_gpu_bin_dir_candidates() {
 apptainer_user_cmd_prelude_content() {
     cat <<'APPTAINER_RUN_ENV_PRELUDE'
 #!/bin/sh
-if [ "$#" -lt 3 ]; then
+if [ "$#" -lt 4 ]; then
     echo 'computemcp: invalid headless environment wrapper invocation' >&2
     exit 2
 fi
 CMCP_ENV_COUNT="$1"
 CMCP_DIR_COUNT="$2"
 CMCP_BIN_COUNT="$3"
-shift 3
+CMCP_CMD_COUNT="$4"
+shift 4
 case "$CMCP_ENV_COUNT" in
     ''|*[!0-9]*)
         echo 'computemcp: invalid headless environment count' >&2
@@ -6279,8 +6282,18 @@ case "$CMCP_BIN_COUNT" in
         exit 2
         ;;
 esac
-if [ "$#" -lt $((CMCP_ENV_COUNT + CMCP_DIR_COUNT + CMCP_BIN_COUNT + 1)) ]; then
-    echo 'computemcp: incomplete headless environment wrapper invocation' >&2
+case "$CMCP_CMD_COUNT" in
+    ''|*[!0-9]*)
+        echo 'computemcp: invalid headless command count' >&2
+        exit 2
+        ;;
+esac
+if [ "$CMCP_CMD_COUNT" -eq 0 ]; then
+    echo 'computemcp: invalid headless command count' >&2
+    exit 2
+fi
+if [ "$#" -ne $((CMCP_ENV_COUNT + CMCP_DIR_COUNT + CMCP_BIN_COUNT + CMCP_CMD_COUNT)) ]; then
+    echo 'computemcp: invalid headless environment wrapper argument count' >&2
     exit 2
 fi
 CMCP_BASE_LD=""
@@ -6562,6 +6575,7 @@ apptainer_run() {
             "${#RUN_ENV_ARGS[@]}"
             "${#GPU_LIB_DIR_CANDIDATES[@]}"
             "${#GPU_BIN_DIR_CANDIDATES[@]}"
+            "${#RUN_ARGV[@]}"
             ${GPU_LIB_DIR_CANDIDATES[@]+"${GPU_LIB_DIR_CANDIDATES[@]}"}
             ${GPU_BIN_DIR_CANDIDATES[@]+"${GPU_BIN_DIR_CANDIDATES[@]}"}
             ${RUN_ENV_ARGS[@]+"${RUN_ENV_ARGS[@]}"}

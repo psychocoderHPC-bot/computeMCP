@@ -1165,14 +1165,14 @@ explicit local/recipe mode rejects conflicting request overrides.
   total); host module trees are not auto-bound, so module binaries/libraries
   must exist in the image, workspace or data mounts. GPU libraries/tools
   (CUDA, ROCm, oneAPI) are image/workspace/data provided; Apptainer exposes
-  devices with `--nv` (NVIDIA), `--rocm` (AMD when `/dev/kfd` exists) and
-  `/dev/dri` (Intel), without duplicate AMD binds or an automatic
-  `/opt/intel/oneapi` host bind. Host device visibility variables
+  devices with `--nv` (NVIDIA), `--rocm` (AMD when `/dev/kfd` exists and
+  Apptainer is 1.1 or newer) and `/dev/dri` (Intel), without duplicate AMD
+  binds or an automatic `/opt/intel/oneapi` host bind. Host device visibility variables
   (`CUDA_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES`, `ROCR_VISIBLE_DEVICES`,
   `GPU_DEVICE_ORDINAL`, `ZE_AFFINITY_MASK`, `ONEAPI_DEVICE_SELECTOR`,
   `SYCL_DEVICE_FILTER`) are forwarded when set for headless runs and
   Apptainer interactive starts; Docker/Podman interactive SSH sessions do not
-  inherit container `--env` values. Docker/Podman headless runs merge
+  receive these host visibility variables. Docker/Podman headless runs merge
   `LD_LIBRARY_PATH` and `PATH` with the same explicit/GPU/base order, but
   their base `PATH` is the fixed system PATH passed by `docker_run` rather
   than arbitrary image ENV `PATH` entries. Policy rejects `LD_PRELOAD`,

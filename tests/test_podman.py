@@ -6,6 +6,7 @@ import os
 import shlex
 import subprocess
 import tomllib
+from pathlib import Path
 
 import pytest
 from compute_mcp.config import ConfigError, parse_config
@@ -270,6 +271,66 @@ def test_slurm_job_limits_the_container(tmp_path, action, verb):
     if action == "run":
         # A network file system keeps the container's root out of the home.
         assert _value(args, "--workdir") == "/"
+
+
+def test_podman_headless_preserves_space_and_non_ascii_env(tmp_path):
+    _path, config, target = _load(tmp_path)
+    plan = _plan(config, queue="q1")
+    tools = _make_tools(tmp_path)
+    env, settings, state = _env_for(target, plan, tmp_path, tools)
+    env["COMPUTEMCP_CONTAINER_RUNTIME"] = "podman"
+    layout, _payload = _write_manifest_for_settings(
+        tmp_path,
+        target,
+        plan,
+        settings | {"COMPUTEMCP_CONTAINER_RUNTIME": "podman"},
+        client="alpaka",
+        kind="private",
+    )
+    env["COMPUTEMCP_HOST_HOME"] = layout.private_home
+    env["COMPUTEMCP_HOME_BASE"] = layout.home_base
+    env["COMPUTEMCP_RUN_MODE"] = "headless"
+    log = tmp_path / "podman.log"
+    _write_tool(
+        tools["bindir"] / "podman",
+        "#!/usr/bin/env bash\n"
+        f"printf '%q ' \"$@\" >> {log}; echo >> {log}\n"
+        '[ "$1 $2" != "container inspect" ]\n',
+    )
+    state.mkdir(parents=True, mode=0o700)
+    path_value = "/opt/module bin/bin:/opt/üñïçødé/bin:/usr/bin"
+    ld_value = "/opt/module lib/lib:/opt/ñöñ-äscii/lib"
+    custom = "hello wörld with spaces"
+    (state / "run.argv").write_bytes(b"/bin/echo\x00command arg \xc3\xbc\x00")
+    (state / "run.env").write_bytes(
+        f"PATH={path_value}\0LD_LIBRARY_PATH={ld_value}\0"
+        f"CUSTOM={custom}\0".encode("utf-8")
+    )
+    (state / "run.cwd").write_text(f"/home/{env['COMPUTEMCP_SSH_USER']}\n")
+    result = subprocess.run(
+        ["bash", str(CONTAINER), "run"],
+        env=env,
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    calls = [shlex.split(line) for line in log.read_text().splitlines()]
+    (args,) = [call for call in calls if call and call[0] == "run"]
+    assert args[-2:] == ["/bin/echo", "command arg ü"]
+    env_mount = next(
+        arg
+        for arg in args
+        if arg.startswith("type=bind,src=")
+        and "dst=/run/computemcp-run.env," in arg
+    )
+    source = env_mount.split(",src=", 1)[1].split(",dst=", 1)[0]
+    entries = Path(source).read_bytes().split(b"\0")
+    decoded = [entry.decode("utf-8") for entry in entries if entry]
+    assert f"PATH={path_value}" in decoded, decoded
+    assert f"LD_LIBRARY_PATH={ld_value}" in decoded, decoded
+    assert f"CUSTOM={custom}" in decoded, decoded
 
 
 def test_foreign_container_is_not_touched(runtime_env, tmp_path):

@@ -2094,6 +2094,7 @@ def test_policy_rejects_loader_and_shell_init_env_keys():
             )
     for bad_path in (
         "relative/bin",
+        "relative/bin:also/relative",
         "/opt/openmpi/bin:",
         ":/opt/openmpi/bin",
         "/opt/../etc",
@@ -2176,7 +2177,12 @@ def test_helper_rejects_loader_env_and_bundle_dir_overlap():
         ).encode("utf-8")
     ).decode("ascii")
     module._validate_workspace_and_run_settings(settings)
-    for bad_path in ("relative/bin", "/opt/openmpi/bin:", "/opt/../bin"):
+    for bad_path in (
+        "relative/bin",
+        "relative/bin:also/relative",
+        "/opt/openmpi/bin:",
+        "/opt/../bin",
+    ):
         settings["COMPUTEMCP_RUN_PAYLOAD"] = base64.b64encode(
             json.dumps(
                 {
@@ -2235,6 +2241,83 @@ def test_helper_rejects_loader_env_and_bundle_dir_overlap():
     )
     with pytest.raises(module.RequestRejected):
         module._validate_workspace_and_run_settings(settings)
+
+
+def test_helper_enforces_headless_env_size_limits():
+    module = _load_helper()
+    settings = _workspace_settings()
+    settings.update(
+        {
+            "COMPUTEMCP_RUN_MODE": "headless",
+            "COMPUTEMCP_JOB_KIND": "private",
+        }
+    )
+
+    def payload(env):
+        return base64.b64encode(
+            json.dumps(
+                {
+                    "version": 1,
+                    "argv": ["/bin/true"],
+                    "env": env,
+                    "cwd": "/home/ubuntu",
+                }
+            ).encode("utf-8")
+        ).decode("ascii")
+
+    accepted = dict(settings)
+    accepted["COMPUTEMCP_RUN_PAYLOAD"] = payload({"A": "x" * 2048})
+    module._validate_workspace_and_run_settings(accepted)
+    accepted["COMPUTEMCP_RUN_PAYLOAD"] = payload(
+        {f"A{i}": "x" * 2044 for i in range(1, 5)}
+    )
+    module._validate_workspace_and_run_settings(accepted)
+
+    too_large_value = dict(settings)
+    too_large_value["COMPUTEMCP_RUN_PAYLOAD"] = payload({"A": "x" * 2049})
+    with pytest.raises(module.RequestRejected) as excinfo:
+        module._validate_workspace_and_run_settings(too_large_value)
+    assert excinfo.value.code == "invalid_settings"
+
+    too_large_total = dict(settings)
+    too_large_total["COMPUTEMCP_RUN_PAYLOAD"] = payload(
+        {f"A{i}": "x" * 1640 for i in range(1, 6)}
+    )
+    with pytest.raises(module.RequestRejected) as excinfo:
+        module._validate_workspace_and_run_settings(too_large_total)
+    assert excinfo.value.code == "invalid_settings"
+
+
+def test_run_env_path_validators_match_helper_and_policy():
+    import inspect
+
+    from compute_mcp import slurm_policy
+
+    helper = _load_helper()
+    for name in ("_run_env_absolute_path_valid", "_run_env_path_value_valid"):
+        assert inspect.getsource(getattr(slurm_policy, name)) == inspect.getsource(
+            getattr(helper, name)
+        ), name
+    samples = [
+        "/usr/bin",
+        "/opt/openmpi/bin:/usr/bin",
+        "relative/bin",
+        "/opt/../etc",
+        "/opt//openmpi",
+        "/",
+        "",
+        "/a:b",
+        "/path with space/üñïçødé",
+        "/opt/openmpi/",
+        "/a/./b",
+    ]
+    for sample in samples:
+        assert slurm_policy._run_env_absolute_path_valid(
+            sample
+        ) == helper._run_env_absolute_path_valid(sample), sample
+        assert slurm_policy._run_env_path_value_valid(
+            sample
+        ) == helper._run_env_path_value_valid(sample), sample
 
 
 def test_shared_workspace_layout_rejects_deploy_dir_overlap():
@@ -2403,6 +2486,68 @@ def test_headless_exec_wrapper_merges_staged_and_base_ld_library_path(tmp_path):
         "COMPUTEMCP_OTHER",
     ):
         assert key not in values, (key, values)
+
+
+def test_headless_exec_wrapper_preserves_spaces_and_non_ascii(tmp_path):
+    import json
+    import subprocess
+    import sys
+
+    container = (
+        BUNDLE_DIR / "computemcp-container.sh"
+    ).read_text(encoding="utf-8")
+    job_path = "/opt/module bin/bin:/opt/üñïçødé/bin:/usr/bin"
+    job_ld = "/opt/module lib/lib:/opt/ñöñ-äscii/lib"
+    custom = "hello wörld with spaces"
+    env_file = tmp_path / "run.env"
+    env_file.write_bytes(
+        f"PATH={job_path}\0LD_LIBRARY_PATH={job_ld}\0CUSTOM={custom}\0".encode(
+            "utf-8"
+        )
+    )
+    wrapper = tmp_path / "computemcp-headless-exec"
+    wrapper.write_text(
+        _wrapper_source(container).replace(
+            "/run/computemcp-run.env", str(env_file)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    script = (
+        "import json, os, sys; "
+        "print(json.dumps({'PATH': os.environ.get('PATH'), "
+        "'LD_LIBRARY_PATH': os.environ.get('LD_LIBRARY_PATH'), "
+        "'CUSTOM': os.environ.get('CUSTOM'), 'ARGV': sys.argv[1:]}))"
+    )
+    env = {
+        "PATH": "/base dir/bin:/usr/bin",
+        "LD_LIBRARY_PATH": "/base lib/lib:/opt/module lib/lib",
+    }
+    result = subprocess.run(
+        [
+            "bash",
+            str(wrapper),
+            str(env_file),
+            str(tmp_path),
+            sys.executable,
+            "-c",
+            script,
+            "arg with space ü",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    parsed = json.loads(result.stdout)
+    path_parts = parsed["PATH"].split(":")
+    assert path_parts[:3] == job_path.split(":")
+    assert "/base dir/bin" in path_parts
+    ld_parts = parsed["LD_LIBRARY_PATH"].split(":")
+    assert ld_parts[:2] == job_ld.split(":")
+    assert "/base lib/lib" in ld_parts
+    assert parsed["CUSTOM"] == custom
+    assert parsed["ARGV"] == ["arg with space ü"]
 
 
 def test_headless_exec_wrapper_validates_and_preserves_oneapi_root(tmp_path):

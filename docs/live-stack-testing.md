@@ -182,10 +182,17 @@ the clean SIF sandbox before building `ubuntu-clean.sif`; `cleanup.sh` removes
 the `/opt/cmcp-live-openmpi` prefix.
 
 The GitHub-hosted live-stack runners are CPU-only (no NVIDIA/AMD/Intel GPU
-devices): hardware-specific GPU scenarios are covered by offline contract/unit
-tests and must be validated in targeted hardware runs. The live GPU probe test
-therefore skips explicitly when no GPU device/prefix or GPU-enabled live
-environment is present.
+devices). `scripts/ci/live_stack/render_config.py` therefore always emits
+`gpus = []` and zero GPU ceilings (`max-total-gpus = 0`,
+`max-gpus-per-node = 0`), so the live stack cannot schedule GPU jobs or run a
+GPU probe. Hardware-specific GPU scenarios are covered by offline
+contract/unit tests in `tests/test_data_runtime.py` and
+`tests/test_headless_workspace.py` and must be validated manually in targeted
+hardware runs: enable the vendor in the container `gpus` list and queue
+environment `gpus`, raise `max-total-gpus` and `max-gpus-per-node`, use a
+GPU-enabled clean image with the vendor runtime libraries, and run vendor
+tools (`nvidia-smi`, `rocm-smi`, `sycl-ls`) inside an `ubuntu-clean` headless
+job.
 
 ## Test coverage
 
@@ -259,9 +266,6 @@ drives the public HTTP API and asserts:
   clean container, and runs a two-rank `mpirun` smoke test there. Host
   module trees are not auto-bound; only module-derived environment plus
   binaries/libraries present in the image, workspace or data mounts are used;
-- on Apptainer, a conditional GPU probe that runs explicit vendor tools or
-  runtime-library/path checks when GPU devices and a GPU-enabled `ubuntu-clean`
-  environment are present and skips explicitly on CPU-only runners;
 - Apptainer fakeroot writable-sandbox lock serialization: one lock-holding
   headless job plus two concurrently submitted same-client headless jobs all
   return exit code 0 without exiting 75, log wait/acquire evidence, and record

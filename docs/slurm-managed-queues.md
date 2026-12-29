@@ -1717,10 +1717,10 @@ The additive request fields are available on private managed
   `ROCR_VISIBLE_DEVICES`, `GPU_DEVICE_ORDINAL`, `ZE_AFFINITY_MASK`,
   `ONEAPI_DEVICE_SELECTOR` and `SYCL_DEVICE_FILTER` are forwarded when set in
   headless runs and Apptainer interactive starts; Docker/Podman interactive
-  SSH sessions build their environment from sshd and do not inherit container
-  `--env` values; Apptainer exposes NVIDIA via `--nv`, AMD via `--rocm` when
-  `/dev/kfd` exists, and Intel via `/dev/dri`, leaving GPU libraries/tools to
-  the image or mounted workspace/data paths;
+  SSH sessions build their environment from sshd and do not receive these host
+  visibility variables; Apptainer exposes NVIDIA via `--nv`, AMD via `--rocm` when
+  `/dev/kfd` exists (requires Apptainer 1.1 or newer), and Intel via `/dev/dri`,
+  leaving GPU libraries/tools to the image or mounted workspace/data paths;
   writes under the container root persist in the writable sandbox, so use clean
   root mode when disposable container writes are required.  Dropbear starts under a minimal
   `/usr/bin/fakeroot` wrapper for login/setuid/account switching in the

@@ -1599,7 +1599,7 @@ keys = (
     "APPTAINER_BINDPATH",
     "SINGULARITY_BIND",
     "SINGULARITY_BINDPATH",
-)
+) + tuple(sorted(k for k in os.environ if k.startswith("APPTAINERENV_")))
 with open(os.environ["FAKE_RUNTIME_LOG"], "a", encoding="utf-8") as log:
     log.write(
         json.dumps({"argv": args, "env": {key: os.environ.get(key) for key in keys}})
@@ -2175,9 +2175,11 @@ def test_apptainer_headless_wrapper_propagates_run_env_without_apptainer_env(
     env_count = int(wrapper[4])
     dir_count = int(wrapper[5])
     bin_count = int(wrapper[6])
-    dirs = wrapper[7 : 7 + dir_count]
-    bins = wrapper[7 + dir_count : 7 + dir_count + bin_count]
-    env_args = wrapper[7 + dir_count + bin_count :]
+    cmd_count = int(wrapper[7])
+    assert cmd_count == 1
+    dirs = wrapper[8 : 8 + dir_count]
+    bins = wrapper[8 + dir_count : 8 + dir_count + bin_count]
+    env_args = wrapper[8 + dir_count + bin_count :]
     assert len(env_args) == env_count, (env_count, env_args)
     assert "/.singularity.d/libs" in dirs
     assert "/opt/rocm/lib" in dirs
@@ -2281,6 +2283,7 @@ def _run_apptainer_prelude(
         str(len(env_args)),
         str(len(dirs)),
         str(len(bins)),
+        str(len(command)),
         *[str(item) for item in dirs],
         *[str(item) for item in bins],
         *env_args,
@@ -2567,6 +2570,251 @@ def test_apptainer_headless_prelude_ignores_non_normalized_oneapi_root(tmp_path)
     assert result.returncode == 0, result.stderr
 
 
+def test_apptainer_headless_prelude_requires_exact_argument_count():
+    prelude = _extract_shell_block(CONTAINER, "APPTAINER_RUN_ENV_PRELUDE")
+
+    def run(args):
+        return subprocess.run(
+            ["/bin/sh", "-c", prelude, "computemcp-run-env", *args],
+            env={"PATH": "/usr/bin:/bin"},
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+
+    valid = run(["1", "0", "0", "1", "FOO=bar", "/usr/bin/env"])
+    assert valid.returncode == 0, valid.stderr
+    assert "FOO=bar" in valid.stdout.splitlines()
+
+    multi_arg = run(["0", "0", "0", "3", "/bin/sh", "-c", "exit 0"])
+    assert multi_arg.returncode == 0, multi_arg.stderr
+
+    too_few_header = run(["0", "0", "0"])
+    assert too_few_header.returncode == 2
+    assert "invalid headless environment wrapper invocation" in too_few_header.stderr
+
+    zero_command = run(["0", "0", "0", "0", "/bin/true"])
+    assert zero_command.returncode == 2
+    assert "invalid headless command count" in zero_command.stderr
+
+    too_many_command_args = run(
+        ["1", "0", "0", "1", "FOO=bar", "/bin/echo", "extra"]
+    )
+    assert too_many_command_args.returncode == 2
+    assert (
+        "invalid headless environment wrapper argument count"
+        in too_many_command_args.stderr
+    )
+
+    understated_env_count = run(
+        ["1", "0", "0", "1", "FOO=bar", "BAR=baz", "/bin/true"]
+    )
+    assert understated_env_count.returncode == 2
+    assert (
+        "invalid headless environment wrapper argument count"
+        in understated_env_count.stderr
+    )
+
+    truncated = run(["1", "0", "0", "1", "FOO=bar"])
+    assert truncated.returncode == 2
+    assert (
+        "invalid headless environment wrapper argument count" in truncated.stderr
+    )
+
+
+def test_export_vendor_visibility_env_forwards_all_variables():
+    text = CONTAINER.read_text(encoding="utf-8")
+    match = re.search(
+        r"VENDOR_VISIBILITY_VARS=\(\n(.*?)\n\)", text, flags=re.DOTALL
+    )
+    assert match is not None
+    variables = match.group(1).split()
+    expected = [
+        "CUDA_VISIBLE_DEVICES",
+        "HIP_VISIBLE_DEVICES",
+        "ROCR_VISIBLE_DEVICES",
+        "GPU_DEVICE_ORDINAL",
+        "ZE_AFFINITY_MASK",
+        "ONEAPI_DEVICE_SELECTOR",
+        "SYCL_DEVICE_FILTER",
+    ]
+    assert variables == expected
+    function = _extract_bash_function("export_vendor_visibility_env")
+    script = (
+        "set -euo pipefail\n"
+        f"VENDOR_VISIBILITY_VARS=({' '.join(variables)})\n"
+        + function
+        + "\nexport_vendor_visibility_env\nenv\n"
+    )
+    values = {
+        "CUDA_VISIBLE_DEVICES": "0,1",
+        "HIP_VISIBLE_DEVICES": "1",
+        "ROCR_VISIBLE_DEVICES": "2",
+        "GPU_DEVICE_ORDINAL": "3",
+        "ZE_AFFINITY_MASK": "0",
+        "ONEAPI_DEVICE_SELECTOR": "level_zero:0",
+        "SYCL_DEVICE_FILTER": "opencl:gpu",
+    }
+    result = subprocess.run(
+        ["bash", "-c", script],
+        env={"PATH": "/usr/bin:/bin", **values},
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    exported = dict(
+        line.split("=", 1) for line in result.stdout.splitlines() if "=" in line
+    )
+    for key, value in values.items():
+        assert exported[f"APPTAINERENV_{key}"] == value, key
+
+    partial = dict(values)
+    partial.pop("ZE_AFFINITY_MASK")
+    result = subprocess.run(
+        ["bash", "-c", script],
+        env={"PATH": "/usr/bin:/bin", **partial},
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    exported = dict(
+        line.split("=", 1) for line in result.stdout.splitlines() if "=" in line
+    )
+    assert "APPTAINERENV_ZE_AFFINITY_MASK" not in exported
+    for key in partial:
+        assert f"APPTAINERENV_{key}" in exported, key
+
+
+def test_apptainer_interactive_start_forwards_all_vendor_visibility_env(tmp_path):
+    log = tmp_path / "apptainer.log"
+    env = _apptainer_env(tmp_path, log)
+    sandbox = _make_legacy_sandbox(tmp_path / "runtime")
+    visibility = {
+        "CUDA_VISIBLE_DEVICES": "0,1",
+        "HIP_VISIBLE_DEVICES": "1",
+        "ROCR_VISIBLE_DEVICES": "2",
+        "GPU_DEVICE_ORDINAL": "3",
+        "ZE_AFFINITY_MASK": "0",
+        "ONEAPI_DEVICE_SELECTOR": "level_zero:0",
+        "SYCL_DEVICE_FILTER": "opencl:gpu",
+    }
+    env.update(
+        {
+            "COMPUTEMCP_SANDBOX_DIR": str(sandbox),
+            "COMPUTEMCP_CONTAINER_PORT": str(_free_port()),
+            **visibility,
+        }
+    )
+    subprocess.run(
+        ["bash", str(CONTAINER), "start"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    starts = [
+        entry
+        for entry in _runtime_log(log)
+        if entry["argv"][:2] == ["instance", "start"]
+    ]
+    assert len(starts) == 1, _runtime_log(log)
+    passed = starts[0]["env"]
+    for key, value in visibility.items():
+        assert passed[f"APPTAINERENV_{key}"] == value, (key, passed)
+
+
+def test_build_run_env_args_warns_on_all_relative_path():
+    script_text = (
+        "set -euo pipefail\n"
+        "SSH_USER=ubuntu\n"
+        "VENDOR_VISIBILITY_VARS=()\n"
+        + _extract_bash_function("build_run_path_value")
+        + "\n"
+        + _extract_bash_function("build_run_env_args")
+        + "\n"
+        'RUN_ENV=("PATH=relative/bin:also/relative" "FOO=bar")\n'
+        "build_run_env_args\n"
+        'printf "%s\\n" "${RUN_ENV_ARGS[@]}"\n'
+    )
+    result = subprocess.run(
+        ["bash", "-c", script_text],
+        env={"PATH": "/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "WARNING: ignoring headless PATH" in result.stderr
+    entries = result.stdout.splitlines()
+    assert "FOO=bar" in entries
+    assert not any(entry.startswith("PATH=") for entry in entries), entries
+
+    mixed_script = script_text.replace(
+        '"PATH=relative/bin:also/relative"', '"PATH=/opt/module/bin:relative/bin"'
+    )
+    result = subprocess.run(
+        ["bash", "-c", mixed_script],
+        env={"PATH": "/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "WARNING: ignoring headless PATH" not in result.stderr
+    assert "PATH=/opt/module/bin" in result.stdout.splitlines()
+
+
+def test_docker_headless_preserves_space_and_non_ascii_env(tmp_path):
+    runtime = "docker"
+    stub_bin = tmp_path / f"{runtime}-bin"
+    _write_executable(stub_bin / runtime, DOCKER_STUB)
+    log = tmp_path / f"{runtime}.log"
+    env = _container_env(tmp_path, runtime, stub_bin, log)
+    state = Path(env["COMPUTEMCP_STATE_DIR"])
+    path_value = "/opt/module bin/bin:/opt/üñïçødé/bin:/usr/bin"
+    ld_value = "/opt/module lib/lib:/opt/ñöñ-äscii/lib"
+    custom = "hello wörld with spaces"
+    (state / "run.argv").write_bytes(
+        b"/bin/echo\x00command arg \xc3\xbc\x00"
+    )
+    (state / "run.env").write_bytes(
+        f"PATH={path_value}\0LD_LIBRARY_PATH={ld_value}\0"
+        f"CUSTOM={custom}\0".encode("utf-8")
+    )
+    (state / "run.cwd").write_text("/home/ubuntu\n", encoding="utf-8")
+    env.update(
+        {
+            "COMPUTEMCP_RUN_MODE": "headless",
+            "COMPUTEMCP_JOB_KIND": "private",
+        }
+    )
+    result = subprocess.run(
+        ["bash", str(CONTAINER), "run"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    invocations = _docker_invocations(log)
+    runs = [argv for argv in invocations if "--name" in argv]
+    assert len(runs) == 1, invocations
+    run = runs[0]
+    assert run[-2:] == ["/bin/echo", "command arg ü"], run
+    mounts = _arg_after(run, "--mount")
+    env_mount = next(
+        mount for mount in mounts if "dst=/run/computemcp-run.env" in mount
+    )
+    source = env_mount.split(",src=", 1)[1].split(",dst=", 1)[0]
+    entries = Path(source).read_bytes().split(b"\0")
+    decoded = [entry.decode("utf-8") for entry in entries if entry]
+    assert f"PATH={path_value}" in decoded, decoded
+    assert f"LD_LIBRARY_PATH={ld_value}" in decoded, decoded
+    assert f"CUSTOM={custom}" in decoded, decoded
+
+
 def test_gpu_lib_dir_candidates_cover_vendors():
     function = _extract_bash_function("build_gpu_lib_dir_candidates")
     script = (
@@ -2829,9 +3077,11 @@ def test_apptainer_headless_run_env_merges_module_path_and_vendor_vars(tmp_path)
     env_count = int(wrapper[4])
     lib_count = int(wrapper[5])
     bin_count = int(wrapper[6])
-    libs = wrapper[7 : 7 + lib_count]
-    bins = wrapper[7 + lib_count : 7 + lib_count + bin_count]
-    env_args = wrapper[7 + lib_count + bin_count :]
+    cmd_count = int(wrapper[7])
+    assert cmd_count == 1
+    libs = wrapper[8 : 8 + lib_count]
+    bins = wrapper[8 + lib_count : 8 + lib_count + bin_count]
+    env_args = wrapper[8 + lib_count + bin_count :]
     assert len(env_args) == env_count
     assert "PATH=/opt/openmpi/bin:/usr/bin" in env_args
     assert "/usr/local/cuda/bin" in bins
