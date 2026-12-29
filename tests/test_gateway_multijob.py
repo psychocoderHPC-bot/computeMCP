@@ -2621,7 +2621,7 @@ async def test_job9_signal_or_unknown_sbatch_is_uncertain_and_reconciles(
                     "test_only": False,
                     "exit_status": -9,
                     "plan_digest": "sha256:" + "a" * 64,
-                    "renderer_revision": "computemcp-slurm-renderer-v2",
+                    "renderer_revision": "computemcp-slurm-renderer-v3",
                     "diagnostics": [],
                 }
             ],
@@ -2692,7 +2692,7 @@ async def test_job9_proven_rejection_and_prepare_failure_release_once(
                         {
                             "exit_status": 1,
                             "plan_digest": "sha256:" + "a" * 64,
-                            "renderer_revision": "computemcp-slurm-renderer-v2",
+                            "renderer_revision": "computemcp-slurm-renderer-v3",
                             "diagnostics": [
                                 "sbatch: error: Invalid partition"
                                 if code == "scheduler_rejected"

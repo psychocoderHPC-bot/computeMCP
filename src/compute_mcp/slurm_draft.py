@@ -1279,7 +1279,7 @@ def _v2_source_policy_payload(
             }
             continue
         if isinstance(queue, QueueProfile):
-            queues[name] = {
+            queue_payload: dict[str, object] = {
                 "stub": False,
                 "name": getattr(queue, "name", name),
                 "partition": queue.partition,
@@ -1332,6 +1332,21 @@ def _v2_source_policy_payload(
                     getattr(queue, "limits_explicit", ()) or ()
                 ),
             }
+            placement_policy = getattr(queue, "placement", None)
+            placement_payload = {
+                "allowed_constraints": list(
+                    getattr(placement_policy, "allowed_constraints", ()) or ()
+                ),
+                "nodelist_nodes": list(
+                    getattr(placement_policy, "nodelist_nodes", ()) or ()
+                ),
+                "excludable_nodes": list(
+                    getattr(placement_policy, "excludable_nodes", ()) or ()
+                ),
+            }
+            if any(placement_payload.values()):
+                queue_payload["placement"] = placement_payload
+            queues[name] = queue_payload
     inspect_payload = None
     if target_policy.inspect is not None:
         inspect_payload = {
@@ -1759,6 +1774,7 @@ def _render_v2_target_fragment(
     queue_limits_table: Mapping[str, object],
     queue_node_table: Mapping[str, object],
     queue_test_table: Mapping[str, object] | None,
+    queue_placement_table: Mapping[str, object] | None = None,
     environment_name: str,
     environment_table: Mapping[str, object],
     pending_trust: bool,
@@ -1872,6 +1888,13 @@ def _render_v2_target_fragment(
         lines.append("")
         lines.append(f"[targets.{target}.queues.{alias}.test]")
         for key, value in queue_test_table.items():
+            if value is None:
+                continue
+            lines.append(f"{_toml_key(str(key))} = {_toml_value(value)}")
+    if queue_placement_table is not None:
+        lines.append("")
+        lines.append(f"[targets.{target}.queues.{alias}.placement]")
+        for key, value in queue_placement_table.items():
             if value is None:
                 continue
             lines.append(f"{_toml_key(str(key))} = {_toml_value(value)}")
@@ -3486,6 +3509,27 @@ def _v2_candidate_render_context(
     queue_test_table: dict[str, object] | None = None
     if test_policy is not None:
         queue_test_table = _test_policy_to_raw(test_policy)
+    queue_placement_table: dict[str, object] | None = None
+    if isinstance(source_profile, QueueProfile):
+        placement_policy = source_profile.placement
+        placement_table: dict[str, object] = {}
+        if placement_policy.allowed_constraints:
+            placement_table["allowed-constraints"] = list(
+                placement_policy.allowed_constraints
+            )
+        if placement_policy.nodelist_nodes:
+            placement_table["nodelist-nodes"] = list(
+                placement_policy.nodelist_nodes
+            )
+        if placement_policy.excludable_nodes:
+            placement_table["excludable-nodes"] = list(
+                placement_policy.excludable_nodes
+            )
+        if placement_table:
+            queue_placement_table = placement_table
+            annotations.append(
+                "inherited queue placement allowlist from source queue"
+            )
 
     # --- non-submittable / pending trust status ----------------------------
     meta_can_submit = queue_metadata.get("can_submit")
@@ -3603,6 +3647,7 @@ def _v2_candidate_render_context(
         queue_limits_table=queue_limits_table,
         queue_node_table=queue_node_table,
         queue_test_table=queue_test_table,
+        queue_placement_table=queue_placement_table,
         environment_name="default",
         environment_table=environment_table,
         pending_trust=True,
@@ -3634,6 +3679,7 @@ def _v2_candidate_render_context(
         queue_limits_table=queue_limits_table,
         queue_node_table=queue_node_table,
         queue_test_table=queue_test_table,
+        queue_placement_table=queue_placement_table,
         environment_name="default",
         environment_table=environment_table,
         pending_trust=True,
@@ -5304,6 +5350,9 @@ class SlurmDraftService:
         time_minutes = strict_int(getattr(plan, "walltime_minutes", None))
         if time_minutes is None:
             raise ValueError("plan walltime is invalid")
+        from .slurm_policy import plan_placement_constraints
+
+        placement = plan_placement_constraints(plan)
         constraints = TestConstraints(
             account=None if association.use_site_account else association.account,
             partition=plan.partition,
@@ -5315,6 +5364,10 @@ class SlurmDraftService:
             mem_mib_per_node=mem_mib_per_node,
             use_site_account=bool(association.use_site_account),
             use_site_qos=bool(association.use_site_qos),
+            constraint=placement["constraint"],
+            exclude=placement["exclude"],
+            nodelist=placement["nodelist"],
+            srun_constraint=placement["srun_constraint"],
         )
         return TestOnlyRequest(
             request_id=request_id,

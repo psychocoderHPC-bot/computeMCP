@@ -592,11 +592,13 @@ computeMCP-gatewayctl job-stop job-<id>              # explicit cancel
   `unsupported_protocol` and there is no fallback relay.
 - Older v2-only builds accepted schema versions 3 and 4 (schema 4 adds
   locked-preset provenance); current durable job records accept schema versions
-  3, 4, 5 and 6 (schema 5 adds headless/workspace fields, schema 6 adds explicit
-  data-mount selection and shared attach state) and the cluster-side state
-  layout (`remote_state = "target"`). Schema 1/2 records and newer unknown
-  schemas fail closed at load; older readers reject schema 5/6 fail closed, and
-  gateway-side remote state fails closed.
+  3, 4, 5, 6 and 7 (schema 5 adds headless/workspace fields, schema 6 adds
+  explicit data-mount selection and shared attach state, schema 7 adds canonical
+  agent placement overrides); the cluster-side state
+  layout (`remote_state = "target"`) is unchanged. Schema 1/2 records and newer
+  unknown schemas fail closed at load; older readers reject schema 5/6 fail
+  closed and schema 7 likewise fails closed, and gateway-side remote state
+  fails closed.
 - Set a durable state root with `--state-dir` or `COMPUTEMCP_STATE_DIR`. It
   is local to the gateway and needs no storage shared with the cluster, so the
   gateway can run on a workstation. On the cluster each job keeps its state
@@ -702,7 +704,7 @@ deployed manifest returns `unsupported_capability` for artifacts and paged
 logs. Missing cluster state for an owned terminal record returns `job_expired`;
 unavailable/closed route/helper failures return `job_unavailable`. See
 [docs/slurm-managed-queues.md](docs/slurm-managed-queues.md) for the
-path rules, schema-5/schema-6 lifecycle, data-mount activation, retrieval
+path rules, schema-5/schema-6/schema-7 lifecycle, data-mount activation, retrieval
 contract and helper capability gates.
 
 See [docs/architecture.md](docs/architecture.md) for the route/job state split
@@ -933,15 +935,20 @@ computeMCP-slurm --target rosi sacct --job-id job-example
   `estimate_status`. Helper manifest
   capabilities add `job_name_binding_v1`, `stdout_stderr_separated`,
   `test_only_estimate`, `build_manifest_v2`, `headless_jobs_v1`,
-  `target_workspace_v1`, `data_mounts_v1`, `job_artifacts_v1` and
-  `data_source_create_v1`; the bundle manifest `bundle_revision` is 4.
-  Deploy the gateway before bundle revision 4: an old gateway rejects the
-  unknown manifest key or operation fail-closed, while a new gateway treats
-  `data_source_create_v1` as false on an old deployed manifest and fails
+  `target_workspace_v1`, `data_mounts_v1`, `job_artifacts_v1`,
+  `data_source_create_v1` and `placement_overrides_v1`; the bundle manifest
+  `bundle_revision` is 5 (revision 5 adds `placement_overrides_v1` and
+  renderer `computemcp-slurm-renderer-v3`). Deploy the gateway before bundle
+  revision 5: an old gateway rejects unknown manifest keys or operations
+  fail-closed, while a new gateway treats missing capabilities as false on an
+  old deployed manifest and fails
   approval of a missing source closed with `data_capability_missing` or an
   unsupported capability error. The manifest also pins
-  `renderer_revision` and `inspect_kinds`, whose mismatch fails closed, with
-  parser version
+  `renderer_revision` and `inspect_kinds`, whose mismatch fails closed. Nonempty
+  placement overrides persist in schema-7 job records with frozen digests and
+  are rejected on shared/preset/draft/test paths, while configs without a
+  nonempty queue placement allowlist keep their prior policy revision. The
+  manifest pins parser version
   `computemcp-slurm-ops-parser-v5` and per-scheduler `parser_versions`
   (including `squeue-delimited-v4`, `sacct-delimited-v3` and
   `sinfo-delimited-v2`). Artifact list/read helper records use
@@ -966,7 +973,7 @@ computeMCP-slurm --target rosi sacct --job-id job-example
   `state_corrupt` and no numeric/zero capacity counters, an active-but-uncharged
   record reports `state_inconsistent`, and a pool member record with a
   mismatched `pool_id` marks that pool unavailable, while admission stays
-  blocked until reconciled. Preview preset slots count schema 4, 5 and 6 records on the planned physical target; private preview/submit authorize an alias
+  blocked until reconciled. Preview preset slots count schema 4, 5, 6 and 7 records on the planned physical target; private preview/submit authorize an alias
   selector before body parsing so an ungranted alias with a malformed body
   returns the same 404 while an authorized alias returns 400. Submission
   outcomes release only proven scheduler
@@ -1056,7 +1063,8 @@ Data model and flow:
   handle/native path/mount path/mode/resource revision, shared flag and
   audience), so the same selection is identical across eligible clients;
   per-client grant IDs and revisions are frozen as `audience_grants` evidence
-  outside the digest and stored as `data_audience_grants` in schema-6 job
+  outside the digest and stored as `data_audience_grants` in schema-6 (and
+  schema-7) job
   records. Operator diagnostics may expose full audience evidence while
   callers see only their own grant IDs in previews and job metadata. Resource
   availability is `unchecked`, `verified_on_route` (with `verified_at`

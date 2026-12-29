@@ -74,7 +74,7 @@ MIN_PYTHON = (3, 8)
 PROTOCOL_VERSION = 1
 HELPER_NAME = "computemcp-slurm-ops"
 PARSER_VERSION = "computemcp-slurm-ops-parser-v5"
-RENDERER_REVISION = "computemcp-slurm-renderer-v2"
+RENDERER_REVISION = "computemcp-slurm-renderer-v3"
 
 OPERATIONS = (
     "INSPECT",
@@ -295,8 +295,12 @@ ALLOCATION_SBATCH_OPTIONS = frozenset(
         "tmp",
     }
 )
-TEST_ONLY_SBATCH_OPTIONS = ALLOCATION_SBATCH_OPTIONS | frozenset({"test-only"})
-SUBMIT_SBATCH_OPTIONS = ALLOCATION_SBATCH_OPTIONS | frozenset(
+# Placement filters are accepted only for sbatch; the managed srun allowlist
+# remains ALLOCATION_SBATCH_OPTIONS (unchanged) and rejects them.
+PLACEMENT_SBATCH_OPTIONS = frozenset({"exclude", "nodelist"})
+SBATCH_ALLOCATION_OPTIONS = ALLOCATION_SBATCH_OPTIONS | PLACEMENT_SBATCH_OPTIONS
+TEST_ONLY_SBATCH_OPTIONS = SBATCH_ALLOCATION_OPTIONS | frozenset({"test-only"})
+SUBMIT_SBATCH_OPTIONS = SBATCH_ALLOCATION_OPTIONS | frozenset(
     {"parsable", "job-name", "output", "error"}
 )
 FLAG_SBATCH_OPTIONS = frozenset({"exclusive", "test-only", "parsable"})
@@ -398,6 +402,7 @@ JOB_NAME_BINDING_CAPABILITY = "job_name_binding_v1"
 STDOUT_STDERR_CAPABILITY = "stdout_stderr_separated"
 TEST_ONLY_ESTIMATE_CAPABILITY = "test_only_estimate"
 JOB_ARTIFACTS_CAPABILITY = "job_artifacts_v1"
+PLACEMENT_OVERRIDES_CAPABILITY = "placement_overrides_v1"
 PARSER_VERSIONS = {
     "sinfo": SINFO_PARSER,
     "squeue": SQUEUE_PARSER,
@@ -711,6 +716,267 @@ def validate_slurm_nodelist(raw):
                 raise ParserError("invalid hostlist group")
             if skeleton.startswith("-") or skeleton.startswith("."):
                 raise ParserError("invalid hostlist group")
+    return value
+
+
+_PLACEMENT_HOSTLIST_ALLOWED_RE = re.compile(r"^[A-Za-z0-9_.\[\],:-]+$")
+_PLACEMENT_NODE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+_PLACEMENT_SPECIAL_TOKENS = frozenset({"(null)", "none", "n/a", "unknown"})
+_PLACEMENT_MAX_NODES = 256
+
+
+def _placement_split_groups(value):
+    groups = []
+    current = []
+    depth = 0
+    for ch in value:
+        if ch == "[":
+            depth += 1
+            if depth > 1:
+                raise ParserError("nested hostlist range")
+            current.append(ch)
+        elif ch == "]":
+            if depth == 0:
+                raise ParserError("unmatched hostlist bracket")
+            depth -= 1
+            current.append(ch)
+        elif ch == "," and depth == 0:
+            group = "".join(current)
+            if not group:
+                raise ParserError("empty hostlist group")
+            groups.append(group)
+            current = []
+        else:
+            current.append(ch)
+    if depth:
+        raise ParserError("unterminated hostlist range")
+    group = "".join(current)
+    if not group:
+        raise ParserError("empty hostlist group")
+    groups.append(group)
+    if len(groups) > 64:
+        raise ParserError("too many hostlist groups")
+    return groups
+
+
+def _placement_expand_bracket(content):
+    if not content:
+        raise ParserError("empty hostlist range")
+    items = content.split(",")
+    if len(items) > 64:
+        raise ParserError("too many hostlist range items")
+    expanded = []
+    for item in items:
+        if not item:
+            raise ParserError("empty hostlist range item")
+        if ":" in item:
+            item_text, _sep, stride_text = item.partition(":")
+            if ":" in stride_text or not re.match(r"^[0-9]{1,6}$", stride_text):
+                raise ParserError("invalid hostlist range stride")
+            stride = int(stride_text)
+            if stride <= 0:
+                raise ParserError("invalid hostlist range stride")
+        else:
+            item_text = item
+            stride = 1
+        if "-" in item_text:
+            if item_text.count("-") != 1:
+                raise ParserError("invalid hostlist range")
+            low, high = item_text.split("-", 1)
+        else:
+            if stride != 1:
+                raise ParserError("hostlist range stride requires a range")
+            low = high = item_text
+        if not re.match(r"^[0-9]{1,18}$", low) or not re.match(
+            r"^[0-9]{1,18}$", high
+        ):
+            raise ParserError("invalid hostlist range")
+        low_value = int(low)
+        high_value = int(high)
+        if low_value > high_value:
+            raise ParserError("descending hostlist range")
+        count = (high_value - low_value) // stride + 1
+        if len(expanded) + count > _PLACEMENT_MAX_NODES:
+            raise ParserError("hostlist expands to too many nodes")
+        width = (
+            max(len(low), len(high))
+            if (len(low) > 1 and low.startswith("0"))
+            or (len(high) > 1 and high.startswith("0"))
+            else 0
+        )
+        for number in range(low_value, high_value + 1, stride):
+            text = str(number)
+            if width:
+                text = text.zfill(width)
+            expanded.append(text)
+    return expanded
+
+
+def _placement_expand_group(group):
+    if len(group) > 256:
+        raise ParserError("hostlist group too long")
+    segments = []
+    literal = []
+    index = 0
+    while index < len(group):
+        ch = group[index]
+        if ch == "[":
+            end = group.find("]", index + 1)
+            if end == -1:
+                raise ParserError("unterminated hostlist range")
+            content = group[index + 1 : end]
+            if "[" in content or "]" in content:
+                raise ParserError("nested hostlist range")
+            if literal:
+                segments.append(["".join(literal)])
+                literal = []
+            segments.append(_placement_expand_bracket(content))
+            index = end + 1
+        elif ch == "]":
+            raise ParserError("unmatched hostlist bracket")
+        elif re.match(r"^[A-Za-z0-9_.-]$", ch):
+            literal.append(ch)
+            index += 1
+        else:
+            raise ParserError("invalid hostlist character")
+    if literal:
+        segments.append(["".join(literal)])
+    if not segments:
+        raise ParserError("empty hostlist group")
+    combinations = [""]
+    for alternatives in segments:
+        next_combinations = []
+        for prefix in combinations:
+            for alternative in alternatives:
+                next_combinations.append(prefix + alternative)
+                if len(next_combinations) > _PLACEMENT_MAX_NODES:
+                    raise ParserError("hostlist expands to too many nodes")
+        combinations = next_combinations
+    return combinations
+
+
+def expand_placement_hostlist(raw, field="hostlist"):
+    if not isinstance(raw, str) or not raw:
+        raise ParserError("%s must be a non-empty string" % field)
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        raise ParserError("%s contains control characters" % field)
+    if any(ch.isspace() for ch in raw):
+        raise ParserError("%s contains whitespace" % field)
+    if len(raw.encode("utf-8")) > 512:
+        raise ParserError("%s too long" % field)
+    if raw.startswith("-"):
+        raise ParserError("%s must not start with '-'" % field)
+    if raw.lower() in _PLACEMENT_SPECIAL_TOKENS:
+        raise ParserError("%s uses a reserved special token" % field)
+    if not _PLACEMENT_HOSTLIST_ALLOWED_RE.match(raw):
+        raise ParserError("%s contains invalid characters" % field)
+    groups = _placement_split_groups(raw)
+    seen = set()
+    expanded = []
+    for group in groups:
+        for name in _placement_expand_group(group):
+            if not _PLACEMENT_NODE_RE.match(name):
+                raise ParserError("%s contains an invalid host name" % field)
+            if name.lower() in _PLACEMENT_SPECIAL_TOKENS:
+                raise ParserError("%s uses a reserved special token" % field)
+            if name in seen:
+                raise ParserError("%s contains duplicate nodes" % field)
+            seen.add(name)
+            expanded.append(name)
+            if len(expanded) > _PLACEMENT_MAX_NODES:
+                raise ParserError("hostlist expands to too many nodes")
+    canonical = ",".join(sorted(expanded))
+    if len(canonical.encode("utf-8")) > 512:
+        raise ParserError("%s canonical form is too long" % field)
+    return canonical
+
+
+_RENDERED_CONSTRAINT_RE = re.compile(
+    r"^[A-Za-z0-9_./:@+,=%+*!~&|()\[\]-]{1,512}$"
+)
+
+
+def validate_rendered_constraint_token(value, field="constraint"):
+    if not isinstance(value, str) or not value:
+        raise ParserError("%s must be a non-empty string" % field)
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        raise ParserError("%s must not contain control characters" % field)
+    if not _RENDERED_CONSTRAINT_RE.match(value):
+        raise ParserError("%s contains invalid characters" % field)
+    paren_depth = 0
+    bracket_depth = 0
+    segment = []
+    previous_operator = True
+
+    def flush():
+        nonlocal previous_operator
+        if not segment:
+            return
+        atom = "".join(segment)
+        del segment[:]
+        if len(atom.encode("utf-8")) > 64:
+            raise ParserError("%s contains an oversized feature atom" % field)
+        if not re.match(r"^[A-Za-z0-9_.:/@+=%+-]+$", atom):
+            raise ParserError("%s contains an invalid feature atom" % field)
+        previous_operator = False
+
+    for index, ch in enumerate(value):
+        if ch == "(":
+            flush()
+            paren_depth += 1
+            if paren_depth > 16:
+                raise ParserError("%s parentheses are too deeply nested" % field)
+            previous_operator = True
+        elif ch == ")":
+            flush()
+            if paren_depth == 0:
+                raise ParserError("%s has an unmatched parenthesis" % field)
+            paren_depth -= 1
+            if index and value[index - 1] == "(":
+                raise ParserError("%s has an empty parenthesis group" % field)
+            previous_operator = False
+        elif ch == "[":
+            flush()
+            bracket_depth += 1
+            if bracket_depth > 16:
+                raise ParserError("%s brackets are too deeply nested" % field)
+            previous_operator = True
+        elif ch == "]":
+            flush()
+            if bracket_depth == 0:
+                raise ParserError("%s has an unmatched bracket" % field)
+            bracket_depth -= 1
+            if index and value[index - 1] == "[":
+                raise ParserError("%s has an empty bracket group" % field)
+            previous_operator = False
+        elif ch in "&|,^":
+            flush()
+            if previous_operator:
+                raise ParserError("%s has a misplaced operator" % field)
+            previous_operator = True
+        elif ch == "*":
+            flush()
+            count_start = index + 1
+            count_end = count_start
+            while count_end < len(value) and value[count_end].isdigit():
+                count_end += 1
+            if count_end == count_start:
+                raise ParserError("%s has an invalid feature count" % field)
+            previous_operator = False
+        elif ch in "!~":
+            if not previous_operator:
+                raise ParserError("%s has a misplaced negation" % field)
+            previous_operator = True
+        else:
+            segment.append(ch)
+            previous_operator = False
+    flush()
+    if paren_depth:
+        raise ParserError("%s has an unclosed parenthesis" % field)
+    if bracket_depth:
+        raise ParserError("%s has an unclosed bracket" % field)
+    if previous_operator:
+        raise ParserError("%s has a trailing operator" % field)
     return value
 
 
@@ -3380,9 +3646,17 @@ def parse_sbatch_options(argv, allowed, *, mode):
         if not isinstance(value, str):
             raise RequestRejected("invalid_option_value")
         if name == "constraint":
-            valid_value = re.match(
-                r"^[A-Za-z0-9_./:@+,=%+*!~&|()\[\]-]{1,512}$", value
-            )
+            try:
+                validate_rendered_constraint_token(value, field="constraint")
+                valid_value = True
+            except ParserError:
+                valid_value = None
+        elif name in ("exclude", "nodelist"):
+            try:
+                expand_placement_hostlist(value, field=name)
+                valid_value = True
+            except ParserError:
+                valid_value = None
         else:
             valid_value = _OPTION_VALUE_RE.match(value)
         if not valid_value:
@@ -3446,7 +3720,14 @@ def _validate_test_constraints(raw):
     # Additive protocol-1 site-default authorization bits.  Absent means
     # concrete (False) so pre-rework callers stay valid; when present they
     # must be real booleans and are mutually exclusive with named values.
-    optional = {"use_site_account", "use_site_qos"}
+    optional = {
+        "use_site_account",
+        "use_site_qos",
+        "constraint",
+        "exclude",
+        "nodelist",
+        "srun_constraint",
+    }
     if not isinstance(raw, dict):
         raise RequestRejected("invalid_constraints")
     keys = set(raw)
@@ -3497,6 +3778,20 @@ def _validate_test_constraints(raw):
         if not _is_int(value) or not minimum <= value <= maximum:
             raise RequestRejected("invalid_constraints")
         values[key] = value
+    placement = {}
+    for key in ("constraint", "exclude", "nodelist", "srun_constraint"):
+        value = raw.get(key)
+        if value is not None:
+            if not isinstance(value, str):
+                raise RequestRejected("invalid_constraints")
+            try:
+                if key in ("constraint", "srun_constraint"):
+                    validate_rendered_constraint_token(value, field=key)
+                else:
+                    expand_placement_hostlist(value, field=key)
+            except ParserError:
+                raise RequestRejected("invalid_constraints") from None
+        placement[key] = value
     return {
         "account": account,
         "partition": partition,
@@ -3504,6 +3799,7 @@ def _validate_test_constraints(raw):
         "use_site_account": use_site_account,
         "use_site_qos": use_site_qos,
         **values,
+        **placement,
     }
 
 
@@ -3519,10 +3815,53 @@ def _check_conflicting_families(options):
         raise RequestRejected("conflicting_options")
 
 
+def _verify_placement_constraints(options, constraints):
+    for placement_key in ("constraint", "exclude", "nodelist"):
+        expected = constraints.get(placement_key)
+        actual = options.get(placement_key)
+        if expected is None:
+            if placement_key in options:
+                raise RequestRejected("constraint_mismatch")
+        elif actual != expected:
+            raise RequestRejected("constraint_mismatch")
+
+
+def _verify_srun_placement_against_constraints(srun_text, constraints):
+    """Verify srun settings against the separately carried operator constraint.
+
+    Agent placement overrides never render to srun; the constraints payload
+    carries the operator-configured srun constraint independently from the
+    effective sbatch constraint so identical operator sbatch/srun constraints
+    stay valid while a leaked agent-only or effective sbatch expression fails.
+    """
+    if not isinstance(srun_text, str):
+        raise RequestRejected("constraint_mismatch")
+    expected_constraint = constraints.get("srun_constraint")
+    seen_constraints = []
+    lines = srun_text.split("\n") if srun_text else []
+    for line in lines:
+        if not line or not line.startswith("--"):
+            continue
+        body = line[2:]
+        name, sep, value = body.partition("=")
+        if name in ("exclude", "nodelist"):
+            raise RequestRejected("constraint_mismatch")
+        if name == "constraint":
+            if not sep or not value:
+                raise RequestRejected("constraint_mismatch")
+            seen_constraints.append(value)
+    if expected_constraint is None:
+        if seen_constraints:
+            raise RequestRejected("constraint_mismatch")
+    elif seen_constraints != [expected_constraint]:
+        raise RequestRejected("constraint_mismatch")
+
+
 def _verify_test_only_argv(options, constraints):
     if "test-only" not in options:
         raise RequestRejected("test_only_required")
     _check_conflicting_families(options)
+    _verify_placement_constraints(options, constraints)
     if constraints["use_site_account"]:
         # Explicit site-default account: the rendered plan must omit the
         # option and the helper never fabricates or adds one.
@@ -3611,6 +3950,7 @@ def _verify_submit_constraints(options, constraints, fields):
         raise RequestRejected("constraint_mismatch")
     if options.get("partition") != constraints["partition"]:
         raise RequestRejected("constraint_mismatch")
+    _verify_placement_constraints(options, constraints)
     _require_time_minutes(options, "time", constraints["time_minutes"])
     resource_settings = {
         "COMPUTEMCP_NODES": str(constraints["nodes"]),
@@ -6290,7 +6630,7 @@ def _validate_srun_args_text(value):
         if not line.startswith("--") or len(line) <= 2:
             raise RequestRejected("forbidden_option")
         body = line[2:]
-        name = body.split("=", 1)[0]
+        name, sep, value = body.partition("=")
         if (
             name in FORBIDDEN_SRUN_OPTIONS
             or name not in ALLOCATION_SBATCH_OPTIONS
@@ -6298,6 +6638,13 @@ def _validate_srun_args_text(value):
             or name.startswith("spank")
         ):
             raise RequestRejected("forbidden_option")
+        if name == "constraint":
+            if not sep or not value:
+                raise RequestRejected("invalid_settings")
+            try:
+                validate_rendered_constraint_token(value, field="constraint")
+            except ParserError:
+                raise RequestRejected("invalid_settings") from None
 
 
 def _read_persisted_data_plan(state_dir):
@@ -8126,6 +8473,9 @@ def _handle_submit(obj, fields):
     _validate_submit_render_args(argv, settings)
     _validate_submit_settings_match(options, settings, fields)
     _verify_submit_constraints(options, constraints, fields)
+    _verify_srun_placement_against_constraints(
+        settings.get("COMPUTEMCP_SRUN_ARGS", ""), constraints
+    )
     try:
         expected = _expected_bound_script(settings_path)
     except Unsupported as exc:
@@ -9456,6 +9806,7 @@ def capabilities_payload():
         "data_mounts_v1": True,
         "data_source_create_v1": True,
         "job_artifacts_v1": True,
+        "placement_overrides_v1": True,
         "parser_versions": dict(PARSER_VERSIONS),
     }
 

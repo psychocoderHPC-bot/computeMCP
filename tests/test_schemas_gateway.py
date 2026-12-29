@@ -463,6 +463,9 @@ def test_aliased_gateway_model_schema_has_only_wire_names() -> None:
         "cpus-per-node",
         "mem-per-node",
         "mode",
+        "constraint",
+        "exclude",
+        "nodelist",
     }
     assert schema.get("additionalProperties") is False
 

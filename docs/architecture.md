@@ -78,7 +78,7 @@ name a configured target, and an arbitrary SSH hostname is never accepted.
   falls back to the physical target. Private preview and submit authorize an
   alias selector before body parsing, so an ungranted alias with a malformed
   body returns the same non-enumerating 404 as an unknown target. Preset slot
-  usage counts schema 4, 5 and 6 records on the planned physical target. Queue
+  usage counts schema 4, 5, 6 and 7 records on the planned physical target. Queue
   `limits` remain ceilings derived
   from node shape (omission tracks hardware, explicit equal value pins;
   flat/sibling forms rejected; preview carries frozen `queue_limits`), and
@@ -517,13 +517,13 @@ aliases/actions and legacy relay OPEN compatibility are removed/rejected:
 A protocol-incompatible helper is rejected; the gateway never opens a second
 login, never falls back to a live submission or numeric cancellation, and never
 downgrades `TEST_ONLY` into `SUBMIT`. The bundle
-manifest pins helper protocol 1, renderer `computemcp-slurm-renderer-v2`,
-bundle revision 4, parser version `computemcp-slurm-ops-parser-v5` with
+manifest pins helper protocol 1, renderer `computemcp-slurm-renderer-v3`,
+bundle revision 5, parser version `computemcp-slurm-ops-parser-v5` with
 `parser_versions`, `inspect_kinds`, and additive capabilities
 `environment_support`, `job_name_binding_v1`, `stdout_stderr_separated`,
 `test_only_estimate`, `build_manifest_v2`, `headless_jobs_v1`,
-`target_workspace_v1`, `data_mounts_v1`, `job_artifacts_v1` and
-`data_source_create_v1`; the manifest operation list includes `DATA_CREATE_SOURCE`
+`target_workspace_v1`, `data_mounts_v1`, `job_artifacts_v1`,
+`data_source_create_v1` and `placement_overrides_v1`; the manifest operation list includes `DATA_CREATE_SOURCE`
 at remote cost 0 for pending-request approval of a missing single-level source.
 Helper artifact list/read records use
 `computemcp-slurm-artifact-list-v1` and
@@ -533,12 +533,14 @@ Helper artifact list/read records use
 `bundle-manifest.json` (enforcing response `parser_version` where expected) and
 treats helper `--capabilities` as an operator diagnostic; all bundle files,
 including `computemcp-slurm-ops.py` and `bundle-manifest.json`, participate in
-the bundle content digest. Deploy the gateway before the bundle revision 4:
+the bundle content digest. Deploy the gateway before the bundle revision 5:
 an old gateway rejects the unknown manifest key or `DATA_CREATE_SOURCE`
 operation fail-closed, while a new gateway reading an old deployed manifest
-treats `job_artifacts_v1` and `data_source_create_v1` as false, rejects
-artifacts and paged logs with `unsupported_capability`, and fails approval of a
-missing source closed with `data_capability_missing`/unsupported capability
+treats `job_artifacts_v1`, `data_source_create_v1` and
+`placement_overrides_v1` as false (and an old renderer mismatch fails closed),
+rejects artifacts and paged logs or placement operations with
+`unsupported_capability`, and fails approval of a missing source closed with
+`data_capability_missing`/unsupported capability
 without affecting legacy logs, `OBSERVE`, `SUBMIT` or existing-source
 approvals. The gateway-side direct helper decoder tolerates leading
 shell startup lines before one complete trailing JSON object, but rejects
@@ -900,7 +902,7 @@ Data-directory access is a separate explicit flow from job/queue policy:
    `DATA_CREATE_SOURCE` is gated by `data_source_create_v1`, and missing-source
    approval fails closed with `data_capability_missing`/unsupported capability
    on old manifests, helpers or mux peers; deploy the gateway before bundle
-   revision 4. Headless artifact/log retrieval over a data handle requires a valid
+   revision 5. Headless artifact/log retrieval over a data handle requires a valid
    recorded `data_plan_digest`, rechecks current grants before and after the
    helper result and binds the persisted plan digest; a shared workspace
    rechecks current shared-use before and after, and retrieval never
@@ -972,8 +974,7 @@ owner bucket and shared flag. Canonical records use schema 3 and add
 and requested/omitted selectors. Schema-6 records add frozen explicit data-mount selection (`data_handles`,
 `data_mounts`), shared `data_audience`/`data_audience_grants`,
 `data_plan_digest`, per-client `data_attached_clients` attach ledger and
-`data_activated_at`; schema 3/4/5 records remain readable with empty data,
-and older readers reject newer schema versions including schema 6 fail closed. Schema-4 records for locked-preset alias jobs
+`data_activated_at`; readable records are schema 3, 4, 5, 6 and 7, with schema 3/4/5/6 loading empty data and placement defaults and schema 7 adding canonical agent `placement_overrides` (nonempty overrides require schema 7); older readers reject newer schema versions including schema 6 and schema 7 fail closed. Schema-4 records for locked-preset alias jobs
 add `selector`, `preset_alias`, `preset_binding_digest`, `preset_lock_digest`
 and `preset_parent_chain` while keeping the physical target and resource keys.
 Additive lifecycle fields include `revision`
@@ -1143,7 +1144,7 @@ streaming upload, reload, malformed-config safety), the enrollment flow
 update, and end-to-end `computeMCP-handshake` against a live gateway), plus
 provisioning-bridge and SSH-backend unit tests. Policy and lifecycle suites
 cover policy resolution and rendering, nested queue limits, locked presets and
-schema 4/5/6 jobs, pool admission and crash recovery, typed helper and mux protocol
+schema 4/5/6/7 jobs, pool admission and crash recovery, typed helper and mux protocol
 version 3, parser v5 row/partition/node-state/GRES projections, scoped
 inspection, drafts and installer artifacts, CLI/MCP/shim parity and
 documentation contracts. Config v2 suites cover queue-local
@@ -1154,14 +1155,15 @@ semantics, exact managed binding/identity, per-job dial accounts, serialized
 transitions, pending-trust adoption, snapshot unavailable reporting,
 stdout/stderr separation and build manifest v2/protected host identity.
 Headless retrieval suites cover owner-only artifact list/download and log
-paging over workspace and data handles, `job_artifacts_v1` and bundle revision 4
+paging over workspace and data handles, `job_artifacts_v1` and bundle revision 5
 compatibility, current-bytes mutation detection, bounded ANSI CSI/UTF-8 log
 paging, traversal/symlink rejection, grant and shared-workspace rechecks,
 route-closed/expired unavailable codes and absence of extra job allocation.
 Data access suites cover strict path/selection validation, durable request/resource/
 grant state and transactions, identity generations/tombstones, activation
-gate/helper capability `data_mounts_v1`, `data_source_create_v1`
-pending-request missing-source creation, actual Docker/Apptainer argv arrays
+gate/helper capabilities `data_mounts_v1` and `data_source_create_v1`
+(pending-request missing-source creation) plus `placement_overrides_v1`
+(queue-gated sbatch placement filters), actual Docker/Apptainer argv arrays
 and read-only semantics, CLI/MCP/HTTP parities and documentation contracts. The
 hermetic offline suite uses fake executables, synthetic keys and temporary
 state; in that suite site-dependent checks are fake-tested only. The

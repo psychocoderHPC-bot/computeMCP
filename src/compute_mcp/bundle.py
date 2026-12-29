@@ -16,6 +16,8 @@ SFTP subsystem when available, otherwise a base64 stream over ``conn.run``.
 
 from __future__ import annotations
 
+from . import placement as placement_module
+
 import asyncio
 import base64
 import binascii
@@ -109,6 +111,8 @@ JOB_ARTIFACTS_CAPABILITY = "job_artifacts_v1"
 #: Additive manifest/helper capability flag for single-level source directory
 #: creation on an approved pending data request.
 DATA_SOURCE_CREATE_CAPABILITY = "data_source_create_v1"
+#: Additive manifest/helper capability flag for queue-gated placement filters.
+PLACEMENT_OVERRIDES_CAPABILITY = "placement_overrides_v1"
 ARTIFACT_MOUNT_RE = re.compile(r"^(workspace|data_[A-Za-z0-9_-]{16,64})$")
 _ARTIFACT_PATH_MAX_BYTES = 1024
 _ARTIFACT_PATH_COMPONENT_MAX_BYTES = 255
@@ -1504,6 +1508,7 @@ class BundleManifest:
     data_mounts_v1: bool = False
     job_artifacts_v1: bool = False
     data_source_create_v1: bool = False
+    placement_overrides_v1: bool = False
     parser_versions: Mapping[str, str] = field(default_factory=dict)
 
 
@@ -1740,6 +1745,9 @@ def _parse_manifest_mapping(
     data_source_create_v1 = _optional_deployed_bool(
         DATA_SOURCE_CREATE_CAPABILITY
     )
+    placement_overrides_v1 = _optional_deployed_bool(
+        PLACEMENT_OVERRIDES_CAPABILITY
+    )
     if "parser_versions" not in raw:
         raise BundleError(
             f"bundle {source!r} manifest is missing 'parser_versions'"
@@ -1784,6 +1792,7 @@ def _parse_manifest_mapping(
         DATA_MOUNTS_CAPABILITY,
         JOB_ARTIFACTS_CAPABILITY,
         DATA_SOURCE_CREATE_CAPABILITY,
+        PLACEMENT_OVERRIDES_CAPABILITY,
         "parser_versions",
     }
     unknown_manifest_keys = sorted(set(raw) - known_manifest_keys)
@@ -1815,6 +1824,7 @@ def _parse_manifest_mapping(
         data_mounts_v1=data_mounts_v1,
         job_artifacts_v1=job_artifacts_v1,
         data_source_create_v1=data_source_create_v1,
+        placement_overrides_v1=placement_overrides_v1,
         parser_versions=parser_versions,
     )
 
@@ -2750,6 +2760,10 @@ class TestConstraints:
     # omit --account/--qos; the helper never fabricates or adds a value.
     use_site_account: bool = False
     use_site_qos: bool = False
+    constraint: str | None = None
+    exclude: str | None = None
+    nodelist: str | None = None
+    srun_constraint: str | None = None
 
 
 @dataclass(frozen=True)
@@ -2904,6 +2918,7 @@ class CapabilitySet:
     data_mounts_v1: bool = False
     job_artifacts_v1: bool = False
     data_source_create_v1: bool = False
+    placement_overrides_v1: bool = False
     parser_versions: Mapping[str, str] = field(default_factory=dict)
 
     @property
@@ -2944,6 +2959,7 @@ class CapabilitySet:
             "data_mounts_v1": self.data_mounts_v1,
             "job_artifacts_v1": self.job_artifacts_v1,
             "data_source_create_v1": self.data_source_create_v1,
+            "placement_overrides_v1": self.placement_overrides_v1,
             "parser_versions": {
                 str(key): str(value)
                 for key, value in sorted(self.parser_versions.items())
@@ -3055,6 +3071,10 @@ def _constraints_dict(value: object) -> dict[str, object]:
             "mem_mib_per_node": value.mem_mib_per_node,
             "use_site_account": value.use_site_account,
             "use_site_qos": value.use_site_qos,
+            "constraint": value.constraint,
+            "exclude": value.exclude,
+            "nodelist": value.nodelist,
+            "srun_constraint": value.srun_constraint,
         }
     elif isinstance(value, Mapping):
         raw = dict(value)
@@ -3070,7 +3090,14 @@ def _constraints_dict(value: object) -> dict[str, object]:
         "cpus_per_node",
         "mem_mib_per_node",
     }
-    optional = {"use_site_account", "use_site_qos"}
+    optional = {
+        "use_site_account",
+        "use_site_qos",
+        "constraint",
+        "exclude",
+        "nodelist",
+        "srun_constraint",
+    }
     keys = set(raw)
     if not required.issubset(keys) or not keys.issubset(required | optional):
         raise _RequestRejected("invalid_constraints")
@@ -3105,6 +3132,27 @@ def _constraints_dict(value: object) -> dict[str, object]:
         "cpus_per_node": (1, 1000000),
         "mem_mib_per_node": (1, 1000000000000),
     }
+    placement_values: dict[str, str | None] = {}
+    placement_fields = placement_module.PLACEMENT_OVERRIDE_KEYS + (
+        "srun_constraint",
+    )
+    for placement_key in placement_fields:
+        placement_value = raw.get(placement_key)
+        if placement_value is not None:
+            if not isinstance(placement_value, str):
+                raise _RequestRejected("invalid_constraints")
+            try:
+                if placement_key in ("constraint", "srun_constraint"):
+                    placement_module.validate_rendered_constraint(
+                        placement_value, field=placement_key
+                    )
+                else:
+                    placement_module.validate_rendered_hostlist(
+                        placement_value, field=placement_key
+                    )
+            except placement_module.PlacementError:
+                raise _RequestRejected("invalid_constraints") from None
+        placement_values[placement_key] = placement_value
     result: dict[str, object] = {
         "account": account,
         "partition": partition,
@@ -3112,6 +3160,10 @@ def _constraints_dict(value: object) -> dict[str, object]:
         "use_site_account": use_site_account,
         "use_site_qos": use_site_qos,
     }
+    for placement_key in placement_fields:
+        value = placement_values[placement_key]
+        if value is not None:
+            result[placement_key] = value
     for key, (minimum, maximum) in bounds.items():
         number = raw[key]
         if (
@@ -3230,6 +3282,12 @@ def _build_test_only_payload(
     if renderer_revision != manifest.renderer_revision:
         raise _RequestRejected("renderer_revision_mismatch")
     constraints = _constraints_dict(request.constraints)
+    if any(
+        constraints.get(key) is not None
+        for key in placement_module.PLACEMENT_OVERRIDE_KEYS
+        + ("srun_constraint",)
+    ) and not manifest.placement_overrides_v1:
+        raise _RequestRejected("unsupported_capability", status="unsupported")
     argv = _argv_list(request.sbatch_argv)
     # Mandatory test-only token is checked before any remote call; a missing
     # flag is never upgraded to a submit.
@@ -4156,6 +4214,14 @@ def _build_lifecycle_payload(
         if partition_extra is None:
             raise _RequestRejected("partition_required")
         constraints = _constraints_dict(request.constraints)
+        if any(
+            constraints.get(key) is not None
+            for key in placement_module.PLACEMENT_OVERRIDE_KEYS
+            + ("srun_constraint",)
+        ) and not manifest.placement_overrides_v1:
+            raise _RequestRejected(
+                "unsupported_capability", status="unsupported"
+            )
         constraints_payload = dict(constraints)
         use_site_account = bool(constraints["use_site_account"])
         use_site_qos = bool(constraints["use_site_qos"])
@@ -4763,6 +4829,7 @@ class TransportClient:
             data_mounts_v1=manifest.data_mounts_v1,
             job_artifacts_v1=manifest.job_artifacts_v1,
             data_source_create_v1=manifest_source_create,
+            placement_overrides_v1=manifest.placement_overrides_v1,
             parser_versions=dict(manifest.parser_versions),
         )
         session = self._resolve_session(target)
@@ -5160,6 +5227,7 @@ class TransportClient:
                 data_mounts_v1=view.data_mounts_v1,
                 job_artifacts_v1=view.job_artifacts_v1,
                 data_source_create_v1=view.data_source_create_v1,
+                placement_overrides_v1=view.placement_overrides_v1,
                 parser_versions=dict(view.parser_versions),
             )
         return view
@@ -6163,6 +6231,9 @@ class SlurmOpsTransport(TransportClient):
         time_minutes = strict_int(getattr(plan, "walltime_minutes", None))
         if time_minutes is None:
             raise _RequestRejected("invalid_constraints")
+        from .slurm_policy import plan_placement_constraints
+
+        placement = plan_placement_constraints(plan)
         return TestConstraints(
             account=account,
             partition=partition,
@@ -6174,6 +6245,10 @@ class SlurmOpsTransport(TransportClient):
             mem_mib_per_node=_per_node("memory_mib", "memory_mib"),
             use_site_account=use_site_account,
             use_site_qos=use_site_qos,
+            constraint=placement["constraint"],
+            exclude=placement["exclude"],
+            nodelist=placement["nodelist"],
+            srun_constraint=placement["srun_constraint"],
         )
 
     @staticmethod

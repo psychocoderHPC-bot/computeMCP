@@ -578,7 +578,7 @@ await session.request(op, payload=None, *, request_id=None, timeout=None) -> dic
 await session.inspect(kind="partitions", *, filters=None, request_id=None, timeout=None)
 await session.test_only(sbatch_argv, *, sbatch_script=b"", constraints=None,
                         plan_digest="plan-digest",
-                        renderer_revision="computemcp-slurm-renderer-v2",
+                        renderer_revision="computemcp-slurm-renderer-v3",
                         request_id=None, timeout=None)
 await session.submit(*, plan_digest=None, managed_job_id=None,
                      request_id=None)

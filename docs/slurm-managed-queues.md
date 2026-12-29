@@ -205,13 +205,17 @@ target-level base stages and queue-local `.stages` tables reject the
 queue-owned reserved options `partition`, `account`, `qos` and `time` at load
 (the profile builder also strips them defensively before injecting the queue's
 partition, QoS, walltime and concrete account into the effective `sbatch`
-stage). Both managed `slurm.sbatch` and `slurm.srun` stages use the same
-expanded allocation-option allowlist (`nodes`, `ntasks`, `ntasks-per-node`,
+stage). Both managed `slurm.sbatch` and `slurm.srun` stages share the expanded
+allocation-option allowlist (`nodes`, `ntasks`, `ntasks-per-node`,
 `cpus-per-task`, `cpus-per-gpu`, `gres`, `gpus`, `gpus-per-node`,
 `gpus-per-task`, `mem`, `mem-per-cpu`, `mem-per-gpu`, `exclusive`,
 `constraint`, `threads-per-core`, `ntasks-per-core`, `cpu-bind`, `mincpus`,
-`temporary-disk`, `tmp`), accept only scalar values (array values are
-rejected), reject renderer-owned `job-name`/`output`/`error`, reject
+`temporary-disk`, `tmp`); managed `slurm.sbatch` additionally accepts the
+sbatch-only placement filters `exclude` and `nodelist` with bounded native
+Slurm hostlist values, while managed `slurm.srun` keeps the unchanged
+allocation allowlist and rejects those placement filters. Stages accept only
+scalar values (array values are rejected), reject renderer-owned
+`job-name`/`output`/`error`, reject
 `comment` as an unsupported option with no comment-binding mode, and reject
 unlisted or prohibited options. Stages accept long option keys only: `ntasks`
 is the only accepted task-count key and short `n` is rejected. Stage option
@@ -1305,7 +1309,7 @@ counters; admission maps the same corrupt state to HTTP 503 `state_corrupt`
 until the store is reconciled. Preview quota also
 fails closed on an active-but-uncharged record (`state_inconsistent`) and on a
 pool member record with a mismatched `pool_id` (pool unavailable). Preset slot
-usage counts schema 4, 5 and 6 records whose stored physical target matches the
+usage counts schema 4, 5, 6 and 7 records whose stored physical target matches the
 planned target, matching the jobs usage report. Private preview and submit
 authorize a preset alias selector before body parsing, so an ungranted alias
 with a malformed body returns the same 404 as an unknown target while an
@@ -1316,11 +1320,41 @@ nodes, while CLI preview/submit/status and MCP results add the additive
 `multi_node_scope` notice that the container and relay launch on the first
 allocated node only and per-node container steps/system MPI are deferred.
 
-Typed overrides accept only `nodes`, `gpus-per-node`, `cpus-per-node`,
-`mem-per-node` and `mode`. Account, QoS, partition, time, scripts and raw
-scheduler options are never overrides. Same `client`/`target`/`request_id` with
-the same canonical intent returns the original job; a changed queue or setting
-is a conflict. Pending and uncertain jobs keep their charge.
+Typed overrides accept `nodes`, `gpus-per-node`, `cpus-per-node`,
+`mem-per-node` and `mode`. Private managed jobs may also use the opt-in queue
+placement overrides `constraint`, `exclude` and `nodelist` (closed
+`[targets.<target>.queues.<alias>.placement]` table with
+`allowed-constraints`, `nodelist-nodes` and `excludable-nodes`; absent/empty
+denies). `constraint` is a boolean expression over approved feature atoms with
+`&`, `|` and parentheses only; `exclude`/`nodelist` accept bounded native
+Slurm hostlists (comma-separated literal names and bracketed numeric ranges,
+canonicalized to sorted literal hostlists), requiring every expanded node to be
+approved, `nodelist` count to equal the effective node count, and rejecting
+`exclude`+`nodelist` combinations. Agent `constraint` expressions are capped at
+512 bytes and 16 parenthesis levels; operator stage `constraint` values must be
+TOML strings (booleans/integers/arrays are rejected at config load naming the
+field) and are validated with the same bounded grammar, newly rejecting
+malformed legacy forms such as `a,,b` and `^`. Neither filter changes
+partition, account, QoS, time, resources, queue limits or quotas; they render to
+`sbatch` only and enter normalized overrides, digests and frozen
+argv/constraints. A configured operator `constraint` is AND-combined as
+`(<operator>)&(<agent>)` when composable and otherwise rejected; the wrapper
+adds five bytes and one parenthesis level, so an AND-composed agent expression
+is effectively bounded to `512 - len(operator) - 5` bytes and 15 levels, with
+combined overflows reported as explicit combined-limit errors. Same-option
+operator `exclude`/`nodelist` conflicts are rejected. Shared jobs, preset
+aliases, drafts and queue tests reject placement overrides; draft
+`source_revision` digests and target fragments include the queue placement
+allowlist (omitted when empty) so allowlist changes rotate the draft revision
+and reinstall preserves it. Nonempty placement overrides persist in schema-7
+job records with frozen plan digests. Account, QoS, partition, time, scripts
+and raw scheduler options are never overrides. Queue configs with an absent or
+empty placement allowlist omit the canonical `placement` section so their
+policy revision and existing record reconstruction stay stable across upgrade;
+only nonempty allowlists enter canonical policy and rotate the revision. Same
+`client`/`target`/`request_id` with the same canonical intent returns the
+original job; a changed queue or setting is a conflict. Pending and uncertain
+jobs keep their charge.
 
 ### 5.3.1 Managed job lifecycle: settings, attach, exec/PTY/files, detach
 
@@ -1344,9 +1378,11 @@ Managed submission uses one frozen per-job binding for the whole lifecycle:
   revision), the plan digest/policy revision, the legacy internal
   correlation_token/scheduler_binding identity (derived from the job-name
   token), the canonical settings path and the protected per-job settings
-  mapping in the schema-3/schema-4 `JobRecord` (schema 5 headless/workspace
-  and schema 6 data-mount/attach additions are also readable; older readers
-  reject newer schema 5/6 records fail closed; job directory 0700,
+  mapping in the schema-3/schema-4 `JobRecord` (schema 5 headless/workspace,
+  schema 6 data-mount/attach and schema 7 canonical placement-override
+  additions are also readable; older readers
+  reject newer schema 5/6 records fail closed; schema 7 likewise fails closed
+  on older readers and nonempty placement overrides require schema 7; job directory 0700,
   record/settings files 0600, no secrets). The cluster-side settings file is
   `<storage-root>/<target>/state/jobs/<job_id>/srun-<target>.settings`; its
   protection depends on layout separation, because mode 0600 does not isolate
@@ -1990,8 +2026,12 @@ Capability compatibility and deploy order:
 - Retrieval is an additive capability flag `job_artifacts_v1` on the shipped
   bundle manifest (helper protocol 1, mux protocol 3; the existing `OBSERVE`
   operation accepts additive request fields and returns new artifact
-  list/read and log-paging records). The manifest `bundle_revision` is 4; the
-  helper advertises `job_artifacts_v1` in `--capabilities`. Artifact list/read
+  list/read and log-paging records). The manifest `bundle_revision` is 5
+  (revision 3 added `job_artifacts_v1`, revision 4 added
+  `data_source_create_v1`, revision 5 adds `placement_overrides_v1` and
+  renderer `computemcp-slurm-renderer-v3`); the helper advertises
+  `job_artifacts_v1`, `data_source_create_v1` and `placement_overrides_v1` in
+  `--capabilities`. Artifact list/read
   responses use
   `computemcp-slurm-artifact-list-v1` and
   `computemcp-slurm-artifact-read-v1`; paged logs keep
@@ -1999,11 +2039,11 @@ Capability compatibility and deploy order:
   the manifest `parser_versions` mapping.
 - Upgrade the gateway first, then deploy the bundle. An old gateway rejects
   the unknown `job_artifacts_v1` manifest key fail-closed and reports the
-  helper unavailable; never rely on it ignoring the key. Bundle revision 4
-  also adds capability `data_source_create_v1` and typed operation
-  `DATA_CREATE_SOURCE` (remote cost 0) for pending-request approval of a
-  missing source; an old gateway rejects the unknown manifest key or operation
-  fail-closed, while a new gateway reading an old deployed manifest treats
+  helper unavailable; never rely on it ignoring the key. Revision 4 added
+  capability `data_source_create_v1` and typed operation `DATA_CREATE_SOURCE`
+  (remote cost 0) for pending-request approval of a missing source; revision 5
+  adds `placement_overrides_v1` and renderer `computemcp-slurm-renderer-v3`;
+  an old gateway rejects unknown manifest keys or operations fail-closed, while a new gateway reading an old deployed manifest treats
   `data_source_create_v1` as false and fails approval of a missing path closed
   with `data_capability_missing` or an unsupported capability error without
   affecting existing probe, grant or runtime behavior. A new gateway reading
@@ -2015,8 +2055,9 @@ Capability compatibility and deploy order:
   `code="unsupported_capability"` for paged logs post-dispatch). There is no
   silent fallback and no auto-redeploy bypass; the bundle content digest
   triggers redeploy of the changed bundle on the next connect. Deployed
-  revision 2 remains readable: `bundle_revision` 4 signals the capability
-  additions and has no functional equality gate.
+  revision 2 remains readable: `bundle_revision` 5 signals the capability
+  additions (including `placement_overrides_v1` and renderer v3) and has no
+  functional equality gate.
 
 Retrieval response and helper bounds stay below the existing limits: helper
 request 65536 bytes and response 256 KiB; gateway response 262144 bytes with
@@ -2408,7 +2449,7 @@ creation path requires helper/manifest capability `data_source_create_v1` and
 operation `DATA_CREATE_SOURCE`; old deployed helpers, manifests and mux peers
 remain parseable but approval of a missing path fails closed with
 `data_capability_missing` or an unsupported capability error and requires
-redeploy. Deploy the gateway before bundle revision 4 because an old gateway
+redeploy. Deploy the gateway before bundle revision 5 because an old gateway
 rejects the unknown manifest key or operation fail-closed. The final source
 directory may be owned by another user and accessed through group/other
 permissions or ACLs (workspace owner-only restrictions do not apply). Intermediate ancestors may
@@ -2560,7 +2601,8 @@ included in submission idempotency and deployment fingerprints. Same
 the same selection. Job records use schema 6 fields `data_handles`,
 `data_mounts`, `data_audience`, `data_audience_grants`, `data_plan_digest`,
 `data_attached_clients` and `data_activated_at`; schema 3/4/5 records remain
-readable with empty data.
+readable with empty data, and schema 7 adds canonical placement overrides
+(`placement_overrides` rejected when nonempty under schema 3/4/5/6).
 Workspace behavior is preserved and data destinations may not overlap
 `/computemcp/workspace` or a writable alias of a selected `ro` source.
 Headless `cwd` validation admits selected mount destination subtrees without
@@ -2838,7 +2880,7 @@ New commands and flags:
 | `target-sbatch-test TARGET` | draft form `--draft-id ID --revision REV`; queue form `--queue Q`, v2 `--environment E`, `--walltime`, `--set K=V`; `--timeout` | Calls the dedicated `/sbatch-test` route. Exit code 0 only when `status == "passed"`; other completed results print structured JSON and exit 1. Mixed selectors exit 2 locally. |
 | `target-shared TARGET` | `--environment E`, `--set`, `--root-mode`, `--clean-home`, `--dry-run`; pins the fixed shared queue/default environment | `--dry-run` sends `kind = "shared"` on managed targets. No `--preset` flag. |
 | `target-sbatch TARGET` | adds `--queue Q`, v2 `--environment E`, `--walltime` to existing `--set`, `--root-mode`, `--clean-home`, `--request-id`, `--dry-run`, `--timeout`; a granted v2 preset alias is accepted for private preview/submit; there is no `--preset` flag | `--dry-run` still calls only `/preview` and is strictly offline. `--set gpus-per-node=0` is structurally valid for CPU-only presets; the gateway decides preset lock equality and range bounds. Repeated or conflicting `--set` keys are rejected locally. Managed submission uses `/sbatch` and requires an open route. |
-| `job-diagnose JOB_ID` | `--environment E` | Calls `POST /v1/jobs/{job_id}/diagnose` for an owned managed job; `--environment` matches readable schema-3, 4, 5 or 6 records. Schema-4 alias diagnosis requires current direct visibility or an active preset grant; revoked/no-grant callers receive the hidden 404. An operator/admin with `admin = true` (full target/queue/environment access across configured targets) may diagnose a revoked owner's job. |
+| `job-diagnose JOB_ID` | `--environment E` | Calls `POST /v1/jobs/{job_id}/diagnose` for an owned managed job; `--environment` matches readable schema-3, 4, 5, 6 or 7 records. Schema-4 alias diagnosis requires current direct visibility or an active preset grant; revoked/no-grant callers receive the hidden 404. An operator/admin with `admin = true` (full target/queue/environment access across configured targets) may diagnose a revoked owner's job. |
 | `draft-export DRAFT_ID` | `--revision`, `--owner`, `--state-dir`, `--output-dir` | Local operator export of full artifacts from the draft store; no gateway call. |
 | `installer-preview CONFIG` | `--fragment FILE`, `--target NAME`, `--include-entry`, `--expected-revision`, `--expected-digest`, `--redacted` | Local read-only preview using the real loader. |
 | `installer-apply CONFIG` | same plus required `--expected-revision`, `--confirm-digest` | Explicit local apply with shared config lock, backups, owner-preserving writes and rollback; missing/empty `--expected-revision` fails `expected_revision_required`, busy lock fails `lock_busy`, and failed rollback retains referenced fragments/backups. |
@@ -3151,7 +3193,7 @@ Pool charging and recovery:
   (`min(limits.nodes, allocation.max-nodes)` and the effective per-node caps).
   Locked preset grants add an active `(client, alias)` counter bounded by the
   grant `max-jobs` (`preset_quota_exceeded`, 409), keyed by physical target and
-  counting schema 4, 5 and 6 records only, so old-target jobs do not consume a
+  counting schema 4, 5, 6 and 7 records only, so old-target jobs do not consume a
   retargeted alias grant and unsent old-target intents fail dispatch recheck;
   target, queue, environment and pool counters remain physical and direct jobs
   and all aliases compete for them. Owner visibility and cleanup use stored
@@ -3203,6 +3245,24 @@ gateway resolves an authenticated client, target, queue, walltime and typed
 overrides into one immutable plan, verifies final rendered flags against the
 plan, and uses the same resolver and renderer across preview, submission,
 shared creation, draft validation and configured queue tests.
+
+Placement overrides (`constraint`, `exclude`, `nodelist`) cannot escape
+operator authority or queue policy: they are denied unless the selected queue's
+closed `placement` allowlist explicitly approves every referenced atom/node,
+they are rejected on shared jobs, preset aliases, drafts and queue tests,
+cannot set partition/account/QoS/time/resources/mode or enter `srun`, cannot
+replace an operator stage constraint (only native-syntax AND composition),
+reject same-option operator `exclude`/`nodelist` conflicts, and are bounded and
+grammar-checked against native Slurm hostlist/feature-expression syntax.
+Operator stage `constraint` values must be strings and malformed legacy forms
+are rejected at config load; AND-composed agent expressions include the
+wrapper in the 512-byte/16-level bound and combined overflows fail with
+explicit combined-limit errors. The
+renderer revision (`computemcp-slurm-renderer-v3`) and helper capability
+`placement_overrides_v1` gate dispatch; effective placement options are frozen
+into argv/stages/digests and verified by the helper against plan constraints and
+frozen settings, and an old deployed helper fails closed with
+`unsupported_capability`.
 
 Config v2 targets reject raw or nested `parameters`, `sbatch_script`, `wrap`,
 arbitrary scheduler options, scheduler environment overrides and conflicting
@@ -3320,8 +3380,8 @@ a denied managed request.
   rejected; TEST_ONLY is never downgraded to submit. The remote mux helper
   executes only the fixed sibling operations helper, never a shell or generic
   exec.
-- The bundle ships and validates `bundle-manifest.json` (bundle revision 4,
-  helper protocol 1, renderer `computemcp-slurm-renderer-v2`, parser version
+- The bundle ships and validates `bundle-manifest.json` (bundle revision 5,
+  helper protocol 1, renderer `computemcp-slurm-renderer-v3`, parser version
   `computemcp-slurm-ops-parser-v5`, `parser_versions` for
   `sinfo-delimited-v2`, `squeue-delimited-v4`, `sacct-delimited-v3`,
   `sacctmgr-delimited-v1`, `squeue-binding-v4`, `sacct-binding-v4` and
@@ -3578,7 +3638,7 @@ sanitization transforms raw bytes; paging completeness comes from raw
 | Headless artifact and log retrieval | Artifact list limit 1..100 default 50; bounded streaming scan cap 5000 entries; recursion depth cap 8; relative paths <= 1024 UTF-8 bytes and each component <= 255 bytes; canonical base64url cursor <= 4096 chars; artifact read page 1..65536 default 65536; log paging `offset` >= 0 raw bytes and `limit` 4..32768 default 32768; bounded ANSI CSI sequence cap 1024 bytes, so a raw log page is at most `limit + 1024` bytes only to complete a CSI sequence starting at the page offset; log page text <= 65536 chars; helper request 65536 / response 256 KiB / gateway response 262144 bytes with `ensure_ascii=False` (overflow `response_too_large` 503); `sha256` and `artifact_version` are 64 lowercase hex; download validates constant size, contiguous offsets, page checksum/version, progress and final total size; current-bytes only, no snapshot/TTL/gateway copy/retention cleanup |
 | Draft store | `<state-root>/drafts/`, directory 0700, files 0600 |
 | Data directory grants | `<state-root>/data/` (`requests/`, `resources/`, `grants/`, `identities.json`, `activation/`, `tx/`, `.lock`, `.cursor_key`); record schema `schema_version = 1`; 32 pending requests cap per client/target (`rate_limited` 422); list limit 1..200 default 50; regex pattern <= 256 chars and <= 50000 scanned records; cursor <= 4096 chars bound to principal/filter/sort (`invalid_cursor` 400); 32 unique handles per job, sorted normalized; plan digest `sha256:<64hex>` (private includes full mount spec; shared uses client-independent mount facts and audience, excluding per-client grant IDs/revisions); helper-validated plan digest with missing/malformed/mismatch fail-closed for nonempty selections; `ACTIVATION_WINDOW_SECONDS = 60`; `COMPUTEMCP_DATA_ACTIVATION_TIMEOUT` default 600 s range 1..3600 s; paths <= 1024 UTF-8 bytes and bind-safe (no `,`/`:`); no expiry in v1 (`expires_at: null`); no bulk approve/revoke or hard delete; no TOML keys |
-| Managed job binding | Readable `jobs/<job_id>/job.json` records are schema 3 (frozen rendered argv/script digest, `settings`, `settings_path`, legacy internal correlation_token/scheduler_binding identity derived from the non-secret job-name token for new records, plus additive `revision`, readiness/auth, `dispatch_lease` with unique `dispatch_owner` and binding fields), schema 4 (locked-preset selector/alias/binding lock digests/parent chain), schema 5 (headless/workspace fields) and schema 6 (data-mount selection/shared attach ledger); schema 1/2 records are rejected. All readable schemas require non-empty legacy internal `correlation_token` and matching `scheduler_binding`; schema-4+ preset records also require consistent `requested_selectors.target` and deployment identity target/deployment_id/queue/environment/partition metadata; older readers reject newer schema 5/6 records fail closed. Job directory 0700, files 0600. Cluster-side settings are `<storage-root>/<target>/state/jobs/<job_id>/srun-<target>.settings`, mode 0600, bound into the trusted batch script. Records without a `dispatch_lease` key retain a 300 s crash-recovery grace after numeric `authorized_at` (or stay in flight until resolved when no timestamp exists). Durable locks use a persistent flock guard with token/inode fencing and lease auto-renew while held; `detached` is an additive public substate (`detached: true` while state stays ready); a same-host live pid stays authoritative after lease expiry; stale `.tmp-*` publication dirs older than 1 h are pruned; corrupt-state errors carry surviving target/pool scope |
+| Managed job binding | Readable `jobs/<job_id>/job.json` records are schema 3 (frozen rendered argv/script digest, `settings`, `settings_path`, legacy internal correlation_token/scheduler_binding identity derived from the non-secret job-name token for new records, plus additive `revision`, readiness/auth, `dispatch_lease` with unique `dispatch_owner` and binding fields), schema 4 (locked-preset selector/alias/binding lock digests/parent chain), schema 5 (headless/workspace fields), schema 6 (data-mount selection/shared attach ledger) and schema 7 (canonical placement overrides); schema 1/2 records are rejected. All readable schemas require non-empty legacy internal `correlation_token` and matching `scheduler_binding`; schema-4+ preset records also require consistent `requested_selectors.target` and deployment identity target/deployment_id/queue/environment/partition metadata; older readers reject newer schema 5/6 records fail closed; schema 7 likewise fails closed on older readers and nonempty placement overrides require schema 7. Job directory 0700, files 0600. Cluster-side settings are `<storage-root>/<target>/state/jobs/<job_id>/srun-<target>.settings`, mode 0600, bound into the trusted batch script. Records without a `dispatch_lease` key retain a 300 s crash-recovery grace after numeric `authorized_at` (or stay in flight until resolved when no timestamp exists). Durable locks use a persistent flock guard with token/inode fencing and lease auto-renew while held; `detached` is an additive public substate (`detached: true` while state stays ready); a same-host live pid stays authoritative after lease expiry; stale `.tmp-*` publication dirs older than 1 h are pruned; corrupt-state errors carry surviving target/pool scope |
 | Scheduler row/parser bounds | Parser version `computemcp-slurm-ops-parser-v5`; squeue and squeue-binding projections use the `0x1F` delimiter; `parser_versions` are `sinfo-delimited-v2`, `squeue-delimited-v4`, `sacct-delimited-v3`, `sacctmgr-delimited-v1`, `squeue-binding-v4`, `sacct-binding-v4`, `sbatch-delimited-v1`; `INSPECT` uses `sinfo -a` and `squeue --all` so hidden partitions/states remain visible; configured `cluster_id` scopes accounting/`own_associations` only, while `jobs`/diagnose use only an unambiguous observed record cluster and discovery/partitions stay unscoped; nodelists bounded at 512 bytes, 64 comma groups, 64 range items, 18-digit endpoints, never expanded; partition lists bounded at 16 entries; squeue comments bounded at 256 characters without control characters; malformed ordinary rows isolated with at most 64 skips and 10 warnings while managed rows fail closed; all-malformed/over-limit pages and conflicting duplicates fail closed; `sinfo -N` partition node counts derive from distinct accepted rows; `ALLOCATED+`/`ALLOC+` and node-state suffix flags (`-` planned and `?` degraded remain available) normalized; blank `MaxNodes` becomes unlimited; `TZ=UTC` fixed for scheduler children; known-ID accounting uses exact `-j` user/cluster with no lookback, while no-ID binding recovery uses `accounting-lookback-seconds` default 86400 (range 1..2592000) |
 | Mux typed timeouts | Validated `timeout_s` honored for every typed operation; managed lifecycle default (including OBSERVE/CANCEL) 900 s helper budget plus 905 s gateway client deadline, one-query operations 15 s; transport fallback uses `timeout_s + 5` capped at 7205 s or 905 s when absent; explicit bound 7200 s plus 5 s grace (max 7205 s) |
 | Node memory and manual options | `node.memory` at target and queue scope is a non-empty memory string (bare TOML integer rejected); manual option scalars are string, integer or bool and arrays contain only strings/integers; floats, tables, dates, `null` and bool/float arrays fail at load and render |
@@ -3588,9 +3648,9 @@ sanitization transforms raw bytes; paging completeness comes from raw
 | Config v2 queue `max-jobs` | Inherits target cap when omitted; effective `min(queue, target)`; positive value requires environments and a non-stub queue |
 | Config v2 `environment-limits` | Optional non-negative target-wide private cap across queues; grants no access |
 | Queue limits | Nested `limits.nodes`/`limits.time` mandatory; optional `gpus-per-node`/`cpus-per-node`/`mem-per-node` derive from resolved node when omitted and pin when explicit; `default-time <= limits.time`; effective max nodes `min(limits.nodes, allocation.max-nodes)`; flat/sibling forms and mixed spellings rejected |
-| Config v2 presets | Closed 9-path leaf registry; single parent; forward references; depth 16 definitions inclusive; explicit `max-jobs` grant (only key) within target ceiling; physical access anchor required; slot usage counts schema 4, 5 and 6 records on the planned physical target only; alias authorization precedes body parsing on private preview/submit; `preset_locked` 422 with path/reason; `preset_quota_exceeded` 409; no helper/mux/bundle protocol change |
+| Config v2 presets | Closed 9-path leaf registry; single parent; forward references; depth 16 definitions inclusive; explicit `max-jobs` grant (only key) within target ceiling; physical access anchor required; slot usage counts schema 4, 5, 6 and 7 records on the planned physical target only; alias authorization precedes body parsing on private preview/submit; `preset_locked` 422 with path/reason; `preset_quota_exceeded` 409; no helper/mux/bundle protocol change |
 | Admin and native access | `admin = true` explicit, never implied by wildcard; authorizes admin routes and synthesizes full target/queue/environment and private-job access across configured targets, bypassing client-level slot/resource-limit ceilings while site/pool caps still apply; enrollment cannot elevate; `native_access` strict boolean default false, rejected with container/bundle/provision_command and all Slurm targets |
-| Draft/test/deployment | Drafts use an advisory per-principal index (list reconciles valid untracked records and prunes expired orphans), 3600 s prune grace, cross-draft rolling attempt ledger with global `[drafts]` inheritance, `@site-default` sentinel matching, admin confirmation for client-proposed associations, and explicit state root; draft source revision digests all render-affecting target inputs (credentials/host-key settings, connect/auth/node_info/timeout/command modes and commands, transport/container/bundle/slurm stages, recipes and queue-environment build revisions, limits/names/scalars) so rotating a client key blocks stale export/install; root `/` overlaps every absolute path; clean SIF digest `sha256:` + 64 hex; canonical job records use schema 3/4/5/6 and schema 1/2 records are rejected; deployment identity includes `container.host_home` and target `clean_home` (rotation conflicts with active shared reuse; prior identities lacking them fail closed); preview quota fails closed on uncharged active records and mismatched pool membership; state/deploy path overlap with homes or each other is rejected at load/layout and deploy-dir cannot be root `/`; draft installer preserves config owner UID/GID and validates root/include ownership and no group/world-write; state/draft dirs 0700 and files 0600 |
+| Draft/test/deployment | Drafts use an advisory per-principal index (list reconciles valid untracked records and prunes expired orphans), 3600 s prune grace, cross-draft rolling attempt ledger with global `[drafts]` inheritance, `@site-default` sentinel matching, admin confirmation for client-proposed associations, and explicit state root; draft source revision digests all render-affecting target inputs (credentials/host-key settings, connect/auth/node_info/timeout/command modes and commands, transport/container/bundle/slurm stages, recipes and queue-environment build revisions, limits/names/scalars plus nonempty queue placement allowlists) so rotating a client key or placement allowlist blocks stale export/install; root `/` overlaps every absolute path; clean SIF digest `sha256:` + 64 hex; canonical job records use schema 3/4/5/6/7 and schema 1/2 records are rejected; deployment identity includes `container.host_home` and target `clean_home` (rotation conflicts with active shared reuse; prior identities lacking them fail closed); preview quota fails closed on uncharged active records and mismatched pool membership; state/deploy path overlap with homes or each other is rejected at load/layout and deploy-dir cannot be root `/`; draft installer preserves config owner UID/GID and validates root/include ownership and no group/world-write; state/draft dirs 0700 and files 0600 |
 
 ## 11. Compatibility and clean start
 
@@ -3629,16 +3689,24 @@ Rollout sequence:
 8. Deployment identities include `container.host_home` and target
    `clean_home`; rotating either requires replacing an active shared job, and
    prior frozen identities without those fields fail closed for shared reuse.
-9. For headless artifact and full-log retrieval, or pending-request approval of
-   a missing source, upgrade the gateway first and then deploy bundle revision
-   4 with `job_artifacts_v1` and `data_source_create_v1`; an old gateway
-   rejects the unknown manifest key or `DATA_CREATE_SOURCE` operation
+9. For headless artifact and full-log retrieval, pending-request approval of
+   a missing source, or queue-gated placement overrides, upgrade the gateway
+   first and then deploy bundle revision 5 with `job_artifacts_v1`,
+   `data_source_create_v1` and `placement_overrides_v1` (renderer v3); an old
+   gateway rejects unknown manifest keys or the `DATA_CREATE_SOURCE` operation
    fail-closed and reports the helper unavailable, while a new gateway against
    an old deployed manifest returns 409 `unsupported_capability` for artifacts
    and paged logs, fails missing-source approval closed with
    `data_capability_missing`/unsupported capability, and keeps legacy logs,
    `OBSERVE`, `SUBMIT` and existing-source approvals working. The changed
    bundle content digest triggers redeploy on the next connect.
+10. Before downgrading a gateway that persisted nonempty placement overrides,
+    drain or finish schema-7 placement jobs; older readers reject schema 7
+    fail closed. Correct non-string or malformed operator stage `constraint`
+    values (`a,,b`, `^`) before reloading under the stricter loader. Configs
+    without a nonempty placement allowlist keep their canonical policy section
+    omitted and do not rotate policy revisions; opted-in allowlists rotate as
+    documented above.
 
 Rejected and unsupported forms:
 
@@ -3670,8 +3738,9 @@ Rejected and unsupported forms:
   `source_identity`/`source_identity_verified`, `build_setup_digest`,
   `build_helper_revision` and `build-revision`; mixed/partial build settings
   fail closed; helper protocol 1, renderer
-  `computemcp-slurm-renderer-v2`, bundle revision 4 and capabilities
-  `job_artifacts_v1` and `data_source_create_v1` are current. An older deployed
+  `computemcp-slurm-renderer-v3`, bundle revision 5 and capabilities
+  `job_artifacts_v1`, `data_source_create_v1` and `placement_overrides_v1` are
+  current. An older deployed
   manifest remains accepted for existing operations, but artifact and
   log-paging retrieval without `job_artifacts_v1` and missing-source approval
   without `data_source_create_v1` fail closed with 409 `unsupported_capability`
@@ -3694,7 +3763,9 @@ Data-mount compatibility: existing jobs without `data_handles` retain empty
 mounts and baseline startup with no activation gate. Job record schema 6 adds
 frozen `data_handles`/`data_mounts`/`data_audience`/`data_plan_digest`/
 `data_attached_clients`/`data_activated_at`; schema 3/4/5 records remain
-readable with empty data. Older gateway readers reject schema-6 records fail
+readable with empty data. Schema 7 adds canonical placement overrides with
+nonempty overrides rejected under schema 3/4/5/6; older gateway readers reject
+schema-7 records fail closed. Older gateway readers reject schema-6 records fail
 closed, and helpers without `data_mounts_v1` reject nonempty mount payloads
 and unknown `DATA_PROBE`/`DATA_ACTIVATE` operations, while helpers without
 `data_source_create_v1` reject unknown `DATA_CREATE_SOURCE`; the gateway sends
@@ -3707,6 +3778,22 @@ jobs before downgrading, and keep `<state-root>/data/` intact across
 restart/reload. Persisted grants survive restart but client removal tombstones
 generations; token rotation preserves grants. Historical approved requests
 remain distinct from active/revoked grants.
+
+Placement-override compatibility: queues with an absent or empty placement
+allowlist omit the canonical `placement` section, so their policy revision and
+existing durable-record reconstruction stay unchanged on upgrade; opted-in
+queues with nonempty allowlists enter canonical policy and rotate the policy
+revision. Nonempty agent `placement_overrides` persist only in schema-7 job
+records (schema 3/4/5/6 reject them and older readers reject schema 7 fail
+closed); drain or finish schema-7 placement jobs before downgrading. Draft
+`source_revision` and target fragments include nonempty queue placement
+allowlists, so allowlist changes rotate revisions and fragments preserve them.
+Operator stage `constraint` loading is stricter: non-string values and
+malformed expressions such as `a,,b` or `^` fail config load and must be
+fixed before reload. Queue placement requires the gateway-first bundle
+revision 5 upgrade and renderer `computemcp-slurm-renderer-v3`; an old deployed
+manifest fails capability/renderer negotiation and placement dispatch fails
+closed with `unsupported_capability`.
 
 ## 12. Rollback
 
@@ -4100,7 +4187,7 @@ migration tool. The full schema and examples are in
 | Resource pool caps | On a referenced pool, `.partitions.<physical>` caps must name a partition used by a canonical queue or stub on that pool; unused or unknown caps fail load; unreferenced pools keep caps. |
 | Allocation defaults | queue defaults -> local environment `nodes`/`gpus-per-node`/`cpus-per-node`/`mem-per-node` -> typed request overrides; walltime request -> environment -> queue default; full/exclusive multi-node clears queue/environment partial defaults. |
 | Queue limits | nested `T.queues.<alias>.limits` with mandatory `nodes`/`time`; optional per-node caps derive from resolved node when omitted (tracking hardware) or pin when explicit; `default-time` stays on queue and must be `<= limits.time`; effective max nodes `min(limits.nodes, allocation.max-nodes)`; flat/sibling forms rejected; config writers emit nested only. |
-| Locked target presets | `[presets.<alias>]` closed 9-path leaf registry, single-parent inheritance depth 16 inclusive, physical target immutable, optional queue/environment, request locks only; `[clients.<id>.presets.<alias>]` requires physical anchor and `max-jobs` only; fixed pairs independent of direct queue grants, open pairs intersect direct authorization with load-time validated candidate pairs, invalid candidates are excluded from discovery and return `not_found`; alias selectors private preview/submit only and authorized before body validation so ungranted aliases return the same 404; preset slots count schema 4, 5 and 6 records on the planned physical target; preview quota fails closed on uncharged active records and mismatched pool membership; `preset_locked` 422 path/reason vs `plan_invalid`, `preset_quota_exceeded` 409; no helper/mux protocol change. |
+| Locked target presets | `[presets.<alias>]` closed 9-path leaf registry, single-parent inheritance depth 16 inclusive, physical target immutable, optional queue/environment, request locks only; `[clients.<id>.presets.<alias>]` requires physical anchor and `max-jobs` only; fixed pairs independent of direct queue grants, open pairs intersect direct authorization with load-time validated candidate pairs, invalid candidates are excluded from discovery and return `not_found`; alias selectors private preview/submit only and authorized before body validation so ungranted aliases return the same 404; preset slots count schema 4, 5, 6 and 7 records on the planned physical target; preview quota fails closed on uncharged active records and mismatched pool membership; `preset_locked` 422 path/reason vs `plan_invalid`, `preset_quota_exceeded` 409; no helper/mux protocol change. |
 | Discovery and test policy | discovery fields live in `T.slurm.inspect.fields`; test policy lives in `Q.test` per queue/stub; inspection, draft and discovery capabilities require at least one visible queue, so anchor-only and alias-only clients advertise no inspection. |
 | Client policy | `clients.<id>.access.<target>` and `.queues.<alias>` trees; optional `environment-limits`; `resource_limits` retained; explicit `admin = true` authorizes admin routes and synthesizes full target/queue/environment/private-job access across configured targets, bypassing client-level slot/resource-limit ceilings while site/pool caps still apply; `presets.<alias>` grants; enrollment never elevates admin or aliases; no wildcards or v1 grant lists. |
 | Stubs | empty/subset `{partition, test}` queue tables; two distinct empty entries (target partition registration vs client discovery grant); no implicit defaults, allocation, env, shared or submission; promotion grants no rights. |
@@ -4111,7 +4198,7 @@ migration tool. The full schema and examples are in
 | Host trust | queue-local env pin only; target `host_key_check` defaults to `off` and newly admitted pinless jobs freeze that opt-out in their deployment identity while an explicit env pin always wins; explicit `on`/`accept-new` missing pins fail closed; accept-new writes only the declaring `Q.environments.E` table; operator enrollment via gateway API; config enrollment alone does not bind an existing pinless job, and the operator-only atomic one-time `Gateway.adopt_pending_job_host_key` (no HTTP/CLI/MCP) binds that exact pending deployment; adoption and per-job dial/attach require configured route-cluster match (`cluster_mismatch` otherwise); pending-trust drafts omit pin/hooks/secrets; later policy reloads never relax existing frozen jobs. |
 | Native host access | explicit `native_access = true` required for containerless non-Slurm targets; conflicts with container/bundle/provision_command; rejected for Slurm; connect warns; managed Slurm with runnable queues requires container/image and rejects `native_access`; a pure discovery-only minimal stub may omit the container only with an explicit bundle deploy-dir for helper inspection; wizard keeps container defaults and opts in explicitly when declined. |
 | Selectors and CLI | granted preset alias works in the existing `target` selector for private preview/submit; no `--preset` flag, MCP `preset` argument or raw preset markers; `--environment` exists on sbatch/shared/sbatch-test/draft/slurm-inspect/job-diagnose and MCP six tools and shim views. |
-| Freeze/persistence | canonical schema-3 records freeze environment/deployment identity, requested selectors and recipe revision plus additive revision/CAS, auth/readiness, dispatch lease with `dispatch_owner` and binding fields; schema-4 preset records add selector/alias/binding/lock/parent chain and fail closed on old readers; durable store locks use a persistent flock guard with token/inode fencing and live-local-pid authority after lease expiry; running jobs never re-resolve defaults; readiness exposes `scheduler_running`/`endpoint_published`/`authenticated_ready`; schema 1/2 records are rejected. |
+| Freeze/persistence | canonical schema-3 records freeze environment/deployment identity, requested selectors and recipe revision plus additive revision/CAS, auth/readiness, dispatch lease with `dispatch_owner` and binding fields; schema-4 preset records add selector/alias/binding/lock/parent chain and fail closed on old readers; schema-7 records add canonical placement overrides and fail closed on old readers; durable store locks use a persistent flock guard with token/inode fencing and live-local-pid authority after lease expiry; running jobs never re-resolve defaults; readiness exposes `scheduler_running`/`endpoint_published`/`authenticated_ready`; schema 1/2 records are rejected. |
 | Rollback | stop new admissions/probes, reconcile/drain schema-3/v2 intents, restore compatible config/clients only when survivors are compatible, keep observation/cleanup available; deploy gateway before preset/nested configs; never delete deployment dirs/old generations/schema-4+ preset records or restore quota over stale jobs or incomplete-scan zero usage. |
 
 CLI/MCP/HTTP additions:

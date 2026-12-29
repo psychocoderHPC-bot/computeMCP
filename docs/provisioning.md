@@ -257,14 +257,14 @@ unproven and keep the charged uncertain record with its scheduler id/cluster
 until reconcile/operator action.
 Closed direct/mux routes report `route_not_connected`; missing manifests,
 tools or deploy layout report `operator_action_required`. The manifest pins helper
-protocol 1, renderer revision `computemcp-slurm-renderer-v2`, parser version
+protocol 1, renderer revision `computemcp-slurm-renderer-v3`, parser version
 `computemcp-slurm-ops-parser-v5` with per-scheduler `parser_versions`
 (including `squeue-delimited-v4`, `sacct-delimited-v3` and
-`sinfo-delimited-v2`), `inspect_kinds`, bundle revision 4, and additive capabilities
+`sinfo-delimited-v2`), `inspect_kinds`, bundle revision 5, and additive capabilities
 `environment_support`, `job_name_binding_v1`, `stdout_stderr_separated`,
 `test_only_estimate`, `build_manifest_v2`, `headless_jobs_v1`,
 `target_workspace_v1`, `data_mounts_v1`, `job_artifacts_v1` and
-`data_source_create_v1`; its operation list adds `DATA_CREATE_SOURCE` at
+`data_source_create_v1` and `placement_overrides_v1`; its operation list adds `DATA_CREATE_SOURCE` at
 remote cost 0 for pending-request approval of a missing single-level source. It
 participates in the bundle content digest so an upgraded bundle is redeployed
 on the next connect. Deploy the gateway before deploying this bundle revision:

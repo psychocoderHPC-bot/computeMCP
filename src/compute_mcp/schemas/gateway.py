@@ -267,6 +267,9 @@ class ManagedOverrides(_AliasedRequest):
     cpus_per_node: ScalarValue = Field(default=None, alias="cpus-per-node")
     mem_per_node: ScalarValue = Field(default=None, alias="mem-per-node")
     mode: ScalarValue = Field(default=None)
+    constraint: ScalarValue = Field(default=None)
+    exclude: ScalarValue = Field(default=None)
+    nodelist: ScalarValue = Field(default=None)
 
 
 class ManagedParameters(ClosedRequest):

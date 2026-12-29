@@ -293,7 +293,13 @@ computeMCP_job_start(target, kind="private", queue="long", walltime="01:00:00",
 ```
 
 - Only typed overrides are accepted: `nodes`, `gpus-per-node`, `cpus-per-node`,
-  `mem-per-node`, `mode`. Never pass account, QoS, partition, time, scripts or
+  `mem-per-node`, `mode`, plus opt-in queue-gated placement filters
+  `constraint`, `exclude` and `nodelist` (native Slurm feature-expression
+  `&`/`|`/parentheses over approved atoms, and bounded native hostlists with
+  comma names/bracketed ranges; absent queue placement policy denies them;
+  operator-combined expressions include the wrapper in the 512-byte/16-level
+  limit and combined overflows report explicit combined-limit errors).
+  Never pass account, QoS, partition, time, scripts or
   raw scheduler options; they are authority the gateway owns, never agent
   input.
 - Preview is offline and reserves nothing. It returns effective queue,
@@ -415,7 +421,7 @@ Headless private jobs and workspaces:
   `target_workspace_v1`, `job_artifacts_v1` and (for data mounts)
   `data_mounts_v1` and `data_source_create_v1`; missing `job_artifacts_v1`
   fails artifact and log-paging retrieval closed with 409
-  `unsupported_capability` while legacy logs work. Bundle revision is 4;
+  `unsupported_capability` while legacy logs work. Bundle revision is 5;
   deploy the gateway before the bundle (an old gateway rejects the unknown
   manifest key or `DATA_CREATE_SOURCE` operation fail-closed). Old deployed
   manifests report `job_artifacts_v1=false` and `data_source_create_v1=false`;
@@ -658,8 +664,12 @@ computeMCP_job_diagnose(job_id="job-example", environment="development")
   or hooks; these are operator policy or typed gateway overrides (`--root-mode`
   only where the policy allows). `clean` and `fakeroot` are fixed when the
   operator configures them; never ask for a downgrade.
-- Typed overrides remain only `nodes`, `gpus-per-node`, `cpus-per-node`,
-  `mem-per-node`, `mode`; `walltime` is the request duration. Local defaults are
+- Typed overrides remain `nodes`, `gpus-per-node`, `cpus-per-node`,
+  `mem-per-node`, `mode`, plus opt-in queue-gated placement filters
+  `constraint`, `exclude`, `nodelist` (never change partition/account/QoS/time,
+  resources, limits or quotas; sbatch-only; rejected for shared jobs, preset
+  aliases, drafts and queue tests; operator-combined constraint composition
+  counts the wrapper in the 512-byte/16-level bound); `walltime` is the request duration. Local defaults are
   conveniences, not caps or fresh quota. Queue `max-jobs` inherits the target
   cap; `environment-limits` is a target-wide cap across queues. Displayed
   `max-jobs` counts private pending/running/cancelling/uncertain jobs, not
@@ -905,10 +915,12 @@ Rules:
   a job-enabled Slurm target; a non-Slurm target rejects it with `400`
   `'job_id' is only valid on a Slurm job target` rather than silently using its
   container. Older v2-only docs described durable job records as schema 3/4
-  only; the current reader accepts schema 3, 4, 5 and 6 (schema 5 adds
+  only; the current reader accepts schema 3, 4, 5, 6 and 7 (schema 5 adds
   headless/workspace fields, schema 6 adds explicit data-mount selection and
-  shared attach state). Schema 1/2 records fail closed, and older readers
-  reject newer schemas including schema 6 fail closed. On session operations, a supplied `job_id` must match the
+  shared attach state, schema 7 adds canonical agent placement overrides).
+  Schema 1/2 records fail closed, and older readers
+  reject newer schemas including schema 6 fail closed; schema 7 likewise fails
+  closed. On session operations, a supplied `job_id` must match the
   session's job; `computeMCP_sessions(..., job_id=...)` filters the list.
   Every session/PTY operation resolves the live client/config snapshot and
   revalidates current target and queue grants (and job ownership/target for
