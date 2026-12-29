@@ -1286,10 +1286,11 @@ computeMCP_exec(target="myTargetHost", command="cmake --build build -j", cwd="/w
   shell, so they work even when the container sshd does not accept env. For
   private headless Slurm jobs, the same map reaches the run payload and accepts
   module/MPI variables and a validated absolute-directory `PATH` (up to 64
-  entries, 2048 bytes/value, 8192 bytes total); `LD_PRELOAD`, `LD_AUDIT`,
-  `COMPUTEMCP_*` and shell-init keys are rejected. Host module trees are not
-  auto-bound: pass module-derived variables in `env` and ensure binaries/libs
-  exist in the image, workspace or data mounts.
+  entries, 2048 bytes/value, 8192 bytes total); policy rejects `LD_PRELOAD`,
+  `LD_AUDIT`, `COMPUTEMCP_*` and shell-init keys, while launchers also strip
+  container/fakeroot keys (`FAKEROOT*`, `FAKED_MODE`, marker). Host module
+  trees are not auto-bound: pass module-derived variables in `env` and ensure
+  binaries/libs exist in the image, workspace or data mounts.
 - `stdin` pipes text to the command's standard input.
 - `timeout` is in seconds; use it for commands that may hang.
 - For anything that may run for minutes (builds, tests, debuggers, servers),
@@ -1529,17 +1530,28 @@ first, then existing vendor bin directories (`/usr/local/cuda/bin`,
 `/usr/local/cuda-*/bin`, `/usr/local/nvidia/bin`, `/opt/rocm/bin`, oneAPI bin
 dirs or `$ONEAPI_ROOT`), then the base container `PATH` and fixed system
 directories. Docker/Podman headless runs apply the same `LD_LIBRARY_PATH` and
-`PATH` merge and load-strip rules before their clean `env -i` exec, and
-Docker/Podman interactive containers forward the same device visibility
-variables as Apptainer. Headless env maps can forward host module-system/MPI
+`PATH` merge and load-strip rules before their clean `env -i` exec, but
+`docker_run` forces a fixed system `PATH=/usr/local/sbin:...`, so their
+wrapper base `PATH` is that fixed PATH (not arbitrary image ENV `PATH`
+entries; Apptainer preserves the image `PATH`). They preserve a base
+container `ONEAPI_ROOT` in the child environment, and explicit `ONEAPI_ROOT`
+values must be absolute normalized paths (no `.`/`..`, `//`, trailing slash,
+colon or control characters); non-normalized values are rejected by policy or
+ignored by launchers. Headless env maps can forward host module-system/MPI
 variables such as `LD_LIBRARY_PATH`, `LIBRARY_PATH`, `CPATH`,
 `CMAKE_PREFIX_PATH`, `PKG_CONFIG_PATH`, `MANPATH`, `MODULEPATH`, `OMPI_*`,
 `PMI_*` and `SLURM_*`, plus a validated colon-separated absolute-directory
-`PATH` (map limits: 64 entries, 2048 bytes/value, 8192 bytes total).
-`LD_PRELOAD`, `LD_AUDIT`, `COMPUTEMCP_*` and shell-init keys remain rejected.
-Host device visibility variables `CUDA_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES`,
-`ROCR_VISIBLE_DEVICES`, `GPU_DEVICE_ORDINAL`, `ZE_AFFINITY_MASK`,
-`ONEAPI_DEVICE_SELECTOR` and `SYCL_DEVICE_FILTER` are forwarded when set.
+`PATH` (map limits: 64 entries, 2048 bytes/value, 8192 bytes total). Policy
+rejects `LD_PRELOAD`, `LD_AUDIT`, `COMPUTEMCP_*` and shell-init keys from user
+env maps; launchers defensively strip those loader keys plus
+container/fakeroot-generated `FAKEROOT*`, `FAKED_MODE` and
+`COMPUTEMCP_SUDO_FAKEROOT_ACTIVE`. Host device visibility variables
+(`CUDA_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES`, `ROCR_VISIBLE_DEVICES`,
+`GPU_DEVICE_ORDINAL`, `ZE_AFFINITY_MASK`, `ONEAPI_DEVICE_SELECTOR`,
+`SYCL_DEVICE_FILTER`) are forwarded when set in headless runs and Apptainer
+interactive starts (`APPTAINERENV_*`); Docker/Podman interactive SSH sessions
+build their environment from sshd and do not inherit these container env
+vars.
 Apptainer passes `--nv` (NVIDIA), `--rocm` (AMD when `/dev/kfd` exists; no
 duplicate device binds) and `/dev/dri` (Intel). GPU runtime libraries and
 tools (CUDA, ROCm, oneAPI) must come from the image, workspace or selected data

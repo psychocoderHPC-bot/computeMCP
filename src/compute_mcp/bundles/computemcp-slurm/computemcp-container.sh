@@ -6392,6 +6392,33 @@ _cmcp_merge_ld_list() {
         _cmcp_merge_ld_entry "$_cmcp_part"
     done
 }
+_cmcp_valid_abs_path() {
+    case "$1" in
+        /*) ;;
+        *) return 1 ;;
+    esac
+    [ "$1" != "/" ] || return 1
+    case "$1" in
+        */|*//*|*:*|*[[:cntrl:]]*) return 1 ;;
+    esac
+    _cmcp_path_rest="${1#/}"
+    while [ -n "$_cmcp_path_rest" ]; do
+        case "$_cmcp_path_rest" in
+            */*)
+                _cmcp_path_seg="${_cmcp_path_rest%%/*}"
+                _cmcp_path_rest="${_cmcp_path_rest#*/}"
+                ;;
+            *)
+                _cmcp_path_seg="$_cmcp_path_rest"
+                _cmcp_path_rest=""
+                ;;
+        esac
+        case "$_cmcp_path_seg" in
+            ''|.|..) return 1 ;;
+        esac
+    done
+    return 0
+}
 _cmcp_merge_ld_list "$CMCP_JOB_LD"
 while IFS= read -r _cmcp_dir; do
     [ -n "$_cmcp_dir" ] || continue
@@ -6400,23 +6427,19 @@ while IFS= read -r _cmcp_dir; do
 done <<EOF_GPU_LIB_DIRS
 $CMCP_GPU_DIRS
 EOF_GPU_LIB_DIRS
-if [ -n "${ONEAPI_ROOT:-}" ]; then
-    case "$ONEAPI_ROOT" in
-        /*)
-            for _cmcp_rel in \
-                compiler/latest/lib \
-                compiler/latest/lib/intel64 \
-                mpi/latest/lib \
-                mpi/latest/lib/release \
-                tbb/latest/lib \
-                mkl/latest/lib; do
-                _cmcp_dir="$ONEAPI_ROOT/$_cmcp_rel"
-                if [ -d "$_cmcp_dir" ]; then
-                    _cmcp_merge_ld_entry "$_cmcp_dir"
-                fi
-            done
-            ;;
-    esac
+if [ -n "${ONEAPI_ROOT:-}" ] && _cmcp_valid_abs_path "$ONEAPI_ROOT"; then
+    for _cmcp_rel in \
+        compiler/latest/lib \
+        compiler/latest/lib/intel64 \
+        mpi/latest/lib \
+        mpi/latest/lib/release \
+        tbb/latest/lib \
+        mkl/latest/lib; do
+        _cmcp_dir="$ONEAPI_ROOT/$_cmcp_rel"
+        if [ -d "$_cmcp_dir" ]; then
+            _cmcp_merge_ld_entry "$_cmcp_dir"
+        fi
+    done
 fi
 _cmcp_merge_ld_list "$CMCP_BASE_LD"
 if [ -n "$CMCP_MERGED_LD" ]; then
@@ -6476,22 +6499,18 @@ while IFS= read -r _cmcp_bin; do
 done <<EOF_GPU_BIN_DIRS
 $CMCP_GPU_BINS
 EOF_GPU_BIN_DIRS
-if [ -n "${ONEAPI_ROOT:-}" ]; then
-    case "$ONEAPI_ROOT" in
-        /*)
-            for _cmcp_rel in \
-                compiler/latest/bin \
-                compiler/latest/linux/bin \
-                mpi/latest/bin \
-                tbb/latest/bin \
-                mkl/latest/bin; do
-                _cmcp_bin="$ONEAPI_ROOT/$_cmcp_rel"
-                if [ -d "$_cmcp_bin" ]; then
-                    _cmcp_merge_path_entry "$_cmcp_bin"
-                fi
-            done
-            ;;
-    esac
+if [ -n "${ONEAPI_ROOT:-}" ] && _cmcp_valid_abs_path "$ONEAPI_ROOT"; then
+    for _cmcp_rel in \
+        compiler/latest/bin \
+        compiler/latest/linux/bin \
+        mpi/latest/bin \
+        tbb/latest/bin \
+        mkl/latest/bin; do
+        _cmcp_bin="$ONEAPI_ROOT/$_cmcp_rel"
+        if [ -d "$_cmcp_bin" ]; then
+            _cmcp_merge_path_entry "$_cmcp_bin"
+        fi
+    done
 fi
 for _cmcp_bin in /usr/local/cuda-*/bin; do
     [ -d "$_cmcp_bin" ] || continue
@@ -7162,8 +7181,9 @@ done < "$ENV_FILE"
 # env -i below discards the container runtime environment, including the
 # NVIDIA/ROCm/oneAPI library path injected for GPU containers.  Rebuild valid
 # LD_LIBRARY_PATH and PATH values from explicit job entries, existing GPU
-# runtime directories and the container base value before the clean
-# environment is applied, and strip forbidden loader/fakeroot variables.
+# runtime directories and the base value (docker_run fixes PATH to the system
+# PATH; the container base LD_LIBRARY_PATH is preserved), strip forbidden
+# loader/fakeroot variables, and preserve a base ONEAPI_ROOT in the child env.
 BASE_LD_LIBRARY_PATH="${LD_LIBRARY_PATH-}"
 BASE_PATH_WRAPPER="${PATH-}"
 MERGED_LD_LIBRARY_PATH=""
@@ -7229,6 +7249,27 @@ merge_wrapper_path_list() {
         merge_wrapper_path_entry "$part"
     done
 }
+valid_wrapper_abs_path() {
+    case "$1" in
+        /*) ;;
+        *) return 1 ;;
+    esac
+    [ "$1" != "/" ] || return 1
+    case "$1" in
+        */|*//*|*:*|*[[:cntrl:]]*) return 1 ;;
+    esac
+    local rest="${1#/}" segment
+    while [ -n "$rest" ]; do
+        case "$rest" in
+            */*) segment="${rest%%/*}"; rest="${rest#*/}" ;;
+            *) segment="$rest"; rest="" ;;
+        esac
+        case "$segment" in
+            ''|.|..) return 1 ;;
+        esac
+    done
+    return 0
+}
 for ENTRY in ${ENV_PAIRS[@]+"${ENV_PAIRS[@]}"}; do
     case "$ENTRY" in
         *=*) KEY="${ENTRY%%=*}"; VALUE="${ENTRY#*=}" ;;
@@ -7264,22 +7305,18 @@ if [ "$JOB_ONEAPI_SET" = 1 ]; then
 else
     ONEAPI_ROOT_FOR_LD="${ONEAPI_ROOT-}"
 fi
-if [ -n "$ONEAPI_ROOT_FOR_LD" ]; then
-    case "$ONEAPI_ROOT_FOR_LD" in
-        /*)
-            for REL in \
-                compiler/latest/lib \
-                compiler/latest/lib/intel64 \
-                mpi/latest/lib \
-                mpi/latest/lib/release \
-                tbb/latest/lib \
-                mkl/latest/lib; do
-                if [ -d "$ONEAPI_ROOT_FOR_LD/$REL" ]; then
-                    merge_ld_entry "$ONEAPI_ROOT_FOR_LD/$REL"
-                fi
-            done
-            ;;
-    esac
+if [ -n "$ONEAPI_ROOT_FOR_LD" ] && valid_wrapper_abs_path "$ONEAPI_ROOT_FOR_LD"; then
+    for REL in \
+        compiler/latest/lib \
+        compiler/latest/lib/intel64 \
+        mpi/latest/lib \
+        mpi/latest/lib/release \
+        tbb/latest/lib \
+        mkl/latest/lib; do
+        if [ -d "$ONEAPI_ROOT_FOR_LD/$REL" ]; then
+            merge_ld_entry "$ONEAPI_ROOT_FOR_LD/$REL"
+        fi
+    done
 fi
 merge_ld_list "$BASE_LD_LIBRARY_PATH"
 merge_wrapper_path_list "$JOB_WRAPPER_PATH"
@@ -7296,21 +7333,17 @@ for DIR in \
     [ -d "$DIR" ] || continue
     merge_wrapper_path_entry "$DIR"
 done
-if [ -n "$ONEAPI_ROOT_FOR_LD" ]; then
-    case "$ONEAPI_ROOT_FOR_LD" in
-        /*)
-            for REL in \
-                compiler/latest/bin \
-                compiler/latest/linux/bin \
-                mpi/latest/bin \
-                tbb/latest/bin \
-                mkl/latest/bin; do
-                if [ -d "$ONEAPI_ROOT_FOR_LD/$REL" ]; then
-                    merge_wrapper_path_entry "$ONEAPI_ROOT_FOR_LD/$REL"
-                fi
-            done
-            ;;
-    esac
+if [ -n "$ONEAPI_ROOT_FOR_LD" ] && valid_wrapper_abs_path "$ONEAPI_ROOT_FOR_LD"; then
+    for REL in \
+        compiler/latest/bin \
+        compiler/latest/linux/bin \
+        mpi/latest/bin \
+        tbb/latest/bin \
+        mkl/latest/bin; do
+        if [ -d "$ONEAPI_ROOT_FOR_LD/$REL" ]; then
+            merge_wrapper_path_entry "$ONEAPI_ROOT_FOR_LD/$REL"
+        fi
+    done
 fi
 merge_wrapper_path_list "$BASE_PATH_WRAPPER"
 merge_wrapper_path_list \
@@ -7331,6 +7364,9 @@ for ENTRY in ${ENV_PAIRS[@]+"${ENV_PAIRS[@]}"}; do
     esac
     FILTERED_ENV_PAIRS+=("$ENTRY")
 done
+if [ "$JOB_ONEAPI_SET" = 0 ] && [ -n "${ONEAPI_ROOT-}" ]; then
+    FILTERED_ENV_PAIRS+=("ONEAPI_ROOT=$ONEAPI_ROOT")
+fi
 if [ -n "$MERGED_LD_LIBRARY_PATH" ]; then
     FILTERED_ENV_PAIRS+=("LD_LIBRARY_PATH=$MERGED_LD_LIBRARY_PATH")
 fi
@@ -7855,12 +7891,6 @@ docker_create_container() {
         --mount "type=bind,src=$HOST_HOME,dst=/home/$SSH_USER$RELABEL"
         --env "AGENT_UID=$AGENT_UID" --env "AGENT_GID=$AGENT_GID"
         --env "SSH_USER=$SSH_USER" --env "CONTAINER_PORT=$CONTAINER_PORT")
-    local VAR
-    for VAR in "${VENDOR_VISIBILITY_VARS[@]}"; do
-        if [[ -v "$VAR" ]]; then
-            ARGS+=(--env "$VAR=${!VAR}")
-        fi
-    done
     if [ "$V2_ENV" = 1 ]; then
         docker_ensure_host_key || return 1
         ARGS+=(--mount "type=bind,src=$IMAGE_DIR/identity,dst=/run/computemcp-identity,readonly")

@@ -4474,18 +4474,22 @@ _RUN_ENV_FORBIDDEN_KEYS = frozenset(
         "LD_AUDIT",
     }
 )
+def _run_env_absolute_path_valid(part: str) -> bool:
+    """Validate one absolute normalized environment path."""
+    if not part or not part.startswith("/") or part == "/" or part.endswith("/"):
+        return False
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in part):
+        return False
+    if ":" in part or "//" in part:
+        return False
+    return not any(segment in (".", "..") for segment in part.split("/")[1:])
+
+
 def _run_env_path_value_valid(value: str) -> bool:
     """Validate a module-derived PATH as absolute, normalized directories."""
-    if not value or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+    if not value:
         return False
-    for part in value.split(":"):
-        if not part.startswith("/") or part == "/" or part.endswith("/"):
-            return False
-        if "//" in part or any(
-            segment in (".", "..") for segment in part.split("/")[1:]
-        ):
-            return False
-    return True
+    return all(_run_env_absolute_path_valid(part) for part in value.split(":"))
 
 
 _LOG_TAIL_BYTES = 32768
@@ -4672,6 +4676,10 @@ def _validate_workspace_and_run_settings(settings, *, data_mounts=None):
                 or "\x00" in value
                 or "\r" in value
                 or (key == "PATH" and not _run_env_path_value_valid(value))
+                or (
+                    key == "ONEAPI_ROOT"
+                    and not _run_env_absolute_path_valid(value)
+                )
             ):
                 raise RequestRejected("invalid_settings")
         cwd = payload.get("cwd")

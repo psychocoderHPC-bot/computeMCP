@@ -2504,14 +2504,67 @@ def test_apptainer_headless_prelude_expands_job_oneapi_root(tmp_path):
     assert parsed["PATH"].split(":")[0] == str(bin_dir)
 
 
-def test_apptainer_headless_prelude_custom_rel_oneapi_root_ignored(tmp_path):
+def test_apptainer_headless_prelude_preserves_base_oneapi_root(tmp_path):
+    oneapi_root = tmp_path / "base-oneapi"
+    lib_dir = oneapi_root / "compiler" / "latest" / "lib"
+    lib_dir.mkdir(parents=True)
+    bin_dir = oneapi_root / "compiler" / "latest" / "bin"
+    bin_dir.mkdir(parents=True)
     result = _run_apptainer_prelude(
         [],
-        ["ONEAPI_ROOT=relative/oneapi"],
+        [],
         ["/usr/bin/env"],
+        base_env={
+            "PATH": "/usr/bin:/bin",
+            "ONEAPI_ROOT": str(oneapi_root),
+        },
     )
     parsed = _env_output(result)
-    assert "LD_LIBRARY_PATH" not in parsed, parsed
+    assert parsed["ONEAPI_ROOT"] == str(oneapi_root)
+    assert str(lib_dir) in parsed["LD_LIBRARY_PATH"].split(":")
+    assert str(bin_dir) in parsed["PATH"].split(":")
+
+
+def test_apptainer_headless_prelude_ignores_non_normalized_oneapi_root(tmp_path):
+    oneapi_root = tmp_path / "oneapi"
+    (oneapi_root / "compiler" / "latest" / "lib").mkdir(parents=True)
+    (oneapi_root / "compiler" / "latest" / "bin").mkdir(parents=True)
+    variants = [
+        "relative/oneapi",
+        f"{oneapi_root}/../{oneapi_root.name}",
+        f"{oneapi_root}//",
+        f"{oneapi_root}/",
+        f"//{str(oneapi_root).lstrip('/')}",
+        f"{oneapi_root}:extra",
+        "/",
+    ]
+    for index, root in enumerate(variants):
+        result = _run_apptainer_prelude(
+            [],
+            [f"ONEAPI_ROOT={root}"],
+            ["/usr/bin/env"],
+            base_env={"PATH": "/usr/bin:/bin"},
+        )
+        parsed = _env_output(result)
+        assert parsed["ONEAPI_ROOT"] == root, (index, root)
+        assert "LD_LIBRARY_PATH" not in parsed, (index, root, parsed)
+        assert "compiler/latest/bin" not in parsed["PATH"], (index, root)
+
+    control_root = tmp_path / "bad\nroot"
+    (control_root / "compiler" / "latest" / "lib").mkdir(parents=True)
+    (control_root / "compiler" / "latest" / "bin").mkdir(parents=True)
+    result = _run_apptainer_prelude(
+        [],
+        [f"ONEAPI_ROOT={control_root}"],
+        [
+            "/bin/sh",
+            "-c",
+            'test -z "${LD_LIBRARY_PATH-}" && '
+            'case "$PATH" in *compiler/latest/bin*) exit 7 ;; esac',
+        ],
+        base_env={"PATH": "/usr/bin:/bin"},
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_gpu_lib_dir_candidates_cover_vendors():

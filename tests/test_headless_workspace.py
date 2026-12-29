@@ -2044,6 +2044,54 @@ def test_policy_rejects_loader_and_shell_init_env_keys():
         "/opt/openmpi/bin:/computemcp/workspace/bin:/usr/bin"
     )
     assert dict(allowed_path.run_env)["OMPI_ALLOW_RUN_AS_ROOT"] == "1"
+    allowed_oneapi = resolve_effective_plan(
+        snapshot,
+        PlanInput(
+            principal="A",
+            target="site",
+            kind="private",
+            queue="q1",
+            environment="dev",
+            request_id="good-oneapi-root",
+            run_mode="headless",
+            run_command=("/bin/true",),
+            run_env={
+                "ONEAPI_ROOT": "/opt/intel/oneapi",
+                "FAKEROOTKEY": "stale",
+                "FAKED_MODE": "1",
+            },
+        ),
+        mode="submit",
+    )
+    assert dict(allowed_oneapi.run_env)["ONEAPI_ROOT"] == "/opt/intel/oneapi"
+    assert dict(allowed_oneapi.run_env)["FAKEROOTKEY"] == "stale"
+    for bad_oneapi in (
+        "relative/oneapi",
+        "/opt/../oneapi",
+        "/opt//intel/oneapi",
+        "/opt/intel/oneapi/",
+        "/opt/intel/oneapi:extra",
+        "/opt/intel/oneapi\n",
+        "/",
+        "",
+    ):
+        with pytest.raises(PolicyError):
+            resolve_effective_plan(
+                snapshot,
+                PlanInput(
+                    principal="A",
+                    target="site",
+                    kind="private",
+                    queue="q1",
+                    environment="dev",
+                    request_id="bad-oneapi-"
+                    + str(abs(hash(bad_oneapi))),
+                    run_mode="headless",
+                    run_command=("/bin/true",),
+                    run_env={"ONEAPI_ROOT": bad_oneapi},
+                ),
+                mode="submit",
+            )
     for bad_path in (
         "relative/bin",
         "/opt/openmpi/bin:",
@@ -2135,6 +2183,37 @@ def test_helper_rejects_loader_env_and_bundle_dir_overlap():
                     "version": 1,
                     "argv": ["/bin/true"],
                     "env": {"PATH": bad_path},
+                    "cwd": "/home/ubuntu",
+                }
+            ).encode("utf-8")
+        ).decode("ascii")
+        with pytest.raises(module.RequestRejected):
+            module._validate_workspace_and_run_settings(settings)
+    settings["COMPUTEMCP_RUN_PAYLOAD"] = base64.b64encode(
+        json.dumps(
+            {
+                "version": 1,
+                "argv": ["/bin/true"],
+                "env": {"ONEAPI_ROOT": "/opt/intel/oneapi"},
+                "cwd": "/home/ubuntu",
+            }
+        ).encode("utf-8")
+    ).decode("ascii")
+    module._validate_workspace_and_run_settings(settings)
+    for bad_oneapi in (
+        "relative/oneapi",
+        "/opt/../oneapi",
+        "/opt//intel/oneapi",
+        "/opt/intel/oneapi/",
+        "/opt/intel/oneapi:extra",
+        "/",
+    ):
+        settings["COMPUTEMCP_RUN_PAYLOAD"] = base64.b64encode(
+            json.dumps(
+                {
+                    "version": 1,
+                    "argv": ["/bin/true"],
+                    "env": {"ONEAPI_ROOT": bad_oneapi},
                     "cwd": "/home/ubuntu",
                 }
             ).encode("utf-8")
@@ -2324,6 +2403,85 @@ def test_headless_exec_wrapper_merges_staged_and_base_ld_library_path(tmp_path):
         "COMPUTEMCP_OTHER",
     ):
         assert key not in values, (key, values)
+
+
+def test_headless_exec_wrapper_validates_and_preserves_oneapi_root(tmp_path):
+    import subprocess
+
+    container = (
+        BUNDLE_DIR / "computemcp-container.sh"
+    ).read_text(encoding="utf-8")
+    base_root = tmp_path / "base-oneapi"
+    base_lib = base_root / "compiler" / "latest" / "lib"
+    base_lib.mkdir(parents=True)
+    base_bin = base_root / "compiler" / "latest" / "bin"
+    base_bin.mkdir(parents=True)
+    env_file = tmp_path / "run.env"
+    wrapper = tmp_path / "computemcp-headless-exec"
+    wrapper.write_text(
+        _wrapper_source(container).replace(
+            "/run/computemcp-run.env", str(env_file)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    def run_case(entries: bytes, *, use_base_root: bool = True):
+        env_file.write_bytes(entries)
+        env = {
+            "PATH": "/usr/bin:/bin",
+            "LD_LIBRARY_PATH": "/base/lib",
+        }
+        if use_base_root:
+            env["ONEAPI_ROOT"] = str(base_root)
+        result = subprocess.run(
+            [
+                "bash",
+                str(wrapper),
+                str(env_file),
+                str(tmp_path),
+                "/usr/bin/env",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, result.stderr
+        return dict(
+            line.split("=", 1)
+            for line in result.stdout.splitlines()
+            if "=" in line
+        )
+
+    preserved = run_case(b"FOO=bar\0")
+    assert preserved["ONEAPI_ROOT"] == str(base_root)
+    assert str(base_lib) in preserved["LD_LIBRARY_PATH"].split(":")
+    assert str(base_bin) in preserved["PATH"].split(":")
+
+    invalid_roots = [
+        "relative/oneapi",
+        f"{base_root}/../{base_root.name}",
+        f"{base_root}//",
+        f"{base_root}/",
+        f"//{str(base_root).lstrip('/')}",
+        f"{base_root}:extra",
+    ]
+    for index, invalid_root in enumerate(invalid_roots):
+        values = run_case(
+            f"ONEAPI_ROOT={invalid_root}\0FOO=bar\0".encode("utf-8")
+        )
+        assert values["ONEAPI_ROOT"] == invalid_root, (index, invalid_root)
+        assert str(base_lib) not in values.get("LD_LIBRARY_PATH", "").split(
+            ":"
+        ), (index, invalid_root, values)
+        assert (
+            str(base_bin) not in values["PATH"].split(":")
+        ), (index, invalid_root, values["PATH"])
+        assert "compiler/latest/bin" not in values["PATH"], (
+            index,
+            invalid_root,
+            values["PATH"],
+        )
 
 
 def test_config_rejects_deploy_dir_overlapping_workspace_root():

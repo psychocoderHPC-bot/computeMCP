@@ -650,31 +650,39 @@ visibility variables (`CUDA_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES`,
 (for example `STATUS_FILE`, `STATUS_TOKEN`, module/MPI variables and a
 validated absolute-directory `PATH`) through a fixed in-container POSIX
 `/bin/sh` launcher instead of Apptainer `--env`/`APPTAINERENV_` translation
-(Docker/Podman headless runs merge `LD_LIBRARY_PATH` in the same explicit,
-existing-GPU-directory, container-base order before applying their clean
-`env -i` environment, strip forbidden loader/fakeroot keys from staged env,
-and honor an explicit job `ONEAPI_ROOT` over the container base value). This
-preserves explicit variables under `--cleanenv` and avoids Apptainer's refused
-`HOME`/`PATH` override warnings. Because `--cleanenv` clears the invoking host
-environment (image/definition environment is preserved) including host
-`LD_LIBRARY_PATH` (and GPU runtime staging such as `/.singularity.d/libs`),
-the launcher rebuilds it at exec time: explicit job entries first, then
-existing container directories for `/.singularity.d/libs`, NVIDIA, AMD ROCm
-and Intel oneAPI, then the preserved base value, with empty/relative entries
-dropped and duplicates removed. `PATH` is merged from module entries first,
-then existing vendor bin directories (`/usr/local/cuda/bin`,
-`/usr/local/cuda-*/bin`, `/usr/local/nvidia/bin`, `/opt/rocm/bin`, oneAPI bin
-dirs or `$ONEAPI_ROOT`), base `PATH` and fixed system directories. The
-data-mount verifier runs before this environment is applied and strips
-loader/fakeroot variables; `LD_PRELOAD`, `LD_AUDIT`, `COMPUTEMCP_*` and
-shell-init keys stay rejected. Host `provision-env` environment is not
-inherited across `--cleanenv` unless passed in the job `env` map or installed
-in the image; host module trees are never auto-bound (module-derived
-binaries/libraries must live in the image, workspace or data mounts). Host
-device visibility variables are forwarded for Docker/Podman interactive
-containers as well as headless runs. No `nosymfollow` option or extra bind
-environment is added; ordinary symlinks inside the dataset keep their
-container-visible semantics.
+(Apptainer preserves image ENV `PATH`; Docker/Podman `docker_run` forces the
+fixed system `PATH=/usr/local/sbin:...`, so the Docker/Podman headless wrapper
+base `PATH` is that fixed PATH, not arbitrary image ENV `PATH` entries).
+Docker/Podman headless runs merge `LD_LIBRARY_PATH` and `PATH` in the same
+explicit-entry, existing-GPU-directory, base order before applying their clean
+`env -i` environment, strip loader/fakeroot keys from staged env, validate
+`ONEAPI_ROOT` as an absolute normalized path, and honor an explicit job
+`ONEAPI_ROOT` over a container base `ONEAPI_ROOT` while preserving the base
+value in the child environment. This preserves explicit variables under
+`--cleanenv` and avoids Apptainer's refused `HOME`/`PATH` override warnings.
+Because `--cleanenv` clears the invoking host environment (image/definition
+environment is preserved) including host `LD_LIBRARY_PATH` (and GPU runtime
+staging such as `/.singularity.d/libs`), the launcher rebuilds it at exec
+time: explicit job entries first, then existing container directories for
+`/.singularity.d/libs`, NVIDIA, AMD ROCm and Intel oneAPI, then the preserved
+base value, with empty/relative entries dropped and duplicates removed. `PATH`
+is merged from module entries first, then existing vendor bin directories
+(`/usr/local/cuda/bin`, `/usr/local/cuda-*/bin`, `/usr/local/nvidia/bin`,
+`/opt/rocm/bin`, oneAPI bin dirs or `$ONEAPI_ROOT`), base `PATH` and fixed
+system directories. The data-mount verifier runs before this environment is
+applied and strips loader/fakeroot variables. Policy rejects `LD_PRELOAD`,
+`LD_AUDIT`, `COMPUTEMCP_*` and shell-init keys from user `env` maps; launchers
+defensively strip those loader keys plus container/fakeroot-generated
+`FAKEROOT*`, `FAKED_MODE` and `COMPUTEMCP_SUDO_FAKEROOT_ACTIVE`. Host
+`provision-env` environment is not inherited across `--cleanenv` unless passed
+in the job `env` map or installed in the image; host module trees are never
+auto-bound (module-derived binaries/libraries must live in the image,
+workspace or data mounts). Host device visibility variables are forwarded for
+all headless runs and Apptainer interactive starts (`APPTAINERENV_*`);
+Docker/Podman interactive SSH sessions build their environment from sshd and
+do not inherit these container `--env` values. No `nosymfollow` option or
+extra bind environment is added; ordinary symlinks inside the dataset keep
+their container-visible semantics.
 
 **Headless working directory.** `computemcp-container.sh run` accepts a
 headless `cwd` equal to or beneath `/home/<container_user>`,
@@ -1345,11 +1353,13 @@ do not fail startup.  Headless `--cleanenv` runs reconstruct `LD_LIBRARY_PATH`
 and `PATH` with existing container GPU runtime library/bin directories when
 they exist.  The Docker path adds `--gpus all` for NVIDIA, `/dev/kfd` plus
 `seccomp=unconfined` for AMD, and `/dev/dri` for AMD/Intel.  With Podman, NVIDIA
-devices come from CDI (`nvidia.com/gpu=all`).  Interactive Docker/Podman
-containers and all headless runs forward host GPU visibility variables
-(`CUDA_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES`, `ROCR_VISIBLE_DEVICES`,
-`GPU_DEVICE_ORDINAL`, `ZE_AFFINITY_MASK`, `ONEAPI_DEVICE_SELECTOR`,
-`SYCL_DEVICE_FILTER`).  The helper pre-checks and skips AMD when `/dev/kfd`
+devices come from CDI (`nvidia.com/gpu=all`).  All headless runs and
+Apptainer interactive starts (`APPTAINERENV_*`) forward host GPU visibility
+variables (`CUDA_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES`,
+`ROCR_VISIBLE_DEVICES`, `GPU_DEVICE_ORDINAL`, `ZE_AFFINITY_MASK`,
+`ONEAPI_DEVICE_SELECTOR`, `SYCL_DEVICE_FILTER`); Docker/Podman interactive
+SSH sessions build their environment from sshd and do not inherit these
+container `--env` values.  The helper pre-checks and skips AMD when `/dev/kfd`
 is missing and Intel when `/dev/dri` is missing; NVIDIA relies on the
 runtime's own host driver handling (`--nv`, `--gpus`, CDI) without a host
 device-node precheck.  Devices are shared; these flags do not reserve GPUs.

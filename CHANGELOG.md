@@ -15,13 +15,19 @@ semantic versioning.
   entries, existing container GPU directories (`/.singularity.d/libs`, NVIDIA,
   AMD ROCm and Intel oneAPI) and the preserved base value, and merges `PATH`
   from module entries, existing GPU tool bin directories, base `PATH` and
-  fixed system directories; Docker/Podman headless runs apply the same merges,
-  strip forbidden loader/fakeroot keys, and honor an explicit job `ONEAPI_ROOT`
-  before their clean `env -i` exec. The wrapper preserves `--pwd`/data-mount
-  verifier ordering, stripping `LD_PRELOAD`, `LD_AUDIT`, `FAKEROOT*`,
-  `FAKED_MODE` and the sudo-fakeroot marker, and forwarding host device
-  visibility variables for NVIDIA, AMD and Intel (including Docker/Podman
-  interactive containers). Apptainer AMD uses `--rocm` without duplicate
+  fixed system directories; Docker/Podman headless runs apply the same merges
+  (their base `PATH` is the fixed system PATH forced by `docker_run`, not
+  arbitrary image ENV PATH entries), strip loader/fakeroot keys, validate
+  `ONEAPI_ROOT` as an absolute normalized path, and honor an explicit job
+  `ONEAPI_ROOT` while preserving a base `ONEAPI_ROOT` in the child env before
+  their clean `env -i` exec. Policy rejects `LD_PRELOAD`, `LD_AUDIT`,
+  `COMPUTEMCP_*` and shell-init keys from user `env` maps; the wrapper
+  preserves `--pwd`/data-mount verifier ordering, strips loader keys
+  defensively plus container/fakeroot keys (`FAKEROOT*`, `FAKED_MODE`, sudo
+  marker), and forwards host device visibility variables
+  for NVIDIA, AMD and Intel in headless runs and Apptainer interactive starts
+  (Docker/Podman interactive SSH sessions do not inherit container `--env`
+  values). Apptainer AMD uses `--rocm` without duplicate
   device binds, Intel uses `/dev/dri` only (GPU libraries/tools come from the
   image/workspace/data; no automatic host `/opt/intel/oneapi` bind that could
   fail or mask image content), and the headless `env` map accepts module/MPI

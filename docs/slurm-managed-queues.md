@@ -1676,25 +1676,34 @@ The additive request fields are available on private managed
   (`/usr/local/cuda/bin`, `/usr/local/cuda-*/bin`, `/usr/local/nvidia/bin`,
   `/opt/rocm/bin`, oneAPI bin dirs or `$ONEAPI_ROOT`), the base container
   `PATH` and fixed system directories so shell and wrapper tools stay
-  reachable. Module/MPI variables such as `LIBRARY_PATH`, `CPATH`,
-  `CMAKE_PREFIX_PATH`, `PKG_CONFIG_PATH`, `MANPATH`, `MODULEPATH`, `OMPI_*`,
-  `PMI_*` and `SLURM_*` are accepted, so host module-system setup (including
-  MPI) can be passed explicitly without copying the whole host environment.
-  Host module trees themselves are not auto-bound; module-derived
-  binaries/libraries must already be in the image, workspace or selected data
-  mounts (there is no arbitrary host bind). Docker/Podman headless runs stage
-  the remaining variables, strip forbidden loader/fakeroot keys, and apply
-  them only after dropping to the container user; their clean `env -i` exec
-  rebuilds `LD_LIBRARY_PATH` and `PATH` with the same explicit-entry, existing
-  GPU directory and container-base merge order and honors an explicit
-  `ONEAPI_ROOT` from the job environment over the container base value.
-  Apptainer fakeroot and clean
+  reachable. Apptainer preserves image ENV `PATH`; Docker/Podman `docker_run`
+  forces the fixed system `PATH=/usr/local/sbin:...`, so the Docker/Podman
+  headless wrapper's base `PATH` is that fixed PATH rather than arbitrary
+  image ENV `PATH` entries. Module/MPI variables such as `LIBRARY_PATH`,
+  `CPATH`, `CMAKE_PREFIX_PATH`, `PKG_CONFIG_PATH`, `MANPATH`, `MODULEPATH`,
+  `OMPI_*`, `PMI_*` and `SLURM_*` are accepted, so host module-system setup
+  (including MPI) can be passed explicitly without copying the whole host
+  environment. `ONEAPI_ROOT` must be an absolute normalized path (no
+  `.`/`..`, `//`, trailing slash, colon or control characters) and launchers
+  ignore non-normalized values. Host module trees themselves are not
+  auto-bound; module-derived binaries/libraries must already be in the image,
+  workspace or selected data mounts (there is no arbitrary host bind).
+  Docker/Podman headless runs stage the remaining variables, strip forbidden
+  loader/fakeroot keys, and apply them only after dropping to the container
+  user; their clean `env -i` exec rebuilds `LD_LIBRARY_PATH` and `PATH` with
+  the same explicit-entry, existing GPU directory and base merge order, and
+  preserves an explicit job `ONEAPI_ROOT` over or a container base
+  `ONEAPI_ROOT` into the child environment. Apptainer fakeroot and clean
   headless runs execute as UID 0 inside the fakeroot user namespace and always
   pass `--cleanenv`; the data-mount verifier runs first in the clean container
   environment, then the saved command environment is applied only for the user
   process through a fixed POSIX `/bin/sh` launcher, stripping any
   Apptainer-injected `LD_PRELOAD`, `LD_AUDIT`, `FAKEROOT*` (including `FAKEROOTFUID`, `FAKEROOTFGID`, `FAKEROOTSUID`, `FAKEROOTSGID`), `FAKED_MODE` and stale
-  sudo-fakeroot marker variables. Because `--cleanenv` clears the invoking
+  sudo-fakeroot marker variables. Policy separately rejects `LD_PRELOAD`,
+  `LD_AUDIT`, `COMPUTEMCP_*` and shell-init keys from user `env` maps, while
+  launchers strip the loader keys defensively and strip container/fakeroot
+  keys (`FAKEROOT*`, `FAKED_MODE`, `COMPUTEMCP_SUDO_FAKEROOT_ACTIVE`).
+  Because `--cleanenv` clears the invoking
   host environment (image/definition environment is preserved) including host
   `LD_LIBRARY_PATH`, the launcher rebuilds it at exec time by merging explicit
   job entries first, then existing container GPU runtime directories
@@ -1707,8 +1716,9 @@ The additive request fields are available on private managed
   visibility variables `CUDA_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES`,
   `ROCR_VISIBLE_DEVICES`, `GPU_DEVICE_ORDINAL`, `ZE_AFFINITY_MASK`,
   `ONEAPI_DEVICE_SELECTOR` and `SYCL_DEVICE_FILTER` are forwarded when set in
-  headless runs and on Docker/Podman interactive containers as well as
-  Apptainer; Apptainer exposes NVIDIA via `--nv`, AMD via `--rocm` when
+  headless runs and Apptainer interactive starts; Docker/Podman interactive
+  SSH sessions build their environment from sshd and do not inherit container
+  `--env` values; Apptainer exposes NVIDIA via `--nv`, AMD via `--rocm` when
   `/dev/kfd` exists, and Intel via `/dev/dri`, leaving GPU libraries/tools to
   the image or mounted workspace/data paths;
   writes under the container root persist in the writable sandbox, so use clean
