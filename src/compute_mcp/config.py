@@ -1526,13 +1526,16 @@ def _validate_policy_stage_controls(
                 raise ConfigError(f"{where}: {exc}") from exc
     if "constraint" in options:
         value = options["constraint"]
-        if isinstance(value, (str, int)) and not isinstance(value, bool):
-            try:
-                placement_module.validate_rendered_constraint(
-                    str(value), field=f"{where}.constraint"
-                )
-            except placement_module.PlacementError as exc:
-                raise ConfigError(f"{where}: {exc}") from exc
+        if not isinstance(value, str):
+            raise ConfigError(
+                f"{where}: option 'constraint' must be a string"
+            )
+        try:
+            placement_module.validate_rendered_constraint(
+                value, field=f"{where}.constraint"
+            )
+        except placement_module.PlacementError as exc:
+            raise ConfigError(f"{where}: {exc}") from exc
 
 
 def _strip_reserved_stage(stage: SlurmStageConfig | None) -> SlurmStageConfig:

@@ -101,6 +101,7 @@ class DataFakeTransport:
                 "data_mounts_v1": False,
                 "job_artifacts_v1": False,
                 "data_source_create_v1": False,
+                "placement_overrides_v1": False,
                 "parser_versions": {},
             }
         operations = [
@@ -134,6 +135,7 @@ class DataFakeTransport:
             "data_mounts_v1": self.data_mounts_v1,
             "job_artifacts_v1": True,
             "data_source_create_v1": self.data_source_create_v1,
+            "placement_overrides_v1": True,
             "parser_versions": {"squeue_binding": "squeue-binding-v4"},
         }
 
@@ -1878,6 +1880,10 @@ async def test_data_capability_status_and_alias_hiding(tmp_path):
         )
         assert (
             caps_body["helper_protocol_capabilities"]["data_source_create_v1"]
+            is True
+        )
+        assert (
+            caps_body["helper_protocol_capabilities"]["placement_overrides_v1"]
             is True
         )
         transport.data_source_create_v1 = False

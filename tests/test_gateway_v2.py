@@ -458,6 +458,7 @@ async def test_gateway_capabilities_status_default_env_and_hidden_names(
         assert body["queue_environments"] is True
         assert body["config_versions"] == [2]
         assert body["environment_support"] is True
+        assert body["helper_protocol_capabilities"]["placement_overrides_v1"] is True
         assert set(body["queue_profiles"]) == {
             "q-v100",
             "q-h100",
@@ -7451,6 +7452,7 @@ async def test_gateway_placement_preview_start_parity_replay_and_restart(tmp_pat
         preview_env = env.gw._sanitized_preview_env(env.cfg.targets["rosi"], plan)
         assert preview_body["provision_env"] == preview_env
         record = env.gw.job_store.load_record(job["job_id"])
+        assert record.schema_version == 7
         assert record.placement_overrides == {
             "constraint": "gpu&v100",
             "exclude": "gv003,gv004",
@@ -7502,6 +7504,7 @@ async def test_gateway_placement_preview_start_parity_replay_and_restart(tmp_pat
     try:
         restarted.gw._ensure_jobs()
         restored = restarted.gw.job_store.load_record(job["job_id"])
+        assert restored.schema_version == 7
         assert restored.placement_overrides == {
             "constraint": "gpu&v100",
             "exclude": "gv003,gv004",

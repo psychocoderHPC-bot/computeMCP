@@ -175,9 +175,11 @@ _SITE_USER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}$")
 _ARRAY_OR_STEP_ID_RE = re.compile(r"^[0-9]{1,20}[_\[.].*$")
 _HOST_KEY_FINGERPRINT_RE = re.compile(r"^SHA256:[A-Za-z0-9+/=_-]{8,}$")
 #: Schema versions supported by this reader.  Schema 3 is the canonical
-#: config-v2 queue/env record; schema 4 adds locked preset provenance.  Legacy
+#: config-v2 queue/env record; schema 4 adds locked preset provenance, schema
+#: 5 headless/workspace fields, schema 6 explicit data-mount selection/attach
+#: state, and schema 7 canonical agent placement overrides.  Legacy
 #: version-1/2 records are rejected instead of being migrated.
-SUPPORTED_JOB_SCHEMA_VERSIONS = frozenset({3, 4, 5, 6})
+SUPPORTED_JOB_SCHEMA_VERSIONS = frozenset({3, 4, 5, 6, 7})
 _PRESET_SELECTOR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _PRESET_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _DATA_PLAN_DIGEST_RE = re.compile(r"^(?:sha256:)?[0-9a-f]{64}$")
@@ -925,7 +927,7 @@ def _normalize_job_data_fields(
             data_activated_at, (int, float)
         ):
             raise JobError("data_activated_at must be a timestamp or null")
-    if schema_version != 6 and (
+    if schema_version not in (6, 7) and (
         handles
         or mounts
         or audience
@@ -1131,14 +1133,15 @@ def data_plan_from_record(record: "JobRecord") -> Any:
 
 @dataclass
 class JobRecord:
-    """Durable description of one computeMCP job (schema v3/v4/v5/v6).
+    """Durable description of one computeMCP job (schema v3/v4/v5/v6/v7).
 
     The dataclass is deliberately plain: :meth:`to_dict` / :meth:`from_dict`
     are the on-disk contract.  Only the current schema versions load: schema 3
     carries the config-v2 queue/environment identity, schema 4 adds locked
-    preset provenance, schema 5 adds headless/workspace fields and schema 6
-    adds frozen explicit data-mount selection and shared attach state.  Legacy
-    schema-1/2 snapshots are rejected.
+    preset provenance, schema 5 adds headless/workspace fields, schema 6
+    adds frozen explicit data-mount selection and shared attach state, and
+    schema 7 adds canonical agent placement overrides.  Legacy schema-1/2
+    snapshots are rejected.
     """
 
     job_id: str
@@ -1191,8 +1194,9 @@ class JobRecord:
     rendered_srun_argv: tuple[str, ...] = ()
     rendered_sbatch_script_digest: str | None = None
     rendered_renderer_revision: str | None = None
-    # Additive canonical agent placement overrides applied to the effective
-    # sbatch stage (constraint/exclude/nodelist); empty for plans without them.
+    # Additive schema v7 canonical agent placement overrides applied to the
+    # effective sbatch stage (constraint/exclude/nodelist); empty for plans
+    # without them.
     placement_overrides: dict[str, str] = field(default_factory=dict)
     # -- additive schema v3 queue-local environment fields ------------------
     environment: str | None = None
@@ -1295,7 +1299,7 @@ class JobRecord:
                 "preset provenance fields require schema_version 4"
             )
         if self.schema_version == 4 or (
-            self.schema_version in (5, 6) and preset_present
+            self.schema_version in (5, 6, 7) and preset_present
         ):
             if self.kind != "private":
                 raise JobError("preset records must be private jobs")
@@ -1439,7 +1443,7 @@ class JobRecord:
             or self.workspace_mode is not None
             or self.workspace_dir is not None
         )
-        if has_execution_fields and self.schema_version not in (5, 6):
+        if has_execution_fields and self.schema_version not in (5, 6, 7):
             raise JobError("headless/workspace fields require schema_version 5")
         data_fields = _normalize_job_data_fields(
             schema_version=self.schema_version,
@@ -1544,6 +1548,10 @@ class JobRecord:
                     "placement_overrides must use canonical normalized values"
                 )
             normalized_placement[key] = normalized
+        if normalized_placement and self.schema_version != 7:
+            raise JobError(
+                "placement_overrides require schema_version 7"
+            )
         self.placement_overrides = normalized_placement
         for attr in ("environment", "deployment_id", "recipe_build_revision"):
             value = getattr(self, attr)
@@ -2871,7 +2879,7 @@ def _preset_record_identity_valid(record: "JobRecord") -> bool:
     """Whether a record carries complete, well-formed schema-4 provenance."""
     if not isinstance(record, JobRecord):
         return False
-    if record.schema_version not in (4, 5, 6) or record.kind != "private":
+    if record.schema_version not in (4, 5, 6, 7) or record.kind != "private":
         return False
     if not _valid_preset_selector(record.selector):
         return False
@@ -3573,7 +3581,7 @@ def usage_report(
             used = sum(
                 1
                 for record in records_list
-                if record.schema_version in (4, 5, 6)
+                if record.schema_version in (4, 5, 6, 7)
                 and record.preset_alias == alias
                 and record.kind == "private"
                 and record.state != TERMINAL
@@ -5522,7 +5530,7 @@ class JobStore:
             if incoming_alias is not None or existing_alias_records:
                 for existing_match in matching_request_records:
                     if (
-                        existing_match.schema_version not in (4, 5, 6)
+                        existing_match.schema_version not in (4, 5, 6, 7)
                         or existing_match.preset_alias is None
                     ):
                         return Admission(
@@ -5902,7 +5910,7 @@ class JobStore:
                     alias_used = sum(
                         1
                         for rec in active_records
-                        if rec.schema_version in (4, 5, 6)
+                        if rec.schema_version in (4, 5, 6, 7)
                         and rec.preset_alias == incoming_alias
                         and rec.kind == "private"
                         and rec.owner_client_id == principal
@@ -5929,7 +5937,12 @@ class JobStore:
                 or plan_audience_grants
                 or plan_data_digest is not None
             )
-            if has_data_fields:
+            has_placement_fields = bool(
+                getattr(plan, "placement_overrides", {}) or {}
+            )
+            if has_placement_fields:
+                schema_version = 7
+            elif has_data_fields:
                 schema_version = 6
             elif has_execution_fields:
                 schema_version = 5

@@ -4416,3 +4416,100 @@ async def test_queue_test_operator_placement_inherits_and_rejects_agent_override
         )
     assert excinfo.value.code == "invalid_request"
     assert len(transport.requests) == 1
+
+
+async def test_draft_source_revision_and_fragment_include_queue_placement(
+    tmp_path,
+):
+    association = {"account": "project123", "qos": "normal"}
+    base_raw = raw_without_hooks()
+    base_env = make_v2_env(tmp_path / "base", raw=base_raw)
+    base_draft = await base_env.service.create(
+        base_env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-placement",
+        association=association,
+        association_confirmed=True,
+        now=base_env.clock.now(),
+    )
+
+    # Adding an explicit empty placement table changes nothing.
+    empty_raw = raw_without_hooks()
+    empty_raw["targets"]["rosi"]["queues"]["q-v100"]["placement"] = {}
+    empty_env = make_v2_env(tmp_path / "empty", raw=empty_raw)
+    empty_draft = await empty_env.service.create(
+        empty_env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-placement",
+        association=association,
+        association_confirmed=True,
+        now=empty_env.clock.now(),
+    )
+    assert empty_draft.source_revision == base_draft.source_revision
+    empty_parsed = tomllib.loads(empty_draft.artifacts.toml_fragment)
+    assert "placement" not in empty_parsed["targets"]["rosi-placement"]["queues"][
+        "q-v100"
+    ]
+
+    raw = raw_without_hooks()
+    raw["targets"]["rosi"]["queues"]["q-v100"]["placement"] = {
+        "allowed-constraints": ["v100", "gpu"],
+        "nodelist-nodes": ["gv002", "gv001"],
+        "excludable-nodes": ["gv003"],
+    }
+    env = make_v2_env(tmp_path / "placement", raw=raw)
+    draft = await env.service.create(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-placement",
+        association=association,
+        association_confirmed=True,
+        now=env.clock.now(),
+    )
+    assert draft.source_revision != base_draft.source_revision
+    parsed = tomllib.loads(draft.artifacts.toml_fragment)
+    placement = parsed["targets"]["rosi-placement"]["queues"]["q-v100"][
+        "placement"
+    ]
+    assert placement == {
+        "allowed-constraints": ["gpu", "v100"],
+        "nodelist-nodes": ["gv001", "gv002"],
+        "excludable-nodes": ["gv003"],
+    }
+    merged = validate_merged_artifact(
+        tmp_path,
+        raw,
+        draft.artifacts.toml_fragment,
+        draft.artifacts.acl_patch,
+        "rosi-placement",
+    )
+    merged_queue = merged.targets["rosi-placement"].slurm_policy.queues["q-v100"]
+    assert merged_queue.placement.allowed_constraints == ("gpu", "v100")
+    assert merged_queue.placement.nodelist_nodes == ("gv001", "gv002")
+    assert merged_queue.placement.excludable_nodes == ("gv003",)
+
+    changed_raw = raw_without_hooks()
+    changed_raw["targets"]["rosi"]["queues"]["q-v100"]["placement"] = {
+        "allowed-constraints": ["gpu"],
+        "nodelist-nodes": ["gv001"],
+        "excludable-nodes": ["gv003"],
+    }
+    changed_env = make_v2_env(tmp_path / "changed", raw=changed_raw)
+    changed_draft = await changed_env.service.create(
+        changed_env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-placement",
+        association=association,
+        association_confirmed=True,
+        now=changed_env.clock.now(),
+    )
+    assert changed_draft.source_revision != draft.source_revision
+    assert changed_draft.source_revision != base_draft.source_revision

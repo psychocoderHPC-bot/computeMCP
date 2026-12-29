@@ -445,6 +445,17 @@ def test_renderer_and_helper_parity_and_srun_rejection():
     with pytest.raises(ConfigError, match="nodelist"):
         parse_config(raw_srun2)
 
+    # The managed operator constraint is a string only; other TOML scalar,
+    # boolean or array values are rejected at config load with the field name.
+    for bad_constraint in (True, False, 123, ["gpu"]):
+        raw_bad_constraint = _raw_with_placement()
+        raw_bad_constraint["targets"]["site"]["slurm"]["sbatch"][
+            "constraint"
+        ] = bad_constraint
+        with pytest.raises(ConfigError) as excinfo:
+            parse_config(raw_bad_constraint)
+        assert "constraint" in str(excinfo.value)
+
 
 def test_helper_constraints_verify_effective_placement():
     helper = _load_helper()
@@ -1070,6 +1081,191 @@ def test_config_placement_edge_cases():
         bad["targets"]["site"]["slurm"]["sbatch"]["constraint"] = value
         with pytest.raises(ConfigError):
             parse_config(bad)
+
+
+@pytest.mark.parametrize("value", [True, False, 123, ["gpu"], {"x": "y"}])
+def test_operator_stage_constraint_requires_string(value):
+    raw = _raw_with_placement()
+    raw["targets"]["site"]["slurm"]["sbatch"]["constraint"] = value
+    with pytest.raises(ConfigError) as excinfo:
+        parse_config(raw)
+    assert "constraint" in str(excinfo.value)
+
+
+@pytest.mark.parametrize("operator_value", [True, False, 123, ["gpu"], None])
+def test_operator_constraint_composition_requires_string(operator_value):
+    with pytest.raises(
+        placement_module.PlacementError, match="operator constraint must be a string"
+    ):
+        placement_module.compose_constraint_with_operator(
+            operator_value, "v100"
+        )
+
+
+def test_plan_placement_constraints_follow_renderer_string_semantics():
+    from compute_mcp.slurm_policy import plan_placement_constraints
+
+    for value, expected in (
+        ("gpu", "gpu"),
+        (123, "123"),
+        (False, None),
+        (True, None),
+        (["gpu"], None),
+    ):
+        plan = SimpleNamespace(
+            stages={
+                "sbatch": SimpleNamespace(options={"constraint": value}),
+                "srun": SimpleNamespace(options={"constraint": value}),
+            }
+        )
+        result = plan_placement_constraints(plan)
+        assert result["constraint"] == expected
+        assert result["srun_constraint"] == expected
+
+
+def _constraint_expression_of_length(length: int) -> str:
+    for first_len in range(1, min(64, length) + 1):
+        remaining = length - first_len
+        if remaining >= 0 and remaining % 2 == 0:
+            return "g" * first_len + "&g" * (remaining // 2)
+    raise AssertionError(f"cannot build constraint of length {length}")
+
+
+def test_combined_operator_agent_constraint_limits():
+    operator = "gpu"
+    wrapper_bytes = len(operator) + 5
+    max_agent_bytes = placement_module.MAX_PLACEMENT_VALUE_BYTES - wrapper_bytes
+    at_limit = _constraint_expression_of_length(max_agent_bytes)
+    over_limit = _constraint_expression_of_length(max_agent_bytes + 1)
+    combined = placement_module.compose_constraint_with_operator(
+        operator, at_limit
+    )
+    assert len(combined.encode("utf-8")) == 512
+    with pytest.raises(
+        placement_module.PlacementError, match="combined.*512-byte"
+    ):
+        placement_module.compose_constraint_with_operator(operator, over_limit)
+
+    depth_15 = "(" * 15 + "v100" + ")" * 15
+    depth_16 = "(" * 16 + "v100" + ")" * 16
+    assert placement_module.compose_constraint_with_operator(
+        operator, depth_15
+    ) == f"({operator})&({depth_15})"
+    with pytest.raises(
+        placement_module.PlacementError, match="combined.*16-level"
+    ):
+        placement_module.compose_constraint_with_operator(operator, depth_16)
+
+
+def test_operator_composition_plan_boundary_both_sides():
+    helper = _load_helper()
+    snap = _snapshot(
+        _raw_with_placement(
+            allowed=("g", "gg", "v100"), sbatch_extra={"constraint": "gpu"}
+        )
+    )
+    max_agent_bytes = placement_module.MAX_PLACEMENT_VALUE_BYTES - len("gpu") - 5
+    at_limit = _constraint_expression_of_length(max_agent_bytes)
+    plan = _plan(snap, {"constraint": at_limit})
+    expected = f"--constraint=(gpu)&({at_limit})"
+    assert expected in plan.rendered.sbatch_argv
+    assert len(f"(gpu)&({at_limit})".encode("utf-8")) == 512
+    helper.parse_sbatch_options(
+        list(plan.rendered.sbatch_argv),
+        helper.SUBMIT_SBATCH_OPTIONS,
+        mode="submit",
+    )
+    over_limit = _constraint_expression_of_length(max_agent_bytes + 1)
+    with pytest.raises(PlanInvalid, match="combined.*512-byte"):
+        _plan(snap, {"constraint": over_limit})
+
+    depth_15 = "(" * 15 + "v100" + ")" * 15
+    depth_16 = "(" * 16 + "v100" + ")" * 16
+    depth_plan = _plan(snap, {"constraint": depth_15})
+    assert f"--constraint=(gpu)&({depth_15})" in depth_plan.rendered.sbatch_argv
+    helper.parse_sbatch_options(
+        list(depth_plan.rendered.sbatch_argv),
+        helper.SUBMIT_SBATCH_OPTIONS,
+        mode="submit",
+    )
+    with pytest.raises(PlanInvalid, match="combined.*16-level"):
+        _plan(snap, {"constraint": depth_16})
+
+
+def test_empty_placement_policy_does_not_rotate_canonical_policy():
+    from compute_mcp.slurm_policy import _canonical_target_policy
+
+    raw = _v2_raw()
+    snap = _snapshot(raw)
+    canonical_queue = _canonical_target_policy(
+        snap.targets["site"]
+    )["queues"]["q1"]
+    assert "placement" not in canonical_queue
+
+    empty_raw = _v2_raw()
+    empty_raw["targets"]["site"]["queues"]["q1"]["placement"] = {}
+    assert load_policy_snapshot(parse_config(empty_raw)).revision == snap.revision
+
+    placed_snap = _snapshot(
+        _raw_with_placement(allowed=("gpu",), nodelist=(), excludable=())
+    )
+    placed_queue = _canonical_target_policy(
+        placed_snap.targets["site"]
+    )["queues"]["q1"]
+    assert placed_queue["placement"] == {
+        "allowed_constraints": ["gpu"],
+        "nodelist_nodes": [],
+        "excludable_nodes": [],
+    }
+    assert placed_snap.revision != snap.revision
+
+
+@pytest.mark.parametrize("value", ["a,,b", "a^b"])
+def test_operator_stage_constraint_rejects_previously_accepted_forms(value):
+    raw = _raw_with_placement()
+    raw["targets"]["site"]["slurm"]["sbatch"]["constraint"] = value
+    with pytest.raises(ConfigError):
+        parse_config(raw)
+
+
+def test_job_record_schema7_placement_gate_and_rewrite():
+    from compute_mcp import jobs
+
+    record = jobs.JobRecord(
+        job_id="job-" + "a" * 32,
+        request_id="placement-schema7",
+        owner_client_id="alpaka",
+        target="rosi",
+        kind="private",
+        schema_version=7,
+        placement_overrides={"constraint": "gpu"},
+    )
+    payload = record.to_dict()
+    assert payload["schema_version"] == 7
+    assert payload["placement_overrides"] == {"constraint": "gpu"}
+    reloaded = jobs.JobRecord.from_dict(payload)
+    assert reloaded.schema_version == 7
+    assert reloaded.placement_overrides == {"constraint": "gpu"}
+    for schema_version in (3, 5, 6):
+        downgraded = dict(payload)
+        downgraded["schema_version"] = schema_version
+        with pytest.raises(jobs.JobError, match="schema_version 7"):
+            jobs.JobRecord.from_dict(downgraded)
+        with pytest.raises(Exception):
+            __import__(
+                "compute_mcp.schemas.records", fromlist=["load_record_model"]
+            ).load_record_model(downgraded)
+    # Schema 4 rejects the nonempty placement field as well (its preset
+    # validation runs first when the preset is incomplete).
+    schema4 = dict(payload)
+    schema4["schema_version"] = 4
+    with pytest.raises(jobs.JobError):
+        jobs.JobRecord.from_dict(schema4)
+    # Replaying the stored record without placement overrides cannot match the
+    # frozen schema-7 placement plan digest.
+    cleared = dict(payload)
+    cleared["placement_overrides"] = {}
+    assert jobs.JobRecord.from_dict(cleared).placement_overrides == {}
 
 
 def test_rejection_exact_error_codes_and_canonical_digest_equivalence():

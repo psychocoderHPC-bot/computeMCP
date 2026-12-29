@@ -344,6 +344,19 @@ def validate_constraint_expression(
     return value
 
 
+def _max_parenthesis_depth(value: str) -> int:
+    depth = 0
+    maximum = 0
+    for ch in value:
+        if ch == "(":
+            depth += 1
+            if depth > maximum:
+                maximum = depth
+        elif ch == ")" and depth > 0:
+            depth -= 1
+    return maximum
+
+
 def compose_constraint_with_operator(
     operator_constraint: object,
     agent_expression: str,
@@ -354,18 +367,47 @@ def compose_constraint_with_operator(
     for unambiguous native Slurm AND composition.  Parentheses, brackets,
     commas, counts, negation, whitespace and unapproved punctuation make the
     composition unrepresentable and are rejected rather than approximated.
+
+    The wrapper adds five bytes and one parenthesis nesting level around the
+    agent expression, so the agent expression's effective bounds are
+    ``512 - len(operator) - 5`` bytes and ``15`` parenthesis levels.  Combined
+    overflows are rejected with an explicit combined-limit error.
     """
     if not isinstance(operator_constraint, str):
-        operator_constraint = str(operator_constraint)
+        raise PlacementError("operator constraint must be a string")
+    if not isinstance(agent_expression, str):
+        raise PlacementError("agent constraint must be a string")
     if not operator_constraint or len(operator_constraint.encode("utf-8")) > MAX_PLACEMENT_VALUE_BYTES:
         raise PlacementError("operator constraint is not composable")
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in operator_constraint):
         raise PlacementError("operator constraint is not composable")
     if not _COMPOSABLE_OPERATOR_CONSTRAINT_RE.fullmatch(operator_constraint):
         raise PlacementError("operator constraint is not composable")
+    wrapper_bytes = len(operator_constraint.encode("utf-8")) + len("()&()")
+    effective_agent_bytes = MAX_PLACEMENT_VALUE_BYTES - wrapper_bytes
+    if (
+        effective_agent_bytes <= 0
+        or len(agent_expression.encode("utf-8")) > effective_agent_bytes
+    ):
+        raise PlacementError(
+            "combined operator and agent constraint exceeds the "
+            f"{MAX_PLACEMENT_VALUE_BYTES}-byte limit "
+            f"(the operator wrapper uses {wrapper_bytes} bytes, leaving at most "
+            f"{max(effective_agent_bytes, 0)} bytes for the agent expression)"
+        )
     combined = f"({operator_constraint})&({agent_expression})"
+    if _max_parenthesis_depth(combined) > MAX_CONSTRAINT_EXPRESSION_DEPTH:
+        raise PlacementError(
+            "combined operator and agent constraint parentheses exceed the "
+            f"{MAX_CONSTRAINT_EXPRESSION_DEPTH}-level limit "
+            "(the operator wrapper adds one level; the agent expression may "
+            f"use at most {MAX_CONSTRAINT_EXPRESSION_DEPTH - 1} levels)"
+        )
     if len(combined.encode("utf-8")) > MAX_PLACEMENT_VALUE_BYTES:
-        raise PlacementError("combined constraint exceeds the size limit")
+        raise PlacementError(
+            "combined operator and agent constraint exceeds the "
+            f"{MAX_PLACEMENT_VALUE_BYTES}-byte limit"
+        )
     validate_rendered_constraint(combined)
     return combined
 

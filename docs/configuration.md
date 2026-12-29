@@ -925,7 +925,13 @@ Expected values:
   overrides (`constraint`, `exclude`, `nodelist`) are admitted only through an
   opt-in queue placement allowlist (see `docs/config-v2.md`); `constraint`
   accepts an expression of approved feature atoms using `&`, `|` and
-  parentheses. The renderer-owned options `job-name`, `output` and `error` are owned by the
+  parentheses (512-byte/16-level limit; an AND-composed operator wrapper adds
+  five bytes and one level, leaving the agent expression
+  `512 - len(operator) - 5` bytes and 15 levels, with explicit combined-limit
+  errors). Operator stage `constraint` values must be strings and malformed
+  forms such as `a,,b` or `^` are rejected at load; queues without a nonempty
+  placement allowlist omit the canonical placement section so existing policy
+  revisions do not rotate. The renderer-owned options `job-name`, `output` and `error` are owned by the
   managed binding renderer (it supplies the canonical `--job-name` and
   output/error handling); setting any of them on a managed stage fails at
   configuration load, including inherited base and queue-local stages, and is
@@ -1078,7 +1084,9 @@ accepts `nodes`, `gpus-per-node`, `cpus-per-node`, `mem-per-node`, `mode`, plus
 the managed-queue placement filters `constraint`, `exclude` and `nodelist` when
 the selected queue declares the closed `placement` allowlist (absent/empty
 denies them; native Slurm expression/hostlist grammar and approval rules are in
-`docs/config-v2.md`). Draft and scheduler-test overrides reject placement keys.
+`docs/config-v2.md`). Nonempty placement overrides persist in schema-7 job
+records; draft and scheduler-test overrides reject placement keys, while draft
+source revision/fragments include the queue placement allowlist for freshness.
 Unknown keys are rejected. Overrides resolve before mapping: they feed the
 mappings, never the other way around; a multi-node plan with an explicit
 partial GPU/CPU override conflicts with `multi-node = "full"`.
@@ -1462,7 +1470,7 @@ test, inspection, draft, connect/open/refresh/stop and admin commands. Other
 v2-aware selectors: `target-sbatch-test --environment`,
 `target-draft --environment`, `slurm-inspect --environment` and
 `job-diagnose --environment` (schema-3/schema-4 records remain readable and
-the current reader also matches schema 5/6; schema-4 alias diagnosis requires
+the current reader also matches schema 5/6/7; schema-4 alias diagnosis requires
 current direct visibility or an active preset grant, and revoked/no-grant
 callers receive the hidden 404). The `job-wait` timeout is
 finite 0..86400 seconds (default 30; subcommand overrides global).
@@ -1954,7 +1962,7 @@ New `computeMCP-gatewayctl` commands:
 | `slurm-inspect TARGET OPERATION` | `--queue`, `--job-id`, `--partition`, `--cursor`, v2 `--environment`; operation is one of `partitions`, `jobs`, `accounting`, `diagnose`, `discover_partitions`, `own_associations`. |
 | `target-draft SOURCE` | `--partition`, `--name`, `--set`, `--walltime`, `--account`/`--use-site-account`, `--qos`/`--use-site-qos`, `--previous`, v2 `--environment`. |
 | `target-sbatch-test TARGET` | draft selector `--draft-id` + `--revision`, or queue selector `--queue` + optional `--environment`/`--walltime`/`--set`; `--timeout`. Exit 0 only for `status == "passed"`. |
-| `job-diagnose JOB_ID` | Owned managed job projection; `--environment` matches schema-3/schema-4 records and schema 5/6 records; schema-4 alias diagnosis requires current direct visibility or an active preset grant, and revoked/no-grant callers receive hidden 404. |
+| `job-diagnose JOB_ID` | Owned managed job projection; `--environment` matches schema-3/schema-4 records and schema 5/6/7 records; schema-4 alias diagnosis requires current direct visibility or an active preset grant, and revoked/no-grant callers receive hidden 404. |
 | `job-release JOB_ID` | Admin/operator-only audited release of a proven-unsent or confirmed-absent job; `--reason` required, `--confirm-absent` and `--scheduler-evidence` required for a non-unsent `submission_unknown`; refuses scheduler ids and runs a fresh binding check. |
 | `draft-export DRAFT_ID` | Local operator export; `--revision`, `--owner`, `--state-dir`, `--output-dir`. |
 | `installer-preview` / `installer-apply` | Local offline install; `--fragment`, `--target`, `--include-entry`, `--expected-revision`, `--expected-digest`; apply also requires `--confirm-digest`; optional `--redacted`. |

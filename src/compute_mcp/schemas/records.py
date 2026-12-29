@@ -18,13 +18,16 @@ Wire contract and versioning
 * ``schema_version == 6``: adds frozen explicit data-mount selection,
   audience, plan digest and per-client shared attach state.  Empty data
   selection fields stay valid defaults for schema 3/4/5 records.
+* ``schema_version == 7``: adds canonical agent placement overrides
+  (``constraint``/``exclude``/``nodelist``).  Nonempty placement overrides
+  require schema 7; empty defaults stay valid for schemas 3/4/5/6.
 
 Legacy ``schema_version`` 1/2 records are rejected with
 ``unsupported_schema_version`` (the historical reader had no migration hook
 either). Unknown newer schema versions are rejected the same way with a
-message naming the readable versions (3, 4, 5 and 6). There is no automatic
+message naming the readable versions (3, 4, 5, 6 and 7). There is no automatic
 upgrade/downgrade path: an older gateway refuses newer records and a newer
-gateway still understands schema 3/4/5/6.
+gateway still understands schema 3/4/5/6/7.
 
 Compatibility policy
 --------------------
@@ -658,7 +661,7 @@ def _validate_data_fields(
             data_activated_at, (int, float)
         ):
             raise error_cls("data_activated_at must be a timestamp or null")
-    if schema_version != 6 and (
+    if schema_version not in (6, 7) and (
         handles
         or mounts
         or audience_tuple
@@ -1146,7 +1149,7 @@ class _JobRecordBase(ForwardResponse, Generic[SchemaVersionT]):
                 "preset provenance fields require schema_version 4"
             )
         preset_complete = self.schema_version == 4 or (
-            self.schema_version in (5, 6) and preset_present
+            self.schema_version in (5, 6, 7) and preset_present
         )
         if preset_complete:
             if self.kind != "private":
@@ -1261,9 +1264,13 @@ class _JobRecordBase(ForwardResponse, Generic[SchemaVersionT]):
             or self.workspace_mode is not None
             or self.workspace_dir is not None
         )
-        if has_execution_fields and self.schema_version not in (5, 6):
+        if has_execution_fields and self.schema_version not in (5, 6, 7):
             raise ValueError(
                 "headless/workspace fields require schema_version 5"
+            )
+        if self.placement_overrides and self.schema_version != 7:
+            raise ValueError(
+                "placement_overrides require schema_version 7"
             )
         try:
             (
@@ -1329,8 +1336,12 @@ class JobRecordV6(_JobRecordBase[Literal[6]]):
     """Durable job record schema 6 (frozen data-mount selection/ledger)."""
 
 
+class JobRecordV7(_JobRecordBase[Literal[7]]):
+    """Durable job record schema 7 (canonical agent placement overrides)."""
+
+
 JobRecordModel: TypeAlias = Annotated[
-    JobRecordV3 | JobRecordV4 | JobRecordV5 | JobRecordV6,
+    JobRecordV3 | JobRecordV4 | JobRecordV5 | JobRecordV6 | JobRecordV7,
     Field(discriminator="schema_version"),
 ]
 
@@ -1341,7 +1352,7 @@ _REQUIRED_RECORD_KEYS = (
     "target",
     "kind",
 )
-_READABLE_SCHEMA_VERSIONS = (3, 4, 5, 6)
+_READABLE_SCHEMA_VERSIONS = (3, 4, 5, 6, 7)
 
 
 def _load_model(
@@ -1429,12 +1440,12 @@ def load_record_model(data: object) -> JobRecordModel:
             message = (
                 f"unsupported schema_version {raw_schema}: legacy schema "
                 "versions 1 and 2 are not readable and have no migration path; "
-                "readable versions are 3, 4, 5 and 6"
+                "readable versions are 3, 4, 5, 6 and 7"
             )
         else:
             message = (
                 f"unsupported schema_version {raw_schema}: readable versions "
-                "are 3, 4, 5 and 6"
+                "are 3, 4, 5, 6 and 7"
             )
         raise BoundaryError(
             "records.job",
@@ -1452,7 +1463,9 @@ def load_record_model(data: object) -> JobRecordModel:
         return _load_model(JobRecordV4, data, boundary="records.job")
     if raw_schema == 5:
         return _load_model(JobRecordV5, data, boundary="records.job")
-    return _load_model(JobRecordV6, data, boundary="records.job")
+    if raw_schema == 6:
+        return _load_model(JobRecordV6, data, boundary="records.job")
+    return _load_model(JobRecordV7, data, boundary="records.job")
 
 
 def load_envelope(raw: bytes | str) -> JobRecordModel:

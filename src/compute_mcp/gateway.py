@@ -4356,7 +4356,7 @@ class Gateway:
                     if record.kind == "private"
                     and record.owner_client_id == principal
                     and record.target == plan.target
-                    and getattr(record, "schema_version", 0) in (4, 5, 6)
+                    and getattr(record, "schema_version", 0) in (4, 5, 6, 7)
                     and getattr(record, "preset_alias", None)
                     == preset_alias
                 )
@@ -14161,6 +14161,9 @@ class Gateway:
             "job_artifacts_v1": bool(helper.get("job_artifacts_v1")),
             "data_source_create_v1": bool(
                 helper.get("data_source_create_v1")
+            ),
+            "placement_overrides_v1": bool(
+                helper.get("placement_overrides_v1")
             ),
         }
         payload["data"] = {

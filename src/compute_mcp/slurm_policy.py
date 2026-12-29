@@ -1509,7 +1509,7 @@ def _canonical_target_policy(policy: TargetSlurmPolicy) -> dict[str, Any]:
                 "test": _canonical_test(queue.test),
             }
             continue
-        queues[name] = {
+        queue_canonical: dict[str, Any] = {
             "kind": "queue",
             "name": queue.name,
             "partition": queue.partition,
@@ -1548,18 +1548,25 @@ def _canonical_target_policy(policy: TargetSlurmPolicy) -> dict[str, Any]:
                 "compute": list(queue.provision_env.compute),
             },
             "test": _canonical_test(queue.test),
-            "placement": {
-                "allowed_constraints": list(
-                    getattr(queue.placement, "allowed_constraints", ())
-                ),
-                "nodelist_nodes": list(
-                    getattr(queue.placement, "nodelist_nodes", ())
-                ),
-                "excludable_nodes": list(
-                    getattr(queue.placement, "excludable_nodes", ())
-                ),
-            },
         }
+        placement_policy = getattr(queue, "placement", None)
+        placement_canonical = {
+            "allowed_constraints": list(
+                getattr(placement_policy, "allowed_constraints", ())
+            ),
+            "nodelist_nodes": list(
+                getattr(placement_policy, "nodelist_nodes", ())
+            ),
+            "excludable_nodes": list(
+                getattr(placement_policy, "excludable_nodes", ())
+            ),
+        }
+        # Omit an empty allowlist so adding placement support does not rotate
+        # policy revisions or invalidate durable records for configs that did
+        # not opt in.
+        if any(placement_canonical.values()):
+            queue_canonical["placement"] = placement_canonical
+        queues[name] = queue_canonical
     inspect = None
     if policy.inspect is not None:
         inspect = {
@@ -5460,7 +5467,7 @@ def _placement_effective_stages(
             except placement_module.PlacementError as exc:
                 raise PlanInvalid(
                     "override 'constraint' cannot be combined with the "
-                    "configured operator constraint"
+                    f"configured operator constraint: {exc}"
                 ) from exc
             sbatch_options["constraint"] = combined
         else:
@@ -9098,13 +9105,25 @@ def plan_placement_constraints(plan: object) -> dict[str, str | None]:
     srun_options = getattr(srun, "options", None)
     if not isinstance(srun_options, Mapping):
         srun_options = {}
+    def _renderer_option_text(value: object) -> str | None:
+        # Match allocation._render_manual: False booleans are omitted and
+        # True booleans render a bare flag (rejected during argv validation);
+        # scalar values render through str(value).  Lists/tuples render as
+        # repeated options and are rejected by managed argv validation, so no
+        # single constraint text exists for them.
+        if value is None or isinstance(value, bool):
+            return None
+        if isinstance(value, str):
+            return value if value else None
+        if isinstance(value, (list, tuple, Mapping)):
+            return None
+        return str(value) or None
+
     result: dict[str, str | None] = {}
     for key in _PLACEMENT_OVERRIDE_KEYS:
-        value = options.get(key)
-        result[key] = value if isinstance(value, str) else None
-    srun_constraint = srun_options.get("constraint")
-    result["srun_constraint"] = (
-        srun_constraint if isinstance(srun_constraint, str) else None
+        result[key] = _renderer_option_text(options.get(key))
+    result["srun_constraint"] = _renderer_option_text(
+        srun_options.get("constraint")
     )
     return result
 

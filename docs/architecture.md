@@ -78,7 +78,7 @@ name a configured target, and an arbitrary SSH hostname is never accepted.
   falls back to the physical target. Private preview and submit authorize an
   alias selector before body parsing, so an ungranted alias with a malformed
   body returns the same non-enumerating 404 as an unknown target. Preset slot
-  usage counts schema 4, 5 and 6 records on the planned physical target. Queue
+  usage counts schema 4, 5, 6 and 7 records on the planned physical target. Queue
   `limits` remain ceilings derived
   from node shape (omission tracks hardware, explicit equal value pins;
   flat/sibling forms rejected; preview carries frozen `queue_limits`), and
@@ -975,7 +975,8 @@ and requested/omitted selectors. Schema-6 records add frozen explicit data-mount
 `data_mounts`), shared `data_audience`/`data_audience_grants`,
 `data_plan_digest`, per-client `data_attached_clients` attach ledger and
 `data_activated_at`; schema 3/4/5 records remain readable with empty data,
-and older readers reject newer schema versions including schema 6 fail closed. Schema-4 records for locked-preset alias jobs
+and schema 7 adds canonical agent `placement_overrides` (nonempty overrides
+require schema 7); older readers reject newer schema versions including schema 6 fail closed; schema 7 likewise fails closed. Schema-4 records for locked-preset alias jobs
 add `selector`, `preset_alias`, `preset_binding_digest`, `preset_lock_digest`
 and `preset_parent_chain` while keeping the physical target and resource keys.
 Additive lifecycle fields include `revision`
@@ -1145,7 +1146,7 @@ streaming upload, reload, malformed-config safety), the enrollment flow
 update, and end-to-end `computeMCP-handshake` against a live gateway), plus
 provisioning-bridge and SSH-backend unit tests. Policy and lifecycle suites
 cover policy resolution and rendering, nested queue limits, locked presets and
-schema 4/5/6 jobs, pool admission and crash recovery, typed helper and mux protocol
+schema 4/5/6/7 jobs, pool admission and crash recovery, typed helper and mux protocol
 version 3, parser v5 row/partition/node-state/GRES projections, scoped
 inspection, drafts and installer artifacts, CLI/MCP/shim parity and
 documentation contracts. Config v2 suites cover queue-local
