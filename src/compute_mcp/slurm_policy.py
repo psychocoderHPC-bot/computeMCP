@@ -118,7 +118,6 @@ WORKSPACE_MOUNT_PATH = "/computemcp/workspace"
 _RUN_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 _RUN_ENV_FORBIDDEN_KEYS = frozenset(
     {
-        "PATH",
         "BASH_ENV",
         "ENV",
         "BASHOPTS",
@@ -132,6 +131,26 @@ _RUN_ENV_FORBIDDEN_KEYS = frozenset(
         "LD_AUDIT",
     }
 )
+
+
+def _run_env_absolute_path_valid(part: str) -> bool:
+    """Validate one absolute normalized environment path."""
+    if not part or not part.startswith("/") or part == "/" or part.endswith("/"):
+        return False
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in part):
+        return False
+    if ":" in part or "//" in part:
+        return False
+    return not any(segment in (".", "..") for segment in part.split("/")[1:])
+
+
+def _run_env_path_value_valid(value: str) -> bool:
+    """Validate a module-derived PATH as absolute, normalized directories."""
+    if not value:
+        return False
+    return all(_run_env_absolute_path_valid(part) for part in value.split(":"))
+
+
 _RUN_CWD_RE = re.compile(r"^/[A-Za-z0-9._/@+=-]*$")
 #: Base64-encoded RUN_PAYLOAD setting bound.  Keep it below the generic
 #: 32 KiB single-setting limit so other managed settings fit the 48 KiB total.
@@ -4271,6 +4290,14 @@ def _validate_run_features(request: PlanInput) -> dict[str, object]:
             raise _invalid_request("invalid env variable name")
         if not isinstance(value, str) or "\x00" in value or "\r" in value:
             raise _invalid_request("env values must be safe strings")
+        if key == "PATH" and not _run_env_path_value_valid(value):
+            raise _invalid_request(
+                "PATH must be a colon-separated list of absolute directories"
+            )
+        if key == "ONEAPI_ROOT" and not _run_env_absolute_path_valid(value):
+            raise _invalid_request(
+                "ONEAPI_ROOT must be an absolute normalized path"
+            )
         total_env += len(key) + len(value)
         if len(value) > 2048 or total_env > 8192:
             raise _invalid_request("env is too large")

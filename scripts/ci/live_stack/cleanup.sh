@@ -120,5 +120,8 @@ if [ -n "$DATA_ROOT" ]; then
     fi
 fi
 sudo rm -f /run/munge/munge.socket.2 2>/dev/null || true
+if [ -n "${LIVE_MPI_PREFIX:-}" ] && [ "$LIVE_MPI_PREFIX" = "/opt/cmcp-live-openmpi" ]; then
+    sudo rm -rf -- "$LIVE_MPI_PREFIX" 2>/dev/null || true
+fi
 
 log "cleanup complete"

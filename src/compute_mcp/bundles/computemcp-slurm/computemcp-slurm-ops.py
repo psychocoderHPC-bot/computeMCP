@@ -4801,7 +4801,6 @@ def _verify_environment_manifest(settings, *, require_exists):
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}\Z")
 _RUN_ENV_FORBIDDEN_KEYS = frozenset(
     {
-        "PATH",
         "BASH_ENV",
         "ENV",
         "BASHOPTS",
@@ -4815,6 +4814,24 @@ _RUN_ENV_FORBIDDEN_KEYS = frozenset(
         "LD_AUDIT",
     }
 )
+def _run_env_absolute_path_valid(part: str) -> bool:
+    """Validate one absolute normalized environment path."""
+    if not part or not part.startswith("/") or part == "/" or part.endswith("/"):
+        return False
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in part):
+        return False
+    if ":" in part or "//" in part:
+        return False
+    return not any(segment in (".", "..") for segment in part.split("/")[1:])
+
+
+def _run_env_path_value_valid(value: str) -> bool:
+    """Validate a module-derived PATH as absolute, normalized directories."""
+    if not value:
+        return False
+    return all(_run_env_absolute_path_valid(part) for part in value.split(":"))
+
+
 _LOG_TAIL_BYTES = 32768
 _RUN_PAYLOAD_B64_MAX = 16384
 _LOG_RESULT_BYTES = 4096
@@ -4989,6 +5006,7 @@ def _validate_workspace_and_run_settings(settings, *, data_mounts=None):
         env = payload.get("env")
         if not isinstance(env, dict) or len(env) > 64:
             raise RequestRejected("invalid_settings")
+        total_env = 0
         for key, value in env.items():
             if (
                 not isinstance(key, str)
@@ -4998,7 +5016,15 @@ def _validate_workspace_and_run_settings(settings, *, data_mounts=None):
                 or not isinstance(value, str)
                 or "\x00" in value
                 or "\r" in value
+                or (key == "PATH" and not _run_env_path_value_valid(value))
+                or (
+                    key == "ONEAPI_ROOT"
+                    and not _run_env_absolute_path_valid(value)
+                )
             ):
+                raise RequestRejected("invalid_settings")
+            total_env += len(key) + len(value)
+            if len(value) > 2048 or total_env > 8192:
                 raise RequestRejected("invalid_settings")
         cwd = payload.get("cwd")
         if cwd is not None:

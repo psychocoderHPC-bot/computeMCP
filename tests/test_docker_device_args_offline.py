@@ -282,6 +282,9 @@ def test_docker_mixed_vendor_keeps_deterministic_both_flag_sets(tmp_path):
     assert "absent; skipping" not in stderr
 
 
+
+
+
 FAKE_ACCOUNT_TOOL = r'''#!/usr/bin/env python3
 import os
 import sys

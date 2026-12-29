@@ -1990,7 +1990,7 @@ async def test_headless_conflict_reconciliation_never_becomes_ready(tmp_path):
 
 def test_policy_rejects_loader_and_shell_init_env_keys():
     cfg, snapshot = snapshot_for(v2_raw())
-    for key in ("LD_PRELOAD", "BASH_ENV", "ENV", "PATH", "SHELLOPTS"):
+    for key in ("LD_PRELOAD", "BASH_ENV", "ENV", "SHELLOPTS"):
         plan_input = PlanInput(
             principal="A",
             target="site",
@@ -2020,6 +2020,106 @@ def test_policy_rejects_loader_and_shell_init_env_keys():
         mode="submit",
     )
     assert allowed.run_env == (("LD_LIBRARY_PATH", "/computemcp/workspace/lib"),)
+    allowed_path = resolve_effective_plan(
+        snapshot,
+        PlanInput(
+            principal="A",
+            target="site",
+            kind="private",
+            queue="q1",
+            environment="dev",
+            request_id="good-module-path",
+            run_mode="headless",
+            run_command=("/bin/true",),
+            run_env={
+                "PATH": "/opt/openmpi/bin:/computemcp/workspace/bin:/usr/bin",
+                "LIBRARY_PATH": "/opt/openmpi/lib",
+                "CPATH": "/opt/openmpi/include",
+                "OMPI_ALLOW_RUN_AS_ROOT": "1",
+            },
+        ),
+        mode="submit",
+    )
+    assert dict(allowed_path.run_env)["PATH"] == (
+        "/opt/openmpi/bin:/computemcp/workspace/bin:/usr/bin"
+    )
+    assert dict(allowed_path.run_env)["OMPI_ALLOW_RUN_AS_ROOT"] == "1"
+    allowed_oneapi = resolve_effective_plan(
+        snapshot,
+        PlanInput(
+            principal="A",
+            target="site",
+            kind="private",
+            queue="q1",
+            environment="dev",
+            request_id="good-oneapi-root",
+            run_mode="headless",
+            run_command=("/bin/true",),
+            run_env={
+                "ONEAPI_ROOT": "/opt/intel/oneapi",
+                "FAKEROOTKEY": "stale",
+                "FAKED_MODE": "1",
+            },
+        ),
+        mode="submit",
+    )
+    assert dict(allowed_oneapi.run_env)["ONEAPI_ROOT"] == "/opt/intel/oneapi"
+    assert dict(allowed_oneapi.run_env)["FAKEROOTKEY"] == "stale"
+    for bad_oneapi in (
+        "relative/oneapi",
+        "/opt/../oneapi",
+        "/opt//intel/oneapi",
+        "/opt/intel/oneapi/",
+        "/opt/intel/oneapi:extra",
+        "/opt/intel/oneapi\n",
+        "/",
+        "",
+    ):
+        with pytest.raises(PolicyError):
+            resolve_effective_plan(
+                snapshot,
+                PlanInput(
+                    principal="A",
+                    target="site",
+                    kind="private",
+                    queue="q1",
+                    environment="dev",
+                    request_id="bad-oneapi-"
+                    + str(abs(hash(bad_oneapi))),
+                    run_mode="headless",
+                    run_command=("/bin/true",),
+                    run_env={"ONEAPI_ROOT": bad_oneapi},
+                ),
+                mode="submit",
+            )
+    for bad_path in (
+        "relative/bin",
+        "relative/bin:also/relative",
+        "/opt/openmpi/bin:",
+        ":/opt/openmpi/bin",
+        "/opt/../etc",
+        "/opt//openmpi",
+        "/opt/openmpi/",
+        "/opt/openmpi/bin\n/usr/bin",
+        "/",
+        "",
+    ):
+        with pytest.raises(PolicyError):
+            resolve_effective_plan(
+                snapshot,
+                PlanInput(
+                    principal="A",
+                    target="site",
+                    kind="private",
+                    queue="q1",
+                    environment="dev",
+                    request_id="bad-path-" + str(abs(hash(bad_path))),
+                    run_mode="headless",
+                    run_command=("/bin/true",),
+                    run_env={"PATH": bad_path},
+                ),
+                mode="submit",
+            )
 
 
 def test_helper_rejects_loader_env_and_bundle_dir_overlap():
@@ -2068,6 +2168,69 @@ def test_helper_rejects_loader_env_and_bundle_dir_overlap():
             {
                 "version": 1,
                 "argv": ["/bin/true"],
+                "env": {
+                    "PATH": "/opt/openmpi/bin:/usr/bin",
+                    "OMPI_ALLOW_RUN_AS_ROOT": "1",
+                },
+                "cwd": "/home/ubuntu",
+            }
+        ).encode("utf-8")
+    ).decode("ascii")
+    module._validate_workspace_and_run_settings(settings)
+    for bad_path in (
+        "relative/bin",
+        "relative/bin:also/relative",
+        "/opt/openmpi/bin:",
+        "/opt/../bin",
+    ):
+        settings["COMPUTEMCP_RUN_PAYLOAD"] = base64.b64encode(
+            json.dumps(
+                {
+                    "version": 1,
+                    "argv": ["/bin/true"],
+                    "env": {"PATH": bad_path},
+                    "cwd": "/home/ubuntu",
+                }
+            ).encode("utf-8")
+        ).decode("ascii")
+        with pytest.raises(module.RequestRejected):
+            module._validate_workspace_and_run_settings(settings)
+    settings["COMPUTEMCP_RUN_PAYLOAD"] = base64.b64encode(
+        json.dumps(
+            {
+                "version": 1,
+                "argv": ["/bin/true"],
+                "env": {"ONEAPI_ROOT": "/opt/intel/oneapi"},
+                "cwd": "/home/ubuntu",
+            }
+        ).encode("utf-8")
+    ).decode("ascii")
+    module._validate_workspace_and_run_settings(settings)
+    for bad_oneapi in (
+        "relative/oneapi",
+        "/opt/../oneapi",
+        "/opt//intel/oneapi",
+        "/opt/intel/oneapi/",
+        "/opt/intel/oneapi:extra",
+        "/",
+    ):
+        settings["COMPUTEMCP_RUN_PAYLOAD"] = base64.b64encode(
+            json.dumps(
+                {
+                    "version": 1,
+                    "argv": ["/bin/true"],
+                    "env": {"ONEAPI_ROOT": bad_oneapi},
+                    "cwd": "/home/ubuntu",
+                }
+            ).encode("utf-8")
+        ).decode("ascii")
+        with pytest.raises(module.RequestRejected):
+            module._validate_workspace_and_run_settings(settings)
+    settings["COMPUTEMCP_RUN_PAYLOAD"] = base64.b64encode(
+        json.dumps(
+            {
+                "version": 1,
+                "argv": ["/bin/true"],
                 "env": {},
                 "cwd": "/home/ubuntu",
             }
@@ -2078,6 +2241,83 @@ def test_helper_rejects_loader_env_and_bundle_dir_overlap():
     )
     with pytest.raises(module.RequestRejected):
         module._validate_workspace_and_run_settings(settings)
+
+
+def test_helper_enforces_headless_env_size_limits():
+    module = _load_helper()
+    settings = _workspace_settings()
+    settings.update(
+        {
+            "COMPUTEMCP_RUN_MODE": "headless",
+            "COMPUTEMCP_JOB_KIND": "private",
+        }
+    )
+
+    def payload(env):
+        return base64.b64encode(
+            json.dumps(
+                {
+                    "version": 1,
+                    "argv": ["/bin/true"],
+                    "env": env,
+                    "cwd": "/home/ubuntu",
+                }
+            ).encode("utf-8")
+        ).decode("ascii")
+
+    accepted = dict(settings)
+    accepted["COMPUTEMCP_RUN_PAYLOAD"] = payload({"A": "x" * 2048})
+    module._validate_workspace_and_run_settings(accepted)
+    accepted["COMPUTEMCP_RUN_PAYLOAD"] = payload(
+        {f"A{i}": "x" * 2044 for i in range(1, 5)}
+    )
+    module._validate_workspace_and_run_settings(accepted)
+
+    too_large_value = dict(settings)
+    too_large_value["COMPUTEMCP_RUN_PAYLOAD"] = payload({"A": "x" * 2049})
+    with pytest.raises(module.RequestRejected) as excinfo:
+        module._validate_workspace_and_run_settings(too_large_value)
+    assert excinfo.value.code == "invalid_settings"
+
+    too_large_total = dict(settings)
+    too_large_total["COMPUTEMCP_RUN_PAYLOAD"] = payload(
+        {f"A{i}": "x" * 1640 for i in range(1, 6)}
+    )
+    with pytest.raises(module.RequestRejected) as excinfo:
+        module._validate_workspace_and_run_settings(too_large_total)
+    assert excinfo.value.code == "invalid_settings"
+
+
+def test_run_env_path_validators_match_helper_and_policy():
+    import inspect
+
+    from compute_mcp import slurm_policy
+
+    helper = _load_helper()
+    for name in ("_run_env_absolute_path_valid", "_run_env_path_value_valid"):
+        assert inspect.getsource(getattr(slurm_policy, name)) == inspect.getsource(
+            getattr(helper, name)
+        ), name
+    samples = [
+        "/usr/bin",
+        "/opt/openmpi/bin:/usr/bin",
+        "relative/bin",
+        "/opt/../etc",
+        "/opt//openmpi",
+        "/",
+        "",
+        "/a:b",
+        "/path with space/üñïçødé",
+        "/opt/openmpi/",
+        "/a/./b",
+    ]
+    for sample in samples:
+        assert slurm_policy._run_env_absolute_path_valid(
+            sample
+        ) == helper._run_env_absolute_path_valid(sample), sample
+        assert slurm_policy._run_env_path_value_valid(
+            sample
+        ) == helper._run_env_path_value_valid(sample), sample
 
 
 def test_shared_workspace_layout_rejects_deploy_dir_overlap():
@@ -2141,6 +2381,7 @@ def test_headless_exec_wrapper_applies_staged_env_as_user(tmp_path):
     lines = result.stdout.splitlines()
     assert "FOO=bar" in lines
     assert not any(line.startswith("PARENT_SHOULD_NOT_LEAK=") for line in lines)
+    assert not any(line.startswith("LD_LIBRARY_PATH=") for line in lines)
 
     sentinel = subprocess.run(
         [
@@ -2156,6 +2397,236 @@ def test_headless_exec_wrapper_applies_staged_env_as_user(tmp_path):
     )
     assert sentinel.returncode != 0
     assert "uid=0" not in sentinel.stdout
+
+
+def test_headless_exec_wrapper_merges_staged_and_base_ld_library_path(tmp_path):
+    import subprocess
+
+    container = (
+        BUNDLE_DIR / "computemcp-container.sh"
+    ).read_text(encoding="utf-8")
+    oneapi_root = tmp_path / "oneapi"
+    oneapi_lib = oneapi_root / "compiler" / "latest" / "lib"
+    oneapi_lib.mkdir(parents=True)
+    oneapi_bin = oneapi_root / "compiler" / "latest" / "bin"
+    oneapi_bin.mkdir(parents=True)
+    env_file = tmp_path / "run.env"
+    env_file.write_bytes(
+        b"LD_LIBRARY_PATH=/job/lib::relative:/job/lib2\0"
+        b"PATH=/module/bin::relative:/usr/bin\0"
+        b"FOO=bar\0"
+        b"LD_PRELOAD=/tmp/evil.so\0"
+        b"LD_AUDIT=/tmp/evil-audit.so\0"
+        b"FAKEROOTKEY=stale\0"
+        b"FAKEROOTFUID=1\0"
+        b"FAKED_MODE=1\0"
+        b"COMPUTEMCP_SUDO_FAKEROOT_ACTIVE=1\0"
+        b"COMPUTEMCP_OTHER=1\0"
+        + f"ONEAPI_ROOT={oneapi_root}\0".encode("utf-8")
+    )
+    wrapper = tmp_path / "computemcp-headless-exec"
+    wrapper.write_text(
+        _wrapper_source(container).replace(
+            "/run/computemcp-run.env", str(env_file)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    env = {
+        "PATH": "/base/bin:/usr/bin",
+        "LD_LIBRARY_PATH": "/base/lib:/job/lib2",
+        "ONEAPI_ROOT": "/base-oneapi-root",
+    }
+    result = subprocess.run(
+        [
+            "bash",
+            str(wrapper),
+            str(env_file),
+            str(tmp_path),
+            "/usr/bin/env",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    values = dict(
+        line.split("=", 1)
+        for line in result.stdout.splitlines()
+        if "=" in line
+    )
+    ld_value = values["LD_LIBRARY_PATH"]
+    parts = ld_value.split(":")
+    assert parts[0] == "/job/lib"
+    assert parts[1] == "/job/lib2"
+    assert str(oneapi_lib) in parts
+    assert "/base/lib" in parts
+    assert parts.index("/base/lib") > parts.index("/job/lib2")
+    assert "relative" not in parts
+    assert "" not in parts
+    path_parts = values["PATH"].split(":")
+    assert path_parts[0] == "/module/bin"
+    assert path_parts[1] == "/usr/bin"
+    assert str(oneapi_bin) in path_parts
+    assert "/base/bin" in path_parts
+    assert path_parts.index(str(oneapi_bin)) < path_parts.index("/base/bin")
+    assert "/usr/local/sbin" in path_parts
+    assert path_parts.count("/usr/bin") == 1
+    assert "relative" not in path_parts
+    assert "" not in path_parts
+    assert values["FOO"] == "bar"
+    assert values["ONEAPI_ROOT"] == str(oneapi_root)
+    for key in (
+        "LD_PRELOAD",
+        "LD_AUDIT",
+        "FAKEROOTKEY",
+        "FAKEROOTFUID",
+        "FAKED_MODE",
+        "COMPUTEMCP_SUDO_FAKEROOT_ACTIVE",
+        "COMPUTEMCP_OTHER",
+    ):
+        assert key not in values, (key, values)
+
+
+def test_headless_exec_wrapper_preserves_spaces_and_non_ascii(tmp_path):
+    import json
+    import subprocess
+    import sys
+
+    container = (
+        BUNDLE_DIR / "computemcp-container.sh"
+    ).read_text(encoding="utf-8")
+    job_path = "/opt/module bin/bin:/opt/üñïçødé/bin:/usr/bin"
+    job_ld = "/opt/module lib/lib:/opt/ñöñ-äscii/lib"
+    custom = "hello wörld with spaces"
+    env_file = tmp_path / "run.env"
+    env_file.write_bytes(
+        f"PATH={job_path}\0LD_LIBRARY_PATH={job_ld}\0CUSTOM={custom}\0".encode(
+            "utf-8"
+        )
+    )
+    wrapper = tmp_path / "computemcp-headless-exec"
+    wrapper.write_text(
+        _wrapper_source(container).replace(
+            "/run/computemcp-run.env", str(env_file)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    script = (
+        "import json, os, sys; "
+        "print(json.dumps({'PATH': os.environ.get('PATH'), "
+        "'LD_LIBRARY_PATH': os.environ.get('LD_LIBRARY_PATH'), "
+        "'CUSTOM': os.environ.get('CUSTOM'), 'ARGV': sys.argv[1:]}))"
+    )
+    env = {
+        "PATH": "/base dir/bin:/usr/bin",
+        "LD_LIBRARY_PATH": "/base lib/lib:/opt/module lib/lib",
+    }
+    result = subprocess.run(
+        [
+            "bash",
+            str(wrapper),
+            str(env_file),
+            str(tmp_path),
+            sys.executable,
+            "-c",
+            script,
+            "arg with space ü",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    parsed = json.loads(result.stdout)
+    path_parts = parsed["PATH"].split(":")
+    assert path_parts[:3] == job_path.split(":")
+    assert "/base dir/bin" in path_parts
+    ld_parts = parsed["LD_LIBRARY_PATH"].split(":")
+    assert ld_parts[:2] == job_ld.split(":")
+    assert "/base lib/lib" in ld_parts
+    assert parsed["CUSTOM"] == custom
+    assert parsed["ARGV"] == ["arg with space ü"]
+
+
+def test_headless_exec_wrapper_validates_and_preserves_oneapi_root(tmp_path):
+    import subprocess
+
+    container = (
+        BUNDLE_DIR / "computemcp-container.sh"
+    ).read_text(encoding="utf-8")
+    base_root = tmp_path / "base-oneapi"
+    base_lib = base_root / "compiler" / "latest" / "lib"
+    base_lib.mkdir(parents=True)
+    base_bin = base_root / "compiler" / "latest" / "bin"
+    base_bin.mkdir(parents=True)
+    env_file = tmp_path / "run.env"
+    wrapper = tmp_path / "computemcp-headless-exec"
+    wrapper.write_text(
+        _wrapper_source(container).replace(
+            "/run/computemcp-run.env", str(env_file)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    def run_case(entries: bytes, *, use_base_root: bool = True):
+        env_file.write_bytes(entries)
+        env = {
+            "PATH": "/usr/bin:/bin",
+            "LD_LIBRARY_PATH": "/base/lib",
+        }
+        if use_base_root:
+            env["ONEAPI_ROOT"] = str(base_root)
+        result = subprocess.run(
+            [
+                "bash",
+                str(wrapper),
+                str(env_file),
+                str(tmp_path),
+                "/usr/bin/env",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, result.stderr
+        return dict(
+            line.split("=", 1)
+            for line in result.stdout.splitlines()
+            if "=" in line
+        )
+
+    preserved = run_case(b"FOO=bar\0")
+    assert preserved["ONEAPI_ROOT"] == str(base_root)
+    assert str(base_lib) in preserved["LD_LIBRARY_PATH"].split(":")
+    assert str(base_bin) in preserved["PATH"].split(":")
+
+    invalid_roots = [
+        "relative/oneapi",
+        f"{base_root}/../{base_root.name}",
+        f"{base_root}//",
+        f"{base_root}/",
+        f"//{str(base_root).lstrip('/')}",
+        f"{base_root}:extra",
+    ]
+    for index, invalid_root in enumerate(invalid_roots):
+        values = run_case(
+            f"ONEAPI_ROOT={invalid_root}\0FOO=bar\0".encode("utf-8")
+        )
+        assert values["ONEAPI_ROOT"] == invalid_root, (index, invalid_root)
+        assert str(base_lib) not in values.get("LD_LIBRARY_PATH", "").split(
+            ":"
+        ), (index, invalid_root, values)
+        assert (
+            str(base_bin) not in values["PATH"].split(":")
+        ), (index, invalid_root, values["PATH"])
+        assert "compiler/latest/bin" not in values["PATH"], (
+            index,
+            invalid_root,
+            values["PATH"],
+        )
 
 
 def test_config_rejects_deploy_dir_overlapping_workspace_root():
@@ -2354,6 +2825,11 @@ apptainer_headless_pwd_and_cmd() {{
 }}
 validate_workspace_mount() {{ :; }}
 setup_gpu_args() {{ GPU_ARGS=(); }}
+build_gpu_lib_dir_candidates() {{ GPU_LIB_DIR_CANDIDATES=(); }}
+build_gpu_bin_dir_candidates() {{ GPU_BIN_DIR_CANDIDATES=(); }}
+apptainer_user_cmd_prelude_content() {{
+    printf '%s\\n' '#!/bin/sh' 'unset LD_PRELOAD LD_AUDIT FAKEROOTKEY FAKEROOTFUID FAKEROOTFGID FAKEROOTSUID FAKEROOTSGID FAKED_MODE FAKEROOT_FD_BASE COMPUTEMCP_SUDO_FAKEROOT_ACTIVE'
+}}
 build_run_env_args() {{ RUN_ENV_ARGS=("HOME=/home/ubuntu"); }}
 check_sandbox_arch() {{ :; }}
 check_sandbox_runtime_contract() {{ :; }}
@@ -2377,15 +2853,16 @@ apptainer_run
     assert "8" not in [line.strip() for line in fds if line.strip().isdigit()]
     argv = argv_log.read_text(encoding="utf-8")
     assert "/usr/bin/fakeroot" not in argv, argv
-    assert "env -u LD_PRELOAD" in argv, argv
-    assert "-u FAKEROOTKEY" in argv, argv
-    assert "-u FAKED_MODE" in argv, argv
-    assert "-u FAKEROOT_FD_BASE" in argv, argv
-    assert "-u FAKEROOTFUID" in argv, argv
-    assert "-u FAKEROOTFGID" in argv, argv
-    assert "-u FAKEROOTSUID" in argv, argv
-    assert "-u FAKEROOTSGID" in argv, argv
-    assert "-u COMPUTEMCP_SUDO_FAKEROOT_ACTIVE" in argv, argv
+    assert "computemcp-run-env" in argv, argv
+    assert "unset LD_PRELOAD" in argv, argv
+    assert "FAKEROOTKEY" in argv, argv
+    assert "FAKED_MODE" in argv, argv
+    assert "FAKEROOT_FD_BASE" in argv, argv
+    assert "FAKEROOTFUID" in argv, argv
+    assert "FAKEROOTFGID" in argv, argv
+    assert "FAKEROOTSUID" in argv, argv
+    assert "FAKEROOTSGID" in argv, argv
+    assert "COMPUTEMCP_SUDO_FAKEROOT_ACTIVE" in argv, argv
     assert "/bin/true" in argv, argv
 
 

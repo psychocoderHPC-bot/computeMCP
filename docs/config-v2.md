@@ -1235,10 +1235,38 @@ explicit local/recipe mode rejects conflicting request overrides.
   minimal `/usr/bin/fakeroot` wrapper for
   login/setuid/account switching in the root-mapped user namespace without
   subuid mappings; the configured login shell, SFTP subsystem wrapper and
-  headless commands strip `LD_PRELOAD`, `FAKEROOT*` (including `FAKEROOTFUID`, `FAKEROOTFGID`, `FAKEROOTSUID`, `FAKEROOTSGID`), `FAKED_MODE` and stale
+  headless launchers defensively strip loader keys (`LD_PRELOAD`, `LD_AUDIT`)
+  and strip `FAKEROOT*` (including `FAKEROOTFUID`, `FAKEROOTFGID`, `FAKEROOTSUID`, `FAKEROOTSGID`), `FAKED_MODE` and stale
   sudo-fakeroot marker variables and run without a global libfakeroot preload
   while preserving `PATH`, `CUDA_VISIBLE_DEVICES` and a valid
-  `LD_LIBRARY_PATH`.
+  `LD_LIBRARY_PATH`. Apptainer headless jobs keep `--cleanenv` (host
+  environment cleared, image/definition environment preserved) and use a fixed
+  POSIX `/bin/sh` launcher that rebuilds `LD_LIBRARY_PATH` at exec time from
+  explicit job entries, existing GPU runtime directories
+  (`/.singularity.d/libs`, NVIDIA, AMD ROCm and Intel oneAPI paths) and the
+  preserved base value, and merges `PATH` from module entries, existing GPU
+  tool bin directories, base `PATH` and fixed system directories. Host
+  module/MPI variables and a validated absolute-directory `PATH` can be passed
+  through the headless `env` map (64 entries / 2048 characters/value / 8192
+  characters total); host module trees are not auto-bound, so module
+  binaries/libraries must exist in the image, workspace or data mounts. GPU libraries/tools
+  (CUDA, ROCm, oneAPI) are image/workspace/data provided; Apptainer exposes
+  devices with `--nv` (NVIDIA), `--rocm` (AMD when `/dev/kfd` exists and
+  Apptainer is 1.1 or newer) and `/dev/dri` (Intel), without duplicate AMD
+  binds or an automatic `/opt/intel/oneapi` host bind. Host device visibility variables
+  (`CUDA_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES`, `ROCR_VISIBLE_DEVICES`,
+  `GPU_DEVICE_ORDINAL`, `ZE_AFFINITY_MASK`, `ONEAPI_DEVICE_SELECTOR`,
+  `SYCL_DEVICE_FILTER`) are forwarded when set for headless runs and
+  Apptainer interactive starts; Docker/Podman interactive SSH sessions do not
+  receive these host visibility variables. Docker/Podman headless runs merge
+  `LD_LIBRARY_PATH` and `PATH` with the same explicit/GPU/base order, but
+  their base `PATH` is the fixed system PATH passed by `docker_run` rather
+  than arbitrary image ENV `PATH` entries. Policy rejects `LD_PRELOAD`,
+  `LD_AUDIT`, `COMPUTEMCP_*` and shell-init keys from user `env` maps;
+  launchers strip loader keys defensively and strip container/fakeroot keys
+  (`FAKEROOT*`, `FAKED_MODE`, `COMPUTEMCP_SUDO_FAKEROOT_ACTIVE`). Explicit
+  `ONEAPI_ROOT` values must be absolute normalized paths and a base
+  `ONEAPI_ROOT` is preserved in the child environment.
   `configure` installs a non-setuid `/usr/local/bin/sudo` shim for normal
   package and ownership commands (`sudo apt-get`, `sudo dpkg`, `sudo gpg`,
   `sudo tee /etc/...`, `sudo chown ...`), which run under a short-lived

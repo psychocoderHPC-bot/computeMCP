@@ -14,6 +14,7 @@ import asyncio
 import base64
 import contextlib
 import json
+import os
 import secrets
 import shlex
 import subprocess
@@ -885,6 +886,145 @@ async def test_headless_shared_workspace_write_read_workflow(
     reader_acct = await wait_accounting_terminal(http, token, reader_id)
     assert reader_acct["scheduler_id"] == str(reader["slurm_job_id"])
     assert reader_acct["state"].upper().startswith("COMPLETED")
+
+
+def _load_host_module_env(modulepath: Path) -> dict[str, str]:
+    script = (
+        "set -eu\n"
+        "if [ -r /etc/profile.d/modules.sh ]; then\n"
+        "    . /etc/profile.d/modules.sh\n"
+        "elif [ -r /usr/share/modules/init/bash ]; then\n"
+        "    . /usr/share/modules/init/bash\n"
+        "else\n"
+        "    echo 'module system initialization missing' >&2\n"
+        "    exit 1\n"
+        "fi\n"
+        "module use \"$1\"\n"
+        "module load openmpi\n"
+        "exec /usr/bin/env -0\n"
+    )
+    env = {
+        "HOME": os.environ.get("HOME", "/tmp"),
+        "USER": os.environ.get("USER", "runner"),
+        "LOGNAME": os.environ.get("LOGNAME", "runner"),
+        "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    }
+    result = subprocess.run(
+        ["bash", "-c", script, "cmcp-host-module", str(modulepath)],
+        env=env,
+        capture_output=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr.decode("utf-8", "replace")
+    parsed: dict[str, str] = {}
+    for raw in result.stdout.split(b"\0"):
+        if b"=" not in raw:
+            continue
+        key, value = raw.split(b"=", 1)
+        parsed[key.decode("utf-8")] = value.decode("utf-8")
+    selected: dict[str, str] = {}
+    exact_keys = {
+        "PATH",
+        "LD_LIBRARY_PATH",
+        "LIBRARY_PATH",
+        "CPATH",
+        "CMAKE_PREFIX_PATH",
+        "PKG_CONFIG_PATH",
+        "MANPATH",
+        "MODULEPATH",
+    }
+    for key, value in parsed.items():
+        if not value:
+            continue
+        if key in exact_keys or key.startswith(("OMPI_", "PMI_", "SLURM_")):
+            selected[key] = value
+    return selected
+
+
+async def test_apptainer_clean_headless_module_mpi_env(
+    ctx: LiveStack, http: LiveHttp
+) -> None:
+    if ctx.runtime != "apptainer":
+        pytest.skip("Apptainer clean-root module/MPI environment test")
+    module_env = _load_host_module_env(ctx.modulepath)
+    assert "/opt/cmcp-live-openmpi/bin" in module_env.get("PATH", ""), module_env
+    assert module_env.get("LD_LIBRARY_PATH"), module_env
+    assert module_env.get("OMPI_ALLOW_RUN_AS_ROOT") == "1", module_env
+    await ensure_route(ctx, http, "live")
+    token = ctx.token("live")
+    await cancel_all_active_jobs(http, ctx.token("operator"))
+    marker = uuid.uuid4().hex
+    script = f"""
+set -eu
+printf 'marker={marker}\\n'
+printf 'path=%s\\n' "$PATH"
+printf 'ld=%s\\n' "${{LD_LIBRARY_PATH-}}"
+printf 'library_path=%s\\n' "${{LIBRARY_PATH-}}"
+printf 'cpath=%s\\n' "${{CPATH-}}"
+printf 'omp_root=%s\\n' "${{OMPI_ALLOW_RUN_AS_ROOT-}}"
+if [ -d /.singularity.d/libs ]; then echo gpu_libs=yes; else echo gpu_libs=no; fi
+command -v mpirun
+mpirun --oversubscribe -np 2 /bin/sh -c 'printf "rank=%s world=%s\\n" "${{OMPI_COMM_WORLD_RANK-}}" "${{OMPI_COMM_WORLD_SIZE-}}"'
+"""
+    job_id: str | None = None
+    try:
+        response = await http.request(
+            "POST",
+            "/v1/targets/live/sbatch",
+            token=token,
+            json_body={
+                "queue": "cpu",
+                "environment": "ubuntu-clean",
+                "request_id": f"clean-module-mpi-{uuid.uuid4().hex}",
+                "walltime": "00:05:00",
+                "overrides": {"cpus-per-node": 2},
+                "run_mode": "headless",
+                "command": ["/bin/sh", "-c", script],
+                "cwd": "/home/ubuntu",
+                "env": module_env,
+            },
+            timeout=560.0,
+        )
+        job_id = _job_id(require_ok(response, "clean module MPI submit"))
+        terminal = await wait_job_terminal(http, token, job_id, timeout=300.0)
+        assert terminal.get("run_mode") == "headless", terminal
+        assert terminal.get("environment") == "ubuntu-clean", terminal
+        logs = await job_logs(http, token, job_id)
+        assert logs.get("available") is True, logs
+        stdout = str(logs.get("stdout", ""))
+        result = logs.get("result") or {}
+        assert result.get("exit_code") == 0, (
+            result,
+            stdout,
+            logs.get("stderr"),
+        )
+        assert f"marker={marker}" in stdout, stdout
+        assert "rank=0 world=2" in stdout, stdout
+        assert "rank=1 world=2" in stdout, stdout
+        assert "/opt/cmcp-live-openmpi/bin/mpirun" in stdout, stdout
+        assert f"path={module_env['PATH']}" in stdout, stdout
+        ld_line = next(
+            line for line in stdout.splitlines() if line.startswith("ld=")
+        )
+        assert ld_line.startswith(f"ld={module_env['LD_LIBRARY_PATH']}"), ld_line
+        assert "/.singularity.d/libs" in ld_line, ld_line
+        if "LIBRARY_PATH" in module_env:
+            assert f"library_path={module_env['LIBRARY_PATH']}" in stdout, stdout
+        if "CPATH" in module_env:
+            assert f"cpath={module_env['CPATH']}" in stdout, stdout
+        assert "omp_root=1" in stdout, stdout
+    finally:
+        if job_id is not None:
+            with contextlib.suppress(Exception):
+                status = await job_status(http, token, job_id)
+                if status.get("state") != "terminal":
+                    await cancel_job(http, ctx.token("operator"), job_id)
+                    await wait_job_terminal(
+                        http,
+                        ctx.token("operator"),
+                        job_id,
+                        timeout=180.0,
+                    )
 
 
 async def test_apptainer_fakeroot_sudo_shim_installs_hello(

@@ -69,6 +69,7 @@ class LiveStack:
     gateway_pid_file: Path = Path("/tmp/cmcp-live-gateway/gateway.pid")
     gateway_cmd_file: Path = Path("/tmp/cmcp-live-gateway/gateway.cmd")
     route_user: str = "runner"
+    modulepath: Path = Path("/tmp/cmcp-live-stack/modulefiles")
 
     @classmethod
     def from_env(cls) -> "LiveStack":
@@ -110,6 +111,12 @@ class LiveStack:
             gateway_pid_file=Path(os.environ["COMPUTEMCP_LIVE_GATEWAY_PID_FILE"]),
             gateway_cmd_file=Path(os.environ["COMPUTEMCP_LIVE_GATEWAY_CMD_FILE"]),
             route_user=os.environ["COMPUTEMCP_LIVE_ROUTE_USER"],
+            modulepath=Path(
+                os.environ.get(
+                    "COMPUTEMCP_LIVE_MODULEPATH",
+                    "/tmp/cmcp-live-stack/modulefiles",
+                )
+            ),
         )
 
     def token(self, client: str) -> str:
