@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import copy
+import dataclasses
 import json
 import shutil
 from pathlib import Path
@@ -14,13 +15,16 @@ from types import SimpleNamespace
 import pytest
 
 from compute_mcp import jobs
+from compute_mcp import bundle as bundle_module
 from compute_mcp.bundle import (
     MAX_HELPER_RESPONSE_BYTES,
     BundleError,
     LifecycleRequest,
     SlurmOpsTransport,
+    TestConstraints,
     TransportClient,
     load_bundle,
+    load_bundle_manifest,
     read_deployed_manifest,
 )
 from compute_mcp.config import parse_config
@@ -714,3 +718,105 @@ async def test_capability_helpers_fail_closed_after_target_removed_reload(tmp_pa
             }
     finally:
         await gw.stop()
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda raw: raw.pop("placement_overrides_v1"),
+        lambda raw: raw.__setitem__("placement_overrides_v1", False),
+    ],
+)
+async def test_deployed_manifest_missing_or_false_placement_capability_fails_closed(
+    tmp_path, mutate
+):
+    deploy_dir = _deploy_dir(tmp_path, mutate)
+    cfg = _target_config(tmp_path, deploy_dir)
+    target = cfg.targets["rosi"]
+    transport = SlurmOpsTransport(
+        target, helper_runner=_noop_runner, deploy_dir=str(deploy_dir)
+    )
+    deployed = await transport.deployed_capabilities(target)
+    assert deployed.placement_overrides_v1 is False
+    gw = Gateway(cfg, state_root=tmp_path / "state", slurm_transport=transport)
+    plan = SimpleNamespace(placement_overrides={"constraint": "gpu"})
+    with pytest.raises(PolicyError) as excinfo:
+        await gw._require_placement_capability("rosi", plan)
+    assert excinfo.value.code == "unsupported_capability"
+    # Plans without placement overrides do not require the new capability.
+    await gw._require_placement_capability(
+        "rosi", SimpleNamespace(placement_overrides={})
+    )
+
+
+async def test_deployed_manifest_old_renderer_v2_fails_deployed_capabilities(
+    tmp_path,
+):
+    deploy_dir = _deploy_dir(
+        tmp_path,
+        lambda raw: raw.__setitem__(
+            "renderer_revision", "computemcp-slurm-renderer-v2"
+        ),
+    )
+    cfg = _target_config(tmp_path, deploy_dir)
+    target = cfg.targets["rosi"]
+    transport = SlurmOpsTransport(
+        target, helper_runner=_noop_runner, deploy_dir=str(deploy_dir)
+    )
+    deployed = await transport.deployed_capabilities(target)
+    assert deployed.available is False
+    assert deployed.reason == "unsupported_capability"
+    assert deployed.operations == frozenset()
+    gw = Gateway(cfg, state_root=tmp_path / "state", slurm_transport=transport)
+    with pytest.raises(PolicyError) as excinfo:
+        await gw._require_placement_capability(
+            "rosi", SimpleNamespace(placement_overrides={"constraint": "gpu"})
+        )
+    assert excinfo.value.code == "unsupported_capability"
+
+
+def test_lifecycle_payload_rejects_placement_without_helper_capability():
+    manifest = load_bundle_manifest("computemcp-container")
+    old_manifest = dataclasses.replace(manifest, placement_overrides_v1=False)
+    job_id = "job-" + "a" * 32
+    argv = [
+        "--account=acct",
+        "--partition=p1",
+        "--qos=normal",
+        "--time=00:10:00",
+        "--nodes=1",
+        "--gres=gpu:1",
+        "--cpus-per-task=1",
+        "--mem=1024M",
+        "--constraint=gpu",
+        "--job-name=computemcp-" + "a" * 20,
+        "--parsable",
+    ]
+    constraints = TestConstraints(
+        account="acct",
+        partition="p1",
+        qos="normal",
+        time_minutes=10,
+        nodes=1,
+        gpus_per_node=1,
+        cpus_per_node=1,
+        mem_mib_per_node=1024,
+        use_site_account=False,
+        use_site_qos=False,
+        constraint="gpu",
+    )
+    request = LifecycleRequest(
+        request_id="submit-1",
+        op="SUBMIT",
+        plan_digest="sha256:" + "b" * 64,
+        managed_job_id=job_id,
+        rounded_walltime_minutes=10,
+        sbatch_argv=tuple(argv),
+        sbatch_script=b"#!/bin/sh\n",
+        renderer_revision=manifest.renderer_revision,
+        constraints=constraints,
+        partition="p1",
+    )
+    with pytest.raises(bundle_module._RequestRejected) as excinfo:
+        bundle_module._build_lifecycle_payload(request, old_manifest)
+    assert excinfo.value.code == "unsupported_capability"

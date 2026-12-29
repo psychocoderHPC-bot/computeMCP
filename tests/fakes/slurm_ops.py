@@ -1783,7 +1783,7 @@ class _HarnessSession:
         sbatch_script: bytes | str = b"",
         constraints: Mapping[str, Any] | None = None,
         plan_digest: str = "plan-digest",
-        renderer_revision: str = "computemcp-slurm-renderer-v2",
+        renderer_revision: str = "computemcp-slurm-renderer-v3",
         request_id: str | None = None,
         timeout: float | None = None,
     ) -> dict[str, Any]:

@@ -622,9 +622,12 @@ def _parse_overrides(entries: list[str] | None) -> dict | None:
         seen.add(key)
         # A shell/argparse value is always a string; numeric-looking values are
         # handed to the gateway as integers so the allocation layer's type
-        # checks accept them.  Memory quantities (e.g. 100G) and mode names stay
-        # strings.
-        collected[key] = int(value) if value.isdigit() else value
+        # checks accept them.  Memory quantities (e.g. 100G), mode names and
+        # placement filters stay strings.
+        if key in ("constraint", "exclude", "nodelist"):
+            collected[key] = value
+        else:
+            collected[key] = int(value) if value.isdigit() else value
     try:
         validated = validate_overrides(collected)
     except InterfaceError as exc:

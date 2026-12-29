@@ -77,7 +77,7 @@ from fakes.slurm_ops import (
 )
 
 PLAN_DIGEST = "sha256:" + "a" * 64
-RENDERER_REVISION = "computemcp-slurm-renderer-v2"
+RENDERER_REVISION = "computemcp-slurm-renderer-v3"
 TRUSTED_SCRIPT = b"#!/bin/bash\necho trusted-test-only-script\n"
 TEST_CONSTRAINTS = TestConstraints(
     account="proj",
@@ -1078,7 +1078,7 @@ async def test_renderer_revision_alignment_and_rendered_test_only_validates(tmp_
         helper_revision
         == manifest.renderer_revision
         == slurm_policy.RENDERER_REVISION
-        == "computemcp-slurm-renderer-v2"
+        == "computemcp-slurm-renderer-v3"
     )
 
     snapshot = parse_config(managed_raw()).policy_snapshot

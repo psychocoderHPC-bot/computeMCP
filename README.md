@@ -933,11 +933,13 @@ computeMCP-slurm --target rosi sacct --job-id job-example
   `estimate_status`. Helper manifest
   capabilities add `job_name_binding_v1`, `stdout_stderr_separated`,
   `test_only_estimate`, `build_manifest_v2`, `headless_jobs_v1`,
-  `target_workspace_v1`, `data_mounts_v1`, `job_artifacts_v1` and
-  `data_source_create_v1`; the bundle manifest `bundle_revision` is 4.
-  Deploy the gateway before bundle revision 4: an old gateway rejects the
-  unknown manifest key or operation fail-closed, while a new gateway treats
-  `data_source_create_v1` as false on an old deployed manifest and fails
+  `target_workspace_v1`, `data_mounts_v1`, `job_artifacts_v1`,
+  `data_source_create_v1` and `placement_overrides_v1`; the bundle manifest
+  `bundle_revision` is 5 (revision 5 adds `placement_overrides_v1` and
+  renderer `computemcp-slurm-renderer-v3`). Deploy the gateway before bundle
+  revision 5: an old gateway rejects unknown manifest keys or operations
+  fail-closed, while a new gateway treats missing capabilities as false on an
+  old deployed manifest and fails
   approval of a missing source closed with `data_capability_missing` or an
   unsupported capability error. The manifest also pins
   `renderer_revision` and `inspect_kinds`, whose mismatch fails closed, with

@@ -304,10 +304,76 @@ Example E plan table for the complete example (synthetic):
 | `benchmark` | 1 | 4 | 48 | 300000 MiB | 06:00:00 |
 | `development`, two full nodes, no partial overrides | 2 | 4 | 48 | 300000 MiB | 02:00:00 |
 
-Typed overrides accept only `nodes`, `gpus-per-node`, `cpus-per-node`,
+Typed overrides accept `nodes`, `gpus-per-node`, `cpus-per-node`,
 `mem-per-node` and `mode`; account, QoS, partition, limits, scripts and raw
 scheduler flags are never overrides. A local environment cannot set scheduler
-parameters or host commands.
+parameters or host commands. Private managed jobs may additionally use the
+opt-in placement filter overrides `constraint`, `exclude` and `nodelist` when
+the selected queue declares the closed `placement` allowlist below.
+
+#### 2.4.1 Queue placement allowlists
+
+Agent placement filters are denied by default. A runnable queue opts in with a
+closed `placement` table; absent or empty arrays deny the corresponding
+override for that queue (`plan_invalid`):
+
+```toml
+[targets.rosi.queues.gpu-v100.placement]
+allowed-constraints = ["gpu", "v100"]
+nodelist-nodes = ["gv001", "gv002"]
+excludable-nodes = ["gv001", "gv003", "gv004"]
+```
+
+- The only accepted keys are `allowed-constraints`, `nodelist-nodes` and
+  `excludable-nodes` (arrays of strings, at most 256 entries each). Duplicate
+  entries are rejected; entries are canonicalized sorted. The canonical policy
+  digest/revision covers the placement table, so changing any list rotates the
+  policy revision. `allowed-constraints` entries are literal feature atoms
+  matching `[A-Za-z0-9][A-Za-z0-9_.:+-]{0,63}`; node lists are literal host
+  names matching `[A-Za-z0-9][A-Za-z0-9_.-]{0,127}` (no ranges, wildcards or
+  special tokens). Placement tables are runnable-queue policy only; placing one
+  in a discovery stub or queue-local environment is rejected.
+- `constraint` is a native Slurm feature expression over atoms from
+  `allowed-constraints` with `&` (AND), `|` (OR) and parentheses only; at most
+  512 bytes and 16 nested parenthesis levels. Whitespace, negation
+  (`!`/`~`), wildcards, counts (`*`), brackets, commas and shell/control
+  characters are outside the managed grammar and rejected. Every atom must be
+  approved.
+- `exclude` and `nodelist` accept native Slurm hostlist syntax: comma-separated
+  literal host names and bracketed numeric ranges such as `gv[006-007]` (or a
+  range stride such as `gv[00-04:2]`), at most 512 bytes, 64 comma groups, 64
+  range items per bracket and 256 expanded nodes, with literal names at most
+  128 bytes. Special tokens (`none`, `(null)`, `n/a`, `unknown`), wildcards,
+  empty groups, whitespace/control characters, quotes, shell metacharacters,
+  leading `-`, descending ranges and duplicate expanded names are rejected.
+  Agent override values are expanded and canonicalized to a sorted
+  comma-separated literal hostlist, and both the raw input and the canonical
+  literal list must stay within 512 bytes; operator-configured stage values
+  are validated with the same bounded grammar and rendered verbatim. Every
+  expanded `exclude` node must be in `excludable-nodes`; every
+  expanded `nodelist` node must be in `nodelist-nodes` and the expanded node
+  count must equal the effective node count (`nodes` override/default).
+  `exclude` and `nodelist` cannot be combined.
+- Placement filters are additive sbatch-only filters: they never alter
+  partition, account, QoS, time, nodes/GPU/CPU/memory/mode, queue limits or
+  quotas, never enter `srun`, and are included in normalized overrides,
+  intent/plan digests, ordered stages and the frozen rendered argv. A
+  configured operator stage `constraint` is never replaced: a composable plain
+  operator expression is combined as `(<operator>)&(<agent>)`; an operator
+  expression containing parentheses/brackets/commas/counts/negation/whitespace
+  is rejected as unrepresentable. A configured operator `exclude`/`nodelist`
+  on the same option is a hard conflict.
+- Placement overrides are rejected for shared jobs, preset aliases, drafts and
+  queue scheduler tests, and are not accepted by unmanaged targets. The helper
+  capability `placement_overrides_v1` and renderer
+  `computemcp-slurm-renderer-v3` gate submission: an old deployed helper fails
+  closed with `unsupported_capability`. Effective sbatch placement options are
+  carried in helper constraints and verified against the frozen argv/settings;
+  the operator-configured srun constraint is carried separately as
+  `srun_constraint` and verified against frozen `COMPUTEMCP_SRUN_ARGS`, so an
+  identical operator sbatch/srun constraint stays valid while leaked agent
+  placement in srun fails before `sbatch`. The managed `srun` allowlist is
+  unchanged and rejects placement options.
 
 ### 2.5 Build manifest v2 and image generations
 
@@ -345,10 +411,12 @@ build-stage setup digest, the build helper revision and `build-revision`.
   closed. Manifests require version 2. The helper and bundle advertise the
   additive capability
   `build_manifest_v2: true` while keeping helper protocol 1, renderer
-  `computemcp-slurm-renderer-v2` and current `bundle_revision = 4` (revision 3
-  added the additive `job_artifacts_v1` retrieval capability and revision 4
-  adds `data_source_create_v1`; older deployed revision 2/3 manifests remain
-  accepted, with missing capabilities failing closed for their operations).
+  `computemcp-slurm-renderer-v3` and current `bundle_revision = 5` (revision 3
+  added the additive `job_artifacts_v1` retrieval capability, revision 4 added
+  `data_source_create_v1`, and revision 5 adds `placement_overrides_v1` and
+  renderer `computemcp-slurm-renderer-v3`; older deployed revision 2/3/4
+  manifests remain accepted, with missing capabilities failing closed for
+  their operations).
 - **Publication and retention:** fakeroot and clean artifacts stage under a
   hidden same-filesystem directory
   `<environment-dir>/images/.staging-<generation>.XXXXXX`, fsync key files,
@@ -853,13 +921,14 @@ examples.
   ignoring locks. Older job readers reject schema 4 records; drain or finish
   affected records before downgrade. Preset support requires no helper, mux or
   bundle protocol change: helper protocol 1, mux version 3 with minimum
-  protocol 3, bundle revision 4 and renderer
-  `computemcp-slurm-renderer-v2` remain current. Revision 3 added the additive
-  `job_artifacts_v1` capability for headless artifact/log-paging retrieval and
-  revision 4 adds `data_source_create_v1` and `DATA_CREATE_SOURCE` for
-  pending-request approval of a missing single-level source; deploy the gateway
-  before bundle revision 4 because an old gateway rejects the unknown manifest
-  key or operation fail-closed.
+  protocol 3, bundle revision 5 and renderer
+  `computemcp-slurm-renderer-v3` remain current. Revision 3 added the additive
+  `job_artifacts_v1` capability for headless artifact/log-paging retrieval,
+  revision 4 added `data_source_create_v1` and `DATA_CREATE_SOURCE` for
+  pending-request approval of a missing single-level source, and revision 5
+  adds `placement_overrides_v1` and renderer `computemcp-slurm-renderer-v3`;
+  deploy the gateway before bundle revision 5 because an old gateway rejects
+  unknown manifest keys or operations fail-closed.
 
 ## 4. Discovery stubs and scheduler test policy
 
@@ -1532,7 +1601,8 @@ change the allocation charge.
   `sbatch-delimited-v1`, plus the additive capabilities `job_name_binding_v1`,
   `stdout_stderr_separated`, `test_only_estimate`, `build_manifest_v2`,
   `headless_jobs_v1`, `target_workspace_v1`, `data_mounts_v1`,
-  `job_artifacts_v1` and `data_source_create_v1`. Artifact list/read records use parser versions
+  `job_artifacts_v1`, `data_source_create_v1` and `placement_overrides_v1`.
+  Artifact list/read records use parser versions
   `computemcp-slurm-artifact-list-v1` and
   `computemcp-slurm-artifact-read-v1`; paged logs keep
   `computemcp-slurm-logs-v1`.
@@ -2086,8 +2156,8 @@ negotiation) and the typed helper operations `DATA_PROBE` (route-node
 directory observation without shell interpolation) and `DATA_ACTIVATE`
 (one-use activation decision file write). `DATA_PROBE` remains read-only and
 its missing-directory records include `parent_canonical_path`, `parent_exists`,
-`parent_is_directory` and `parent_writable` on the route. Bundle revision 4
-adds capability `data_source_create_v1` and typed operation
+`parent_is_directory` and `parent_writable` on the route. Revision 4 added
+capability `data_source_create_v1` (included in current bundle revision 5) and typed operation
 `DATA_CREATE_SOURCE` (remote cost 0): only admin approval of a pending data
 request whose source directory is missing creates that single-level directory
 on the target over the already-open route as the route account, after
@@ -2110,10 +2180,10 @@ repair missing sources. Older helpers without the capabilities reject data
 payloads/operations and fail closed; the gateway sends data fields and
 operations only after capability negotiation, and approval of a missing source
 fails closed with `data_capability_missing`/unsupported capability without
-`data_source_create_v1`. Bundle revision 4 advertises `job_artifacts_v1` and
-`data_source_create_v1` in addition to `data_mounts_v1`; deploy the gateway
-first because an old gateway rejects the unknown manifest key or operation
-fail-closed. Headless artifact/log-paging
+`data_source_create_v1`. Current bundle revision 5 advertises
+`job_artifacts_v1`, `data_source_create_v1` and `placement_overrides_v1` in
+addition to `data_mounts_v1`; deploy the gateway first because an old gateway
+rejects unknown manifest keys or operations fail-closed. Headless artifact/log-paging
 retrieval of a data handle reuses the recorded plan: the gateway requires a
 valid recorded `data_plan_digest`, sends it to the helper, rechecks current
 grants before and after the helper result and discards output on revocation or
@@ -2265,8 +2335,9 @@ protocol 2 and legacy mux aliases/actions are rejected or removed.
   record cluster; known-ID accounting uses exact `-j` user/cluster with no
   lookback. Build generation requires `build_manifest_v2`; mixed/partial build
   settings fail closed, and helper protocol 1, renderer
-  `computemcp-slurm-renderer-v2`, bundle revision 4 and additive capabilities
-  `job_artifacts_v1` and `data_source_create_v1` are current. Headless
+  `computemcp-slurm-renderer-v3`, bundle revision 5 and additive capabilities
+  `job_artifacts_v1`, `data_source_create_v1` and `placement_overrides_v1` are
+  current. Headless
   artifact/log-paging retrieval requires `job_artifacts_v1` (plus
   headless/workspace and data-mount capabilities as applicable), a live target
   route and a terminal private headless record; an old deployed manifest
@@ -2643,8 +2714,9 @@ Operator-only site validation, separate from repository tests:
   (and helper `--capabilities` as an operator diagnostic) for
   `environment_support`, `job_name_binding_v1`, `stdout_stderr_separated`,
   `test_only_estimate`, `build_manifest_v2`, `headless_jobs_v1`,
-  `target_workspace_v1`, `data_mounts_v1`, `job_artifacts_v1` and
-  `data_source_create_v1`, `bundle_revision` 4, `parser_version`/
+  `target_workspace_v1`, `data_mounts_v1`, `job_artifacts_v1`,
+  `data_source_create_v1` and `placement_overrides_v1`, `bundle_revision` 5,
+  `parser_version`/
   `parser_versions` (v5 overall; binding v4), `renderer_revision`/`inspect_kinds` equality,
   protected settings and manifest v2 verification, clean SIF/account
   verification, generation and writable locks, and that a second concurrent

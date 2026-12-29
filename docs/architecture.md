@@ -517,13 +517,13 @@ aliases/actions and legacy relay OPEN compatibility are removed/rejected:
 A protocol-incompatible helper is rejected; the gateway never opens a second
 login, never falls back to a live submission or numeric cancellation, and never
 downgrades `TEST_ONLY` into `SUBMIT`. The bundle
-manifest pins helper protocol 1, renderer `computemcp-slurm-renderer-v2`,
-bundle revision 4, parser version `computemcp-slurm-ops-parser-v5` with
+manifest pins helper protocol 1, renderer `computemcp-slurm-renderer-v3`,
+bundle revision 5, parser version `computemcp-slurm-ops-parser-v5` with
 `parser_versions`, `inspect_kinds`, and additive capabilities
 `environment_support`, `job_name_binding_v1`, `stdout_stderr_separated`,
 `test_only_estimate`, `build_manifest_v2`, `headless_jobs_v1`,
-`target_workspace_v1`, `data_mounts_v1`, `job_artifacts_v1` and
-`data_source_create_v1`; the manifest operation list includes `DATA_CREATE_SOURCE`
+`target_workspace_v1`, `data_mounts_v1`, `job_artifacts_v1`,
+`data_source_create_v1` and `placement_overrides_v1`; the manifest operation list includes `DATA_CREATE_SOURCE`
 at remote cost 0 for pending-request approval of a missing single-level source.
 Helper artifact list/read records use
 `computemcp-slurm-artifact-list-v1` and
@@ -533,12 +533,14 @@ Helper artifact list/read records use
 `bundle-manifest.json` (enforcing response `parser_version` where expected) and
 treats helper `--capabilities` as an operator diagnostic; all bundle files,
 including `computemcp-slurm-ops.py` and `bundle-manifest.json`, participate in
-the bundle content digest. Deploy the gateway before the bundle revision 4:
+the bundle content digest. Deploy the gateway before the bundle revision 5:
 an old gateway rejects the unknown manifest key or `DATA_CREATE_SOURCE`
 operation fail-closed, while a new gateway reading an old deployed manifest
-treats `job_artifacts_v1` and `data_source_create_v1` as false, rejects
-artifacts and paged logs with `unsupported_capability`, and fails approval of a
-missing source closed with `data_capability_missing`/unsupported capability
+treats `job_artifacts_v1`, `data_source_create_v1` and
+`placement_overrides_v1` as false (and an old renderer mismatch fails closed),
+rejects artifacts and paged logs or placement operations with
+`unsupported_capability`, and fails approval of a missing source closed with
+`data_capability_missing`/unsupported capability
 without affecting legacy logs, `OBSERVE`, `SUBMIT` or existing-source
 approvals. The gateway-side direct helper decoder tolerates leading
 shell startup lines before one complete trailing JSON object, but rejects
@@ -900,7 +902,7 @@ Data-directory access is a separate explicit flow from job/queue policy:
    `DATA_CREATE_SOURCE` is gated by `data_source_create_v1`, and missing-source
    approval fails closed with `data_capability_missing`/unsupported capability
    on old manifests, helpers or mux peers; deploy the gateway before bundle
-   revision 4. Headless artifact/log retrieval over a data handle requires a valid
+   revision 5. Headless artifact/log retrieval over a data handle requires a valid
    recorded `data_plan_digest`, rechecks current grants before and after the
    helper result and binds the persisted plan digest; a shared workspace
    rechecks current shared-use before and after, and retrieval never
@@ -1154,14 +1156,15 @@ semantics, exact managed binding/identity, per-job dial accounts, serialized
 transitions, pending-trust adoption, snapshot unavailable reporting,
 stdout/stderr separation and build manifest v2/protected host identity.
 Headless retrieval suites cover owner-only artifact list/download and log
-paging over workspace and data handles, `job_artifacts_v1` and bundle revision 4
+paging over workspace and data handles, `job_artifacts_v1` and bundle revision 5
 compatibility, current-bytes mutation detection, bounded ANSI CSI/UTF-8 log
 paging, traversal/symlink rejection, grant and shared-workspace rechecks,
 route-closed/expired unavailable codes and absence of extra job allocation.
 Data access suites cover strict path/selection validation, durable request/resource/
 grant state and transactions, identity generations/tombstones, activation
-gate/helper capability `data_mounts_v1`, `data_source_create_v1`
-pending-request missing-source creation, actual Docker/Apptainer argv arrays
+gate/helper capabilities `data_mounts_v1` and `data_source_create_v1`
+(pending-request missing-source creation) plus `placement_overrides_v1`
+(queue-gated sbatch placement filters), actual Docker/Apptainer argv arrays
 and read-only semantics, CLI/MCP/HTTP parities and documentation contracts. The
 hermetic offline suite uses fake executables, synthetic keys and temporary
 state; in that suite site-dependent checks are fake-tested only. The

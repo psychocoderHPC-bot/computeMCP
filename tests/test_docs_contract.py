@@ -93,7 +93,7 @@ def test_bundle_helpers_exist_and_are_packaged():
     assert '"computemcp-slurm/*.py"' in pyproject
     assert '"computemcp-slurm/*.json"' in pyproject
     manifest = json.loads((BUNDLE / "bundle-manifest.json").read_text())
-    assert manifest["renderer_revision"] == "computemcp-slurm-renderer-v2"
+    assert manifest["renderer_revision"] == "computemcp-slurm-renderer-v3"
     assert manifest["helper_protocol"] == 1
     assert {
         "INSPECT",
@@ -1787,9 +1787,9 @@ def test_build_manifest_v2_example_and_helper_capabilities(tmp_path):
     )
 
     manifest = json.loads((BUNDLE / "bundle-manifest.json").read_text())
-    assert manifest["bundle_revision"] == 4
+    assert manifest["bundle_revision"] == 5
     assert manifest["helper_protocol"] == 1
-    assert manifest["renderer_revision"] == "computemcp-slurm-renderer-v2"
+    assert manifest["renderer_revision"] == "computemcp-slurm-renderer-v3"
     assert manifest["parser_version"] == "computemcp-slurm-ops-parser-v5"
     assert "DATA_CREATE_SOURCE" in manifest["operations"]
     for capability in (
@@ -1803,6 +1803,7 @@ def test_build_manifest_v2_example_and_helper_capabilities(tmp_path):
         "data_mounts_v1",
         "job_artifacts_v1",
         "data_source_create_v1",
+        "placement_overrides_v1",
     ):
         assert manifest[capability] is True, capability
     assert manifest["parser_versions"] == {
@@ -1822,6 +1823,7 @@ def test_build_manifest_v2_example_and_helper_capabilities(tmp_path):
         "build_manifest_v2",
         "job_artifacts_v1",
         "data_source_create_v1",
+        "placement_overrides_v1",
         "DATA_CREATE_SOURCE",
         '"TZ": "UTC"',
         "computemcp-slurm-ops-parser-v5",

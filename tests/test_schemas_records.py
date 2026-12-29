@@ -116,6 +116,7 @@ EXPECTED_RECORD_KEYS: frozenset[str] = frozenset(
         "rendered_srun_argv",
         "rendered_sbatch_script_digest",
         "rendered_renderer_revision",
+        "placement_overrides",
         "environment",
         "deployment_id",
         "deployment_identity",
@@ -213,6 +214,7 @@ def _base_payload(schema_version: int) -> dict[str, object]:
         "rendered_srun_argv": [],
         "rendered_sbatch_script_digest": None,
         "rendered_renderer_revision": None,
+        "placement_overrides": {},
         "environment": "dev",
         "deployment_id": "dep",
         "deployment_identity": {
@@ -745,7 +747,7 @@ def test_persisted_record_fixtures_from_jobs_tests_validate() -> None:
             "/scratch/computemcp/site/state/jobs/job-x/srun-site.settings"
         ),
         rendered_sbatch_argv=("--parsable",),
-        rendered_renderer_revision="computemcp-slurm-renderer-v2",
+        rendered_renderer_revision="computemcp-slurm-renderer-v3",
         rendered_sbatch_script_digest="sha256:" + "0" * 64,
         environment="dev",
         deployment_id="site/queues/q1/environments/dev",

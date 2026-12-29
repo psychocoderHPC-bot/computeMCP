@@ -205,13 +205,17 @@ target-level base stages and queue-local `.stages` tables reject the
 queue-owned reserved options `partition`, `account`, `qos` and `time` at load
 (the profile builder also strips them defensively before injecting the queue's
 partition, QoS, walltime and concrete account into the effective `sbatch`
-stage). Both managed `slurm.sbatch` and `slurm.srun` stages use the same
-expanded allocation-option allowlist (`nodes`, `ntasks`, `ntasks-per-node`,
+stage). Both managed `slurm.sbatch` and `slurm.srun` stages share the expanded
+allocation-option allowlist (`nodes`, `ntasks`, `ntasks-per-node`,
 `cpus-per-task`, `cpus-per-gpu`, `gres`, `gpus`, `gpus-per-node`,
 `gpus-per-task`, `mem`, `mem-per-cpu`, `mem-per-gpu`, `exclusive`,
 `constraint`, `threads-per-core`, `ntasks-per-core`, `cpu-bind`, `mincpus`,
-`temporary-disk`, `tmp`), accept only scalar values (array values are
-rejected), reject renderer-owned `job-name`/`output`/`error`, reject
+`temporary-disk`, `tmp`); managed `slurm.sbatch` additionally accepts the
+sbatch-only placement filters `exclude` and `nodelist` with bounded native
+Slurm hostlist values, while managed `slurm.srun` keeps the unchanged
+allocation allowlist and rejects those placement filters. Stages accept only
+scalar values (array values are rejected), reject renderer-owned
+`job-name`/`output`/`error`, reject
 `comment` as an unsupported option with no comment-binding mode, and reject
 unlisted or prohibited options. Stages accept long option keys only: `ntasks`
 is the only accepted task-count key and short `n` is rejected. Stage option
@@ -1316,8 +1320,23 @@ nodes, while CLI preview/submit/status and MCP results add the additive
 `multi_node_scope` notice that the container and relay launch on the first
 allocated node only and per-node container steps/system MPI are deferred.
 
-Typed overrides accept only `nodes`, `gpus-per-node`, `cpus-per-node`,
-`mem-per-node` and `mode`. Account, QoS, partition, time, scripts and raw
+Typed overrides accept `nodes`, `gpus-per-node`, `cpus-per-node`,
+`mem-per-node` and `mode`. Private managed jobs may also use the opt-in queue
+placement overrides `constraint`, `exclude` and `nodelist` (closed
+`[targets.<target>.queues.<alias>.placement]` table with
+`allowed-constraints`, `nodelist-nodes` and `excludable-nodes`; absent/empty
+denies). `constraint` is a boolean expression over approved feature atoms with
+`&`, `|` and parentheses only; `exclude`/`nodelist` accept bounded native
+Slurm hostlists (comma-separated literal names and bracketed numeric ranges,
+canonicalized to sorted literal hostlists), requiring every expanded node to be
+approved, `nodelist` count to equal the effective node count, and rejecting
+`exclude`+`nodelist` combinations. Neither filter changes partition, account,
+QoS, time, resources, queue limits or quotas; they render to `sbatch` only and
+enter normalized overrides, digests and frozen argv/constraints. A configured
+operator `constraint` is AND-combined as `(<operator>)&(<agent>)` when
+composable and otherwise rejected; same-option operator `exclude`/`nodelist`
+conflicts are rejected. Shared jobs, preset aliases, drafts and queue tests
+reject placement overrides. Account, QoS, partition, time, scripts and raw
 scheduler options are never overrides. Same `client`/`target`/`request_id` with
 the same canonical intent returns the original job; a changed queue or setting
 is a conflict. Pending and uncertain jobs keep their charge.
@@ -1946,8 +1965,12 @@ Capability compatibility and deploy order:
 - Retrieval is an additive capability flag `job_artifacts_v1` on the shipped
   bundle manifest (helper protocol 1, mux protocol 3; the existing `OBSERVE`
   operation accepts additive request fields and returns new artifact
-  list/read and log-paging records). The manifest `bundle_revision` is 4; the
-  helper advertises `job_artifacts_v1` in `--capabilities`. Artifact list/read
+  list/read and log-paging records). The manifest `bundle_revision` is 5
+  (revision 3 added `job_artifacts_v1`, revision 4 added
+  `data_source_create_v1`, revision 5 adds `placement_overrides_v1` and
+  renderer `computemcp-slurm-renderer-v3`); the helper advertises
+  `job_artifacts_v1`, `data_source_create_v1` and `placement_overrides_v1` in
+  `--capabilities`. Artifact list/read
   responses use
   `computemcp-slurm-artifact-list-v1` and
   `computemcp-slurm-artifact-read-v1`; paged logs keep
@@ -1955,11 +1978,11 @@ Capability compatibility and deploy order:
   the manifest `parser_versions` mapping.
 - Upgrade the gateway first, then deploy the bundle. An old gateway rejects
   the unknown `job_artifacts_v1` manifest key fail-closed and reports the
-  helper unavailable; never rely on it ignoring the key. Bundle revision 4
-  also adds capability `data_source_create_v1` and typed operation
-  `DATA_CREATE_SOURCE` (remote cost 0) for pending-request approval of a
-  missing source; an old gateway rejects the unknown manifest key or operation
-  fail-closed, while a new gateway reading an old deployed manifest treats
+  helper unavailable; never rely on it ignoring the key. Revision 4 added
+  capability `data_source_create_v1` and typed operation `DATA_CREATE_SOURCE`
+  (remote cost 0) for pending-request approval of a missing source; revision 5
+  adds `placement_overrides_v1` and renderer `computemcp-slurm-renderer-v3`;
+  an old gateway rejects unknown manifest keys or operations fail-closed, while a new gateway reading an old deployed manifest treats
   `data_source_create_v1` as false and fails approval of a missing path closed
   with `data_capability_missing` or an unsupported capability error without
   affecting existing probe, grant or runtime behavior. A new gateway reading
@@ -1971,8 +1994,9 @@ Capability compatibility and deploy order:
   `code="unsupported_capability"` for paged logs post-dispatch). There is no
   silent fallback and no auto-redeploy bypass; the bundle content digest
   triggers redeploy of the changed bundle on the next connect. Deployed
-  revision 2 remains readable: `bundle_revision` 4 signals the capability
-  additions and has no functional equality gate.
+  revision 2 remains readable: `bundle_revision` 5 signals the capability
+  additions (including `placement_overrides_v1` and renderer v3) and has no
+  functional equality gate.
 
 Retrieval response and helper bounds stay below the existing limits: helper
 request 65536 bytes and response 256 KiB; gateway response 262144 bytes with
@@ -2364,7 +2388,7 @@ creation path requires helper/manifest capability `data_source_create_v1` and
 operation `DATA_CREATE_SOURCE`; old deployed helpers, manifests and mux peers
 remain parseable but approval of a missing path fails closed with
 `data_capability_missing` or an unsupported capability error and requires
-redeploy. Deploy the gateway before bundle revision 4 because an old gateway
+redeploy. Deploy the gateway before bundle revision 5 because an old gateway
 rejects the unknown manifest key or operation fail-closed. The final source
 directory may be owned by another user and accessed through group/other
 permissions or ACLs (workspace owner-only restrictions do not apply). Intermediate ancestors may
@@ -3160,6 +3184,20 @@ overrides into one immutable plan, verifies final rendered flags against the
 plan, and uses the same resolver and renderer across preview, submission,
 shared creation, draft validation and configured queue tests.
 
+Placement overrides (`constraint`, `exclude`, `nodelist`) cannot escape
+operator authority or queue policy: they are denied unless the selected queue's
+closed `placement` allowlist explicitly approves every referenced atom/node,
+they are rejected on shared jobs, preset aliases, drafts and queue tests,
+cannot set partition/account/QoS/time/resources/mode or enter `srun`, cannot
+replace an operator stage constraint (only native-syntax AND composition),
+reject same-option operator `exclude`/`nodelist` conflicts, and are bounded and
+grammar-checked against native Slurm hostlist/feature-expression syntax. The
+renderer revision (`computemcp-slurm-renderer-v3`) and helper capability
+`placement_overrides_v1` gate dispatch; effective placement options are frozen
+into argv/stages/digests and verified by the helper against plan constraints and
+frozen settings, and an old deployed helper fails closed with
+`unsupported_capability`.
+
 Config v2 targets reject raw or nested `parameters`, `sbatch_script`, `wrap`,
 arbitrary scheduler options, scheduler environment overrides and conflicting
 option aliases. There is no alternative unmanaged submit path or bypass around
@@ -3276,8 +3314,8 @@ a denied managed request.
   rejected; TEST_ONLY is never downgraded to submit. The remote mux helper
   executes only the fixed sibling operations helper, never a shell or generic
   exec.
-- The bundle ships and validates `bundle-manifest.json` (bundle revision 4,
-  helper protocol 1, renderer `computemcp-slurm-renderer-v2`, parser version
+- The bundle ships and validates `bundle-manifest.json` (bundle revision 5,
+  helper protocol 1, renderer `computemcp-slurm-renderer-v3`, parser version
   `computemcp-slurm-ops-parser-v5`, `parser_versions` for
   `sinfo-delimited-v2`, `squeue-delimited-v4`, `sacct-delimited-v3`,
   `sacctmgr-delimited-v1`, `squeue-binding-v4`, `sacct-binding-v4` and
@@ -3585,10 +3623,11 @@ Rollout sequence:
 8. Deployment identities include `container.host_home` and target
    `clean_home`; rotating either requires replacing an active shared job, and
    prior frozen identities without those fields fail closed for shared reuse.
-9. For headless artifact and full-log retrieval, or pending-request approval of
-   a missing source, upgrade the gateway first and then deploy bundle revision
-   4 with `job_artifacts_v1` and `data_source_create_v1`; an old gateway
-   rejects the unknown manifest key or `DATA_CREATE_SOURCE` operation
+9. For headless artifact and full-log retrieval, pending-request approval of
+   a missing source, or queue-gated placement overrides, upgrade the gateway
+   first and then deploy bundle revision 5 with `job_artifacts_v1`,
+   `data_source_create_v1` and `placement_overrides_v1` (renderer v3); an old
+   gateway rejects unknown manifest keys or the `DATA_CREATE_SOURCE` operation
    fail-closed and reports the helper unavailable, while a new gateway against
    an old deployed manifest returns 409 `unsupported_capability` for artifacts
    and paged logs, fails missing-source approval closed with
@@ -3626,8 +3665,9 @@ Rejected and unsupported forms:
   `source_identity`/`source_identity_verified`, `build_setup_digest`,
   `build_helper_revision` and `build-revision`; mixed/partial build settings
   fail closed; helper protocol 1, renderer
-  `computemcp-slurm-renderer-v2`, bundle revision 4 and capabilities
-  `job_artifacts_v1` and `data_source_create_v1` are current. An older deployed
+  `computemcp-slurm-renderer-v3`, bundle revision 5 and capabilities
+  `job_artifacts_v1`, `data_source_create_v1` and `placement_overrides_v1` are
+  current. An older deployed
   manifest remains accepted for existing operations, but artifact and
   log-paging retrieval without `job_artifacts_v1` and missing-source approval
   without `data_source_create_v1` fail closed with 409 `unsupported_capability`

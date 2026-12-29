@@ -565,7 +565,7 @@ Revocation and release behavior:
   log-paging retrieval rechecks current grants before and after the helper
   result and requires the recorded `data_plan_digest`; shared workspace
   retrieval also rechecks current shared-use before and after. Upgrade the
-  gateway before deploying bundle revision 4 with `job_artifacts_v1` and
+  gateway before deploying bundle revision 5 with `job_artifacts_v1` and
   `data_source_create_v1`; an old gateway rejects the unknown manifest key or
   `DATA_CREATE_SOURCE` operation fail-closed, while a new gateway reading an
   old deployed manifest returns 409 `unsupported_capability` for artifacts and

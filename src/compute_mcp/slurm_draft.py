@@ -5304,6 +5304,9 @@ class SlurmDraftService:
         time_minutes = strict_int(getattr(plan, "walltime_minutes", None))
         if time_minutes is None:
             raise ValueError("plan walltime is invalid")
+        from .slurm_policy import plan_placement_constraints
+
+        placement = plan_placement_constraints(plan)
         constraints = TestConstraints(
             account=None if association.use_site_account else association.account,
             partition=plan.partition,
@@ -5315,6 +5318,10 @@ class SlurmDraftService:
             mem_mib_per_node=mem_mib_per_node,
             use_site_account=bool(association.use_site_account),
             use_site_qos=bool(association.use_site_qos),
+            constraint=placement["constraint"],
+            exclude=placement["exclude"],
+            nodelist=placement["nodelist"],
+            srun_constraint=placement["srun_constraint"],
         )
         return TestOnlyRequest(
             request_id=request_id,

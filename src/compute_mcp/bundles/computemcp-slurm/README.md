@@ -57,10 +57,20 @@ without running any scheduler command. `--version`, `--capabilities` and
   plugin flags, and `#SBATCH`/`#PBS`/`#BSUB` lines case-insensitively even with
   leading whitespace in the script) and the renderer revision before
   invoking fixed `sbatch` with the script on stdin.  A failed test never falls
-  back to a submission.  The helper's allowed `sbatch` and `srun` option names
-  match the config v2 managed-stage allowlist; unsupported names (for example
-  `requeue`, `mail-type`, `chdir`, `uid`, `gid`, `bind`) are rejected as
-  `forbidden_option`/`constraint_mismatch`.  `SUBMIT` additionally requires the
+  back to a submission.  The helper's allowed `sbatch` option names match the
+  config v2 managed-stage allowlist plus the sbatch-only placement filters
+  `exclude` and `nodelist` (validated as bounded native Slurm hostlists and
+  canonicalized by the gateway; the managed `srun` allowlist stays unchanged and
+  rejects them); unsupported names (for example `requeue`, `mail-type`, `chdir`,
+  `uid`, `gid`, `bind`) are rejected as
+  `forbidden_option`/`constraint_mismatch`.  Effective sbatch `constraint`,
+  `exclude` and `nodelist` options are carried in the plan `constraints` mapping
+  and must match the rendered argv; the operator-configured srun constraint is
+  carried separately as `srun_constraint` and must match the frozen
+  `COMPUTEMCP_SRUN_ARGS` (so identical operator sbatch/srun constraints remain
+  valid while agent-only or composed sbatch placement leaked into srun is
+  rejected before `sbatch`).  The helper rejects mismatches and unexpected
+  placement options.  `SUBMIT` additionally requires the
   additive `sbatch_argv`/`sbatch_script` fields, a non-null validated plan
   `constraints` mapping and a non-null `partition` binding
   (`missing_constraints`/`partition_required`; no legacy omission path),
@@ -259,7 +269,7 @@ without running any scheduler command. `--version`, `--capabilities` and
   (`uncertainty_code = cluster_mismatch`) until reconciliation or operator
   action.
 * `bundle-manifest.json` pins the renderer revision
-  (`computemcp-slurm-renderer-v2`), `inspect_kinds` and parser version
+  (`computemcp-slurm-renderer-v3`), `inspect_kinds` and parser version
   (`computemcp-slurm-ops-parser-v5`) consumed by the gateway, plus
   `parser_versions`. The mux honors validated `timeout_s` for every typed
   operation and uses the 900 s provision default when managed lifecycle
@@ -267,11 +277,11 @@ without running any scheduler command. `--version`, `--capabilities` and
   keep the 15 s default.  The additive manifest/`--capabilities` fields
   `environment_support`, `job_name_binding_v1`, `stdout_stderr_separated`,
   `test_only_estimate`, `build_manifest_v2`, `headless_jobs_v1`,
-  `target_workspace_v1`, `data_mounts_v1`, `job_artifacts_v1` and
-  `data_source_create_v1` advertise
+  `target_workspace_v1`, `data_mounts_v1`, `job_artifacts_v1`,
+  `data_source_create_v1` and `placement_overrides_v1` advertise
   optional helper behavior, and `inspect_kinds` lists the exact advertised
   inspection kinds;
-  `bundle_revision` is `4`, while `helper_protocol` and
+  `bundle_revision` is `5`, while `helper_protocol` and
   `min_helper_protocol` stay `1` for the typed helper JSON contract; mux protocol is `3` with minimum `3`, so
   older mux protocol-2/helper peers fail closed
   (`unsupported_protocol`/`unsupported_capability`) with no legacy fallback.
@@ -281,12 +291,15 @@ without running any scheduler command. `--version`, `--capabilities` and
   or mismatched instead of falling back; an explicit `inspect_kinds` list is
   authoritative (generic `INSPECT` never widens it and an empty list fails
   closed); `--capabilities` is an operator diagnostic, not a gateway runtime
-  probe.  Deploy the gateway before bundle revision 4 because an old gateway
-  rejects the unknown manifest key or `DATA_CREATE_SOURCE` operation
-  fail-closed; a new gateway reading an old deployed manifest treats
-  `data_source_create_v1` as false and fails missing-source approval closed
-  with `data_capability_missing`/unsupported capability while existing-source
-  approvals keep working.  Test-policy association selection uses the explicit `@site-default`
+  probe.  `bundle_revision` 5 adds `placement_overrides_v1` and renderer
+  `computemcp-slurm-renderer-v3` on top of revision 4's
+  `data_source_create_v1`/`DATA_CREATE_SOURCE`; deploy the gateway before
+  bundle revision 5 because an old gateway rejects unknown manifest keys or
+  operations fail-closed. A new gateway reading an old deployed manifest treats
+  `data_source_create_v1`/`placement_overrides_v1` as false (and an old
+  renderer mismatch fails closed) and fails missing-source approval or
+  placement operations closed with `data_capability_missing` /
+  `unsupported_capability` while existing-source approvals keep working.  Test-policy association selection uses the explicit `@site-default`
   sentinel only for a site-default dimension (concrete names never widen;
   sentinels are skipped in draft candidate expansion); drafts label
   client-proposed associations provisional and block export/install until an

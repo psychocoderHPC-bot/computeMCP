@@ -389,7 +389,7 @@ def test_helper_inspect_and_test_only_never_run_hooks_build_or_submit(
             "request_id": "req-test",
             "op": "TEST_ONLY",
             "plan_digest": PLAN_DIGEST,
-            "renderer_revision": "computemcp-slurm-renderer-v2",
+            "renderer_revision": "computemcp-slurm-renderer-v3",
             "sbatch_argv": list(TEST_ONLY_ARGV),
             "sbatch_script": base64.b64encode(b"#!/bin/bash\ntrue\n").decode(
                 "ascii"
@@ -1863,7 +1863,7 @@ def _submit_request(
         "managed_job_id": job_id,
         "scheduler_id": None,
         "rounded_walltime_minutes": 10,
-        "renderer_revision": "computemcp-slurm-renderer-v2",
+        "renderer_revision": "computemcp-slurm-renderer-v3",
         "sbatch_argv": argv,
         "sbatch_script": base64.b64encode(
             _bound_script(bundle_dir, settings_path)

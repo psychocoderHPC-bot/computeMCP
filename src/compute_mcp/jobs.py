@@ -1191,6 +1191,9 @@ class JobRecord:
     rendered_srun_argv: tuple[str, ...] = ()
     rendered_sbatch_script_digest: str | None = None
     rendered_renderer_revision: str | None = None
+    # Additive canonical agent placement overrides applied to the effective
+    # sbatch stage (constraint/exclude/nodelist); empty for plans without them.
+    placement_overrides: dict[str, str] = field(default_factory=dict)
     # -- additive schema v3 queue-local environment fields ------------------
     environment: str | None = None
     deployment_id: str | None = None
@@ -1515,6 +1518,33 @@ class JobRecord:
             or not self.rendered_renderer_revision
         ):
             raise JobError("rendered renderer revision is invalid")
+        if not isinstance(self.placement_overrides, Mapping):
+            raise JobError("placement_overrides must be a mapping")
+        normalized_placement: dict[str, str] = {}
+        from . import placement as placement_module
+
+        for key, value in self.placement_overrides.items():
+            if not isinstance(key, str) or key not in placement_module.PLACEMENT_OVERRIDE_KEYS:
+                raise JobError("placement_overrides contains an unsupported key")
+            if not isinstance(value, str) or not value:
+                raise JobError("placement_overrides values must be non-empty strings")
+            try:
+                if key == "constraint":
+                    normalized = placement_module.validate_constraint_expression(
+                        value, None, field="placement_overrides.constraint"
+                    )
+                else:
+                    normalized = placement_module.canonical_hostlist(
+                        value, field=f"placement_overrides.{key}"
+                    )
+            except placement_module.PlacementError as exc:
+                raise JobError(str(exc)) from exc
+            if normalized != value:
+                raise JobError(
+                    "placement_overrides must use canonical normalized values"
+                )
+            normalized_placement[key] = normalized
+        self.placement_overrides = normalized_placement
         for attr in ("environment", "deployment_id", "recipe_build_revision"):
             value = getattr(self, attr)
             if value is None:
@@ -1695,6 +1725,7 @@ class JobRecord:
             "rendered_srun_argv": list(self.rendered_srun_argv),
             "rendered_sbatch_script_digest": self.rendered_sbatch_script_digest,
             "rendered_renderer_revision": self.rendered_renderer_revision,
+            "placement_overrides": dict(self.placement_overrides),
             "environment": self.environment,
             "deployment_id": self.deployment_id,
             "deployment_identity": dict(self.deployment_identity),
@@ -1822,6 +1853,7 @@ class JobRecord:
             "rendered_renderer_revision": payload.get(
                 "rendered_renderer_revision"
             ),
+            "placement_overrides": dict(payload.get("placement_overrides") or {}),
             "environment": payload.get("environment"),
             "deployment_id": payload.get("deployment_id"),
             "deployment_identity": dict(raw_identity),
@@ -6038,6 +6070,9 @@ class JobStore:
                 deployment_id=plan_deployment_id,
                 deployment_identity=plan_identity,
                 recipe_build_revision=plan_recipe_revision,
+                placement_overrides=dict(
+                    getattr(plan, "placement_overrides", {}) or {}
+                ),
                 requested_selectors=requested_selectors,
                 run_mode=getattr(plan, "run_mode", None),
                 run_command=tuple(getattr(plan, "run_command", ()) or ()),

@@ -24,11 +24,14 @@ from typing import TYPE_CHECKING, Any, Mapping
 
 import tomlkit
 
+from . import placement as placement_module
+
 if TYPE_CHECKING:
     from .presets import PresetDefinition, PresetGrant
     from .slurm_policy import (
         ClientSlurmPolicy,
         DraftDefaults,
+        PlacementPolicy,
         InspectionPolicy,
         PaginationPolicy,
         PolicySnapshot,
@@ -539,13 +542,18 @@ ALLOCATION_SBATCH_OPTIONS: frozenset[str] = frozenset(
 SBATCH_SUBMISSION_OPTIONS: frozenset[str] = frozenset(
     {"job-name", "output", "error"}
 )
+#: Placement filter options accepted only on ``slurm.sbatch`` stages and as
+#: queue-policy-gated agent overrides.  The managed ``slurm.srun`` allowlist
+#: deliberately excludes them (the helper rejects srun placement).
+PLACEMENT_SBATCH_OPTIONS: frozenset[str] = frozenset({"exclude", "nodelist"})
+#: Option names a managed ``slurm.sbatch`` stage may configure.
+MANAGED_SBATCH_OPTIONS: frozenset[str] = (
+    ALLOCATION_SBATCH_OPTIONS | PLACEMENT_SBATCH_OPTIONS
+)
 #: Helper SUBMIT-mode allowlist mirror (including submission-only options).
 SUPPORTED_SBATCH_OPTIONS: frozenset[str] = (
-    ALLOCATION_SBATCH_OPTIONS | SBATCH_SUBMISSION_OPTIONS
+    MANAGED_SBATCH_OPTIONS | SBATCH_SUBMISSION_OPTIONS
 )
-#: Option names a managed ``slurm.sbatch`` stage may configure.  Submission-only
-#: options are renderer-owned and rejected explicitly below.
-MANAGED_SBATCH_OPTIONS: frozenset[str] = ALLOCATION_SBATCH_OPTIONS
 
 # Root-mode contract for Slurm/Apptainer jobs.  ``fakeroot`` is the current
 # behaviour and the default; ``clean`` derives a writable root from a known
@@ -1423,12 +1431,17 @@ def _load_slurm_stage(
                     "submission-only sbatch options are owned by the managed "
                     "renderer"
                 )
-            if key_text not in MANAGED_SBATCH_OPTIONS:
+            managed_allowed = (
+                MANAGED_SBATCH_OPTIONS
+                if stage == "sbatch"
+                else ALLOCATION_SBATCH_OPTIONS
+            )
+            if key_text not in managed_allowed:
                 raise ConfigError(
                     f"[{base}.{stage}]: option {key_text!r} is not permitted: "
                     f"unsupported {stage} option (not supported by the "
                     "provisioning helper); supported options: "
-                    f"{', '.join(sorted(MANAGED_SBATCH_OPTIONS))}"
+                    f"{', '.join(sorted(managed_allowed))}"
                 )
     _validate_slurm_mapping(
         mapping,
@@ -1498,6 +1511,28 @@ def _validate_policy_stage_controls(
         validate_literal_name(options["qos"], what="qos name")
     if "time" in options:
         parse_duration_minutes_exact(options["time"], where=f"{where}.time")
+    for placement_key in ("exclude", "nodelist"):
+        if placement_key in options:
+            value = options[placement_key]
+            if not isinstance(value, str):
+                raise ConfigError(
+                    f"{where}: option {placement_key!r} must be a string"
+                )
+            try:
+                placement_module.validate_rendered_hostlist(
+                    value, field=f"{where}.{placement_key}"
+                )
+            except placement_module.PlacementError as exc:
+                raise ConfigError(f"{where}: {exc}") from exc
+    if "constraint" in options:
+        value = options["constraint"]
+        if isinstance(value, (str, int)) and not isinstance(value, bool):
+            try:
+                placement_module.validate_rendered_constraint(
+                    str(value), field=f"{where}.constraint"
+                )
+            except placement_module.PlacementError as exc:
+                raise ConfigError(f"{where}: {exc}") from exc
 
 
 def _strip_reserved_stage(stage: SlurmStageConfig | None) -> SlurmStageConfig:
@@ -4243,8 +4278,24 @@ _QUEUE_V2_ALLOWED = frozenset(
         "provision-env",
         "test",
         "environments",
+        "placement",
     }
 )
+_QUEUE_V2_PLACEMENT_KEYS = frozenset(
+    {
+        "allowed-constraints",
+        "nodelist-nodes",
+        "excludable-nodes",
+    }
+)
+_QUEUE_V2_PLACEMENT_HINTS = {
+    "allowed_constraints": "use 'allowed-constraints'",
+    "nodelist_nodes": "use 'nodelist-nodes'",
+    "excludable_nodes": "use 'excludable-nodes'",
+    "allowed-constraint": "use 'allowed-constraints'",
+    "nodelist-node": "use 'nodelist-nodes'",
+    "excludable-node": "use 'excludable-nodes'",
+}
 _QUEUE_V2_LIMITS_KEYS = frozenset(
     {
         "nodes",
@@ -4285,6 +4336,56 @@ def _load_queue_provision_env_v2(raw: object, where: str) -> "QueueProvisionEnv"
         )
     except ConfigError as exc:
         raise ConfigError(f"[{where}]: {exc}") from exc
+
+
+def _parse_queue_placement_v2(raw: object, where: str) -> "PlacementPolicy":
+    """Parse the opt-in closed queue placement allowlist table.
+
+    Absent or empty arrays mean placement overrides are denied for the queue.
+    """
+    from .slurm_policy import PlacementPolicy
+
+    if raw is None:
+        return PlacementPolicy()
+    if not isinstance(raw, dict):
+        raise ConfigError(f"[{where}] must be a table")
+    _reject_unknown_keys_hinted(
+        raw, _QUEUE_V2_PLACEMENT_KEYS, where, _QUEUE_V2_PLACEMENT_HINTS
+    )
+
+    def _parse_items(key: str, validator) -> tuple[str, ...]:
+        items_where = f"{where}.{key}"
+        items = raw.get(key, [])
+        if not isinstance(items, (list, tuple)):
+            raise ConfigError(f"[{items_where}] must be an array of strings")
+        if len(items) > placement_module.MAX_PLACEMENT_POLICY_ITEMS:
+            raise ConfigError(f"[{items_where}] has too many entries")
+        normalized: list[str] = []
+        seen: set[str] = set()
+        for index, item in enumerate(items):
+            try:
+                value = validator(
+                    item, field=f"{items_where}[{index}]"
+                )
+            except placement_module.PlacementError as exc:
+                raise ConfigError(f"[{items_where}]: {exc}") from exc
+            if value in seen:
+                raise ConfigError(f"[{items_where}] contains duplicate entries")
+            seen.add(value)
+            normalized.append(value)
+        return tuple(sorted(normalized))
+
+    return PlacementPolicy(
+        allowed_constraints=_parse_items(
+            "allowed-constraints", placement_module.validate_placement_atom
+        ),
+        nodelist_nodes=_parse_items(
+            "nodelist-nodes", placement_module.validate_placement_node_name
+        ),
+        excludable_nodes=_parse_items(
+            "excludable-nodes", placement_module.validate_placement_node_name
+        ),
+    )
 
 
 def _parse_queue_limits_v2(
@@ -4412,6 +4513,7 @@ def _load_queues_v2(
     from .slurm_policy import (
         Association,
         NodeShape,
+        PlacementPolicy,
         QueueProfile,
         QueueProvisionEnv,
         StubQueue,
@@ -4770,6 +4872,13 @@ def _load_queues_v2(
             if "test" in table
             else None
         )
+        placement_policy = (
+            _parse_queue_placement_v2(
+                table["placement"], f"{sub_where}.placement"
+            )
+            if "placement" in table
+            else PlacementPolicy()
+        )
         result[alias] = QueueProfile(
             name=alias,
             partition=partition,
@@ -4787,6 +4896,7 @@ def _load_queues_v2(
             default_environment=default_environment,
             provision_env=provision,
             test=test_policy,
+            placement=placement_policy,
             limits_explicit=limits_explicit,
         )
     return MappingProxyType(result)

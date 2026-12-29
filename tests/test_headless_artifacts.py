@@ -2313,7 +2313,7 @@ def test_bundle_lifecycle_payload_artifact_cursor_bound():
     cursor = _canonical_cursor(quote_path)
     assert 2048 < len(cursor) <= 4096
     manifest = SimpleNamespace(
-        renderer_revision="computemcp-slurm-renderer-v2"
+        renderer_revision="computemcp-slurm-renderer-v3"
     )
     settings_path = (
         "/scratch/operator/computemcp/site/state/jobs/"

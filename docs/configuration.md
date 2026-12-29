@@ -914,8 +914,18 @@ Expected values:
   effective stage): `nodes`, `ntasks`, `ntasks-per-node`, `cpus-per-task`,
   `cpus-per-gpu`, `gres`, `gpus`, `gpus-per-node`, `gpus-per-task`, `mem`,
   `mem-per-cpu`, `mem-per-gpu`, `exclusive`, `constraint`, `threads-per-core`,
-  `ntasks-per-core`, `cpu-bind`, `mincpus`, `temporary-disk`, `tmp`. The
-  renderer-owned options `job-name`, `output` and `error` are owned by the
+  `ntasks-per-core`, `cpu-bind`, `mincpus`, `temporary-disk`, `tmp`, plus the
+  sbatch-only placement filters `exclude` and `nodelist`. Placement filters are
+  bounded native Slurm hostlists (`gv001,gv002` or `gv[006-007]`, optional
+  range stride `:n`, at most 512 bytes/64 groups/64 range items per bracket/
+  256 expanded nodes; special tokens `none`/`(null)`/`n/a`/`unknown`,
+  wildcards, whitespace, control characters and duplicate expanded nodes are
+  rejected); managed `srun` stages keep the allocation allowlist without these
+  placement filters, and the helper rejects srun placement. Agent placement
+  overrides (`constraint`, `exclude`, `nodelist`) are admitted only through an
+  opt-in queue placement allowlist (see `docs/config-v2.md`); `constraint`
+  accepts an expression of approved feature atoms using `&`, `|` and
+  parentheses. The renderer-owned options `job-name`, `output` and `error` are owned by the
   managed binding renderer (it supplies the canonical `--job-name` and
   output/error handling); setting any of them on a managed stage fails at
   configuration load, including inherited base and queue-local stages, and is
@@ -1064,7 +1074,11 @@ account. If a rendered argument appears twice the gateway raises an internal
 assertion (failure indicator, not a user-configurable path).
 
 **`--set` override keys.** The `computeMCP-gatewayctl --set KEY=VALUE` flag
-accepts only: `nodes`, `gpus-per-node`, `cpus-per-node`, `mem-per-node`, `mode`.
+accepts `nodes`, `gpus-per-node`, `cpus-per-node`, `mem-per-node`, `mode`, plus
+the managed-queue placement filters `constraint`, `exclude` and `nodelist` when
+the selected queue declares the closed `placement` allowlist (absent/empty
+denies them; native Slurm expression/hostlist grammar and approval rules are in
+`docs/config-v2.md`). Draft and scheduler-test overrides reject placement keys.
 Unknown keys are rejected. Overrides resolve before mapping: they feed the
 mappings, never the other way around; a multi-node plan with an explicit
 partial GPU/CPU override conflicts with `multi-node = "full"`.
@@ -1377,7 +1391,7 @@ capability error and require redeploy. Pending listings print a suggested
 `data-approve ID` command. There are no new TOML keys for data grants: grants
 and requests live in the gateway state root under `<state-root>/data/`, and
 helper capabilities `data_mounts_v1` and `data_source_create_v1` gate
-application. Deploy the gateway before bundle revision 4 because an old
+application. Deploy the gateway before bundle revision 5 because an old
 gateway rejects the unknown `data_source_create_v1` manifest key or
 `DATA_CREATE_SOURCE` operation fail-closed.
 
@@ -1401,7 +1415,9 @@ gateway rejects the unknown `data_source_create_v1` manifest key or
 `target-sbatch` also accept:
 
 - `--set KEY=VALUE` (repeatable): allocation overrides. Accepted keys are
-  `nodes`, `gpus-per-node`, `cpus-per-node`, `mem-per-node`, `mode`.
+  `nodes`, `gpus-per-node`, `cpus-per-node`, `mem-per-node`, `mode`, plus the
+  queue-policy-gated private placement filters `constraint`, `exclude` and
+  `nodelist` (scheduler tests/drafts reject them; see `docs/config-v2.md`).
   `target-open` accepts the flag for symmetry but never allocates, so it
   ignores it.
 - `--timeout SECONDS`: per-request timeout override. For connect/refresh/open
@@ -1987,7 +2003,7 @@ capabilities `job_name_binding_v1`, `stdout_stderr_separated`,
 `test_only_estimate`, `build_manifest_v2`, `headless_jobs_v1`,
 `target_workspace_v1`, `data_mounts_v1`, `job_artifacts_v1` and
 `data_source_create_v1` (alongside `environment_support`); bundle revision is
-4. Deploy the gateway before bundle revision 4 because an old gateway rejects
+4. Deploy the gateway before bundle revision 5 because an old gateway rejects
 the unknown manifest key or `DATA_CREATE_SOURCE` operation fail-closed.
 Headless artifact list/read
 records use `computemcp-slurm-artifact-list-v1` and

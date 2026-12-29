@@ -113,6 +113,7 @@ from pydantic import (
     model_validator,
 )
 
+from .. import placement as placement_module
 from .base import (
     BoundaryError,
     FieldIssue,
@@ -758,6 +759,7 @@ class _JobRecordBase(ForwardResponse, Generic[SchemaVersionT]):
     rendered_srun_argv: list[str] = Field(default_factory=list)
     rendered_sbatch_script_digest: StrictStr | None = None
     rendered_renderer_revision: StrictStr | None = None
+    placement_overrides: dict[StrictStr, StrictStr] = Field(default_factory=dict)
     environment: StrictStr | None = None
     deployment_id: StrictStr | None = None
     deployment_identity: JsonObject = Field(default_factory=dict)
@@ -896,6 +898,40 @@ class _JobRecordBase(ForwardResponse, Generic[SchemaVersionT]):
     @classmethod
     def _coerce_preset_chain(cls, value: object) -> object:
         return _coerce_preset_parent_chain(value)
+
+    @field_validator("placement_overrides", mode="before")
+    @classmethod
+    def _coerce_placement_overrides(cls, value: object) -> object:
+        if not value:
+            return {}
+        if not _is_str_mapping(value):
+            raise ValueError("placement_overrides must be a mapping")
+        return dict(value)
+
+    @field_validator("placement_overrides")
+    @classmethod
+    def _validate_placement_overrides(
+        cls, value: dict[str, str]
+    ) -> dict[str, str]:
+        for key, item in value.items():
+            if key not in placement_module.PLACEMENT_OVERRIDE_KEYS:
+                raise ValueError("placement_overrides contains an unsupported key")
+            try:
+                if key == "constraint":
+                    placement_module.validate_constraint_expression(
+                        item, None, field="placement_overrides.constraint"
+                    )
+                else:
+                    canonical = placement_module.canonical_hostlist(
+                        item, field=f"placement_overrides.{key}"
+                    )
+                    if canonical != item:
+                        raise ValueError(
+                            "placement_overrides must use canonical values"
+                        )
+            except placement_module.PlacementError as exc:
+                raise ValueError(str(exc)) from None
+        return dict(value)
 
     @field_validator("rendered_sbatch_argv", mode="before")
     @classmethod
@@ -1520,6 +1556,7 @@ def dump_record_model(model: JobRecordModel) -> dict[str, object]:
         "rendered_srun_argv": list(model.rendered_srun_argv),
         "rendered_sbatch_script_digest": model.rendered_sbatch_script_digest,
         "rendered_renderer_revision": model.rendered_renderer_revision,
+        "placement_overrides": dict(model.placement_overrides),
         "environment": model.environment,
         "deployment_id": model.deployment_id,
         "deployment_identity": dict(model.deployment_identity),

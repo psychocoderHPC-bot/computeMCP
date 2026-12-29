@@ -26,6 +26,7 @@ from typing import Any
 
 import aiohttp
 
+from . import placement as placement_module
 from .config import ConfigError, validate_target_name
 
 #: Closed set of inspection operations accepted by ``POST /v1/targets/T/slurm``.
@@ -38,12 +39,14 @@ INSPECTION_OPERATIONS: tuple[str, ...] = (
     "own_associations",
 )
 
+_PLACEMENT_OVERRIDE_KEYS = placement_module.PLACEMENT_OVERRIDE_KEYS
 _ALLOWED_OVERRIDE_KEYS = (
     "nodes",
     "gpus-per-node",
     "cpus-per-node",
     "mem-per-node",
     "mode",
+    *_PLACEMENT_OVERRIDE_KEYS,
 )
 _ALLOWED_OVERRIDE_MODES = (
     "gpu-proportional",
@@ -337,7 +340,10 @@ def validate_data_handles(value: object) -> tuple[str, ...]:
 
 
 def validate_overrides(
-    overrides: object, *, preserve_values: bool = False
+    overrides: object,
+    *,
+    preserve_values: bool = False,
+    allow_placement: bool = True,
 ) -> dict[str, object] | None:
     """Strict structural validation of typed allocation overrides.
 
@@ -355,6 +361,8 @@ def validate_overrides(
         raise _invalid("overrides must be an object")
     for key in overrides:
         if not isinstance(key, str) or key not in _ALLOWED_OVERRIDE_KEYS:
+            raise _invalid("unsupported override field")
+        if not allow_placement and key in _PLACEMENT_OVERRIDE_KEYS:
             raise _invalid("unsupported override field")
     normalized: dict[str, object] = {}
     if preserve_values:
@@ -384,6 +392,22 @@ def validate_overrides(
                 raise _invalid("override 'mem-per-node' must be positive")
             if isinstance(value, str) and not value:
                 raise _invalid("override 'mem-per-node' must be a memory quantity")
+        elif key in _PLACEMENT_OVERRIDE_KEYS:
+            if not isinstance(value, str):
+                raise _invalid(f"override {key!r} must be a string")
+            try:
+                if key == "constraint":
+                    placement_module.validate_constraint_expression(
+                        value, None, field=f"override {key}"
+                    )
+                else:
+                    placement_module.canonical_hostlist(
+                        value, field=f"override {key}"
+                    )
+            except placement_module.PlacementError as exc:
+                raise _invalid(
+                    f"override {key!r} is not a valid placement filter"
+                ) from exc
         else:
             if not isinstance(value, str) or value not in _ALLOWED_OVERRIDE_MODES:
                 raise _invalid("override 'mode' is not a valid allocation mode")
@@ -682,7 +706,7 @@ def build_draft_body(
     environment_v = validate_environment_name(environment)
     if environment_v is not None:
         body["environment"] = environment_v
-    validated_overrides = validate_overrides(overrides)
+    validated_overrides = validate_overrides(overrides, allow_placement=False)
     if validated_overrides:
         body["overrides"] = validated_overrides
     if walltime is not None:

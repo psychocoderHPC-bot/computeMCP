@@ -41,6 +41,7 @@ from .presets import (
     ResolvedPreset,
     ResolvedPresetPolicy,
 )
+from . import placement as placement_module
 from .config import (
     ALLOCATION_MODES,
     ALLOCATION_SBATCH_OPTIONS,
@@ -84,7 +85,7 @@ PlanMode = Literal["preview", "submit", "shared_create", "test"]
 RenderMode = Literal["submit", "test_only"]
 
 #: Renderer contract version sent to the trusted helper.
-RENDERER_REVISION = "computemcp-slurm-renderer-v2"
+RENDERER_REVISION = "computemcp-slurm-renderer-v3"
 #: Helper protocol revision advertised by policy capabilities.
 HELPER_PROTOCOL_VERSION = 1
 #: Additive policy capability contract version (queue-local environments).
@@ -101,12 +102,14 @@ SUBMISSION_ONLY_PROTOCOL_OPTIONS = frozenset(
 PROHIBITED_RENDER_OPTIONS = (
     POLICY_PROHIBITED_OPTION_NAMES - {"test-only", "parsable", "quiet"}
 )
+_PLACEMENT_OVERRIDE_KEYS = placement_module.PLACEMENT_OVERRIDE_KEYS
 _ALLOWED_OVERRIDE_KEYS = (
     "nodes",
     "gpus-per-node",
     "cpus-per-node",
     "mem-per-node",
     "mode",
+    *_PLACEMENT_OVERRIDE_KEYS,
 )
 RUN_MODES = ("interactive", "headless")
 WORKSPACE_SCOPES = ("private", "shared")
@@ -532,6 +535,53 @@ class QueueEnvironment:
 
 
 @dataclass(frozen=True)
+class PlacementPolicy:
+    """Opt-in queue placement allowlists for agent filter overrides.
+
+    Empty tuples deny the corresponding placement override for the queue.
+    Entries are canonical sorted tuples of validated literal atoms/nodes.
+    """
+
+    allowed_constraints: tuple[str, ...] = ()
+    nodelist_nodes: tuple[str, ...] = ()
+    excludable_nodes: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        for field_name, validator in (
+            ("allowed_constraints", placement_module.validate_placement_atom),
+            ("nodelist_nodes", placement_module.validate_placement_node_name),
+            ("excludable_nodes", placement_module.validate_placement_node_name),
+        ):
+            value = getattr(self, field_name)
+            if isinstance(value, (str, bytes)) or not isinstance(
+                value, (tuple, list, set, frozenset)
+            ):
+                raise ConfigError(
+                    f"placement policy {field_name} must be a collection"
+                )
+            normalized: list[str] = []
+            seen: set[str] = set()
+            for item in value:
+                try:
+                    checked = validator(item, field=field_name)
+                except placement_module.PlacementError as exc:
+                    raise ConfigError(
+                        f"placement policy {field_name}: {exc}"
+                    ) from exc
+                if checked in seen:
+                    raise ConfigError(
+                        f"placement policy {field_name} contains duplicates"
+                    )
+                seen.add(checked)
+                normalized.append(checked)
+            if len(normalized) > placement_module.MAX_PLACEMENT_POLICY_ITEMS:
+                raise ConfigError(
+                    f"placement policy {field_name} has too many entries"
+                )
+            object.__setattr__(self, field_name, tuple(sorted(normalized)))
+
+
+@dataclass(frozen=True)
 class QueueProfile:
     name: str
     partition: str
@@ -557,6 +607,7 @@ class QueueProfile:
     # canonical policy serialization and plan digests so equal concrete
     # policies stay semantically identical.
     limits_explicit: frozenset[str] = field(default_factory=frozenset)
+    placement: PlacementPolicy = field(default_factory=PlacementPolicy)
 
 
 @dataclass(frozen=True)
@@ -1497,6 +1548,17 @@ def _canonical_target_policy(policy: TargetSlurmPolicy) -> dict[str, Any]:
                 "compute": list(queue.provision_env.compute),
             },
             "test": _canonical_test(queue.test),
+            "placement": {
+                "allowed_constraints": list(
+                    getattr(queue.placement, "allowed_constraints", ())
+                ),
+                "nodelist_nodes": list(
+                    getattr(queue.placement, "nodelist_nodes", ())
+                ),
+                "excludable_nodes": list(
+                    getattr(queue.placement, "excludable_nodes", ())
+                ),
+            },
         }
     inspect = None
     if policy.inspect is not None:
@@ -1973,6 +2035,13 @@ class EffectivePlan:
     data_mounts: tuple[Mapping[str, object], ...] = ()
     data_audience: tuple[str, ...] = ()
     data_plan_digest: str | None = None
+    # Canonical agent placement overrides (constraint/exclude/nodelist) that
+    # were applied to the effective sbatch stage.  Empty for plans without
+    # placement overrides.  The effective stage options and digests carry the
+    # rendered values; this preserves the raw normalized override view.
+    placement_overrides: Mapping[str, str] = field(
+        default_factory=_empty_map, repr=False, compare=False
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2945,6 +3014,23 @@ def _validate_request_schema(request: PlanInput) -> dict[str, object]:
             if parsed > MAX_POLICY_MEMORY_MIB:
                 raise PlanInvalid("override 'mem-per-node' is out of range")
             normalized_overrides[key] = parsed
+        elif key in _PLACEMENT_OVERRIDE_KEYS:
+            if not isinstance(value, str):
+                raise _invalid_request(f"override {key!r} must be a string")
+            try:
+                if key == "constraint":
+                    normalized = placement_module.validate_constraint_expression(
+                        value, None, field="override constraint"
+                    )
+                else:
+                    normalized = placement_module.canonical_hostlist(
+                        value, field=f"override {key}"
+                    )
+            except placement_module.PlacementError as exc:
+                raise _invalid_request(
+                    f"override {key!r} is not a valid placement filter"
+                ) from exc
+            normalized_overrides[key] = normalized
         else:  # mode
             if not isinstance(value, str) or value not in ALLOCATION_MODES:
                 raise _invalid_request("override 'mode' is not a valid allocation mode")
@@ -2957,6 +3043,8 @@ def _validate_request_schema(request: PlanInput) -> dict[str, object]:
                 raise _invalid_request(f"override {key!r} must be an integer")
             if key == "mem-per-node":
                 raise _invalid_request("override 'mem-per-node' must be a memory quantity")
+            if key in _PLACEMENT_OVERRIDE_KEYS:
+                raise _invalid_request(f"override {key!r} must be a string")
             raise _invalid_request("override 'mode' is not a valid allocation mode")
     if request.root_mode is not None:
         if not isinstance(request.root_mode, str) or request.root_mode not in ROOT_MODES:
@@ -3010,6 +3098,10 @@ def _validate_alias_envelope(request: PlanInput) -> frozenset[str]:
             raise _invalid_request("override keys must be strings")
         if key not in _ALLOWED_OVERRIDE_KEYS:
             raise _invalid_request(f"unsupported override field {key!r}")
+        if key in _PLACEMENT_OVERRIDE_KEYS:
+            raise _invalid_request(
+                "placement overrides are not permitted for preset aliases"
+            )
     if request.root_mode is not None:
         if not isinstance(request.root_mode, str) or request.root_mode not in ROOT_MODES:
             raise _invalid_request("invalid root_mode")
@@ -3030,6 +3122,16 @@ def _validate_alias_envelope(request: PlanInput) -> frozenset[str]:
             raise _invalid_request("invalid request_id")
     supplied = request_supplied_fields(request)
     _validate_supplied_metadata(request, supplied)
+    for supplied_name in supplied:
+        base_name = (
+            supplied_name[len("overrides.") :]
+            if supplied_name.startswith("overrides.")
+            else supplied_name
+        )
+        if base_name in _PLACEMENT_OVERRIDE_KEYS:
+            raise _invalid_request(
+                "placement overrides are not permitted for preset aliases"
+            )
     return supplied
 
 
@@ -5308,6 +5410,112 @@ def effective_access_summary(
         }
     return targets
 
+def _placement_effective_stages(
+    profile: QueueProfile,
+    stages: Mapping[str, SlurmStageConfig],
+    effective_nodes: int,
+    placement_overrides: Mapping[str, object],
+) -> tuple[Mapping[str, SlurmStageConfig], dict[str, str]]:
+    """Validate placement overrides against queue policy and inject sbatch options.
+
+    Placement filters are additive sbatch-only filters: they never enter the
+    srun stage and never change partition/account/QoS/time/resources.  An
+    existing operator sbatch ``constraint`` is AND-combined with the agent
+    expression; same-option operator ``exclude``/``nodelist`` values conflict.
+    """
+    for key in placement_overrides:
+        if key not in _PLACEMENT_OVERRIDE_KEYS:
+            raise PlanInvalid("unsupported placement override field")
+    sbatch_template = stages.get("sbatch", SlurmStageConfig())
+    sbatch_options = dict(sbatch_template.options)
+    canonical: dict[str, str] = {}
+    policy = getattr(profile, "placement", None)
+    if not isinstance(policy, PlacementPolicy):
+        raise PlanInvalid("queue placement policy is not valid")
+    if "exclude" in placement_overrides and "nodelist" in placement_overrides:
+        raise PlanInvalid(
+            "placement overrides 'exclude' and 'nodelist' cannot be combined"
+        )
+    if "constraint" in placement_overrides:
+        value = placement_overrides["constraint"]
+        if not isinstance(value, str) or not value:
+            raise PlanInvalid("override 'constraint' must be a string")
+        if not policy.allowed_constraints:
+            raise PlanInvalid(
+                "constraint placement overrides are not enabled for this queue"
+            )
+        try:
+            expression = placement_module.validate_constraint_expression(
+                value,
+                frozenset(policy.allowed_constraints),
+                field="override constraint",
+            )
+        except placement_module.PlacementError as exc:
+            raise PlanInvalid(str(exc)) from exc
+        if "constraint" in sbatch_options:
+            try:
+                combined = placement_module.compose_constraint_with_operator(
+                    sbatch_options["constraint"], expression
+                )
+            except placement_module.PlacementError as exc:
+                raise PlanInvalid(
+                    "override 'constraint' cannot be combined with the "
+                    "configured operator constraint"
+                ) from exc
+            sbatch_options["constraint"] = combined
+        else:
+            sbatch_options["constraint"] = expression
+        canonical["constraint"] = expression
+    for key in ("exclude", "nodelist"):
+        if key not in placement_overrides:
+            continue
+        value = placement_overrides[key]
+        if not isinstance(value, str) or not value:
+            raise PlanInvalid(f"override {key!r} must be a string")
+        approved_items = (
+            policy.excludable_nodes if key == "exclude" else policy.nodelist_nodes
+        )
+        if not approved_items:
+            raise PlanInvalid(
+                f"{key} placement overrides are not enabled for this queue"
+            )
+        if key in sbatch_options:
+            raise PlanInvalid(
+                f"placement override {key!r} conflicts with the configured "
+                "sbatch option"
+            )
+        try:
+            nodes = placement_module.expand_hostlist(
+                value, field=f"override {key}"
+            )
+            canonical_value = placement_module.canonical_hostlist(
+                value, field=f"override {key}"
+            )
+        except placement_module.PlacementError as exc:
+            raise PlanInvalid(str(exc)) from exc
+        approved = set(approved_items)
+        if any(node not in approved for node in nodes):
+            raise PlanInvalid(
+                f"override {key!r} contains a node that is not approved by "
+                "the queue placement policy"
+            )
+        if key == "nodelist" and len(nodes) != effective_nodes:
+            raise PlanInvalid(
+                "override 'nodelist' must expand to exactly the effective "
+                "node count"
+            )
+        sbatch_options[key] = canonical_value
+        canonical[key] = canonical_value
+    sbatch_stage = SlurmStageConfig(
+        options=sbatch_options,
+        mapping=dict(sbatch_template.mapping),
+        account=sbatch_template.account,
+    )
+    updated = dict(stages)
+    updated["sbatch"] = sbatch_stage
+    return MappingProxyType(updated), canonical
+
+
 def _compute_profile_values(
     target: TargetConfig,
     profile: QueueProfile,
@@ -5315,6 +5523,7 @@ def _compute_profile_values(
     walltime_minutes: int,
     *,
     plan_context: str | None = None,
+    placement_overrides: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     _validate_profile_bounds(profile)
     _validate_association(profile.association)
@@ -5339,6 +5548,25 @@ def _compute_profile_values(
         raise PlanInvalid(str(exc)) from exc
     except AssertionError as exc:
         raise PlanInvalid("the effective plan does not render to valid flags") from exc
+    placement_canonical: dict[str, str] = {}
+    if placement_overrides:
+        stages, placement_canonical = _placement_effective_stages(
+            profile, stages, resolved.nodes, placement_overrides
+        )
+        derived = _derived_target(target, profile.node, allocation, stages)
+        try:
+            allocation_module.validate_managed_stages(derived)
+            allocation_module.validate_conflicts(derived, nodes=resolved.nodes)
+            resolved = allocation_module.compute_plan(
+                derived, dict(normalized_overrides)
+            )
+            allocation_module.render_args(derived, resolved)
+        except ConfigError as exc:
+            raise PlanInvalid(str(exc)) from exc
+        except AssertionError as exc:
+            raise PlanInvalid(
+                "the effective plan does not render to valid flags"
+            ) from exc
     nodes = resolved.nodes
     if nodes <= 0 or nodes > MAX_POLICY_COUNT:
         raise PlanInvalid("requested node count is out of range")
@@ -5445,6 +5673,7 @@ def _compute_profile_values(
         "association": profile.association,
         "partition": profile.partition,
         "node_shape": profile.node,
+        "placement_overrides": placement_canonical,
     }
 
 
@@ -6054,6 +6283,10 @@ def _stub_test_probe_fields(
     explicit_overrides: Mapping[str, object],
     requested_minutes: int | None,
 ) -> dict[str, object]:
+    if any(key in explicit_overrides for key in _PLACEMENT_OVERRIDE_KEYS):
+        raise _invalid_request(
+            "placement overrides are not permitted for scheduler tests"
+        )
     test_policy = stub.test
     if test_policy is None:
         raise PolicyDenied("scheduler testing is not enabled")
@@ -6199,8 +6432,15 @@ def _canonical_environment_fields(
         requested_root_mode=request_root_mode,
         error_cls=PlanInvalid,
     )
-    if "mode" in explicit_overrides:
-        nodes_requested = explicit_overrides.get(
+    resource_overrides: dict[str, object] = {}
+    placement_input: dict[str, object] = {}
+    for override_key, override_value in explicit_overrides.items():
+        if override_key in _PLACEMENT_OVERRIDE_KEYS:
+            placement_input[str(override_key)] = override_value
+        else:
+            resource_overrides[override_key] = override_value
+    if "mode" in resource_overrides:
+        nodes_requested = resource_overrides.get(
             "nodes", environment.nodes or 1
         )
         if isinstance(nodes_requested, bool) or not isinstance(
@@ -6212,13 +6452,13 @@ def _canonical_environment_fields(
             if nodes_requested == 1
             else (profile.allocation.multi_node or "full")
         )
-        if explicit_overrides["mode"] != configured:
+        if resource_overrides["mode"] != configured:
             raise _invalid_request(
                 "mode changes are not permitted on named queues"
             )
     try:
         merged = _merge_plan_defaults_for(
-            profile, environment, explicit_overrides
+            profile, environment, resource_overrides
         )
     except ConfigError as exc:
         raise PlanInvalid(str(exc)) from exc
@@ -6243,6 +6483,7 @@ def _canonical_environment_fields(
         dict(merged.overrides),
         walltime,
         plan_context=f"environment {environment.name!r}",
+        placement_overrides=placement_input or None,
     )
     origins: dict[str, str] = {}
     origins.update(dict(environment.defaults_origin))
@@ -6317,6 +6558,7 @@ def _canonical_environment_fields(
         "image_digest": environment.image_digest,
         "home_base": home_base,
         "queue_limits": _queue_limits_summary(profile),
+        "placement_overrides": dict(values.get("placement_overrides", {})),
     }
 
 
@@ -6342,7 +6584,19 @@ def _resolve_canonical_plan(
         raise _invalid_request(
             "data_handles are not supported for scheduler tests"
         )
+    if mode == "test" and any(
+        key in overrides for key in _PLACEMENT_OVERRIDE_KEYS
+    ):
+        raise _invalid_request(
+            "placement overrides are not permitted for scheduler tests"
+        )
     is_alias_scope = scope is not None and scope.preset_alias is not None
+    if is_alias_scope and any(
+        key in overrides for key in _PLACEMENT_OVERRIDE_KEYS
+    ):
+        raise _invalid_request(
+            "placement overrides are not permitted for preset aliases"
+        )
     if is_alias_scope and (
         request.kind != "private" or mode not in ("preview", "submit")
     ):
@@ -6726,6 +6980,7 @@ def resolve_effective_plan(
     defaults_origin = fields["defaults_origin"]
     requested_selectors = _requested_selectors_for(effective_request)
     queue_limits_value = fields.get("queue_limits")
+    placement_overrides_value = fields.get("placement_overrides") or {}
 
     if effective_request.run_mode == "headless" and resources.nodes != 1:
         raise PlanInvalid("headless jobs are single-node")
@@ -6877,6 +7132,12 @@ def resolve_effective_plan(
         data_mounts=tuple(normalized.get("data_mounts", ()) or ()),
         data_audience=tuple(normalized.get("data_audience", ()) or ()),
         data_plan_digest=normalized.get("data_plan_digest"),
+        placement_overrides=MappingProxyType(
+            {
+                str(key): str(value)
+                for key, value in dict(placement_overrides_value).items()
+            }
+        ),
     )
     render_mode: RenderMode = "test_only" if mode == "test" else "submit"
     rendered = _render_plan_impl(effective, render_mode)
@@ -7074,9 +7335,6 @@ _HELPER_FLAG_OPTIONS = frozenset({"exclusive", "parsable", "test-only"})
 _HELPER_IDENTIFIER_OPTIONS = frozenset({"account", "partition", "qos"})
 _HELPER_OPTION_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 _HELPER_OPTION_VALUE_RE = re.compile(r"^[A-Za-z0-9_./:@+,=%+-]{1,512}$")
-_HELPER_CONSTRAINT_VALUE_RE = re.compile(
-    r"^[A-Za-z0-9_./:@+,=%+*!~&|()\[\]-]{1,512}$"
-)
 _HELPER_IDENTIFIER_VALUE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 
 
@@ -7139,7 +7397,21 @@ def _validate_argv(
                     f"{stage} argv option {canonical!r} requires a value"
                 )
             if canonical == "constraint":
-                valid_value = _HELPER_CONSTRAINT_VALUE_RE.match(value)
+                try:
+                    placement_module.validate_rendered_constraint(
+                        value, field=f"{stage} {canonical}"
+                    )
+                    valid_value = True
+                except placement_module.PlacementError:
+                    valid_value = None
+            elif canonical in ("exclude", "nodelist"):
+                try:
+                    placement_module.validate_rendered_hostlist(
+                        value, field=f"{stage} {canonical}"
+                    )
+                    valid_value = True
+                except placement_module.PlacementError:
+                    valid_value = None
             else:
                 valid_value = _HELPER_OPTION_VALUE_RE.match(value)
             if not valid_value:
@@ -7198,6 +7470,9 @@ def _validate_argv(
             "job-name",
             "output",
             "error",
+            "constraint",
+            "exclude",
+            "nodelist",
         }:
             family_counts[canonical] = family_counts.get(canonical, 0) + 1
         # Same long option repeated with distinct values is only allowed for
@@ -7240,6 +7515,9 @@ def _validate_argv(
         "job-name",
         "output",
         "error",
+        "constraint",
+        "exclude",
+        "nodelist",
     ):
         if family_counts.get(single, 0) > 1:
             raise PlanInvalid(
@@ -8795,6 +9073,42 @@ def verify_rendered_plan(plan: EffectivePlan, rendered: RenderedPlan) -> None:
 # Sanitized summary and pool limit helper
 # ---------------------------------------------------------------------------
 
+def plan_placement_constraints(plan: object) -> dict[str, str | None]:
+    """Return effective sbatch placement and operator srun constraint fields.
+
+    ``constraint``/``exclude``/``nodelist`` bind the effective sbatch stage;
+    ``srun_constraint`` binds the operator-configured srun constraint (agent
+    placement overrides never render to srun) so the helper can verify srun
+    settings without confusing an identical operator constraint for a leak.
+    """
+    stages = getattr(plan, "stages", None)
+    sbatch = (
+        stages.get("sbatch")
+        if isinstance(stages, Mapping)
+        else None
+    )
+    srun = (
+        stages.get("srun")
+        if isinstance(stages, Mapping)
+        else None
+    )
+    options = getattr(sbatch, "options", None)
+    if not isinstance(options, Mapping):
+        options = {}
+    srun_options = getattr(srun, "options", None)
+    if not isinstance(srun_options, Mapping):
+        srun_options = {}
+    result: dict[str, str | None] = {}
+    for key in _PLACEMENT_OVERRIDE_KEYS:
+        value = options.get(key)
+        result[key] = value if isinstance(value, str) else None
+    srun_constraint = srun_options.get("constraint")
+    result["srun_constraint"] = (
+        srun_constraint if isinstance(srun_constraint, str) else None
+    )
+    return result
+
+
 def plan_summary(plan: EffectivePlan) -> Mapping[str, object]:
     """Sanitized preview/status view of an effective plan.
 
@@ -8863,6 +9177,8 @@ def plan_summary(plan: EffectivePlan) -> Mapping[str, object]:
         summary["data_plan_digest"] = plan.data_plan_digest
     if plan.queue_limits is not None:
         summary["queue_limits"] = dict(_jsonable(plan.queue_limits))
+    if plan.placement_overrides:
+        summary["placement_overrides"] = dict(plan.placement_overrides)
     if plan.preset_alias is not None:
         summary.update(
             {
