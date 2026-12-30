@@ -424,11 +424,14 @@ present table without `mode` keeps legacy `allowlist` semantics. With the
 default-allow absent table, operators accept these residual risks: `nodelist`
 can pin exact nodes on shared partitions; queue aliases backed by one physical
 partition lose isolation between aliases when overrides are allowed; a large
-`exclude` list can approximate a `nodelist`; the managed constraint grammar and
-AND/OR precedence are stricter than Slurm's own parser; pending jobs hold quota
-and rate; validation errors can reveal alternative node names; and preview can
-show placement that an old helper without `placement_overrides_v1` rejects at
-submit.
+`exclude` list can approximate a `nodelist`; managed constraint expressions are
+validated locally (including up to 16 nested parentheses) and passed through
+unchanged, so Slurm can parse them with different precedence or reject a
+managed-grammar expression; pending jobs hold quota and rate; configured
+allowlist-mode membership errors form a generic candidate oracle for atoms and
+nodes, and default-allow submits still reveal node usability through
+accept/pending/rejected outcomes; and preview can show placement that an old
+helper without `placement_overrides_v1` rejects at submit.
 
 ### 2.5 Build manifest v2 and image generations
 
