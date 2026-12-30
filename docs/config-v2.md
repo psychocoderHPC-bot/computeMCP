@@ -341,16 +341,19 @@ excludable-nodes = ["gv001", "gv003", "gv004"]
 - The only accepted keys are `mode`, `allowed-constraints`, `nodelist-nodes`
   and `excludable-nodes` (lists are arrays of strings, at most 256 entries
   each). Duplicate entries are rejected; entries are canonicalized sorted. The
-  canonical policy digest/revision covers the effective mode and the placement
-  table, so changing the mode or any list rotates the policy revision, and
-  `allow` and `allowlist` policies cannot share a revision. A queue with the
-  default `allow` mode and no configured keys (an absent table) omits the
-  `placement` canonical section, so unconfigured queues keep their prior policy
-  revision and existing durable records remain reconstructable on upgrade; any
-  other mode or explicit key (including an empty list) enters the canonical
-  payload. A table that is present with no list keys and no `mode` resolves to
-  `allowlist`, serializes that mode and rotates the policy revision once on
-  upgrade.
+  canonical policy digest/revision covers the effective mode and placement
+  lists, so changing to a non-default mode or changing any list rotates the
+  policy revision, and `allow` and `allowlist` policies cannot share a
+  revision. A queue whose effective policy is the default `allow` with no
+  configured list keys (an absent table, or a table containing only
+  `mode = "allow"`) omits the `placement` canonical section, so it keeps its
+  prior policy revision and existing durable records remain reconstructable on
+  upgrade; any non-default mode or explicit list key (including an empty list)
+  enters the canonical payload. A table that is present with no list keys and
+  no `mode` resolves to `allowlist`, serializes that mode and rotates the
+  policy revision once on upgrade; existing durable records on queues whose
+  canonical policy rotates fail closed on reconstruction afterward, so drain or
+  finish affected jobs before upgrading.
   `allowed-constraints` entries are literal feature atoms
   matching `[A-Za-z0-9][A-Za-z0-9_.:+-]{0,63}`; node lists are literal host
   names matching `[A-Za-z0-9][A-Za-z0-9_.-]{0,127}` (no ranges, wildcards or
@@ -2725,12 +2728,18 @@ bundle revision 5/renderer `computemcp-slurm-renderer-v3`: an old deployed
 manifest/renderer fails capability negotiation on the new gateway (and old
 helpers fail closed for placement operations), while an old gateway rejects the
 new manifest key or operation fail-closed. Placement overrides are available
-by default when the placement table is absent (`mode = "allow"`). Only a queue
-with an absent placement table omits the canonical section and keeps its
-policy revision and existing records unchanged across the upgrade; a present
-table with no list keys still resolves to `mode = "allowlist"`, serializes
-that mode and rotates the policy revision once, and any other explicit mode or
-key (including an empty list) rotates as documented above.
+by default when the placement table is absent (`mode = "allow"`). A queue whose
+effective policy is the default `allow` with no list keys (an absent table, or
+a table containing only `mode = "allow"`) omits the canonical section and keeps
+its policy revision and existing records unchanged across the upgrade; a
+present table with no list keys and no `mode` (including legacy `#554`
+allowlist tables and present empty tables) resolves to `mode = "allowlist"`,
+serializes that mode and rotates the policy revision once, and any non-default
+mode or explicit list key (including an empty list) rotates as documented
+above. Existing durable records on queues whose canonical policy rotates fail
+closed on reconstruction after the upgrade; drain or finish affected jobs
+before upgrading, or expect pending/uncertain submissions to require operator
+reconciliation.
 Operator stage `constraint` validation is stricter at config
 load: non-string TOML values and malformed expressions such as `a,,b` or `^`
 are rejected and must be corrected before reload; draft `source_revision` and

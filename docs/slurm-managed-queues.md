@@ -1353,11 +1353,15 @@ policy (effective mode plus configured keys; omitted only for default `allow`
 with no keys) so policy changes rotate the draft revision and reinstall
 preserves them. Nonempty placement overrides persist in schema-7
 job records with frozen plan digests. Account, QoS, partition, time, scripts
-and raw scheduler options are never overrides. Queue configs with no placement
-table or explicit keys omit the canonical `placement` section so their policy
+and raw scheduler options are never overrides. Queues whose effective policy
+is default `allow` with no list keys (an absent table, or a table containing
+only `mode = "allow"`) omit the canonical `placement` section so their policy
 revision and existing record reconstruction stay stable across upgrade; any
-explicit mode or key (including an empty list) enters canonical policy and
-rotates the revision. Same
+non-default mode or explicit list key (including an empty list) enters
+canonical policy and rotates the revision, and a present table without `mode`
+(including legacy `#554` allowlist and empty tables) rotates once on upgrade
+(durable records on rotating queues fail closed on reconstruction, so drain or
+finish affected jobs before upgrading). Same
 `client`/`target`/`request_id` with the same canonical intent returns the
 original job; a changed queue or setting is a conflict. Pending and uncertain
 jobs keep their charge.
@@ -3711,10 +3715,14 @@ Rollout sequence:
 10. Before downgrading a gateway that persisted nonempty placement overrides,
     drain or finish schema-7 placement jobs; older readers reject schema 7
     fail closed. Correct non-string or malformed operator stage `constraint`
-    values (`a,,b`, `^`) before reloading under the stricter loader. Configs
-    with no placement table or explicit keys keep their canonical policy
-    section omitted and do not rotate policy revisions; any explicit mode or
-    key (including an empty list) rotates as documented above.
+    values (`a,,b`, `^`) before reloading under the stricter loader. Queues
+    whose effective policy is default `allow` with no list keys (an absent
+    table, or a table containing only `mode = "allow"`) keep their canonical
+    policy section omitted and do not rotate policy revisions; any non-default
+    mode or explicit list key (including an empty list) rotates as documented
+    above, and present tables without `mode` (including legacy `#554` allowlist
+    and empty tables) rotate once on upgrade, so drain or finish affected jobs
+    on those queues before upgrading.
 
 Rejected and unsupported forms:
 
@@ -3788,12 +3796,17 @@ generations; token rotation preserves grants. Historical approved requests
 remain distinct from active/revoked grants.
 
 Placement-override compatibility: placement overrides are allowed by default
-when the [`placement`] table is absent (`mode = "allow"`); a queue with no
-placement table or explicit keys omits the canonical `placement` section, so
-its policy revision and existing durable-record reconstruction stay unchanged
-on upgrade. Legacy `#554` configs with a present `placement` table but no
-`mode` keep `allowlist` semantics. Any explicit mode or key (including an empty
-list) enters canonical policy and rotates the policy revision. Nonempty agent
+when the [`placement`] table is absent (`mode = "allow"`); a queue whose
+effective policy is default `allow` with no list keys (an absent table, or a
+table containing only `mode = "allow"`) omits the canonical `placement`
+section, so its policy revision and existing durable-record reconstruction stay
+unchanged on upgrade. Legacy `#554` configs with a present `placement` table
+but no `mode` keep `allowlist` semantics, serialize that mode and rotate the
+policy revision once; a present empty table rotates the same way, and any
+non-default mode or explicit list key (including an empty list) rotates the
+policy revision. Existing durable records on queues whose canonical policy
+rotates fail closed on reconstruction after the upgrade, so drain or finish
+affected jobs before upgrading. Nonempty agent
 `placement_overrides` persist only in schema-7 job records (schema 3/4/5/6
 reject them and older readers reject schema 7 fail closed); drain or finish
 schema-7 placement jobs before downgrading. Draft `source_revision` and target

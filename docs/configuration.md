@@ -932,10 +932,13 @@ Expected values:
   five bytes and one level, leaving the agent expression
   `512 - len(operator) - 5` bytes and 15 levels, with explicit combined-limit
   errors). Operator stage `constraint` values must be strings and malformed
-  forms such as `a,,b` or `^` are rejected at load; only queues with an absent
-  placement table omit the canonical placement section and keep existing policy
-  revisions, while a present table with no list keys still serializes
-  `mode = "allowlist"` and rotates the revision once on upgrade. The
+  forms such as `a,,b` or `^` are rejected at load; a queue whose effective
+  policy is default `allow` with no list keys (an absent table, or a table
+  containing only `mode = "allow"`) omits the canonical placement section and
+  keeps existing policy revisions, while a present table with no list keys and
+  no `mode` still serializes `mode = "allowlist"` and rotates the revision once
+  on upgrade (durable records on rotating queues fail closed on reconstruction
+  after the rotation; drain or finish affected jobs first). The
   renderer-owned options `job-name`, `output` and `error` are owned by the
   managed binding renderer (it supplies the canonical `--job-name` and
   output/error handling); setting any of them on a managed stage fails at

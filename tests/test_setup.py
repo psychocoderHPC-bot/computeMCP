@@ -2694,6 +2694,7 @@ def test_v2_wizard_renders_commented_placement_block_and_roundtrips(tmp_path):
     assert "# means allow mode:" in target_text
     assert "# option. The allowlist mode keeps restrictive legacy behaviour" in target_text
     assert "# turns all three placement overrides off." in target_text
+    assert "# block selects allow mode with empty lists and opts out of all three" in target_text
     assert "an empty list opts out of that single" in target_text
     assert '# mode = "allow"' in target_text
     assert "# allowed-constraints = []" in target_text

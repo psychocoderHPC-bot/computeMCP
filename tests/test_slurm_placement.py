@@ -239,6 +239,14 @@ def test_queue_placement_policy_absent_allows_and_empty_denies_overrides():
         with pytest.raises(ConfigError, match=expected):
             parse_config(_placement_raw(bad_placement))
 
+    with pytest.raises(ConfigError) as item_error:
+        parse_config(_placement_raw({"allowed-constraints": ["bad atom!"]}))
+    message = str(item_error.value)
+    assert message.startswith(
+        "[targets.site.queues.q1.placement.allowed-constraints]:"
+    )
+    assert "[targets.site.queues.q1.placement]: [" not in message
+
 
 def test_queue_placement_policy_closed_schema_and_canonical_revision():
     raw = _raw_with_placement(
@@ -1391,7 +1399,12 @@ def test_empty_placement_policy_does_not_rotate_canonical_policy():
     explicit_allow_raw["targets"]["site"]["queues"]["q1"]["placement"] = {
         "mode": "allow"
     }
-    assert load_policy_snapshot(parse_config(explicit_allow_raw)).revision == snap.revision
+    explicit_allow_snap = load_policy_snapshot(parse_config(explicit_allow_raw))
+    assert explicit_allow_snap.revision == snap.revision
+    explicit_allow_queue = _canonical_target_policy(
+        explicit_allow_snap.targets["site"]
+    )["queues"]["q1"]
+    assert "placement" not in explicit_allow_queue
 
     # A present empty table defaults to allowlist mode (deny) and rotates.
     empty_raw = _v2_raw()

@@ -1602,10 +1602,16 @@ redeploy and old v3 helper output fails closed. Schema-7 placement-override
 jobs fail closed on older readers: drain or finish them before downgrading.
 Queue placement overrides are available by default when the `placement` table
 is absent (`mode = "allow"`); `mode = "allowlist"` keeps legacy restrictive
-behaviour and `mode = "deny"` disables them. Configs with no placement table or
-keys keep the canonical placement section omitted and do not rotate policy
-revisions on upgrade, while any explicit mode or key (including an empty list)
-rotates and drafts include the mode/policy in source revision and fragments. Operator stage `constraint` values must now be strings and malformed
+behaviour and `mode = "deny"` disables them. Queues whose effective policy is
+default `allow` with no list keys (an absent table, or a table containing only
+`mode = "allow"`) keep the canonical placement section omitted and do not
+rotate policy revisions on upgrade, while any non-default mode or explicit list
+key (including an empty list) rotates and drafts include the mode/policy in
+source revision and fragments. A present placement table without `mode`
+(including legacy `#554` allowlist and empty tables) rotates the policy
+revision once on upgrade; existing durable records on rotating queues fail
+closed on reconstruction, so drain or finish affected jobs before upgrading.
+Operator stage `constraint` values must now be strings and malformed
 expressions such as `a,,b` or `^` fail config load; bundle revision 5/renderer
 v3 is required for queue placement and deploys gateway-first. Full v2 steps are in
 [config-v2.md](config-v2.md#12-rollback).

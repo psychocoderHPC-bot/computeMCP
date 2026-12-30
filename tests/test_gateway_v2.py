@@ -7535,6 +7535,61 @@ async def test_gateway_placement_preview_start_parity_replay_and_restart(tmp_pat
         await restarted.gw.stop()
 
 
+async def test_gateway_placement_absent_table_defaults_allow(tmp_path):
+    from compute_mcp.control import _parse_overrides
+    from compute_mcp.slurm_cli import build_plan_body
+
+    raw = gateway_raw()
+    assert "placement" not in raw["targets"]["rosi"]["queues"]["q-v100"]
+    env = await open_gateway(tmp_path, raw=raw, transport=FakeTransport())
+    client = await http_client(env.gw, env.gw.create_app())
+    overrides = {"constraint": "gpu|v100", "exclude": "gv003"}
+    try:
+        preview = await client.post(
+            "/v1/targets/rosi/preview",
+            headers=auth("tok-alpaka"),
+            json={
+                "queue": "q-v100",
+                "environment": "development",
+                "overrides": overrides,
+            },
+        )
+        assert preview.status == 200, await preview.text()
+        preview_body = await preview.json()
+        assert "--constraint=gpu|v100" in preview_body["rendered"]["sbatch_argv"]
+        assert "--exclude=gv003" in preview_body["rendered"]["sbatch_argv"]
+
+        body = build_plan_body(
+            overrides=_parse_overrides(
+                ["constraint=gpu|v100", "exclude=gv003"]
+            ),
+            queue="q-v100",
+            environment="development",
+            request_id="placement-default-allow",
+            preserve_overrides=True,
+        )
+        assert body is not None
+        started = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers=auth("tok-alpaka"),
+            json=body,
+        )
+        assert started.status == 200, await started.text()
+        assert len(env.transport.submits) == 1
+        plan, settings, status, code = env.transport.submits[0]
+        assert (status, code) == ("ok", "accepted")
+        assert plan.plan_digest == preview_body["plan_digest"]
+        assert "--constraint=gpu|v100" in plan.rendered.sbatch_argv
+        assert "--exclude=gv003" in plan.rendered.sbatch_argv
+        assert "constraint" not in settings["COMPUTEMCP_SRUN_ARGS"]
+        record = env.gw.job_store.load_record((await started.json())["job_id"])
+        assert record.schema_version == 7
+        assert record.placement_overrides == overrides
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+
 async def test_gateway_placement_submit_fails_closed_without_helper_capability(
     tmp_path,
 ):

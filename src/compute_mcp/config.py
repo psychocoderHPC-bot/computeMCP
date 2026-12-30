@@ -4391,18 +4391,21 @@ def _parse_queue_placement_v2(raw: object, where: str) -> "PlacementPolicy":
             normalized.append(value)
         return tuple(sorted(normalized))
 
+    allowed_constraints = _parse_items(
+        "allowed-constraints", placement_module.validate_placement_atom
+    )
+    nodelist_nodes = _parse_items(
+        "nodelist-nodes", placement_module.validate_placement_node_name
+    )
+    excludable_nodes = _parse_items(
+        "excludable-nodes", placement_module.validate_placement_node_name
+    )
     try:
         return PlacementPolicy(
             mode=mode,
-            allowed_constraints=_parse_items(
-                "allowed-constraints", placement_module.validate_placement_atom
-            ),
-            nodelist_nodes=_parse_items(
-                "nodelist-nodes", placement_module.validate_placement_node_name
-            ),
-            excludable_nodes=_parse_items(
-                "excludable-nodes", placement_module.validate_placement_node_name
-            ),
+            allowed_constraints=allowed_constraints,
+            nodelist_nodes=nodelist_nodes,
+            excludable_nodes=excludable_nodes,
         )
     except ConfigError as exc:
         raise ConfigError(f"[{where}]: {exc}") from exc

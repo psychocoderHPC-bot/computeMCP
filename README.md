@@ -949,10 +949,13 @@ computeMCP-slurm --target rosi sacct --job-id job-example
   are rejected on shared/preset/draft/test paths. Placement overrides are
   available by default when the `placement` table is absent (`mode = "allow"`);
   the closed `mode` enum can restrict to an `"allowlist"`, disable them with
-  `"deny"`, or an empty list can opt out per option. Only an absent placement
-  table keeps its prior policy revision; a present table with no list keys
-  still serializes `mode = "allowlist"` and rotates the policy revision once on
-  upgrade. The manifest pins
+  `"deny"`, or an empty list can opt out per option. A queue whose effective
+  policy is default `allow` with no list keys (an absent table, or a table
+  containing only `mode = "allow"`) keeps its prior policy revision; a present
+  table with no list keys and no `mode` still serializes `mode = "allowlist"`
+  and rotates the policy revision once on upgrade, so durable records on such
+  queues fail closed on reconstruction after the rotation until drained or
+  reconciled. The manifest pins
   parser version
   `computemcp-slurm-ops-parser-v5` and per-scheduler `parser_versions`
   (including `squeue-delimited-v4`, `sacct-delimited-v3` and

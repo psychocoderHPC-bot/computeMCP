@@ -2773,7 +2773,9 @@ def render_v2_queue_block(
         "# available by default, and an empty list opts out of that single",
         "# option. The allowlist mode keeps restrictive legacy behaviour",
         "# (absent or empty list denies, non-empty list restricts); deny mode",
-        "# turns all three placement overrides off.",
+        "# turns all three placement overrides off. Uncommenting this whole",
+        "# block selects allow mode with empty lists and opts out of all three",
+        "# overrides; leave a list key commented to keep that option available.",
         f"# [{_toml_key_path(('targets', target, 'queues', alias, 'placement'))}]",
         *_commented_defaults(TARGET_QUEUE_V2_PLACEMENT_OPTIONALS),
     ]
