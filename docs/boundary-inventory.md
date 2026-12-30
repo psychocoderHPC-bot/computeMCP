@@ -345,7 +345,8 @@ rules.
   `basic` mode over `src`, `scripts`, `tests` and `tests_live` was 173 files
   and 3241 errors (`reportArgumentType` 1822, `reportOptionalMemberAccess`
   677, `reportAttributeAccessIssue` 341, `reportOptionalSubscript` 108,
-  `reportIndexIssue` 92). No legacy runtime module is in the strict scope:
+  `reportIndexIssue` 92). `data_paths.py` is migrated into the strict scope;
+  the remaining legacy runtime modules outside it are:
   `src/compute_mcp/__init__.py`, `allocation.py`, `auth.py`, `bundle.py`,
   `config.py`, `control.py`, `enrollment.py`, `factor.py`, `files.py`,
   `gateway.py`, `handshake.py`, `jobs.py`, `mcp_server.py`, `mux.py`,

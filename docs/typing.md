@@ -185,6 +185,7 @@ includes only the migrated strict boundary scope:
 - `src/compute_mcp/schemas`
 - `src/compute_mcp/contracts.py`
 - `src/compute_mcp/validation.py`
+- `src/compute_mcp/data_paths.py`
 - `tests/test_schemas_mcp.py`
 - `tests/test_schemas_records.py`
 - `tests/test_schemas_gateway.py`
@@ -194,10 +195,13 @@ includes only the migrated strict boundary scope:
 - `tests/test_mcp_boundary.py`
 
 Keep only paths that exist in the include list at each commit. Pyright 1.1.414
-reports 0 errors and 0 warnings over this 16-file strict scope (the schemas
-package including `__init__.py`, `contracts.py`, `validation.py` and seven
-boundary test modules), verified in the local venv and on the compute target `hal`
-(fresh clone, Python 3.12.3 venv, `pip install -e ".[test,typecheck]"`).
+reports 0 errors and 0 warnings over this 18-file strict scope (the 8-file
+schemas package including `__init__.py`, `contracts.py`, `validation.py`,
+`data_paths.py` and seven boundary test modules), verified in the local venv
+and on the compute targets `hal` and `rosi` (fresh archive, Python 3.12.3 venv,
+`pip install -e ".[test,typecheck]"`). `data_paths.py` is a pure validation
+module; its runtime type and shape checks remain explicit and strict checking
+passes without adding suppressions or casts.
 Pyright resolves installed packages from the active Python environment, so run
 it inside the venv (`python -m pyright` after activating the venv); on `hal`
 it additionally worked with `--pythonpath <venv>/bin/python`.
@@ -209,7 +213,10 @@ and `tests/test_contracts.py:28` imports the private `_GatewayScheduler` adapter
 with `# pyright: ignore[reportPrivateUsage]` for the static conformance proof.
 Each suppresses one diagnostic at a legacy or private seam the strict tests
 must cross. Beyond those two test-only ignores, the strict scope has no
-suppression comments, no `model_construct` and no bare `Any`. Three narrowing
+suppression comments, no `model_construct` and no bare `Any`. The non-strict
+`tests/test_data_paths.py` keeps four `# type: ignore[arg-type]` comments on
+intentional invalid-type runtime calls; they sit outside the strict include.
+Three narrowing
 casts (`cast(Mapping[object, object], value)` at `schemas/gateway.py:162`,
 `schemas/records.py:168` and `schemas/responses.py:51`) each follow an
 `isinstance(..., Mapping)` check and do not bypass validation.

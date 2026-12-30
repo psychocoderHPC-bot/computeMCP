@@ -6,6 +6,7 @@
     "src/compute_mcp/schemas",
     "src/compute_mcp/contracts.py",
     "src/compute_mcp/validation.py",
+    "src/compute_mcp/data_paths.py",
     "tests/test_schemas_mcp.py",
     "tests/test_schemas_records.py",
     "tests/test_schemas_gateway.py",

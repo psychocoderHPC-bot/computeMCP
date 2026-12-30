@@ -288,3 +288,106 @@ def test_home_subdirectory_source_allowed_when_credentials_excluded() -> None:
             "/home/agent", protected_paths=("/home/agent",)
         )
     assert excinfo.value.code == "data_source_protected"
+
+
+def test_normalize_control_and_unicode_boundaries() -> None:
+    for value in ("/a\x00b", "/a\x1fb", "/a\x7fb", "/a\u0085b"):
+        with pytest.raises(DataPathError) as excinfo:
+            normalize_native_path(value)
+        assert excinfo.value.code == "data_source_invalid"
+        assert excinfo.value.message == "path contains control characters"
+    assert normalize_native_path("/a\u2028b") == "/a\u2028b"
+    assert normalize_native_path("/a\u2029b") == "/a\u2029b"
+    with pytest.raises(DataPathError) as excinfo:
+        normalize_native_path("/a\ud800b")
+    assert excinfo.value.code == "data_source_invalid"
+    assert excinfo.value.message == "path is not valid UTF-8"
+    with pytest.raises(DataPathError) as excinfo:
+        normalize_native_path("/a///")
+    assert excinfo.value.code == "data_source_invalid"
+    assert excinfo.value.message == "path contains duplicate separators"
+
+
+def test_symbolic_protected_path_text_bounds_and_control_errors() -> None:
+    for protected, message in (
+        ("$HOME/" + "a" * 1025, "protected path is too long"),
+        ("$HOME/bad\x00path", "protected path contains control characters"),
+        ("$HOME/bad\ud800path", "protected path is not valid UTF-8"),
+        ("$HOME/../escape", "protected path is not canonical"),
+    ):
+        with pytest.raises(DataPathError) as excinfo:
+            validate_grant_source(
+                "/project/input", protected_paths=(protected,)
+            )
+        assert excinfo.value.code == "data_source_invalid"
+        assert excinfo.value.message == message
+    with pytest.raises(DataPathError) as excinfo:
+        expand_symbolic_home_path("$HOME/../escape", "/home/rosi")
+    assert excinfo.value.message == "protected path is not canonical"
+
+
+def test_runtime_type_checks_are_data_path_errors() -> None:
+    with pytest.raises(DataPathError) as excinfo:
+        validate_destination(123)
+    assert excinfo.value.code == "data_source_invalid"
+    assert excinfo.value.message == "path must be a string"
+    with pytest.raises(DataPathError) as excinfo:
+        canonical_mount_key(123, "/data/a", "/mnt/a")
+    assert excinfo.value.code == "data_source_invalid"
+    assert excinfo.value.message == "target is invalid"
+    with pytest.raises(DataPathError) as excinfo:
+        validate_grant_source(
+            "/project/input", protected_paths=(123,)  # type: ignore[arg-type]
+        )
+    assert excinfo.value.code == "data_source_invalid"
+    assert excinfo.value.message == "path must be a string"
+    with pytest.raises(DataPathError) as excinfo:
+        validate_destination(
+            "/mnt/data", managed_homes=(123,)  # type: ignore[arg-type]
+        )
+    assert excinfo.value.code == "data_source_invalid"
+    assert excinfo.value.message == "path must be a string"
+
+
+def test_mount_selection_rejects_malformed_specs_and_access() -> None:
+    spec_cases = (
+        (["/not-a-spec"], "mount specification is invalid"),
+        (
+            [("/data/a", "/mount/a", "ro", "extra")],
+            "mount specification is invalid",
+        ),
+        ([("/data/a", "/mount/a", "rx")], "mount access mode is invalid"),
+    )
+    for specs, message in spec_cases:
+        with pytest.raises(DataPathError) as excinfo:
+            validate_mount_selection(specs)  # type: ignore[arg-type]
+        assert excinfo.value.code == "data_source_invalid"
+        assert excinfo.value.message == message
+    bind_cases = (
+        (["/not-a-bind"], "other bind specification is invalid"),
+        ([("/data/a",)], "other bind specification is invalid"),
+        ([("/data/a", "rx")], "other bind access mode is invalid"),
+    )
+    for binds, message in bind_cases:
+        with pytest.raises(DataPathError) as excinfo:
+            validate_mount_selection(
+                [],
+                other_binds=binds,  # type: ignore[arg-type]
+            )
+        assert excinfo.value.code == "data_source_invalid"
+        assert excinfo.value.message == message
+
+
+def test_mount_selection_allows_overlapping_sources_with_same_mode() -> None:
+    validate_mount_selection(
+        [("/data/a", "/mount/a", "ro"), ("/data/a/sub", "/mount/b", "ro")]
+    )
+
+
+def test_path_comparison_normalizes_trailing_slashes_and_root() -> None:
+    assert not is_under("/input/", "/input")
+    assert is_under("/input/", "/input", non_strict=True)
+    assert is_under("/input/file", "/input/")
+    assert is_under("/", "/", non_strict=True)
+    assert paths_overlap("/", "/any")
+    assert paths_overlap("/any", "/")
