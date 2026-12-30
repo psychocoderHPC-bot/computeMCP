@@ -549,6 +549,17 @@ max-jobs = 1
 # [targets.rosi.queues.gpu-v100.stages.srun]
 # ntasks-per-node = 1
 #
+# Optional queue placement policy (comments only). An absent table means
+# allow mode: constraint, exclude and nodelist overrides are available by
+# default, and an empty list opts out of that single option. The allowlist
+# mode keeps restrictive legacy behaviour (absent or empty list denies,
+# non-empty list restricts); deny mode turns all three placement overrides off.
+# [targets.rosi.queues.gpu-v100.placement]
+# mode = "allow"  # allow, allowlist or deny; an absent table means allow
+# allowed-constraints = []  # approved atoms; [] denies this option in allow mode
+# nodelist-nodes = []  # approved literal nodes; [] denies this option in allow mode
+# excludable-nodes = []  # approved literal nodes; [] denies this option in allow mode
+#
 # Optional queue using explicit site account/QoS defaults (mutually exclusive
 # with named account/qos; comments only):
 # [targets.rosi.queues.site-default]

@@ -1600,10 +1600,12 @@ affected records before downgrade and never rewrite schema 4 or redirect an
 alias job to a direct target. Parser v5 requires a bundle
 redeploy and old v3 helper output fails closed. Schema-7 placement-override
 jobs fail closed on older readers: drain or finish them before downgrading.
-Configs without a nonempty queue placement allowlist keep the canonical
-placement section omitted and do not rotate policy revisions on upgrade;
-opted-in queues rotate and drafts include the allowlist in source revision and
-fragments. Operator stage `constraint` values must now be strings and malformed
+Queue placement overrides are available by default when the `placement` table
+is absent (`mode = "allow"`); `mode = "allowlist"` keeps legacy restrictive
+behaviour and `mode = "deny"` disables them. Configs with no placement table or
+keys keep the canonical placement section omitted and do not rotate policy
+revisions on upgrade, while any explicit mode or key (including an empty list)
+rotates and drafts include the mode/policy in source revision and fragments. Operator stage `constraint` values must now be strings and malformed
 expressions such as `a,,b` or `^` fail config load; bundle revision 5/renderer
 v3 is required for queue placement and deploys gateway-first. Full v2 steps are in
 [config-v2.md](config-v2.md#12-rollback).

@@ -293,10 +293,11 @@ computeMCP_job_start(target, kind="private", queue="long", walltime="01:00:00",
 ```
 
 - Only typed overrides are accepted: `nodes`, `gpus-per-node`, `cpus-per-node`,
-  `mem-per-node`, `mode`, plus opt-in queue-gated placement filters
-  `constraint`, `exclude` and `nodelist` (native Slurm feature-expression
-  `&`/`|`/parentheses over approved atoms, and bounded native hostlists with
-  comma names/bracketed ranges; absent queue placement policy denies them;
+  `mem-per-node`, `mode`, plus queue-placement filters `constraint`, `exclude`
+  and `nodelist` (native Slurm feature-expression `&`/`|`/parentheses, and
+  bounded native hostlists with comma names/bracketed ranges; available by
+  default when the operator queue has no placement policy, and restricted or
+  disabled by its `placement` mode `allowlist`/`deny` or empty lists;
   operator-combined expressions include the wrapper in the 512-byte/16-level
   limit and combined overflows report explicit combined-limit errors).
   Never pass account, QoS, partition, time, scripts or
@@ -665,8 +666,10 @@ computeMCP_job_diagnose(job_id="job-example", environment="development")
   only where the policy allows). `clean` and `fakeroot` are fixed when the
   operator configures them; never ask for a downgrade.
 - Typed overrides remain `nodes`, `gpus-per-node`, `cpus-per-node`,
-  `mem-per-node`, `mode`, plus opt-in queue-gated placement filters
-  `constraint`, `exclude`, `nodelist` (never change partition/account/QoS/time,
+  `mem-per-node`, `mode`, plus placement filters
+  `constraint`, `exclude`, `nodelist` (available by default unless the queue's
+  `placement` mode or empty list restricts or denies them; never change
+  partition/account/QoS/time,
   resources, limits or quotas; sbatch-only; rejected for shared jobs, preset
   aliases, drafts and queue tests; operator-combined constraint composition
   counts the wrapper in the 512-byte/16-level bound); `walltime` is the request duration. Local defaults are

@@ -554,21 +554,24 @@ class PreservedOverrides(ClosedRequest):
         default=None,
         description=(
             "Native Slurm feature-expression placement filter override "
-            "(queue placement policy required); forwarded as supplied."
+            "(subject to the optional queue placement policy); forwarded as "
+            "supplied."
         ),
     )
     exclude: JsonValue = Field(
         default=None,
         description=(
-            "Native Slurm hostlist placement filter excluding approved nodes "
-            "(queue placement policy required); forwarded as supplied."
+            "Native Slurm hostlist placement filter excluding nodes "
+            "(subject to the optional queue placement policy); forwarded as "
+            "supplied."
         ),
     )
     nodelist: JsonValue = Field(
         default=None,
         description=(
-            "Native Slurm hostlist placement filter requesting approved nodes "
-            "(queue placement policy required); forwarded as supplied."
+            "Native Slurm hostlist placement filter requesting nodes "
+            "(subject to the optional queue placement policy); forwarded as "
+            "supplied."
         ),
     )
 

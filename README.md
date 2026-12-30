@@ -946,9 +946,12 @@ computeMCP-slurm --target rosi sacct --job-id job-example
   unsupported capability error. The manifest also pins
   `renderer_revision` and `inspect_kinds`, whose mismatch fails closed. Nonempty
   placement overrides persist in schema-7 job records with frozen digests and
-  are rejected on shared/preset/draft/test paths, while configs without a
-  nonempty queue placement allowlist keep their prior policy revision. The
-  manifest pins parser version
+  are rejected on shared/preset/draft/test paths. Placement overrides are
+  available by default when the `placement` table is absent (`mode = "allow"`);
+  the closed `mode` enum can restrict to an `"allowlist"`, disable them with
+  `"deny"`, or an empty list can opt out per option, and configs with no
+  placement table or keys keep their prior policy revision. The manifest pins
+  parser version
   `computemcp-slurm-ops-parser-v5` and per-scheduler `parser_versions`
   (including `squeue-delimited-v4`, `sacct-delimited-v3` and
   `sinfo-delimited-v2`). Artifact list/read helper records use

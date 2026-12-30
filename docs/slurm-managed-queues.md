@@ -1321,15 +1321,19 @@ nodes, while CLI preview/submit/status and MCP results add the additive
 allocated node only and per-node container steps/system MPI are deferred.
 
 Typed overrides accept `nodes`, `gpus-per-node`, `cpus-per-node`,
-`mem-per-node` and `mode`. Private managed jobs may also use the opt-in queue
-placement overrides `constraint`, `exclude` and `nodelist` (closed
-`[targets.<target>.queues.<alias>.placement]` table with
-`allowed-constraints`, `nodelist-nodes` and `excludable-nodes`; absent/empty
-denies). `constraint` is a boolean expression over approved feature atoms with
-`&`, `|` and parentheses only; `exclude`/`nodelist` accept bounded native
-Slurm hostlists (comma-separated literal names and bracketed numeric ranges,
-canonicalized to sorted literal hostlists), requiring every expanded node to be
-approved, `nodelist` count to equal the effective node count, and rejecting
+`mem-per-node` and `mode`. Private managed jobs may also use the queue
+placement overrides `constraint`, `exclude` and `nodelist`
+(`[targets.<target>.queues.<alias>.placement]` with closed `mode` enum and
+optional `allowed-constraints`, `nodelist-nodes` and `excludable-nodes`; an
+absent table means `mode = "allow"` where overrides are accepted and an empty
+list opts out per key; a present table without `mode` defaults to `"allowlist"`
+where absent/empty denies and non-empty restricts; `mode = "deny"` rejects all
+three; non-empty lists with `allow`/`deny` are config errors). `constraint` is
+a boolean expression over feature atoms with `&`, `|` and parentheses only;
+`exclude`/`nodelist` accept bounded native Slurm hostlists (comma-separated
+literal names and bracketed numeric ranges, canonicalized to sorted literal
+hostlists), requiring every expanded node to be approved in allowlist mode and
+`nodelist` count to equal the effective node count, and rejecting
 `exclude`+`nodelist` combinations. Agent `constraint` expressions are capped at
 512 bytes and 16 parenthesis levels; operator stage `constraint` values must be
 TOML strings (booleans/integers/arrays are rejected at config load naming the
@@ -1345,13 +1349,15 @@ combined overflows reported as explicit combined-limit errors. Same-option
 operator `exclude`/`nodelist` conflicts are rejected. Shared jobs, preset
 aliases, drafts and queue tests reject placement overrides; draft
 `source_revision` digests and target fragments include the queue placement
-allowlist (omitted when empty) so allowlist changes rotate the draft revision
-and reinstall preserves it. Nonempty placement overrides persist in schema-7
+policy (effective mode plus configured keys; omitted only for default `allow`
+with no keys) so policy changes rotate the draft revision and reinstall
+preserves them. Nonempty placement overrides persist in schema-7
 job records with frozen plan digests. Account, QoS, partition, time, scripts
-and raw scheduler options are never overrides. Queue configs with an absent or
-empty placement allowlist omit the canonical `placement` section so their
-policy revision and existing record reconstruction stay stable across upgrade;
-only nonempty allowlists enter canonical policy and rotate the revision. Same
+and raw scheduler options are never overrides. Queue configs with no placement
+table or explicit keys omit the canonical `placement` section so their policy
+revision and existing record reconstruction stay stable across upgrade; any
+explicit mode or key (including an empty list) enters canonical policy and
+rotates the revision. Same
 `client`/`target`/`request_id` with the same canonical intent returns the
 original job; a changed queue or setting is a conflict. Pending and uncertain
 jobs keep their charge.
@@ -3247,9 +3253,11 @@ plan, and uses the same resolver and renderer across preview, submission,
 shared creation, draft validation and configured queue tests.
 
 Placement overrides (`constraint`, `exclude`, `nodelist`) cannot escape
-operator authority or queue policy: they are denied unless the selected queue's
-closed `placement` allowlist explicitly approves every referenced atom/node,
-they are rejected on shared jobs, preset aliases, drafts and queue tests,
+operator authority or queue policy: the absent table defaults to `mode =
+"allow"`, while an operator can select "allowlist" (restrict to listed
+atoms/nodes), "deny" (disable all three) or an explicit empty list per option,
+and grammar/bounds still apply. They are rejected on shared jobs, preset
+aliases, drafts and queue tests,
 cannot set partition/account/QoS/time/resources/mode or enter `srun`, cannot
 replace an operator stage constraint (only native-syntax AND composition),
 reject same-option operator `exclude`/`nodelist` conflicts, and are bounded and
@@ -3650,7 +3658,7 @@ sanitization transforms raw bytes; paging completeness comes from raw
 | Queue limits | Nested `limits.nodes`/`limits.time` mandatory; optional `gpus-per-node`/`cpus-per-node`/`mem-per-node` derive from resolved node when omitted and pin when explicit; `default-time <= limits.time`; effective max nodes `min(limits.nodes, allocation.max-nodes)`; flat/sibling forms and mixed spellings rejected |
 | Config v2 presets | Closed 9-path leaf registry; single parent; forward references; depth 16 definitions inclusive; explicit `max-jobs` grant (only key) within target ceiling; physical access anchor required; slot usage counts schema 4, 5, 6 and 7 records on the planned physical target only; alias authorization precedes body parsing on private preview/submit; `preset_locked` 422 with path/reason; `preset_quota_exceeded` 409; no helper/mux/bundle protocol change |
 | Admin and native access | `admin = true` explicit, never implied by wildcard; authorizes admin routes and synthesizes full target/queue/environment and private-job access across configured targets, bypassing client-level slot/resource-limit ceilings while site/pool caps still apply; enrollment cannot elevate; `native_access` strict boolean default false, rejected with container/bundle/provision_command and all Slurm targets |
-| Draft/test/deployment | Drafts use an advisory per-principal index (list reconciles valid untracked records and prunes expired orphans), 3600 s prune grace, cross-draft rolling attempt ledger with global `[drafts]` inheritance, `@site-default` sentinel matching, admin confirmation for client-proposed associations, and explicit state root; draft source revision digests all render-affecting target inputs (credentials/host-key settings, connect/auth/node_info/timeout/command modes and commands, transport/container/bundle/slurm stages, recipes and queue-environment build revisions, limits/names/scalars plus nonempty queue placement allowlists) so rotating a client key or placement allowlist blocks stale export/install; root `/` overlaps every absolute path; clean SIF digest `sha256:` + 64 hex; canonical job records use schema 3/4/5/6/7 and schema 1/2 records are rejected; deployment identity includes `container.host_home` and target `clean_home` (rotation conflicts with active shared reuse; prior identities lacking them fail closed); preview quota fails closed on uncharged active records and mismatched pool membership; state/deploy path overlap with homes or each other is rejected at load/layout and deploy-dir cannot be root `/`; draft installer preserves config owner UID/GID and validates root/include ownership and no group/world-write; state/draft dirs 0700 and files 0600 |
+| Draft/test/deployment | Drafts use an advisory per-principal index (list reconciles valid untracked records and prunes expired orphans), 3600 s prune grace, cross-draft rolling attempt ledger with global `[drafts]` inheritance, `@site-default` sentinel matching, admin confirmation for client-proposed associations, and explicit state root; draft source revision digests all render-affecting target inputs (credentials/host-key settings, connect/auth/node_info/timeout/command modes and commands, transport/container/bundle/slurm stages, recipes and queue-environment build revisions, limits/names/scalars plus configured queue placement policies) so rotating a client key or placement policy blocks stale export/install; root `/` overlaps every absolute path; clean SIF digest `sha256:` + 64 hex; canonical job records use schema 3/4/5/6/7 and schema 1/2 records are rejected; deployment identity includes `container.host_home` and target `clean_home` (rotation conflicts with active shared reuse; prior identities lacking them fail closed); preview quota fails closed on uncharged active records and mismatched pool membership; state/deploy path overlap with homes or each other is rejected at load/layout and deploy-dir cannot be root `/`; draft installer preserves config owner UID/GID and validates root/include ownership and no group/world-write; state/draft dirs 0700 and files 0600 |
 
 ## 11. Compatibility and clean start
 
@@ -3704,9 +3712,9 @@ Rollout sequence:
     drain or finish schema-7 placement jobs; older readers reject schema 7
     fail closed. Correct non-string or malformed operator stage `constraint`
     values (`a,,b`, `^`) before reloading under the stricter loader. Configs
-    without a nonempty placement allowlist keep their canonical policy section
-    omitted and do not rotate policy revisions; opted-in allowlists rotate as
-    documented above.
+    with no placement table or explicit keys keep their canonical policy
+    section omitted and do not rotate policy revisions; any explicit mode or
+    key (including an empty list) rotates as documented above.
 
 Rejected and unsupported forms:
 
@@ -3779,15 +3787,18 @@ restart/reload. Persisted grants survive restart but client removal tombstones
 generations; token rotation preserves grants. Historical approved requests
 remain distinct from active/revoked grants.
 
-Placement-override compatibility: queues with an absent or empty placement
-allowlist omit the canonical `placement` section, so their policy revision and
-existing durable-record reconstruction stay unchanged on upgrade; opted-in
-queues with nonempty allowlists enter canonical policy and rotate the policy
-revision. Nonempty agent `placement_overrides` persist only in schema-7 job
-records (schema 3/4/5/6 reject them and older readers reject schema 7 fail
-closed); drain or finish schema-7 placement jobs before downgrading. Draft
-`source_revision` and target fragments include nonempty queue placement
-allowlists, so allowlist changes rotate revisions and fragments preserve them.
+Placement-override compatibility: placement overrides are allowed by default
+when the [`placement`] table is absent (`mode = "allow"`); a queue with no
+placement table or explicit keys omits the canonical `placement` section, so
+its policy revision and existing durable-record reconstruction stay unchanged
+on upgrade. Legacy `#554` configs with a present `placement` table but no
+`mode` keep `allowlist` semantics. Any explicit mode or key (including an empty
+list) enters canonical policy and rotates the policy revision. Nonempty agent
+`placement_overrides` persist only in schema-7 job records (schema 3/4/5/6
+reject them and older readers reject schema 7 fail closed); drain or finish
+schema-7 placement jobs before downgrading. Draft `source_revision` and target
+fragments include the effective mode and queue placement policy, so policy
+changes rotate revisions and fragments preserve them.
 Operator stage `constraint` loading is stricter: non-string values and
 malformed expressions such as `a,,b` or `^` fail config load and must be
 fixed before reload. Queue placement requires the gateway-first bundle

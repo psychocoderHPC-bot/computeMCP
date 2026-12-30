@@ -4435,7 +4435,13 @@ async def test_draft_source_revision_and_fragment_include_queue_placement(
         now=base_env.clock.now(),
     )
 
-    # Adding an explicit empty placement table changes nothing.
+    # The absent placement table is allow mode and carries no placement key.
+    assert "placement" not in tomllib.loads(base_draft.artifacts.toml_fragment)[
+        "targets"
+    ]["rosi-placement"]["queues"]["q-v100"]
+
+    # A present empty placement table defaults to legacy allowlist mode (deny)
+    # and serializes its effective mode into source revision and fragment.
     empty_raw = raw_without_hooks()
     empty_raw["targets"]["rosi"]["queues"]["q-v100"]["placement"] = {}
     empty_env = make_v2_env(tmp_path / "empty", raw=empty_raw)
@@ -4449,11 +4455,11 @@ async def test_draft_source_revision_and_fragment_include_queue_placement(
         association_confirmed=True,
         now=empty_env.clock.now(),
     )
-    assert empty_draft.source_revision == base_draft.source_revision
+    assert empty_draft.source_revision != base_draft.source_revision
     empty_parsed = tomllib.loads(empty_draft.artifacts.toml_fragment)
-    assert "placement" not in empty_parsed["targets"]["rosi-placement"]["queues"][
-        "q-v100"
-    ]
+    assert empty_parsed["targets"]["rosi-placement"]["queues"]["q-v100"][
+        "placement"
+    ] == {"mode": "allowlist"}
 
     raw = raw_without_hooks()
     raw["targets"]["rosi"]["queues"]["q-v100"]["placement"] = {
@@ -4478,6 +4484,7 @@ async def test_draft_source_revision_and_fragment_include_queue_placement(
         "placement"
     ]
     assert placement == {
+        "mode": "allowlist",
         "allowed-constraints": ["gpu", "v100"],
         "nodelist-nodes": ["gv001", "gv002"],
         "excludable-nodes": ["gv003"],
@@ -4513,3 +4520,65 @@ async def test_draft_source_revision_and_fragment_include_queue_placement(
     )
     assert changed_draft.source_revision != draft.source_revision
     assert changed_draft.source_revision != base_draft.source_revision
+
+    # Allow-mode per-key opt-out and deny mode keep their mode in the fragment
+    # and source revision, so allow/allowlist/deny policies never share one.
+    allow_draft_revisions = {}
+    for name, placement_raw, expected_fragment in (
+        (
+            "allow-optout",
+            {"mode": "allow", "allowed-constraints": []},
+            {"mode": "allow", "allowed-constraints": []},
+        ),
+        (
+            "deny",
+            {"mode": "deny"},
+            {"mode": "deny"},
+        ),
+    ):
+        mode_raw = raw_without_hooks()
+        mode_raw["targets"]["rosi"]["queues"]["q-v100"]["placement"] = (
+            placement_raw
+        )
+        mode_env = make_v2_env(tmp_path / name, raw=mode_raw)
+        mode_draft = await mode_env.service.create(
+            mode_env.snapshot,
+            "alpaka",
+            "rosi",
+            "q-v100",
+            "rosi-placement",
+            association=association,
+            association_confirmed=True,
+            now=mode_env.clock.now(),
+        )
+        assert mode_draft.source_revision != base_draft.source_revision
+        assert mode_draft.source_revision != draft.source_revision
+        assert mode_draft.source_revision != empty_draft.source_revision
+        parsed_mode = tomllib.loads(mode_draft.artifacts.toml_fragment)
+        assert parsed_mode["targets"]["rosi-placement"]["queues"]["q-v100"][
+            "placement"
+        ] == expected_fragment
+        merged_mode = validate_merged_artifact(
+            tmp_path,
+            mode_raw,
+            mode_draft.artifacts.toml_fragment,
+            mode_draft.artifacts.acl_patch,
+            "rosi-placement",
+        )
+        mode_queue = merged_mode.targets["rosi-placement"].slurm_policy.queues[
+            "q-v100"
+        ]
+        assert mode_queue.placement.mode == placement_raw["mode"]
+        if placement_raw["mode"] == "allow":
+            assert mode_queue.placement.allowed_constraints == ()
+            assert mode_queue.placement.nodelist_nodes is None
+            assert mode_queue.placement.excludable_nodes is None
+        else:
+            assert mode_queue.placement.allowed_constraints is None
+            assert mode_queue.placement.nodelist_nodes is None
+            assert mode_queue.placement.excludable_nodes is None
+        allow_draft_revisions[name] = mode_draft.source_revision
+    assert (
+        allow_draft_revisions["allow-optout"]
+        != allow_draft_revisions["deny"]
+    )

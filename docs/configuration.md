@@ -922,15 +922,18 @@ Expected values:
   wildcards, whitespace, control characters and duplicate expanded nodes are
   rejected); managed `srun` stages keep the allocation allowlist without these
   placement filters, and the helper rejects srun placement. Agent placement
-  overrides (`constraint`, `exclude`, `nodelist`) are admitted only through an
-  opt-in queue placement allowlist (see `docs/config-v2.md`); `constraint`
-  accepts an expression of approved feature atoms using `&`, `|` and
+  overrides (`constraint`, `exclude`, `nodelist`) are available by default
+  when the `placement` table is absent (`mode = "allow"`); the table's closed
+  `mode` enum selects `"allow"` (empty list opts out per key), `"allowlist"`
+  (present-table default; absent/empty denies, non-empty restricts) or `"deny"`
+  (see `docs/config-v2.md`); `constraint` accepts an expression of feature
+  atoms using `&`, `|` and
   parentheses (512-byte/16-level limit; an AND-composed operator wrapper adds
   five bytes and one level, leaving the agent expression
   `512 - len(operator) - 5` bytes and 15 levels, with explicit combined-limit
   errors). Operator stage `constraint` values must be strings and malformed
-  forms such as `a,,b` or `^` are rejected at load; queues without a nonempty
-  placement allowlist omit the canonical placement section so existing policy
+  forms such as `a,,b` or `^` are rejected at load; queues with no placement
+  table or keys omit the canonical placement section so existing policy
   revisions do not rotate. The renderer-owned options `job-name`, `output` and `error` are owned by the
   managed binding renderer (it supplies the canonical `--job-name` and
   output/error handling); setting any of them on a managed stage fails at
@@ -1081,12 +1084,14 @@ assertion (failure indicator, not a user-configurable path).
 
 **`--set` override keys.** The `computeMCP-gatewayctl --set KEY=VALUE` flag
 accepts `nodes`, `gpus-per-node`, `cpus-per-node`, `mem-per-node`, `mode`, plus
-the managed-queue placement filters `constraint`, `exclude` and `nodelist` when
-the selected queue declares the closed `placement` allowlist (absent/empty
-denies them; native Slurm expression/hostlist grammar and approval rules are in
-`docs/config-v2.md`). Nonempty placement overrides persist in schema-7 job
-records; draft and scheduler-test overrides reject placement keys, while draft
-source revision/fragments include the queue placement allowlist for freshness.
+the managed-queue placement filters `constraint`, `exclude` and `nodelist`
+(available by default when the `placement` table is absent; its `mode` enum
+`allow`/`allowlist`/`deny` and empty-list opt-out control restrictions;
+native Slurm expression/hostlist grammar rules are in `docs/config-v2.md`).
+Nonempty
+placement overrides persist in schema-7 job records; draft and scheduler-test
+overrides reject placement keys, while draft source revision/fragments include
+the queue placement policy for freshness.
 Unknown keys are rejected. Overrides resolve before mapping: they feed the
 mappings, never the other way around; a multi-node plan with an explicit
 partial GPU/CPU override conflicts with `multi-node = "full"`.
@@ -1424,8 +1429,9 @@ gateway rejects the unknown `data_source_create_v1` manifest key or
 
 - `--set KEY=VALUE` (repeatable): allocation overrides. Accepted keys are
   `nodes`, `gpus-per-node`, `cpus-per-node`, `mem-per-node`, `mode`, plus the
-  queue-policy-gated private placement filters `constraint`, `exclude` and
-  `nodelist` (scheduler tests/drafts reject them; see `docs/config-v2.md`).
+  private placement filters `constraint`, `exclude` and `nodelist` (available
+  by default; restrictable or deniable per queue via `placement.mode` or an
+  empty list; scheduler tests/drafts reject them; see `docs/config-v2.md`).
   `target-open` accepts the flag for symmetry but never allocates, so it
   ignores it.
 - `--timeout SECONDS`: per-request timeout override. For connect/refresh/open
@@ -1817,7 +1823,7 @@ schema, validation rules, examples and threat model are in
 |---|---|
 | Physical cluster budgets | `[resource_pools.<name>]` plus optional `.partitions.<partition>`; requires all eight maxima. |
 | Target scheduler defaults and inspection | `[targets.<name>.slurm]` `resource-pool`, `default-queue`, optional `shared-queue`, stage defaults and `inspect` (with `fields` for discovery fields and `accounting-lookback-seconds`). |
-| Queues and queue-local environments | `[targets.<name>.queues.<alias>]` with partition, account/QoS or site defaults, `default-time`, nested `[.limits]` (`nodes` and `time` mandatory; optional derived/pinned `gpus-per-node`, `cpus-per-node`, `mem-per-node`), optional `.node`, `.allocation`, `.stages`, `.provision-env`, `.test` and `.environments.<env>`. |
+| Queues and queue-local environments | `[targets.<name>.queues.<alias>]` with partition, account/QoS or site defaults, `default-time`, nested `[.limits]` (`nodes` and `time` mandatory; optional derived/pinned `gpus-per-node`, `cpus-per-node`, `mem-per-node`), optional `.node`, `.allocation`, `.stages`, `.placement`, `.provision-env`, `.test` and `.environments.<env>`. |
 | Reusable recipes | `[targets.<name>.environments.<name>]` (image/gpus/sandbox/build/architecture/container_user/root mode/image digest/build-revision only). |
 | Locked presets | `[presets.<alias>]` definitions and `[clients.<id>.presets.<alias>]` grants with `max-jobs`. |
 | Client grants and limits | `[clients.<id>.access.<target>]` and `.queues.<alias>` trees with optional `environment-limits`; `resource_limits.<pool>` stays on the client. |
@@ -2086,7 +2092,8 @@ Config v2 is selected only by `config-version = 2` in the entry file and is
 required for every gateway configuration. It places queues under
 `[targets.<name>.queues.<alias>]`, adds runnable
 `[targets.<name>.queues.<alias>.environments.<env>]` tables, keeps
-`T.environments.<name>` as reusable recipes, places discovery fields in
+`T.environments.<name>` as reusable recipes, optional queue placement policy
+in `Q.placement`, places discovery fields in
 `T.slurm.inspect.fields` and queue tests in `Q.test`, consolidates client
 policy under `clients.<id>.access.<target>` with optional `environment-limits`,
 and accepts the explicit `admin = true` boolean.

@@ -553,25 +553,42 @@ class QueueEnvironment:
             )
 
 
+PLACEMENT_POLICY_MODES = ("allow", "allowlist", "deny")
+
+
 @dataclass(frozen=True)
 class PlacementPolicy:
-    """Opt-in queue placement allowlists for agent filter overrides.
+    """Closed queue placement policy for agent filter overrides.
 
-    Empty tuples deny the corresponding placement override for the queue.
-    Entries are canonical sorted tuples of validated literal atoms/nodes.
+    ``mode`` is ``allow`` (unrestricted overrides; an explicit empty tuple
+    denies that key), ``allowlist`` (only listed entries are accepted and
+    absent or empty tuples deny) or ``deny`` (all three overrides rejected).
+    ``None`` marks an omitted key; entries are canonical sorted tuples of
+    validated literal atoms/nodes.
     """
 
-    allowed_constraints: tuple[str, ...] = ()
-    nodelist_nodes: tuple[str, ...] = ()
-    excludable_nodes: tuple[str, ...] = ()
+    mode: str = "allow"
+    allowed_constraints: tuple[str, ...] | None = None
+    nodelist_nodes: tuple[str, ...] | None = None
+    excludable_nodes: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
+        if (
+            not isinstance(self.mode, str)
+            or self.mode not in PLACEMENT_POLICY_MODES
+        ):
+            raise ConfigError(
+                "placement policy mode must be one of "
+                + ", ".join(repr(item) for item in PLACEMENT_POLICY_MODES)
+            )
         for field_name, validator in (
             ("allowed_constraints", placement_module.validate_placement_atom),
             ("nodelist_nodes", placement_module.validate_placement_node_name),
             ("excludable_nodes", placement_module.validate_placement_node_name),
         ):
             value = getattr(self, field_name)
+            if value is None:
+                continue
             if isinstance(value, (str, bytes)) or not isinstance(
                 value, (tuple, list, set, frozenset)
             ):
@@ -596,6 +613,16 @@ class PlacementPolicy:
             if len(normalized) > placement_module.MAX_PLACEMENT_POLICY_ITEMS:
                 raise ConfigError(
                     f"placement policy {field_name} has too many entries"
+                )
+            if normalized and self.mode != "allowlist":
+                if self.mode == "allow":
+                    raise ConfigError(
+                        "placement policy mode 'allow' does not accept "
+                        f"non-empty {field_name}; use mode 'allowlist'"
+                    )
+                raise ConfigError(
+                    "placement policy mode 'deny' does not accept "
+                    f"non-empty {field_name}"
                 )
             object.__setattr__(self, field_name, tuple(sorted(normalized)))
 
@@ -1569,22 +1596,30 @@ def _canonical_target_policy(policy: TargetSlurmPolicy) -> dict[str, Any]:
             "test": _canonical_test(queue.test),
         }
         placement_policy = getattr(queue, "placement", None)
-        placement_canonical = {
-            "allowed_constraints": list(
-                getattr(placement_policy, "allowed_constraints", ())
+        placement_mode = getattr(placement_policy, "mode", "allow")
+        placement_fields = {
+            "allowed_constraints": getattr(
+                placement_policy, "allowed_constraints", None
             ),
-            "nodelist_nodes": list(
-                getattr(placement_policy, "nodelist_nodes", ())
-            ),
-            "excludable_nodes": list(
-                getattr(placement_policy, "excludable_nodes", ())
+            "nodelist_nodes": getattr(placement_policy, "nodelist_nodes", None),
+            "excludable_nodes": getattr(
+                placement_policy, "excludable_nodes", None
             ),
         }
-        # Omit an empty allowlist so adding placement support does not rotate
-        # policy revisions or invalidate durable records for configs that did
-        # not opt in.
-        if any(placement_canonical.values()):
-            queue_canonical["placement"] = placement_canonical
+        # Omit a default unrestricted policy so configs without placement
+        # configuration keep their prior policy revision. Any other mode or
+        # configured key (including an explicit empty list) serializes the
+        # effective mode and rotates the revision.
+        if placement_mode != "allow" or any(
+            value is not None for value in placement_fields.values()
+        ):
+            queue_canonical["placement"] = {
+                "mode": placement_mode,
+                **{
+                    key: None if value is None else list(value)
+                    for key, value in placement_fields.items()
+                },
+            }
         queues[name] = queue_canonical
     inspect = None
     if policy.inspect is not None:
@@ -5474,14 +5509,29 @@ def _placement_effective_stages(
         value = placement_overrides["constraint"]
         if not isinstance(value, str) or not value:
             raise PlanInvalid("override 'constraint' must be a string")
-        if not policy.allowed_constraints:
+        if (
+            policy.mode == "deny"
+            or (
+                policy.mode == "allowlist"
+                and not policy.allowed_constraints
+            )
+            or (
+                policy.mode == "allow"
+                and policy.allowed_constraints == ()
+            )
+        ):
             raise PlanInvalid(
                 "constraint placement overrides are not enabled for this queue"
             )
+        allowed_atoms = (
+            None
+            if policy.mode == "allow" and policy.allowed_constraints is None
+            else frozenset(policy.allowed_constraints or ())
+        )
         try:
             expression = placement_module.validate_constraint_expression(
                 value,
-                frozenset(policy.allowed_constraints),
+                allowed_atoms,
                 field="override constraint",
             )
         except placement_module.PlacementError as exc:
@@ -5509,7 +5559,17 @@ def _placement_effective_stages(
         approved_items = (
             policy.excludable_nodes if key == "exclude" else policy.nodelist_nodes
         )
-        if not approved_items:
+        if (
+            policy.mode == "deny"
+            or (
+                policy.mode == "allowlist"
+                and not approved_items
+            )
+            or (
+                policy.mode == "allow"
+                and approved_items == ()
+            )
+        ):
             raise PlanInvalid(
                 f"{key} placement overrides are not enabled for this queue"
             )
@@ -5527,12 +5587,13 @@ def _placement_effective_stages(
             )
         except placement_module.PlacementError as exc:
             raise PlanInvalid(str(exc)) from exc
-        approved = set(approved_items)
-        if any(node not in approved for node in nodes):
-            raise PlanInvalid(
-                f"override {key!r} contains a node that is not approved by "
-                "the queue placement policy"
-            )
+        if approved_items is not None:
+            approved = set(approved_items)
+            if any(node not in approved for node in nodes):
+                raise PlanInvalid(
+                    f"override {key!r} contains a node that is not approved by "
+                    "the queue placement policy"
+                )
         if key == "nodelist" and len(nodes) != effective_nodes:
             raise PlanInvalid(
                 "override 'nodelist' must expand to exactly the effective "

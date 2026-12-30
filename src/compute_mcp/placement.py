@@ -17,8 +17,10 @@ grammar shared by config validation, policy planning and helper parity:
 - ``constraint`` accepts a boolean feature expression over literal feature
   atoms using native Slurm ``&`` (AND), ``|`` (OR) and parentheses.  Negation
   (``!``/``~``), wildcards, counts (``*``), brackets, commas and whitespace are
-  deliberately outside this managed grammar.  Every atom must be listed in the
-  queue's ``allowed-constraints`` policy.
+  deliberately outside this managed grammar.  Queue placement modes decide
+  whether overrides are accepted: ``allow`` accepts grammar-valid atoms and an
+  explicit empty allowlist denies, ``allowlist`` requires listed atoms, and
+  ``deny`` rejects overrides.
 """
 
 from __future__ import annotations
