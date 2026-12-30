@@ -65,12 +65,25 @@ def _normalize_compare_path(value: str) -> str:
 
 
 def _contains_control(value: str) -> bool:
-    for ch in value:
-        if ord(ch) < 0x20 or ord(ch) == 0x7F:
-            return True
-        if unicodedata.category(ch) == "Cc":
-            return True
-    return False
+    return any(unicodedata.category(ch) == "Cc" for ch in value)
+
+
+def _validate_bounded_text(value: str, *, label: str) -> None:
+    """Reject oversized, control-containing or non-UTF-8 text."""
+    if len(value) > PATH_MAX_BYTES * 4:
+        raise DataPathError("data_source_invalid", f"{label} is too long")
+    if _contains_control(value):
+        raise DataPathError(
+            "data_source_invalid", f"{label} contains control characters"
+        )
+    try:
+        encoded = value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise DataPathError(
+            "data_source_invalid", f"{label} is not valid UTF-8"
+        ) from None
+    if len(encoded) > PATH_MAX_BYTES:
+        raise DataPathError("data_source_invalid", f"{label} is too long")
 
 
 def normalize_native_path(
@@ -96,18 +109,7 @@ def normalize_native_path(
             "data_source_invalid",
             "path must not start with whitespace or an option marker",
         )
-    if len(value) > PATH_MAX_BYTES * 4:
-        raise DataPathError("data_source_invalid", "path is too long")
-    if _contains_control(value):
-        raise DataPathError(
-            "data_source_invalid", "path contains control characters"
-        )
-    try:
-        encoded = value.encode("utf-8")
-    except UnicodeEncodeError:
-        raise DataPathError("data_source_invalid", "path is not valid UTF-8") from None
-    if len(encoded) > PATH_MAX_BYTES:
-        raise DataPathError("data_source_invalid", "path is too long")
+    _validate_bounded_text(value, label="path")
     if not value.startswith("/"):
         raise DataPathError("data_source_invalid", "path must be absolute")
     if "//" in value:
@@ -125,10 +127,6 @@ def normalize_native_path(
         raise DataPathError("data_source_invalid", "root path is not allowed")
     if value.endswith("/"):
         value = value[:-1]
-    if "//" in value:
-        raise DataPathError(
-            "data_source_invalid", "path contains duplicate separators"
-        )
     components = value[1:].split("/")
     for component in components:
         if component in ("", ".", ".."):
@@ -145,7 +143,7 @@ def is_under(path: str, root: str, *, non_strict: bool = False) -> bool:
     if path_n == root_n:
         return non_strict
     if root_n == "/":
-        return path_n.startswith("/") and path_n != "/"
+        return path_n.startswith("/")
     return path_n.startswith(root_n + "/")
 
 
@@ -158,7 +156,7 @@ def paths_overlap(a: str, b: str) -> bool:
     return is_under(a_n, b_n) or is_under(b_n, a_n)
 
 
-def _normalize_protected(path: str) -> str:
+def _normalize_protected(path: object) -> str:
     return normalize_native_path(path, allow_root=True, bind_safe=False)
 
 
@@ -176,21 +174,7 @@ def _symbolic_home_parts(value: str) -> tuple[str, ...] | None:
         suffix = value[1:]
     else:
         return None
-    if len(value) > PATH_MAX_BYTES * 4:
-        raise DataPathError("data_source_invalid", "protected path is too long")
-    if _contains_control(value):
-        raise DataPathError(
-            "data_source_invalid",
-            "protected path contains control characters",
-        )
-    try:
-        encoded = value.encode("utf-8")
-    except UnicodeEncodeError:
-        raise DataPathError(
-            "data_source_invalid", "protected path is not valid UTF-8"
-        ) from None
-    if len(encoded) > PATH_MAX_BYTES:
-        raise DataPathError("data_source_invalid", "protected path is too long")
+    _validate_bounded_text(value, label="protected path")
     if suffix.endswith("/"):
         suffix = suffix[:-1]
     if not suffix:
@@ -255,7 +239,7 @@ def _symbolic_parts_may_overlap(
     return False
 
 
-def _protected_overlaps(normalized: str, protected: str) -> bool:
+def _protected_overlaps(normalized: str, protected: object) -> bool:
     if isinstance(protected, str):
         symbolic_parts = _symbolic_home_parts(protected)
         if symbolic_parts is not None:
@@ -281,7 +265,7 @@ def validate_grant_source(
 
 
 def validate_destination(
-    path: str,
+    path: object,
     *,
     protected_paths: Iterable[str] = (),
     managed_homes: Iterable[str] = (),
@@ -314,10 +298,10 @@ def validate_destination(
 
 
 def _normalize_spec_paths(
-    specs: Sequence[tuple[str, str, str]],
+    specs: Sequence[Sequence[str]],
 ) -> list[tuple[str, str, str]]:
     normalized: list[tuple[str, str, str]] = []
-    for index, spec in enumerate(specs):
+    for spec in specs:
         if not isinstance(spec, (tuple, list)) or len(spec) != 3:
             raise DataPathError(
                 "data_source_invalid", "mount specification is invalid"
@@ -333,6 +317,27 @@ def _normalize_spec_paths(
         )
         normalized.append((native_n, destination_n, access))
     return normalized
+
+
+def _normalize_other_binds(
+    other_binds: Sequence[Sequence[str]],
+) -> list[tuple[str, str]]:
+    other_normalized: list[tuple[str, str]] = []
+    for bind in other_binds:
+        if not isinstance(bind, (tuple, list)) or len(bind) != 2:
+            raise DataPathError(
+                "data_source_invalid", "other bind specification is invalid"
+            )
+        source, access = bind
+        if access not in ("ro", "rw"):
+            raise DataPathError(
+                "data_source_invalid", "other bind access mode is invalid"
+            )
+        source_n = normalize_native_path(
+            source, allow_root=True, bind_safe=True
+        )
+        other_normalized.append((source_n, access))
+    return other_normalized
 
 
 def validate_mount_selection(
@@ -351,21 +356,7 @@ def validate_mount_selection(
       ``rw`` bind).
     """
     normalized = _normalize_spec_paths(specs)
-    other_normalized: list[tuple[str, str]] = []
-    for bind in other_binds:
-        if not isinstance(bind, (tuple, list)) or len(bind) != 2:
-            raise DataPathError(
-                "data_source_invalid", "other bind specification is invalid"
-            )
-        source, access = bind
-        if access not in ("ro", "rw"):
-            raise DataPathError(
-                "data_source_invalid", "other bind access mode is invalid"
-            )
-        source_n = normalize_native_path(
-            source, allow_root=True, bind_safe=True
-        )
-        other_normalized.append((source_n, access))
+    other_normalized = _normalize_other_binds(other_binds)
 
     for i, (_, dest_a, _) in enumerate(normalized):
         for j in range(i + 1, len(normalized)):
@@ -387,7 +378,7 @@ def validate_mount_selection(
         for source_b, access_b in other_normalized:
             if not paths_overlap(source_a, source_b):
                 continue
-            if access_a != access_b or (access_a == "ro" and access_b == "rw"):
+            if access_a != access_b:
                 raise DataPathError(
                     "mount_path_conflict",
                     "mount source overlaps another bind with a contradictory mode",
@@ -395,7 +386,7 @@ def validate_mount_selection(
 
 
 def canonical_mount_key(
-    target: str, native_path: str, mount_path: str
+    target: object, native_path: str, mount_path: str
 ) -> str:
     """Return the deterministic internal key for a resource tuple."""
     if not isinstance(target, str) or not target:
