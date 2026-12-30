@@ -797,7 +797,7 @@ def _read_json(path, default):
 
 def _parser_for(op, request):
     if not isinstance(request, dict):
-        return "computemcp-slurm-ops-parser-v7"
+        return "computemcp-slurm-ops-parser-v8"
     if op == "INSPECT":
         return {
             "partitions": "sinfo-delimited-v2",
@@ -807,7 +807,7 @@ def _parser_for(op, request):
             "diagnose": "squeue-delimited-v4",
             "accounting": "sacct-delimited-v4",
             "own_associations": "sacctmgr-delimited-v1",
-        }.get(request.get("kind"), "computemcp-slurm-ops-parser-v7")
+        }.get(request.get("kind"), "computemcp-slurm-ops-parser-v8")
     if op in ("TEST_ONLY", "SUBMIT"):
         return "sbatch-delimited-v1"
     if op == "OBSERVE":
@@ -818,7 +818,7 @@ def _parser_for(op, request):
         return "computemcp-provision-attach-v1"
     if op == "DETACH":
         return "computemcp-provision-detach-v1"
-    return "computemcp-slurm-ops-parser-v7"
+    return "computemcp-slurm-ops-parser-v8"
 
 
 def _base(request_id, op, request=None):
@@ -979,7 +979,7 @@ if __name__ == "__main__":
 
 def _parser_version_for(op, request):
     if not isinstance(request, Mapping):
-        return "computemcp-slurm-ops-parser-v7"
+        return "computemcp-slurm-ops-parser-v8"
     if op == "INSPECT":
         return {
             "partitions": "sinfo-delimited-v2",
@@ -989,7 +989,7 @@ def _parser_version_for(op, request):
             "diagnose": "squeue-delimited-v4",
             "accounting": "sacct-delimited-v4",
             "own_associations": "sacctmgr-delimited-v1",
-        }.get(request.get("kind"), "computemcp-slurm-ops-parser-v7")
+        }.get(request.get("kind"), "computemcp-slurm-ops-parser-v8")
     if op in ("TEST_ONLY", "SUBMIT"):
         return "sbatch-delimited-v1"
     if op == "OBSERVE":
@@ -1000,7 +1000,7 @@ def _parser_version_for(op, request):
         return "computemcp-provision-attach-v1"
     if op == "DETACH":
         return "computemcp-provision-detach-v1"
-    return "computemcp-slurm-ops-parser-v7"
+    return "computemcp-slurm-ops-parser-v8"
 
 
 class RecordingSlurmHelper:

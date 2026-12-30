@@ -1263,6 +1263,51 @@ def test_zero_gpu_override_validation_across_cli_and_draft_request_builders():
         assert excinfo.value.code == "invalid_request"
 
 
+def test_sbatch_test_body_queue_placement_accepts_and_closed_cases_reject():
+    body = slurm_cli.build_sbatch_test_body(
+        queue="short",
+        overrides={
+            "constraint": "gpu&v100",
+            "exclude": "gv003",
+            "nodelist": "gv001",
+        },
+    )
+    assert body == {
+        "queue": "short",
+        "overrides": {
+            "constraint": "gpu&v100",
+            "exclude": "gv003",
+            "nodelist": "gv001",
+        },
+    }
+    for bad in (
+        {"constraint": None},
+        {"exclude": None},
+        {"nodelist": None},
+        {"constraint": "gpu;evil"},
+        {"exclude": "none"},
+        {"nodelist": "gv*"},
+    ):
+        with pytest.raises(PolicyError) as excinfo:
+            slurm_cli.build_sbatch_test_body(queue="short", overrides=bad)
+        assert excinfo.value.code == "invalid_request"
+    with pytest.raises(Exception):
+        slurm_cli.build_draft_body(
+            "gpu", "rosi-long", overrides={"constraint": "gpu"}
+        )
+    from compute_mcp.slurm_draft import validate_sbatch_test_request
+
+    with pytest.raises(PolicyError) as draft_test:
+        validate_sbatch_test_request(
+            {
+                "draft_id": "draft-" + "a" * 24,
+                "revision": 1,
+                "overrides": {"constraint": "gpu"},
+            }
+        )
+    assert draft_test.value.code == "invalid_request"
+
+
 async def test_zero_gpu_sbatch_test_body_parity_cli_mcp_http(
     monkeypatch, capsys
 ):

@@ -1271,6 +1271,9 @@ class StubSlurmTransport:
             "headless_jobs_v1": True,
             "target_workspace_v1": True,
             "job_artifacts_v1": True,
+            "placement_overrides_v1": True,
+            "test_only_placement_verify_v1": True,
+            "renderer_revision": "computemcp-slurm-renderer-v3",
             "parser_versions": {
                 "sinfo": "sinfo-delimited-v2",
                 "nodes": "nodes-delimited-v1",
@@ -1544,7 +1547,7 @@ class StubSlurmTransport:
             "diagnose": "squeue-delimited-v4",
             "accounting": "sacct-delimited-v4",
             "own_associations": "sacctmgr-delimited-v1",
-        }.get(kind, "computemcp-slurm-ops-parser-v7")
+        }.get(kind, "computemcp-slurm-ops-parser-v8")
         return RemoteResult(
             status="ok",
             code="ok",

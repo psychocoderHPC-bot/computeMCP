@@ -64,6 +64,7 @@ from .base import ClosedRequest
 from .mcp import (
     JOB_WAIT_MAX_TIMEOUT,
     AssociationSelector,
+    DraftOverrides,
     PreviousDraftRef,
     SessionCwd,
     TestOverrides,
@@ -706,7 +707,7 @@ class DraftCreateRequest(ClosedRequest):
     partition: str
     name: TargetName
     environment: EnvironmentName | None = None
-    overrides: TestOverrides | None = None
+    overrides: DraftOverrides | None = None
     walltime: WalltimeValue | None = None
     association: AssociationSelector | None = None
     association_confirmed: bool = False

@@ -117,6 +117,7 @@ class TransportCapabilityFlags(TypedDict):
     job_artifacts_v1: bool
     data_source_create_v1: bool
     placement_overrides_v1: bool
+    test_only_placement_verify_v1: bool
 
 
 @runtime_checkable  # smoke checks only; conformance is proved statically below

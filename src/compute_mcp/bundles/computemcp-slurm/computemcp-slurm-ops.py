@@ -73,7 +73,7 @@ import unicodedata
 MIN_PYTHON = (3, 8)
 PROTOCOL_VERSION = 1
 HELPER_NAME = "computemcp-slurm-ops"
-PARSER_VERSION = "computemcp-slurm-ops-parser-v7"
+PARSER_VERSION = "computemcp-slurm-ops-parser-v8"
 RENDERER_REVISION = "computemcp-slurm-renderer-v3"
 
 OPERATIONS = (
@@ -473,6 +473,7 @@ STDOUT_STDERR_CAPABILITY = "stdout_stderr_separated"
 TEST_ONLY_ESTIMATE_CAPABILITY = "test_only_estimate"
 JOB_ARTIFACTS_CAPABILITY = "job_artifacts_v1"
 PLACEMENT_OVERRIDES_CAPABILITY = "placement_overrides_v1"
+TEST_ONLY_PLACEMENT_VERIFY_CAPABILITY = "test_only_placement_verify_v1"
 PARSER_VERSIONS = {
     "sinfo": SINFO_PARSER,
     "nodes": NODES_PARSER,
@@ -4612,6 +4613,31 @@ def _sbatch_outcome_result(outcome, *, plan_digest, renderer_revision, mode, suc
     )
 
 
+def _validate_test_only_settings(raw):
+    """Validate the bounded TEST_ONLY srun-args carrier.
+
+    TEST_ONLY reuses the submit carrier format (the protected
+    ``COMPUTEMCP_SRUN_ARGS`` newline-separated option text) so the helper can
+    verify operator srun placement settings against the same constraints as
+    submit.  Only that single key is accepted.
+    """
+    if not isinstance(raw, dict) or not raw:
+        raise RequestRejected("invalid_settings")
+    if set(raw) != {"COMPUTEMCP_SRUN_ARGS"}:
+        raise RequestRejected("invalid_settings")
+    value = raw["COMPUTEMCP_SRUN_ARGS"]
+    if not isinstance(value, str):
+        raise RequestRejected("invalid_settings")
+    if "\x00" in value or "\r" in value:
+        raise RequestRejected("invalid_settings")
+    if len(value) > 32768:
+        raise RequestRejected("request_too_large")
+    if len("COMPUTEMCP_SRUN_ARGS") + len(value) > 48000:
+        raise RequestRejected("request_too_large")
+    _validate_srun_args_text(value)
+    return {"COMPUTEMCP_SRUN_ARGS": value}
+
+
 def handle_test_only(obj):
     allowed = {
         "protocol_version",
@@ -4622,6 +4648,7 @@ def handle_test_only(obj):
         "sbatch_argv",
         "sbatch_script",
         "constraints",
+        "settings",
     }
     _require_keys(
         obj,
@@ -4633,6 +4660,7 @@ def handle_test_only(obj):
             "sbatch_argv",
             "sbatch_script",
             "constraints",
+            "settings",
         ),
     )
     _validate_request_id(obj)
@@ -4643,12 +4671,16 @@ def handle_test_only(obj):
     if renderer_revision != RENDERER_REVISION:
         raise RequestRejected("renderer_revision_mismatch")
     constraints = _validate_test_constraints(obj.get("constraints"))
+    srun_settings = _validate_test_only_settings(obj.get("settings"))
     script = _decode_base64_script(obj.get("sbatch_script"))
     argv = obj.get("sbatch_argv")
     options = parse_sbatch_options(
         argv, TEST_ONLY_SBATCH_OPTIONS, mode="test_only"
     )
     _verify_test_only_argv(options, constraints)
+    _verify_srun_placement_against_constraints(
+        srun_settings["COMPUTEMCP_SRUN_ARGS"], constraints
+    )
     outcome = run_fixed_command(
         "sbatch",
         list(argv),
@@ -10250,6 +10282,7 @@ def capabilities_payload():
         "data_source_create_v1": True,
         "job_artifacts_v1": True,
         "placement_overrides_v1": True,
+        "test_only_placement_verify_v1": True,
         "parser_versions": dict(PARSER_VERSIONS),
     }
 

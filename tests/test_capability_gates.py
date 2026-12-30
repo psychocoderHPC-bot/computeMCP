@@ -933,3 +933,141 @@ def test_lifecycle_payload_rejects_placement_without_helper_capability():
     with pytest.raises(bundle_module._RequestRejected) as excinfo:
         bundle_module._build_lifecycle_payload(request, old_manifest)
     assert excinfo.value.code == "unsupported_capability"
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda raw: raw.pop("test_only_placement_verify_v1"),
+        lambda raw: raw.__setitem__("test_only_placement_verify_v1", False),
+        lambda raw: raw.pop("placement_overrides_v1"),
+        lambda raw: raw.__setitem__("placement_overrides_v1", False),
+    ],
+    ids=[
+        "missing-test-only-verify",
+        "false-test-only-verify",
+        "missing-placement",
+        "false-placement",
+    ],
+)
+async def test_test_only_placement_markers_fail_closed(tmp_path, mutate):
+    deploy_dir = _deploy_dir(tmp_path, mutate)
+    cfg = _target_config(tmp_path, deploy_dir)
+    target = cfg.targets["rosi"]
+    transport = SlurmOpsTransport(
+        target, helper_runner=_noop_runner, deploy_dir=str(deploy_dir)
+    )
+    deployed = await transport.deployed_capabilities(target)
+    assert not (
+        deployed.placement_overrides_v1
+        and deployed.test_only_placement_verify_v1
+    )
+    allowed, expected = await _capability_allows_test_async(
+        transport, target
+    )
+    assert allowed is False
+    assert expected is None
+
+
+@pytest.mark.parametrize(
+    "caps_mutation",
+    [
+        {"placement_overrides_v1": False},
+        {"test_only_placement_verify_v1": False},
+        {"renderer_revision": "computemcp-slurm-renderer-v2"},
+        {"parser_versions": {"sbatch": "sbatch-delimited-v0"}},
+        {"parser_versions": {}},
+        {"parser_versions": None},
+        {"stdout_stderr_separated": False},
+        {"test_only_estimate": False},
+    ],
+    ids=[
+        "placement",
+        "test-only-verify",
+        "renderer",
+        "parser-identity",
+        "parser-missing",
+        "parser-none",
+        "stdout-stderr",
+        "estimate",
+    ],
+)
+async def test_capability_allows_test_fail_closed_matrix(caps_mutation):
+    caps = {
+        "available": True,
+        "operations": ["TEST_ONLY"],
+        "stdout_stderr_separated": True,
+        "test_only_estimate": True,
+        "placement_overrides_v1": True,
+        "test_only_placement_verify_v1": True,
+        "renderer_revision": "computemcp-slurm-renderer-v3",
+        "parser_versions": {"sbatch": "sbatch-delimited-v1"},
+    }
+    caps.update(caps_mutation)
+    transport = SimpleNamespace(capabilities=lambda target: caps)
+    allowed, expected = await _capability_allows_test_async(
+        transport, "rosi"
+    )
+    assert allowed is False
+    assert expected is None
+
+
+async def test_capability_allows_test_fails_closed_without_capability_provider():
+    transport = SimpleNamespace(
+        test_only=lambda target, request: None
+    )
+    allowed, expected = await _capability_allows_test_async(
+        transport, "rosi"
+    )
+    assert allowed is False
+    assert expected is None
+
+
+async def test_manifest_equality_gate_rejects_old_helper_and_old_gateway(
+    tmp_path, monkeypatch
+):
+    deploy_dir = _deploy_dir(tmp_path)
+    cfg = _target_config(tmp_path, deploy_dir)
+    target = cfg.targets["rosi"]
+    transport = SlurmOpsTransport(
+        target, helper_runner=_noop_runner, deploy_dir=str(deploy_dir)
+    )
+    manifest = load_bundle_manifest("computemcp-container")
+    # Old helper (parser v7 manifest deployed) with new gateway local v8.
+    old_deployed = dataclasses.replace(
+        manifest, parser_version="computemcp-slurm-ops-parser-v7"
+    )
+    async def deployed_old(target_arg, deploy_dir_arg):
+        return old_deployed, True
+    monkeypatch.setattr(
+        transport, "_resolve_deployed_manifest", deployed_old
+    )
+    caps = await transport.deployed_capabilities(target)
+    assert caps.available is False
+    assert caps.reason == "unsupported_capability"
+    assert caps.operations == frozenset()
+    allowed, expected = await _capability_allows_test_async(
+        transport, target
+    )
+    assert allowed is False
+    assert expected is None
+
+    # New helper (parser v8 manifest deployed) with old gateway local v7.
+    monkeypatch.setattr(
+        transport,
+        "_resolve_deployed_manifest",
+        lambda target_arg, deploy_dir_arg: _async_value_copy(manifest),
+    )
+    old_local = dataclasses.replace(
+        manifest, parser_version="computemcp-slurm-ops-parser-v7"
+    )
+    monkeypatch.setattr(
+        transport, "_get_manifest", lambda target_arg: old_local
+    )
+    caps_old_gateway = await transport.deployed_capabilities(target)
+    assert caps_old_gateway.available is False
+    assert caps_old_gateway.reason == "unsupported_capability"
+    assert caps_old_gateway.operations == frozenset()
+
+
+async def _async_value_copy(manifest):
+    return manifest, True

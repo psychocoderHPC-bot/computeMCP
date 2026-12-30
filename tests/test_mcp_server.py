@@ -1506,6 +1506,30 @@ async def test_job_test_tool_uses_dedicated_route_and_rejects_mixed_payload():
         "/v1/targets/rosi/sbatch-test",
         {"queue": "short"},
     )
+    await server.call_tool(
+        "computeMCP_job_test",
+        {
+            "target": "rosi",
+            "queue": "short",
+            "overrides": {
+                "constraint": "gpu&v100",
+                "exclude": "gv003",
+                "nodelist": "gv001",
+            },
+        },
+    )
+    assert client.calls[-1][:3] == (
+        "POST",
+        "/v1/targets/rosi/sbatch-test",
+        {
+            "queue": "short",
+            "overrides": {
+                "constraint": "gpu&v100",
+                "exclude": "gv003",
+                "nodelist": "gv001",
+            },
+        },
+    )
     assert all(path != "/v1/targets/rosi/sbatch" for _, path, _, _, _ in client.calls)
 
     before = len(client.calls)
@@ -1520,6 +1544,9 @@ async def test_job_test_tool_uses_dedicated_route_and_rejects_mixed_payload():
         {"draft_id": draft, "revision": 1, "overrides": None},
         {"queue": None},
         {"queue": "short", "overrides": {"wrap": "true"}},
+        {"queue": "short", "overrides": {"constraint": None}},
+        {"queue": "short", "overrides": {"exclude": None}},
+        {"queue": "short", "overrides": {"nodelist": None}},
         {"draft_id": draft, "revision": True},
     ):
         with pytest.raises(Exception):

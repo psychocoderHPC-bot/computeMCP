@@ -62,6 +62,7 @@ import tomllib
 import uuid
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
+from functools import lru_cache
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal
@@ -81,6 +82,7 @@ from .config import (
     validate_literal_name,
     validate_target_name,
 )
+from . import placement as placement_module
 from .jobs import (
     REMOTE_COSTS,
     JobStore,
@@ -101,6 +103,7 @@ from .slurm_policy import (
     PolicyRevision,
     PolicySnapshot,
     QueueProfile,
+    RENDERER_REVISION,
     ResourcePoolPolicy,
     StalePolicy,
     StubQueue,
@@ -946,7 +949,9 @@ def _validate_destination_name(name: object) -> str:
         raise _invalid("invalid target name") from exc
 
 
-def _normalize_overrides(overrides: object) -> dict[str, object]:
+def _normalize_overrides(
+    overrides: object, *, allow_placement: bool = False
+) -> dict[str, object]:
     if overrides is None:
         return {}
     if not isinstance(overrides, Mapping):
@@ -959,11 +964,30 @@ def _normalize_overrides(overrides: object) -> dict[str, object]:
         "mem-per-node",
         "mode",
     }
+    if allow_placement:
+        allowed.update(placement_module.PLACEMENT_OVERRIDE_KEYS)
     for key in sorted(overrides, key=str):
         if not isinstance(key, str) or key not in allowed:
             raise _invalid("unsupported override field")
         value = overrides[key]
-        if key in ("nodes", "gpus-per-node", "cpus-per-node"):
+        if key in placement_module.PLACEMENT_OVERRIDE_KEYS:
+            if not isinstance(value, str):
+                raise _invalid(f"override {key!r} must be a string")
+            try:
+                if key == "constraint":
+                    placement_module.validate_constraint_expression(
+                        value, None, field="override constraint"
+                    )
+                else:
+                    placement_module.canonical_hostlist(
+                        value, field=f"override {key}"
+                    )
+            except placement_module.PlacementError as exc:
+                raise _invalid(
+                    f"override {key!r} is not a valid placement filter"
+                ) from exc
+            normalized[key] = value
+        elif key in ("nodes", "gpus-per-node", "cpus-per-node"):
             if isinstance(value, bool) or not isinstance(value, int):
                 raise _invalid(f"override {key!r} must be an integer")
             if key == "gpus-per-node":
@@ -4063,6 +4087,19 @@ _PARSERLESS_TRANSPORT_STATUSES = frozenset(
 _TRANSPORT_PARSER_VERSION = "transport"
 
 
+@lru_cache(maxsize=1)
+def _expected_sbatch_parser_identity() -> str | None:
+    """Return the shipped manifest's sbatch parser identity (single source)."""
+    try:
+        from .bundle import load_bundle_manifest
+
+        manifest = load_bundle_manifest("computemcp-container")
+    except Exception:
+        return None
+    value = manifest.parser_versions.get("sbatch")
+    return value if isinstance(value, str) and value else None
+
+
 def _is_transport_local_outcome(*, status: str, parser_version: object) -> bool:
     """Non-ok transport outcomes carry no sbatch parser output to attest."""
     if parser_version == _TRANSPORT_PARSER_VERSION and status != "ok":
@@ -4182,7 +4219,7 @@ async def _capability_allows_test_async(
     if not callable(fn):
         fn = getattr(transport, "capabilities", None)
     if not callable(fn):
-        return True, None
+        return False, None
     try:
         caps = fn(target)
         if inspectlib.isawaitable(caps):
@@ -4224,13 +4261,30 @@ async def _capability_allows_test_async(
     if require_environment_support:
         if _json_attr(caps, "environment_support", False) is not True:
             return False, None
+    # Placement-bearing TEST_ONLY depends on the placement capability, the
+    # TEST_ONLY srun-verification marker, the renderer contract and the
+    # expected sbatch parser identity; any missing/wrong piece fails closed.
+    if _json_attr(caps, "placement_overrides_v1", False) is not True:
+        return False, None
+    if (
+        _json_attr(caps, "test_only_placement_verify_v1", False)
+        is not True
+    ):
+        return False, None
+    if _json_attr(caps, "renderer_revision", None) != RENDERER_REVISION:
+        return False, None
     parser_versions = _json_attr(caps, "parser_versions", None)
     expected_parser: str | None = None
     if isinstance(parser_versions, Mapping) and parser_versions:
         value = parser_versions.get("sbatch")
         if not isinstance(value, str) or not value:
             return False, None
+        expected_identity = _expected_sbatch_parser_identity()
+        if expected_identity is None or value != expected_identity:
+            return False, None
         expected_parser = value
+    else:
+        return False, None
     return True, expected_parser
 
 
@@ -4289,7 +4343,9 @@ def validate_sbatch_test_request(body: object) -> dict[str, object]:
     environment = _validate_environment_selector(body.get("environment"))
     walltime, _minutes = _parse_walltime(body.get("walltime"))
     try:
-        overrides = _normalize_overrides(body.get("overrides"))
+        overrides = _normalize_overrides(
+            body.get("overrides"), allow_placement=True
+        )
     except PlanInvalid as exc:
         raise _invalid(str(exc)) from exc
     result: dict[str, object] = {
@@ -5382,6 +5438,10 @@ class SlurmDraftService:
             nodelist=placement["nodelist"],
             srun_constraint=placement["srun_constraint"],
         )
+        srun_argv = tuple(
+            str(item)
+            for item in (getattr(rendered, "srun_argv", ()) or ())
+        )
         return TestOnlyRequest(
             request_id=request_id,
             op="TEST_ONLY",
@@ -5390,6 +5450,9 @@ class SlurmDraftService:
             sbatch_argv=tuple(getattr(rendered, "sbatch_argv")),
             sbatch_script=getattr(rendered, "sbatch_script") or b"",
             constraints=constraints,
+            settings={
+                "COMPUTEMCP_SRUN_ARGS": "\n".join(srun_argv)
+            },
         )
 
     @staticmethod
@@ -6725,7 +6788,13 @@ class SlurmDraftService:
         if not _is_v2_snapshot(snapshot):
             raise _denied("scheduler testing requires config-version = 2")
         target_config = _require_source_access(snapshot, principal, target)
-        overrides_v = _normalize_overrides(overrides)
+        target_policy = _target_policy_for(snapshot, target)
+        selected_queue = target_policy.queues.get(queue)
+        # Placement is admitted only for a runnable queue profile; the queue
+        # placement policy (allow/allowlist/deny) is enforced by the resolver.
+        overrides_v = _normalize_overrides(
+            overrides, allow_placement=isinstance(selected_queue, QueueProfile)
+        )
         walltime_v, _minutes = _parse_walltime(walltime)
         environment_v = _validate_environment_selector(environment)
         plan = resolve_effective_plan(
@@ -6742,7 +6811,6 @@ class SlurmDraftService:
             mode="test",
         )
         plan_resources = _resolved_resources(plan)
-        target_policy = _target_policy_for(snapshot, target)
         profile = target_policy.queues.get(plan.queue)
         if profile is None:
             raise PolicyError("not_found", "queue not found")

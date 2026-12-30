@@ -113,6 +113,9 @@ JOB_ARTIFACTS_CAPABILITY = "job_artifacts_v1"
 DATA_SOURCE_CREATE_CAPABILITY = "data_source_create_v1"
 #: Additive manifest/helper capability flag for queue-gated placement filters.
 PLACEMENT_OVERRIDES_CAPABILITY = "placement_overrides_v1"
+#: Additive manifest/helper capability flag for TEST_ONLY placement and srun
+#: verification parity with submit.
+TEST_ONLY_PLACEMENT_VERIFY_CAPABILITY = "test_only_placement_verify_v1"
 ARTIFACT_MOUNT_RE = re.compile(r"^(workspace|data_[A-Za-z0-9_-]{16,64})$")
 _ARTIFACT_PATH_MAX_BYTES = 1024
 _ARTIFACT_PATH_COMPONENT_MAX_BYTES = 255
@@ -1509,6 +1512,7 @@ class BundleManifest:
     job_artifacts_v1: bool = False
     data_source_create_v1: bool = False
     placement_overrides_v1: bool = False
+    test_only_placement_verify_v1: bool = False
     parser_versions: Mapping[str, str] = field(default_factory=dict)
 
 
@@ -1748,6 +1752,9 @@ def _parse_manifest_mapping(
     placement_overrides_v1 = _optional_deployed_bool(
         PLACEMENT_OVERRIDES_CAPABILITY
     )
+    test_only_placement_verify_v1 = _optional_deployed_bool(
+        TEST_ONLY_PLACEMENT_VERIFY_CAPABILITY
+    )
     if "parser_versions" not in raw:
         raise BundleError(
             f"bundle {source!r} manifest is missing 'parser_versions'"
@@ -1793,6 +1800,7 @@ def _parse_manifest_mapping(
         JOB_ARTIFACTS_CAPABILITY,
         DATA_SOURCE_CREATE_CAPABILITY,
         PLACEMENT_OVERRIDES_CAPABILITY,
+        TEST_ONLY_PLACEMENT_VERIFY_CAPABILITY,
         "parser_versions",
     }
     unknown_manifest_keys = sorted(set(raw) - known_manifest_keys)
@@ -1825,6 +1833,7 @@ def _parse_manifest_mapping(
         job_artifacts_v1=job_artifacts_v1,
         data_source_create_v1=data_source_create_v1,
         placement_overrides_v1=placement_overrides_v1,
+        test_only_placement_verify_v1=test_only_placement_verify_v1,
         parser_versions=parser_versions,
     )
 
@@ -2777,6 +2786,9 @@ class TestOnlyRequest:
     sbatch_argv: tuple[str, ...] = ()
     sbatch_script: bytes | str = b""
     constraints: TestConstraints | Mapping[str, object] | None = None
+    # Bounded submit-carrier subset carrying only COMPUTEMCP_SRUN_ARGS so the
+    # helper can verify operator srun placement against the same constraints.
+    settings: Mapping[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -2920,6 +2932,7 @@ class CapabilitySet:
     job_artifacts_v1: bool = False
     data_source_create_v1: bool = False
     placement_overrides_v1: bool = False
+    test_only_placement_verify_v1: bool = False
     parser_versions: Mapping[str, str] = field(default_factory=dict)
 
     @property
@@ -2961,6 +2974,7 @@ class CapabilitySet:
             "job_artifacts_v1": self.job_artifacts_v1,
             "data_source_create_v1": self.data_source_create_v1,
             "placement_overrides_v1": self.placement_overrides_v1,
+            "test_only_placement_verify_v1": self.test_only_placement_verify_v1,
             "parser_versions": {
                 str(key): str(value)
                 for key, value in sorted(self.parser_versions.items())
@@ -3267,6 +3281,18 @@ def _build_inspect_payload(
     }
 
 
+def _test_only_srun_settings(value: object) -> dict[str, str]:
+    """Validate the bounded TEST_ONLY srun-args carrier.
+
+    Reuses the submit managed-settings bounds and format, but accepts only
+    the single ``COMPUTEMCP_SRUN_ARGS`` key.
+    """
+    parsed = _managed_settings_dict_bundle(value)
+    if set(parsed) != {"COMPUTEMCP_SRUN_ARGS"}:
+        raise _RequestRejected("invalid_settings")
+    return parsed
+
+
 def _build_test_only_payload(
     request: "TestOnlyRequest", manifest: BundleManifest
 ) -> dict[str, object]:
@@ -3276,6 +3302,8 @@ def _build_test_only_payload(
         raise _RequestRejected("invalid_request_id")
     if request.op != "TEST_ONLY":
         raise _RequestRejected("unsupported_operation", status="unsupported")
+    if not manifest.test_only_placement_verify_v1:
+        raise _RequestRejected("unsupported_capability", status="unsupported")
     plan_digest = _validate_plan_digest(request.plan_digest, required=True)
     renderer_revision = request.renderer_revision
     if not isinstance(renderer_revision, str) or not renderer_revision:
@@ -3289,6 +3317,7 @@ def _build_test_only_payload(
         + ("srun_constraint",)
     ) and not manifest.placement_overrides_v1:
         raise _RequestRejected("unsupported_capability", status="unsupported")
+    settings = _test_only_srun_settings(request.settings)
     argv = _argv_list(request.sbatch_argv)
     # Mandatory test-only token is checked before any remote call; a missing
     # flag is never upgraded to a submit.
@@ -3304,6 +3333,7 @@ def _build_test_only_payload(
         "sbatch_argv": argv,
         "sbatch_script": script,
         "constraints": constraints,
+        "settings": settings,
     }
 
 
@@ -4831,6 +4861,9 @@ class TransportClient:
             job_artifacts_v1=manifest.job_artifacts_v1,
             data_source_create_v1=manifest_source_create,
             placement_overrides_v1=manifest.placement_overrides_v1,
+            test_only_placement_verify_v1=(
+                manifest.test_only_placement_verify_v1
+            ),
             parser_versions=dict(manifest.parser_versions),
         )
         session = self._resolve_session(target)
@@ -5229,6 +5262,9 @@ class TransportClient:
                 job_artifacts_v1=view.job_artifacts_v1,
                 data_source_create_v1=view.data_source_create_v1,
                 placement_overrides_v1=view.placement_overrides_v1,
+                test_only_placement_verify_v1=(
+                    view.test_only_placement_verify_v1
+                ),
                 parser_versions=dict(view.parser_versions),
             )
         return view
@@ -5298,6 +5334,7 @@ class TransportClient:
                 sbatch_argv=tuple(request.get("sbatch_argv", ()) or ()),
                 sbatch_script=request.get("sbatch_script", b""),
                 constraints=constraints,
+                settings=request.get("settings"),
             )
         if not isinstance(request, TestOnlyRequest):
             raise TypeError("test_only() requires a TestOnlyRequest")
@@ -6307,6 +6344,10 @@ class SlurmOpsTransport(TransportClient):
             argv = tuple(
                 _argv_list(getattr(candidate, "sbatch_argv", None))
             )
+            srun_argv = tuple(
+                str(item)
+                for item in (getattr(candidate, "srun_argv", ()) or ())
+            )
             request = TestOnlyRequest(
                 request_id=request_id,
                 plan_digest=str(getattr(plan, "plan_digest")),
@@ -6316,6 +6357,9 @@ class SlurmOpsTransport(TransportClient):
                 sbatch_argv=argv,
                 sbatch_script=script,
                 constraints=constraints,
+                settings={
+                    "COMPUTEMCP_SRUN_ARGS": "\n".join(srun_argv)
+                },
             )
         except _RequestRejected as exc:
             return _reject(exc.code, status=exc.status)

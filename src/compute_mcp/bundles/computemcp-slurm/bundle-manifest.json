@@ -1,11 +1,11 @@
 {
   "bundle": "computemcp-container",
-  "bundle_revision": 7,
+  "bundle_revision": 8,
   "helper": "computemcp-slurm-ops.py",
   "helper_protocol": 1,
   "min_helper_protocol": 1,
   "renderer_revision": "computemcp-slurm-renderer-v3",
-  "parser_version": "computemcp-slurm-ops-parser-v7",
+  "parser_version": "computemcp-slurm-ops-parser-v8",
   "operations": [
     "INSPECT",
     "TEST_ONLY",
@@ -84,5 +84,6 @@
   "data_mounts_v1": true,
   "job_artifacts_v1": true,
   "placement_overrides_v1": true,
-  "data_source_create_v1": true
+  "data_source_create_v1": true,
+  "test_only_placement_verify_v1": true
 }

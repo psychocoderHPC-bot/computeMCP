@@ -402,21 +402,36 @@ excludable-nodes = ["gv001", "gv003", "gv004"]
   is rejected as unrepresentable. A configured operator `exclude`/`nodelist`
   on the same option is a hard conflict.
 - Placement overrides are rejected for shared jobs, preset aliases, drafts and
-  queue scheduler tests, and are not accepted by unmanaged targets. Draft
+  shared jobs, preset aliases, drafts, persisted draft revisions and
+  discovery-stub tests, and are not accepted by unmanaged targets. Runnable
+  queue scheduler tests (`computeMCP_job_test` queue form / `target-sbatch-test`
+  / `POST /v1/targets/{target}/sbatch-test`) admit the same agent placement
+  overrides through the selected queue's placement policy (`mode = "deny"` or
+  an empty allowlist denies; `mode = "allowlist"` enforces membership; the
+  absent-table default `mode = "allow"` admits grammar-valid values with the
+  same conflict, composed-constraint and `nodelist` effective-node-count rules
+  as submit). Draft creation, persisted draft revision revalidation, shared
+  jobs, preset aliases and discovery-stub paths keep the closed five-key
+  normalizer and reject placement keys. Draft
   source-revision digests include the queue placement policy (effective mode
   and keys) and draft target fragments carry `mode` plus configured list keys
   (the table is omitted only for default `allow` with no configured keys), so
   changing the mode or lists rotates `source_revision` and reinstalling a
   fragment preserves it. The helper
-  capability `placement_overrides_v1` and renderer
-  `computemcp-slurm-renderer-v3` gate submission: an old deployed helper fails
-  closed with `unsupported_capability`. Effective sbatch placement options are
+  capability `placement_overrides_v1`, the TEST_ONLY verification marker
+  `test_only_placement_verify_v1` and renderer
+  `computemcp-slurm-renderer-v3` gate submit and test: an old deployed helper
+  without any of them (or without the expected `sbatch-delimited-v1` parser
+  identity) fails closed with `unsupported_capability` instead of returning a
+  misleading estimate. Effective sbatch placement options are
   carried in helper constraints and verified against the frozen argv/settings;
   the operator-configured srun constraint is carried separately as
-  `srun_constraint` and verified against frozen `COMPUTEMCP_SRUN_ARGS`, so an
-  identical operator sbatch/srun constraint stays valid while leaked agent
-  placement in srun fails before `sbatch`. The managed `srun` allowlist is
-  unchanged and rejects placement options.
+  `srun_constraint` and verified against frozen `COMPUTEMCP_SRUN_ARGS` (for
+  TEST_ONLY the same bounded submit carrier subset `{"COMPUTEMCP_SRUN_ARGS":
+  ...}` is sent in a closed `settings` field, rejecting unknown keys and
+  over-long values), so an identical operator sbatch/srun constraint stays
+  valid while leaked agent placement in srun fails before `sbatch`. The managed
+  `srun` allowlist is unchanged and rejects placement options.
 
 #### 2.4.2 Rollout and residual risks for shared clusters
 
@@ -489,13 +504,15 @@ build-stage setup digest, the build helper revision and `build-revision`.
   closed. Manifests require version 2. The helper and bundle advertise the
   additive capability
   `build_manifest_v2: true` while keeping helper protocol 1, renderer
-  `computemcp-slurm-renderer-v3` and current `bundle_revision = 7` (revision 3
+  `computemcp-slurm-renderer-v3` and current `bundle_revision = 8` (revision 3
   added the additive `job_artifacts_v1` retrieval capability, revision 4 added
   `data_source_create_v1`, revision 5 added `placement_overrides_v1` and
   renderer `computemcp-slurm-renderer-v3`, revision 6 added the closed
-  `nodes` inspection kind and `nodes-delimited-v1` parser, and revision 7 adds
+  `nodes` inspection kind and `nodes-delimited-v1` parser, revision 7 added
   the explicit `sacct` node-failure accounting fields and
-  `sacct-delimited-v4`; older deployed
+  `sacct-delimited-v4`, and revision 8 adds `test_only_placement_verify_v1`
+  with helper TEST_ONLY srun-placement verification for queue-gated placement
+  overrides; older deployed
   revision 2/3/4 manifests remain accepted, with missing capabilities failing closed for
   their operations).
 - **Publication and retention:** fakeroot and clean artifacts stage under a
@@ -1002,16 +1019,18 @@ examples.
   ignoring locks. Older job readers reject schema 4 records; drain or finish
   affected records before downgrade. Preset support requires no helper, mux or
   bundle protocol change: helper protocol 1, mux version 3 with minimum
-  protocol 3, bundle revision 7 and renderer
+  protocol 3, bundle revision 8 and renderer
   `computemcp-slurm-renderer-v3` remain current. Revision 3 added the additive
   `job_artifacts_v1` capability for headless artifact/log-paging retrieval,
   revision 4 added `data_source_create_v1` and `DATA_CREATE_SOURCE` for
   pending-request approval of a missing single-level source, revision 5 added
   `placement_overrides_v1` and renderer `computemcp-slurm-renderer-v3`, and
   revision 6 added the closed `nodes` inspection kind and parser
-  `nodes-delimited-v1`, and revision 7 adds the explicit `sacct` node-failure
-  accounting fields and `sacct-delimited-v4`; deploy the gateway before bundle
-  revision 7 because an old gateway rejects
+  `nodes-delimited-v1`, revision 7 added the explicit `sacct` node-failure
+  accounting fields and `sacct-delimited-v4`, and revision 8 adds
+  `test_only_placement_verify_v1` with helper TEST_ONLY srun-placement
+  verification; deploy the gateway before bundle
+  revision 8 because an old gateway rejects
   unknown manifest keys or operations fail-closed.
 
 ## 4. Discovery stubs and scheduler test policy
@@ -1482,7 +1501,7 @@ change the allocation charge.
   verification query and `scancel`; the helper narrows but cannot eliminate
   that window. Helpers without `job_name_binding_v1` fail closed with
   `unsupported_capability`; there is no numeric cancel fallback.
-- **Real rows and parser v7:** the helper runs scheduler children with a fixed
+- **Real rows and parser v8:** the helper runs scheduler children with a fixed
   `TZ=UTC` clean environment. Squeue and squeue-binding projections use the
   ASCII unit separator `0x1F` so a pipe in a job name, comment or other free
   text cannot shift fields (`%i`, `%T`, `%P`, `%j`, `%u`, `%C`, `%D`, `%M`, `%r`, `%N`, `%S`, `%k`
@@ -1732,13 +1751,22 @@ change the allocation charge.
   `estimate_status:`. An unavailable estimate is distinct from an ignored one.
   Timeout/truncation kills the process group and exposes no
   partial parseable data. The helper advertises parser version
-  `computemcp-slurm-ops-parser-v7` and `parser_versions` for
+  `computemcp-slurm-ops-parser-v8` and `parser_versions` for
   `sinfo-delimited-v2`, `nodes-delimited-v1`, `squeue-delimited-v4`,
   `sacct-delimited-v4`, `sacctmgr-delimited-v1`, `squeue-binding-v4`,
   `sacct-binding-v4` and `sbatch-delimited-v1`, plus the additive capabilities `job_name_binding_v1`,
   `stdout_stderr_separated`, `test_only_estimate`, `build_manifest_v2`,
   `headless_jobs_v1`, `target_workspace_v1`, `data_mounts_v1`,
-  `job_artifacts_v1`, `data_source_create_v1` and `placement_overrides_v1`.
+  `job_artifacts_v1`, `data_source_create_v1`, `placement_overrides_v1` and
+  `test_only_placement_verify_v1`. Queue-test placement overrides require the
+  same queue policy (`mode = "deny"` or an empty allowlist denies,
+  `mode = "allowlist"` enforces membership) and drafts, persisted revisions,
+  shared jobs, preset aliases and discovery stubs keep rejecting them.
+  TEST_ONLY requires the placement
+  capability, `test_only_placement_verify_v1`, renderer v3 and the expected
+  `sbatch-delimited-v1` parser identity before any dispatch, and carries the
+  bounded operator srun carrier so the helper rejects the same srun placement
+  leak as submit.
   Artifact list/read records use parser versions
   `computemcp-slurm-artifact-list-v1` and
   `computemcp-slurm-artifact-read-v1`; paged logs keep
@@ -2307,7 +2335,7 @@ directory observation without shell interpolation) and `DATA_ACTIVATE`
 (one-use activation decision file write). `DATA_PROBE` remains read-only and
 its missing-directory records include `parent_canonical_path`, `parent_exists`,
 `parent_is_directory` and `parent_writable` on the route. Revision 4 added
-capability `data_source_create_v1` (included in current bundle revision 7) and typed operation
+capability `data_source_create_v1` (included in current bundle revision 8) and typed operation
 `DATA_CREATE_SOURCE` (remote cost 0): only admin approval of a pending data
 request whose source directory is missing creates that single-level directory
 on the target over the already-open route as the route account, after
@@ -2330,7 +2358,7 @@ repair missing sources. Older helpers without the capabilities reject data
 payloads/operations and fail closed; the gateway sends data fields and
 operations only after capability negotiation, and approval of a missing source
 fails closed with `data_capability_missing`/unsupported capability without
-`data_source_create_v1`. Current bundle revision 7 advertises
+`data_source_create_v1`. Current bundle revision 8 advertises
 `job_artifacts_v1`, `data_source_create_v1` and `placement_overrides_v1` in
 addition to `data_mounts_v1`; deploy the gateway first because an old gateway
 rejects unknown manifest keys or operations fail-closed. Headless artifact/log-paging
@@ -2486,7 +2514,7 @@ protocol 2 and legacy mux aliases/actions are rejected or removed.
   record cluster; known-ID accounting uses exact `-j` user/cluster with no
   lookback. Build generation requires `build_manifest_v2`; mixed/partial build
   settings fail closed, and helper protocol 1, renderer
-  `computemcp-slurm-renderer-v3`, bundle revision 7 and additive capabilities
+  `computemcp-slurm-renderer-v3`, bundle revision 8 and additive capabilities
   `job_artifacts_v1`, `data_source_create_v1` and `placement_overrides_v1` are
   current. Headless
   artifact/log-paging retrieval requires `job_artifacts_v1` (plus
@@ -2715,8 +2743,7 @@ data contents or credentials.
 | Native host access | `native_access` strict boolean default `false`; bare targets without container, bundle or provision_command reject load; requires no container/bundle/provision_command; rejected for all Slurm targets |
 | Environment seed/revision hashes | `sha256:` recipe build revision hashes the versioned build manifest v2 (target/queue/environment, image/gpus/build/architecture, canonical source identity, selected build-stage setup digest, build helper revision, `build-revision`) without the host pin; deployment digest includes the local pin, `container.host_home` and target `clean_home`; prior identities without those fields fail closed for shared reuse and reconstruction |
 | `build-revision` | Optional safe token matching `^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`; default `"0"`; recipe scalar overridden by local; manifest v2 `build_manifest_version = 2`; mutable OCI tags remain `source_identity_verified = false` |
-| Scheduler parser/hostlist bounds | Helper parser `computemcp-slurm-ops-parser-v7`; squeue and squeue-binding projections use `0x1F` delimiter; parser versions `sinfo-delimited-v2`, `nodes-delimited-v1`, `squeue-delimited-v4`, `sacct-delimited-v4`, `sacctmgr-delimited-v1`, `squeue-binding-v4`, `sacct-binding-v4`, `sbatch-delimited-v1`, pinned in `bundle-manifest.json`; `nodes` is enabled by default when a present target `slurm.inspect` table omits `operations` (or includes `nodes`), disabled when an explicit `operations` list omits it, and requires an explicit caller queue alias; its fixed helper argv is `sinfo -h -N -p <partition> -o` with `%N|%P|%a|%T|%E|%c|%m|%G|%f`, gateway partition intersection omits hidden/unauthorized rows, and any malformed/wrong-field-count row or invalid/overlong `%E` reason fails closed (no partial page; reason cap 128 in helper and gateway; delimiter/control/C1/Cf/Cs/Zl/Zp/bidi rejected; empty/`none`/`(null)`/`n/a` normalized to null); accounting rows use the fixed 16- or 17-field `sacct` projection selected by a once-per-process `sacct --helpformat` probe (`TimedOut` included only when listed, as on Slurm 24.05+; Slurm 23.11 uses 16 fields without it; `NodeList`, `DerivedExitCode` and `Reason` always requested; probe failure fails closed; response advertises `sacct_field_variant` `timed_out`/`base` and the gateway rejects unknown/mismatched variants), `NodeList` bounded to 512 bytes/256 expanded nodes (explicit error, never truncation), `TimedOut` `0`/`1`/empty as bool/null, `DerivedExitCode` empty or `n:m`, and 128-character sanitized/null-normalized `Reason` (new fields optional for old records); nodelists at most 512 bytes, 64 comma groups, 64 range items, 18-digit range endpoints, and 256 expanded nodes without returning the expanded form; partition lists at most 16 entries; squeue comments bounded at 256 characters without control characters; malformed ordinary rows isolated with at most 64 skips and 10 warnings, managed rows fail closed; all-malformed/over-limit pages and conflicting duplicates fail closed; `sinfo -N` partition node counts derive from distinct accepted rows; `ALLOCATED+`/`ALLOC+` and node-state suffix flags (`-` planned and `?` degraded remain available) normalized; blank `MaxNodes` becomes unlimited |
-| `image-digest` | `sha256:` plus 64 lowercase hex for clean images |
+| Scheduler parser/hostlist bounds | Helper parser `computemcp-slurm-ops-parser-v8`; squeue and squeue-binding projections use `0x1F` delimiter; parser versions `sinfo-delimited-v2`, `nodes-delimited-v1`, `squeue-delimited-v4`, `sacct-delimited-v4`, `sacctmgr-delimited-v1`, `squeue-binding-v4`, `sacct-binding-v4`, `sbatch-delimited-v1`, pinned in `bundle-manifest.json`; `nodes` is enabled by default when a present target `slurm.inspect` table omits `operations` (or includes `nodes`), disabled when an explicit `operations` list omits it, and requires an explicit caller queue alias; its fixed helper argv is `sinfo -h -N -p <partition> -o` with `%N|%P|%a|%T|%E|%c|%m|%G|%f`, gateway partition intersection omits hidden/unauthorized rows, and any malformed/wrong-field-count row or invalid/overlong `%E` reason fails closed (no partial page; reason cap 128 in helper and gateway; delimiter/control/C1/Cf/Cs/Zl/Zp/bidi rejected; empty/`none`/`(null)`/`n/a` normalized to null); accounting rows use the fixed 16- or 17-field `sacct` projection selected by a once-per-process `sacct --helpformat` probe (`TimedOut` included only when listed, as on Slurm 24.05+; Slurm 23.11 uses 16 fields without it; `NodeList`, `DerivedExitCode` and `Reason` always requested; probe failure fails closed; response advertises `sacct_field_variant` `timed_out`/`base` and the gateway rejects unknown/mismatched variants), `NodeList` bounded to 512 bytes/256 expanded nodes (explicit error, never truncation), `TimedOut` `0`/`1`/empty as bool/null, `DerivedExitCode` empty or `n:m`, and 128-character sanitized/null-normalized `Reason` (new fields optional for old records); nodelists at most 512 bytes, 64 comma groups, 64 range items, 18-digit range endpoints, and 256 expanded nodes without returning the expanded form; partition lists at most 16 entries; squeue comments bounded at 256 characters without control characters; malformed ordinary rows isolated with at most 64 skips and 10 warnings, managed rows fail closed; all-malformed/over-limit pages and conflicting duplicates fail closed; `sinfo -N` partition node counts derive from distinct accepted rows; `ALLOCATED+`/`ALLOC+` and node-state suffix flags (`-` planned and `?` degraded remain available) normalized; blank `MaxNodes` becomes unlimited || `image-digest` | `sha256:` plus 64 lowercase hex for clean images |
 | Job record schema | Readable canonical records are schema 3 (frozen environment/deployment identity), schema 4 (locked-preset selector/alias/binding lock digests/parent chain), schema 5 (headless/workspace fields), schema 6 (explicit data mounts/shared attach ledger) and schema 7 (canonical agent placement overrides); schema 1/2 records are rejected, never relabeled. All readable schemas require non-empty legacy internal `correlation_token` and matching `scheduler_binding` at load; schema-4+ preset records require matching `requested_selectors.target` and deployment identity target/deployment_id/queue/environment/partition metadata. Additive fields include `revision` (CAS), `auth_verified`/`auth_verified_at`, `scheduler_running_at`, `scheduler_status`/`scheduler_code`, `deployment_binding_digest`, `dispatch_lease`, and one-time host-key adoption marker/timestamp. Schema 6 adds frozen `data_handles`, `data_mounts`, `data_audience`, `data_audience_grants`, `data_plan_digest`, `data_attached_clients` and `data_activated_at`; schema 7 adds frozen canonical `placement_overrides` (`constraint`/`exclude`/`nodelist`) and rejects nonempty placement overrides under schema 3/4/5/6; schema 3/4/5/6 records remain readable with empty data/placement defaults, and old readers reject newer schema versions including schema 6 fail closed; schema 7 likewise fails closed on older readers |
 | Data-directory grants | State under `<state-root>/data/`; record schema `schema_version = 1`; 32 pending requests per client/target (`rate_limited` 422); list limit 1..200 default 50; bounded regex <= 256 chars / <= 50000 scanned records; malformed/expired/cross-context cursor returns `invalid_cursor` 400; 32 unique handles per job sorted normalized; plan digest `sha256:<64hex>` (private includes full mount spec; shared uses client-independent mount facts/audience, excluding per-client grant IDs/revisions); activation decision window 60 s; `COMPUTEMCP_DATA_ACTIVATION_TIMEOUT` default 600 s range 1..3600 s; paths <= 1024 UTF-8 bytes and bind-safe (no `,`/`:`), protected destinations/roots (`/computemcp-runtime`, `/libx32`, managed homes/workspace) rejected; no expiry in v1 (`expires_at: null`); no TOML keys; helper capabilities `data_mounts_v1` and `data_source_create_v1`; only pending-request approval creates a missing single-level source via `DATA_CREATE_SOURCE` (parent must exist and be writable, canonical candidate protected-checked, `0755` masked by umask; only paths reported missing by `DATA_PROBE` are created, existing directory follows existing-source approval, existing file returns `data_source_not_directory`, dangling symlink returns `data_source_missing`, `DATA_CREATE_SOURCE` refuses any existing target with `data_source_changed`; approval validates destination/mount selection and request state before creating and same-request decisions are serialized in the gateway); probe, activation and runtime startup never create or repair missing sources; no implicit mounts, no automatic remount/restart/delete, single-node container launch scope; headless retrieval rechecks grants/shared-use pre/post helper with the recorded plan digest |
 | Headless artifact and log retrieval | Tools `computeMCP_job_artifacts`/`computeMCP_job_artifact_download` and paged `computeMCP_job_logs`; routes `GET /v1/jobs/{job_id}/artifacts`, `/artifacts/read` and extended `/logs`; recorded `workspace` or `data_[A-Za-z0-9_-]{16,64}` mount only; relative POSIX paths <= 1024 UTF-8 bytes, components <= 255 bytes; list limit 1..100 default 50, streaming scan cap 5000 examined entries (including skipped entries), depth cap 8, canonical base64url cursor <= 4096 chars; read page 1..65536 default 65536; log paging offset >= 0 raw bytes, limit 4..32768 default 32768, bounded ANSI CSI 1024 bytes (`limit + 1024` raw page only for a CSI starting at the page offset); page text <= 65536 chars; helper response 256 KiB, gateway 262144 bytes; `sha256`/`artifact_version` 64 lowercase hex; atomic local download temp+replace with symlink/directory refusal and no partial output; current-bytes only, no snapshot/TTL/gateway copy/retention cleanup; owner-only headless logs and artifacts (no admin bypass), non-headless logs unchanged; bundle revision 3 capability `job_artifacts_v1`, gateway-first deploy |
@@ -2783,7 +2810,7 @@ Queue placement overrides use schema-7 job records whenever nonempty
 `placement_overrides` are persisted; schema 3/4/5/6 records reject nonempty
 placement overrides and old readers reject schema 7 fail closed, so drain or
 finish schema-7 placement jobs before downgrading. Deploy the gateway before
-bundle revision 7/renderer `computemcp-slurm-renderer-v3`: an old deployed
+bundle revision 8/renderer `computemcp-slurm-renderer-v3`: an old deployed
 manifest/renderer fails capability negotiation on the new gateway (and old
 helpers fail closed for placement operations), while an old gateway rejects the
 new manifest key or operation fail-closed. Placement overrides are available
@@ -2854,7 +2881,7 @@ Operator-only site validation, separate from repository tests:
   `storage-root` and `home_base`; confirm login and compute nodes see the same
   sandbox paths and shared storage.
 - Verify scheduler `sinfo`/`squeue`/`sacct`/`sacctmgr` output formats and site
-  wrappers, including parser v7 (`0x1F` squeue/squeue-binding delimiter), pending
+  wrappers, including parser v8 (`0x1F` squeue/squeue-binding delimiter), pending
   reasons, multi-node hostlist ranges, bounded comma partition lists,
   `ALLOCATED+`/`ALLOC+` and the node-state suffix vocabulary (`*` not
   responding, `~` powered off, `#` powering up, `!` pending power down, `%`
@@ -2877,7 +2904,7 @@ Operator-only site validation, separate from repository tests:
   added; `TimedOut` only when `sacct --helpformat` lists it on Slurm 24.05+,
   absent on 23.11; binding rows stay 10), so a literal `|` in a job name, comment,
   reason or other field fails closed as `parser_error` (inconclusive, no rows)
-  for the whole page, while squeue/squeue-binding rows use parser v7 `0x1F`
+  for the whole page, while squeue/squeue-binding rows use parser v8 `0x1F`
   isolation. `NodeList` over 512 bytes or 256 expanded nodes, invalid
   `TimedOut`/`DerivedExitCode`, and invalid/overlong/control/bidi `Reason`
   reject explicitly and are never truncated. Federated accounting is scoped with
@@ -2896,9 +2923,10 @@ Operator-only site validation, separate from repository tests:
   `environment_support`, `job_name_binding_v1`, `stdout_stderr_separated`,
   `test_only_estimate`, `build_manifest_v2`, `headless_jobs_v1`,
   `target_workspace_v1`, `data_mounts_v1`, `job_artifacts_v1`,
-  `data_source_create_v1` and `placement_overrides_v1`, `bundle_revision` 7,
+  `data_source_create_v1`, `placement_overrides_v1` and
+  `test_only_placement_verify_v1`, `bundle_revision` 8,
   `parser_version`/
-  `parser_versions` (v7 overall; binding v4), `renderer_revision`/`inspect_kinds` equality,
+  `parser_versions` (v8 overall; binding v4), `renderer_revision`/`inspect_kinds` equality,
   protected settings and manifest v2 verification, clean SIF/account
   verification, generation and writable locks, and that a second concurrent
   writer waits/serializes for managed Apptainer fakeroot jobs (or is refused
@@ -3095,7 +3123,7 @@ covers a real single-host localhost stack (see
 - Locked preset definitions, inheritance graphs, leaf validation, grants,
   fixed/open pair authorization, lock injection and structured argument
   verification, discovery, quotas, schema-4 persistence and lifecycle.
-- Scheduler binding verification, parser v7 row isolation and formats, terminal
+- Scheduler binding verification, parser v8 row isolation and formats, terminal
   states, accounting evidence, operator release, mux timeout propagation and
   monitor recovery.
 - Admin separation, enrollment non-elevation, native access opt-in and

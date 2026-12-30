@@ -280,6 +280,7 @@ def _test_only(request_id: str = "req-test", **overrides) -> TestOnlyRequest:
         sbatch_argv=TEST_ARGV,
         sbatch_script=TRUSTED_SCRIPT,
         constraints=TEST_CONSTRAINTS,
+        settings={"COMPUTEMCP_SRUN_ARGS": ""},
     )
     values.update(overrides)
     return TestOnlyRequest(**values)
@@ -1105,6 +1106,7 @@ async def test_renderer_revision_alignment_and_rendered_test_only_validates(tmp_
         sbatch_argv=rendered.sbatch_argv,
         sbatch_script=rendered.sbatch_script,
         constraints=TEST_CONSTRAINTS,
+        settings={"COMPUTEMCP_SRUN_ARGS": ""},
     )
     captured: list[dict] = []
 
@@ -3866,7 +3868,7 @@ async def test_transport_capabilities_and_v2_nodelist_rows(
     assert manifest.job_name_binding_v1 is True
     assert manifest.stdout_stderr_separated is True
     assert manifest.test_only_estimate is True
-    assert manifest.parser_version == "computemcp-slurm-ops-parser-v7"
+    assert manifest.parser_version == "computemcp-slurm-ops-parser-v8"
     assert manifest.parser_versions["squeue"] == "squeue-delimited-v4"
     assert manifest.parser_versions["sacct"] == "sacct-delimited-v4"
     assert manifest.parser_versions["squeue_binding"] == "squeue-binding-v4"

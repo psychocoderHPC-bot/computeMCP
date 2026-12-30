@@ -103,6 +103,24 @@ def _placement_raw(placement):
     return raw
 
 
+def _testable_raw(placement=None, *, sbatch_extra=None):
+    raw = _raw_with_placement(sbatch_extra=sbatch_extra)
+    raw["targets"]["site"]["queues"]["q1"]["test"] = {
+        "pairs": [{"account": "acct", "qos": "normal"}],
+        "max-nodes": 2,
+        "max-gpus-per-node": 4,
+        "max-cpus-per-node": 48,
+        "max-mem-per-node": "300000M",
+        "max-time": "02:00:00",
+        "max-attempts-per-draft": 5,
+        "min-interval-seconds": 0,
+    }
+    raw["clients"]["ci"]["access"]["site"]["queues"]["q1"]["test"] = True
+    if placement is not None:
+        raw["targets"]["site"]["queues"]["q1"]["placement"] = placement
+    return raw
+
+
 def test_queue_placement_policy_absent_allows_and_empty_denies_overrides():
     snap = _snapshot(_v2_raw())
     queue = snap.targets["site"].queues["q1"]
@@ -478,7 +496,7 @@ def test_default_allow_operator_composition_conflicts_and_rejections():
         with pytest.raises(PlanInvalid, match="conflicts with the configured"):
             _plan(snap_conflict, {key: value})
 
-    # Shared jobs, scheduler tests, drafts and preset aliases still reject
+    # Shared jobs, discovery-stub tests, drafts and preset aliases still reject
     # placement under the absent-table default.
     absent = _snapshot(_v2_raw())
     shared_raw = _v2_raw()
@@ -501,10 +519,10 @@ def test_default_allow_operator_composition_conflicts_and_rejections():
     from compute_mcp.slurm_cli import build_draft_body
     from compute_mcp.slurm_policy import _validate_alias_envelope
 
-    with pytest.raises(Exception):
-        validate_sbatch_test_request(
-            {"queue": "q1", "overrides": {"constraint": "gpu"}}
-        )
+    accepted_queue_test = validate_sbatch_test_request(
+        {"queue": "q1", "overrides": {"constraint": "gpu"}}
+    )
+    assert accepted_queue_test["overrides"] == {"constraint": "gpu"}
     with pytest.raises(Exception):
         build_draft_body("p1", "name", overrides={"constraint": "gpu"})
     with pytest.raises(PolicyError, match="preset aliases"):
@@ -517,8 +535,8 @@ def test_default_allow_operator_composition_conflicts_and_rejections():
         )
 
 
-def test_placement_rejected_on_shared_test_draft_and_alias_paths():
-    snap = _snapshot(_raw_with_placement())
+def test_placement_rejected_on_shared_stub_draft_and_alias_paths():
+    snap = _snapshot(_testable_raw())
     with pytest.raises(PolicyError):
         _plan(snap, {"constraint": "gpu"}, kind="shared")
     with pytest.raises(PolicyError, match="scheduler tests"):
@@ -529,16 +547,28 @@ def test_placement_rejected_on_shared_test_draft_and_alias_paths():
             environment=None,
             mode="test",
         )
-    # Queue test body / draft body closed validator reject placement keys.
+    # Queue test body accepts placement strings; the queue policy is enforced
+    # by the resolver.
     from compute_mcp.slurm_cli import build_draft_body
 
-    with pytest.raises(Exception):
-        validate_sbatch_test_request(
-            {
-                "queue": "q1",
-                "overrides": {"constraint": "gpu"},
-            }
-        )
+    parsed = validate_sbatch_test_request(
+        {
+            "queue": "q1",
+            "overrides": {"constraint": "gpu"},
+        }
+    )
+    assert parsed["overrides"] == {"constraint": "gpu"}
+    test_plan = _plan(
+        snap,
+        {"constraint": "gpu", "exclude": "gv003"},
+        queue="q1",
+        environment="dev",
+        mode="test",
+    )
+    assert "--constraint=gpu" in test_plan.rendered.sbatch_argv
+    assert "--exclude=gv003" in test_plan.rendered.sbatch_argv
+    assert "--test-only" in test_plan.rendered.sbatch_argv
+    # Draft creation remains closed (CLI builder and request normalizer).
     with pytest.raises(Exception):
         build_draft_body(
             "p1", "name", overrides={"constraint": "gpu"}
@@ -554,6 +584,97 @@ def test_placement_rejected_on_shared_test_draft_and_alias_paths():
                 target="alias",
                 overrides={"constraint": "gpu"},
             )
+        )
+
+
+def test_test_mode_placement_enforces_queue_policy(tmp_path):
+    snap = _snapshot(_testable_raw())
+    deny_snap = _snapshot(_testable_raw({"mode": "deny"}))
+    for overrides in (
+        {"constraint": "gpu"},
+        {"exclude": "gv001"},
+        {"nodelist": "gv001"},
+    ):
+        with pytest.raises(PlanInvalid, match="not enabled"):
+            _plan(
+                deny_snap,
+                overrides,
+                queue="q1",
+                environment="dev",
+                mode="test",
+            )
+    allowlist_snap = _snapshot(
+        _testable_raw(
+            {
+                "mode": "allowlist",
+                "allowed-constraints": ["gpu"],
+                "nodelist-nodes": ["gv001"],
+                "excludable-nodes": ["gv003"],
+            }
+        )
+    )
+    with pytest.raises(PlanInvalid):
+        _plan(
+            allowlist_snap,
+            {"constraint": "v100"},
+            queue="q1",
+            environment="dev",
+            mode="test",
+        )
+    with pytest.raises(PlanInvalid):
+        _plan(
+            allowlist_snap,
+            {"exclude": "gv001"},
+            queue="q1",
+            environment="dev",
+            mode="test",
+        )
+    with pytest.raises(PlanInvalid):
+        _plan(
+            allowlist_snap,
+            {"nodelist": "gv002"},
+            queue="q1",
+            environment="dev",
+            mode="test",
+        )
+    accepted = _plan(
+        allowlist_snap,
+        {"constraint": "gpu", "exclude": "gv003"},
+        queue="q1",
+        environment="dev",
+        mode="test",
+    )
+    assert "--constraint=gpu" in accepted.rendered.sbatch_argv
+    assert "--exclude=gv003" in accepted.rendered.sbatch_argv
+    assert all(
+        not arg.startswith(("--constraint=", "--exclude=", "--nodelist="))
+        for arg in accepted.rendered.srun_argv
+    )
+    pinned = _plan(
+        allowlist_snap,
+        {"nodelist": "gv001"},
+        queue="q1",
+        environment="dev",
+        mode="test",
+    )
+    assert "--nodelist=gv001" in pinned.rendered.sbatch_argv
+    assert "--test-only" in pinned.rendered.sbatch_argv
+    # Conflict/nodelist count rules are shared with submit.
+    with pytest.raises(PlanInvalid, match="cannot be combined"):
+        _plan(
+            snap,
+            {"exclude": "gv001", "nodelist": "gv001"},
+            queue="q1",
+            environment="dev",
+            mode="test",
+        )
+    with pytest.raises(PlanInvalid, match="effective node count"):
+        _plan(
+            snap,
+            {"nodelist": "gv001,gv002"},
+            queue="q1",
+            environment="dev",
+            mode="test",
         )
 
 
@@ -583,6 +704,7 @@ def test_renderer_and_helper_parity_and_srun_rejection():
     helper = _load_helper()
     assert helper.RENDERER_REVISION == "computemcp-slurm-renderer-v3"
     assert helper.capabilities_payload()["placement_overrides_v1"] is True
+    assert helper.capabilities_payload()["test_only_placement_verify_v1"] is True
     assert "exclude" not in helper.ALLOCATION_SBATCH_OPTIONS
     assert "nodelist" not in helper.ALLOCATION_SBATCH_OPTIONS
     assert {"exclude", "nodelist"} <= helper.SBATCH_ALLOCATION_OPTIONS
@@ -740,6 +862,7 @@ async def test_old_helper_capability_fails_closed_and_bundle_payload():
 
     manifest = load_bundle_manifest("computemcp-container")
     assert manifest.placement_overrides_v1 is True
+    assert manifest.test_only_placement_verify_v1 is True
     old_manifest = dataclasses.replace(manifest, placement_overrides_v1=False)
     request = TestOnlyRequest(
         request_id="req-1",
@@ -772,6 +895,7 @@ async def test_old_helper_capability_fails_closed_and_bundle_payload():
             use_site_qos=False,
             constraint="gpu",
         ),
+        settings={"COMPUTEMCP_SRUN_ARGS": ""},
     )
     with pytest.raises(bundle_module._RequestRejected) as rejected:
         bundle_module._build_test_only_payload(request, old_manifest)
@@ -800,10 +924,32 @@ def test_mcp_http_cli_parity_for_placement_overrides():
     assert preserved.exclude == "gv[003-004]"
     assert preserved.nodelist == "gv001"
 
-    # Closed draft/test override models reject placement keys.
-    for model in (DraftOverrides, TestOverrides):
+    # Draft overrides stay closed; test overrides accept strict placement
+    # strings and reject explicit nulls or invalid placement grammar.
+    with pytest.raises(Exception):
+        DraftOverrides.model_validate({"constraint": "gpu"})
+    test_overrides = TestOverrides.model_validate(
+        {
+            "constraint": "gpu&v100",
+            "exclude": "gv[003-004]",
+            "nodelist": "gv001",
+        }
+    )
+    assert test_overrides.constraint == "gpu&v100"
+    assert test_overrides.exclude == "gv[003-004]"
+    assert test_overrides.nodelist == "gv001"
+    for key in ("constraint", "exclude", "nodelist"):
         with pytest.raises(Exception):
-            model.model_validate({"constraint": "gpu"})
+            TestOverrides.model_validate({key: None})
+        with pytest.raises(Exception):
+            TestOverrides.model_validate({key: 1})
+    for bad in (
+        {"constraint": "gpu;evil"},
+        {"exclude": "none"},
+        {"nodelist": "gv*"},
+    ):
+        with pytest.raises(Exception):
+            TestOverrides.model_validate(bad)
 
     managed = ManagedOverrides.model_validate(
         {
@@ -1549,11 +1695,10 @@ def test_rejection_exact_error_codes_and_canonical_digest_equivalence():
             mode="test",
         )
     assert exc.value.code == "invalid_request"
-    with pytest.raises(PolicyError) as exc:
-        validate_sbatch_test_request(
-            {"queue": "q1", "overrides": {"constraint": "gpu"}}
-        )
-    assert exc.value.code == "invalid_request"
+    accepted = validate_sbatch_test_request(
+        {"queue": "q1", "overrides": {"constraint": "gpu"}}
+    )
+    assert accepted["overrides"] == {"constraint": "gpu"}
     with pytest.raises(PolicyError) as exc:
         _validate_alias_envelope(
             PlanInput(

@@ -670,6 +670,40 @@ def test_sbatch_test_draft_and_queue_discriminated_union() -> None:
     _invalid(SbatchTestRequest, {"queue": "short", "environment": "*"})
 
 
+def test_sbatch_test_placement_overrides_and_draft_closed() -> None:
+    queue = SbatchTestRequest.model_validate(
+        {
+            "queue": "short",
+            "overrides": {
+                "constraint": "gpu&v100",
+                "exclude": "gv003",
+                "nodelist": "gv001",
+            },
+        }
+    )
+    assert queue.overrides is not None
+    assert queue.overrides.constraint == "gpu&v100"
+    assert queue.overrides.exclude == "gv003"
+    assert queue.overrides.nodelist == "gv001"
+    for key in ("constraint", "exclude", "nodelist"):
+        _invalid(
+            SbatchTestRequest,
+            {"queue": "short", "overrides": {key: None}},
+        )
+        _invalid(
+            SbatchTestRequest,
+            {"queue": "short", "overrides": {key: 1}},
+        )
+        _invalid(
+            DraftCreateRequest,
+            {
+                "partition": "gpu",
+                "name": "rosi-long",
+                "overrides": {key: "gpu" if key == "constraint" else "gv001"},
+            },
+        )
+
+
 def test_draft_association_previous_and_enrollment_models() -> None:
     _invalid(
         DraftCreateRequest,

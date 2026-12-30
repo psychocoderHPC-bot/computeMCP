@@ -2240,9 +2240,11 @@ def build_server(client: GatewayClient) -> MCPServer:
 
         Supply exactly one selector form: either both `draft_id` and
         `revision`, or a configured `queue` with optional `environment`,
-        `walltime` and typed `overrides`. Mixed payloads (including a draft
-        selector with `environment`) and unknown fields are rejected locally
-        and at the gateway. The response reports `status`
+        `walltime` and typed `overrides` (the queue form accepts the
+        queue-gated placement fields `constraint`, `exclude` and `nodelist`
+        under the selected queue placement policy). Mixed payloads (including a
+        draft selector with `environment`) and unknown fields are rejected
+        locally and at the gateway. The response reports `status`
         (`passed`/`rejected`/`inconclusive`/`unsupported`), `tested_at`,
         `estimated_start` (epoch or null) and `estimate_status`
         (`parsed`/`absent`/`unparseable`/`unknown`), `plan_digest` and

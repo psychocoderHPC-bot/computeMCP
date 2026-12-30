@@ -781,6 +781,28 @@ def test_job_test_selector_presence_and_draft_queue_union() -> None:
         "overrides": None,
     }
 
+    placed = JobTestRequest.model_validate({
+        "target": "rosi",
+        "queue": "short",
+        "overrides": {
+            "constraint": "gpu&v100",
+            "exclude": "gv[003-004]",
+            "nodelist": "gv001",
+        },
+    })
+    assert isinstance(placed.root, QueueJobTestRequest)
+    assert placed.overrides is not None
+    assert placed.overrides.constraint == "gpu&v100"
+    assert placed.overrides.exclude == "gv[003-004]"
+    assert placed.overrides.nodelist == "gv001"
+    for key in ("constraint", "exclude", "nodelist"):
+        _invalid(TestOverrides, {key: None})
+        _invalid(TestOverrides, {key: 1})
+        _invalid(TestOverrides, {key: "bad;value" if key != "exclude" else "none"})
+    _invalid(DraftOverrides, {"constraint": "gpu"})
+    _invalid(DraftOverrides, {"exclude": "gv001"})
+    _invalid(DraftOverrides, {"nodelist": "gv001"})
+
     for payload in (
         {"target": "rosi"},
         {"target": "rosi", "draft_id": DRAFT_ID},
@@ -1666,6 +1688,9 @@ def test_aliased_mcp_model_schemas_publish_only_wire_names() -> None:
             "cpus-per-node",
             "mem-per-node",
             "mode",
+            "constraint",
+            "exclude",
+            "nodelist",
         },
         AssociationSelector: {
             "account",

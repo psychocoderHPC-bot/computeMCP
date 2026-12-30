@@ -577,6 +577,7 @@ def make_test_only_request(
     argv=None,
     script=TRUSTED_SCRIPT,
     constraints=None,
+    settings=None,
     renderer_revision=RENDERER_REVISION,
     plan_digest=PLAN_DIGEST,
     request_id="test-1",
@@ -591,6 +592,11 @@ def make_test_only_request(
         "sbatch_script": base64.b64encode(script).decode("ascii"),
         "constraints": dict(
             TEST_CONSTRAINTS if constraints is None else constraints
+        ),
+        "settings": dict(
+            {"COMPUTEMCP_SRUN_ARGS": ""}
+            if settings is None
+            else settings
         ),
     }
 
@@ -718,7 +724,9 @@ def test_helper_version_capabilities_and_help():
     assert payload["test_only_estimate"] is True
     assert payload["job_artifacts_v1"] is True
     assert payload["data_source_create_v1"] is True
-    assert payload["parser_version"] == "computemcp-slurm-ops-parser-v7"
+    assert payload["placement_overrides_v1"] is True
+    assert payload["test_only_placement_verify_v1"] is True
+    assert payload["parser_version"] == "computemcp-slurm-ops-parser-v8"
     assert "nodes" in payload["inspect_kinds"]
     assert payload["parser_versions"]["nodes"] == "nodes-delimited-v1"
     assert payload["parser_versions"]["squeue"] == "squeue-delimited-v4"
@@ -5114,9 +5122,10 @@ def test_bundle_manifest_matches_helper_capabilities_and_files():
     assert payload["inspect_kinds"] == manifest["inspect_kinds"]
     assert payload["parser_version"] == manifest["parser_version"]
     assert payload["parser_versions"] == manifest["parser_versions"]
-    assert manifest["bundle_revision"] == 7
+    assert manifest["bundle_revision"] == 8
     assert manifest["job_artifacts_v1"] is True
     assert manifest["data_source_create_v1"] is True
+    assert manifest["test_only_placement_verify_v1"] is True
     assert manifest["remote_costs"]["OBSERVE"] == 1
     assert manifest["remote_costs"]["nodes"] == 1
     assert manifest["remote_costs"]["DATA_CREATE_SOURCE"] == 0
@@ -5125,6 +5134,7 @@ def test_bundle_manifest_matches_helper_capabilities_and_files():
     assert payload["test_only_estimate"] == manifest["test_only_estimate"]
     assert payload["job_artifacts_v1"] == manifest["job_artifacts_v1"]
     assert payload["data_source_create_v1"] == manifest["data_source_create_v1"]
+    assert payload["test_only_placement_verify_v1"] == manifest["test_only_placement_verify_v1"]
 
 
 def test_bundle_loader_includes_helper_and_manifest_with_required_files():
@@ -6561,7 +6571,7 @@ def test_job_name_token_format_length_and_gateway_helper_parity():
     module = _load_helper_module()
     assert module.SQUEUE_BINDING_PARSER == "squeue-binding-v4"
     assert module.SACCT_BINDING_PARSER == "sacct-binding-v4"
-    assert module.PARSER_VERSION == "computemcp-slurm-ops-parser-v7"
+    assert module.PARSER_VERSION == "computemcp-slurm-ops-parser-v8"
     assert module.RENDERER_REVISION == "computemcp-slurm-renderer-v3"
     assert module.SQUEUE_BINDING_FORMAT == "%i\x1f%T\x1f%P\x1f%j\x1f%u"
     assert module.SACCT_BINDING_FORMAT == (
@@ -7448,11 +7458,12 @@ def test_job_artifacts_manifest_and_capabilities_contract():
         "DATA_ACTIVATE",
         "DATA_CREATE_SOURCE",
     ]
-    assert caps["parser_version"] == "computemcp-slurm-ops-parser-v7"
+    assert caps["parser_version"] == "computemcp-slurm-ops-parser-v8"
     manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
-    assert manifest["bundle_revision"] == 7
+    assert manifest["bundle_revision"] == 8
     assert manifest["job_artifacts_v1"] is True
     assert manifest["data_source_create_v1"] is True
+    assert manifest["test_only_placement_verify_v1"] is True
     assert manifest["operations"] == caps["operations"]
     assert manifest["remote_costs"]["OBSERVE"] == 1
     assert manifest["parser_versions"] == caps["parser_versions"]
@@ -10062,9 +10073,85 @@ def test_placement_helper_full_dispatch_and_srun_rejection(scheduler):
             ),
             "constraint_mismatch",
         ),
+        # TEST_ONLY rejects the same srun placement leak as submit.
+        (
+            make_test_only_request(
+                argv=test_argv,
+                constraints=constraints,
+                settings={
+                    "COMPUTEMCP_SRUN_ARGS": (
+                        "--ntasks-per-node=1\n--exclude=gv003"
+                    )
+                },
+            ),
+            "forbidden_option",
+        ),
+        (
+            make_test_only_request(
+                argv=test_argv,
+                constraints=constraints,
+                settings={
+                    "COMPUTEMCP_SRUN_ARGS": (
+                        "--ntasks-per-node=1\n--nodelist=gv001"
+                    )
+                },
+            ),
+            "forbidden_option",
+        ),
+        (
+            make_test_only_request(
+                argv=test_argv,
+                constraints=constraints,
+                settings={
+                    "COMPUTEMCP_SRUN_ARGS": (
+                        "--ntasks-per-node=1\n--constraint=gpu&v100"
+                    )
+                },
+            ),
+            "constraint_mismatch",
+        ),
+        (
+            make_test_only_request(
+                argv=test_argv,
+                constraints=constraints,
+                settings={
+                    "COMPUTEMCP_SRUN_ARGS": "--ntasks-per-node=1",
+                    "COMPUTEMCP_SBATCH_ARGS": "--nodes=1",
+                },
+            ),
+            "invalid_settings",
+        ),
+        (
+            make_test_only_request(
+                argv=test_argv,
+                constraints=constraints,
+                settings={
+                    "COMPUTEMCP_SRUN_ARGS": (
+                        "--ntasks-per-node=1\n" + "a" * 32768
+                    )
+                },
+            ),
+            "request_too_large",
+        ),
     ]
     for request, expected_code in bad_cases:
         scheduler.reset_log()
+        _proc, result = scheduler.call(request)
+        assert result["status"] == "rejected", (request, result)
+        assert result["code"] == expected_code, (request, result)
+        assert scheduler.invocations("sbatch") == []
+
+    # Old-gateway TEST_ONLY shape (missing, empty or null settings carrier) is
+    # rejected before any sbatch argv runs.
+    for mutate, expected_code in (
+        (lambda r: r.pop("settings"), "missing_field"),
+        (lambda r: r.__setitem__("settings", {}), "invalid_settings"),
+        (lambda r: r.__setitem__("settings", ""), "invalid_settings"),
+        (lambda r: r.__setitem__("settings", None), "invalid_settings"),
+    ):
+        scheduler.reset_log()
+        request = make_test_only_request(argv=test_argv, constraints=constraints)
+        mutate(request)
         _proc, result = scheduler.call(request)
         assert result["status"] == "rejected", (request, result)
         assert result["code"] == expected_code, (request, result)
@@ -10209,4 +10296,65 @@ def test_operator_srun_constraint_helper_full_dispatch_and_leak_rejection(schedu
         _proc, result = scheduler.call(request)
         assert result["status"] == "rejected", (request, result)
         assert result["code"] == expected_code, (request, result)
+        assert scheduler.invocations("sbatch") == []
+
+
+    # TEST_ONLY verifies the operator srun constraint and rejects the same
+    # leaked srun constraint as submit.
+    test_argv = TEST_ONLY_ARGV[:-1] + [
+        "--constraint=gpu",
+        "--test-only",
+    ]
+    test_constraints = {
+        **TEST_CONSTRAINTS,
+        "constraint": "gpu",
+        "srun_constraint": "gpu",
+    }
+    scheduler.reset_log()
+    scheduler.set_behavior("sbatch", stdout="12347;testcluster\n", exit_code=0)
+    _proc, result = scheduler.call(
+        make_test_only_request(
+            argv=test_argv,
+            constraints=test_constraints,
+            settings={
+                "COMPUTEMCP_SRUN_ARGS": (
+                    "--ntasks-per-node=1\n--constraint=gpu"
+                )
+            },
+        )
+    )
+    assert result["status"] == "ok", result
+    assert len(scheduler.invocations("sbatch")) == 1
+    for settings, expected_code in (
+        (
+            {
+                "COMPUTEMCP_SRUN_ARGS": (
+                    "--ntasks-per-node=1\n--constraint=v100"
+                )
+            },
+            "constraint_mismatch",
+        ),
+        (
+            {"COMPUTEMCP_SRUN_ARGS": "--ntasks-per-node=1"},
+            "constraint_mismatch",
+        ),
+        (
+            {
+                "COMPUTEMCP_SRUN_ARGS": (
+                    "--ntasks-per-node=1\n--constraint=gpu\n--constraint=gpu"
+                )
+            },
+            "constraint_mismatch",
+        ),
+    ):
+        scheduler.reset_log()
+        _proc, result = scheduler.call(
+            make_test_only_request(
+                argv=test_argv,
+                constraints=test_constraints,
+                settings=settings,
+            )
+        )
+        assert result["status"] == "rejected", (settings, result)
+        assert result["code"] == expected_code, (settings, result)
         assert scheduler.invocations("sbatch") == []

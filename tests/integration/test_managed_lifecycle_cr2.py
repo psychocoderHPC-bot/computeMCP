@@ -479,7 +479,8 @@ async def test_real_helper_submit_prepare_settings_attach_files_detach_cancel(
             assert tested["submitted"] is False
             assert fake_slurm.test_only_calls == 1
             assert fake_slurm.real_submissions == 0
-            # TEST_ONLY never prepares or requires managed settings.
+            # TEST_ONLY never prepares managed settings; it carries only the
+            # bounded operator srun carrier (no settings_path, no placement).
             assert H.provision_actions(provision_log) == []
             test_reqs = [
                 json.loads(call["stdin"])
@@ -487,7 +488,27 @@ async def test_real_helper_submit_prepare_settings_attach_files_detach_cancel(
                 if json.loads(call["stdin"]).get("op") == "TEST_ONLY"
             ]
             assert len(test_reqs) == 1
-            assert "settings" not in test_reqs[0]
+            assert set(test_reqs[0]) == {
+                "protocol_version",
+                "request_id",
+                "op",
+                "plan_digest",
+                "renderer_revision",
+                "sbatch_argv",
+                "sbatch_script",
+                "constraints",
+                "settings",
+            }
+            assert set(test_reqs[0]["settings"]) == {"COMPUTEMCP_SRUN_ARGS"}
+            assert all(
+                not arg.startswith(
+                    ("--constraint=", "--exclude=", "--nodelist=")
+                )
+                for arg in test_reqs[0]["settings"][
+                    "COMPUTEMCP_SRUN_ARGS"
+                ].split("\n")
+                if arg
+            )
             assert "settings_path" not in test_reqs[0]
 
             fake_slurm.forbid_real_submissions(False)
@@ -900,7 +921,7 @@ async def test_incomplete_binding_and_missing_settings_fail_closed(
 
 async def test_manifest_and_capabilities_expose_attach_detach(tmp_path):
     manifest = load_bundle_manifest("computemcp-container")
-    assert manifest.bundle_revision == 7
+    assert manifest.bundle_revision == 8
     assert manifest.helper_protocol == 1
     assert "ATTACH" in manifest.operations
     assert "DETACH" in manifest.operations

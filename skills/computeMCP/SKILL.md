@@ -429,10 +429,12 @@ Headless private jobs and workspaces:
   `target_workspace_v1`, `job_artifacts_v1` and (for data mounts)
   `data_mounts_v1` and `data_source_create_v1`; missing `job_artifacts_v1`
   fails artifact and log-paging retrieval closed with 409
-  `unsupported_capability` while legacy logs work. Bundle revision is 7
+  `unsupported_capability` while legacy logs work. Bundle revision is 8
   (revision 6 added the closed `nodes` inspection kind with parser
-  `nodes-delimited-v1`; revision 7 adds the explicit `sacct` node-failure
-  accounting fields and `sacct-delimited-v4`);
+  `nodes-delimited-v1`; revision 7 added the explicit `sacct` node-failure
+  accounting fields and `sacct-delimited-v4`; revision 8 adds
+  `test_only_placement_verify_v1` and helper TEST_ONLY srun-placement
+  verification);
   deploy the gateway before the bundle (an old gateway rejects the unknown
   manifest key or `DATA_CREATE_SOURCE` operation fail-closed). Old deployed
   manifests report `job_artifacts_v1=false` and `data_source_create_v1=false`;
@@ -492,7 +494,10 @@ computeMCP_job_test(target="rosi", queue="short", walltime="00:10:00",
 
 - Supply exactly one selector form: `{draft_id, revision}` or
   `{queue, walltime?, overrides?}`. Mixed payloads and unknown fields are
-  rejected before any remote call.
+  rejected before any remote call. The queue form accepts the queue-gated
+  placement overrides `constraint`, `exclude` and `nodelist` under the same
+  queue placement policy and conflicts/count rules as submit; draft and
+  persisted-revision paths reject them.
 - This path never submits, reserves or provisions a job, never runs a payload
   and returns no job id. `submitted`, `resources_allocated` and
   `authorization_guaranteed` are always false.
@@ -591,9 +596,12 @@ Safety rules for managed Slurm:
   as rejected; CLI test-only text renders `estimate_status:`. Runner output
   separates machine stdout from bounded sanitized stderr `diagnostics`, and
   helper capabilities add `job_name_binding_v1`, `stdout_stderr_separated`,
-  `test_only_estimate`, `build_manifest_v2` and parser v7
-  (`computemcp-slurm-ops-parser-v7`) with per-scheduler `parser_versions`.
-  Parser v7 uses unit-separated (`0x1F`) squeue rows, isolates malformed
+  `test_only_estimate`, `build_manifest_v2`, `placement_overrides_v1` and
+  `test_only_placement_verify_v1` with parser v8
+  (`computemcp-slurm-ops-parser-v8`) and per-scheduler `parser_versions`.
+  TEST_ONLY verifies operator srun placement via the bounded submit carrier and
+  rejects leaked placement like submit.
+  Parser v8 uses unit-separated (`0x1F`) squeue rows, isolates malformed
   ordinary rows with bounded warnings (64 skips/10 warnings; all-malformed,
   over-limit and conflicting duplicate pages fail closed) while managed rows
   fail closed, accepts bounded partition lists, `ALLOCATED+`/`ALLOC+` and
@@ -615,7 +623,7 @@ Safety rules for managed Slurm:
   `sacct_field_variant` (`timed_out`/`base`) and the gateway rejects unknown
   or mismatched variants; the four fields are optional in gateway records for
   old rows. Parser version strings are pinned
-  in `bundle-manifest.json` (overall `computemcp-slurm-ops-parser-v7`,
+  in `bundle-manifest.json` (overall `computemcp-slurm-ops-parser-v8`,
   binding v4).
   Mux honors
   validated `timeout_s` for every typed operation. Binding lookback config is
@@ -737,8 +745,9 @@ computeMCP_job_diagnose(job_id="job-example", environment="development")
   proposed grant patch. Pending trust is explicitly marked and host pins, hooks,
   secrets and protected paths are omitted; drafts never install or grant
   access. A test grant never submits, never returns a job id and never creates a
-  job; queue-form `computeMCP_job_test` accepts `environment`, draft form rejects
-  it.
+  job; queue-form `computeMCP_job_test` accepts `environment` and queue-gated
+  placement overrides (`constraint`, `exclude`, `nodelist`), draft form rejects
+  both.
 - Preview/status with an unreadable or incomplete job-store snapshot report
   `quota_available: false` and `{"unavailable": true, "code": "state_corrupt"}`
   quota/usage blocks with no numeric/zero capacity; admission stays blocked.
@@ -1646,7 +1655,7 @@ writable sandboxes are upgraded in place by `configure`.
 | `computeMCP_job_preview(target, kind?, queue?, walltime?, overrides?, root_mode?, clean_home?, environment?, run_mode?, command?, env?, cwd?, workspace?, data_handles?)` | Sanitized preview; `target` also accepts a granted locked-preset alias; adds selector/preset locks/digests/budgets, v2 `queue_limits` and projected `data_mounts` additively; validates the same explicit `data_handles` as start; never reserves, opens, probes or submits |
 | `computeMCP_slurm(target, operation, queue?, job_id?, partition?, cursor?, environment?)` | Read-only closed inspection operation (`partitions`, `jobs`, `accounting`, `diagnose`, `discover_partitions`, `own_associations`, `nodes`); `nodes` is enabled by default when `slurm.inspect.operations` is omitted, disabled by an explicit list omitting it, and requires an explicit authorized `queue` alias; v2 environment narrows scope |
 | `computeMCP_target_draft(source_target, partition, name, overrides?, walltime?, association?, previous?, environment?)` | Offline immutable target draft; no live writes, redacted artifacts may be incomplete; v2 pending trust omits pins/hooks/secrets |
-| `computeMCP_job_test(target, draft_id?, revision?, queue?, walltime?, overrides?, environment?)` | Dedicated scheduler TEST_ONLY validation; exactly one selector (draft form rejects environment); never submits or returns a job id |
+| `computeMCP_job_test(target, draft_id?, revision?, queue?, walltime?, overrides?, environment?)` | Dedicated scheduler TEST_ONLY validation; exactly one selector (draft form rejects environment); queue overrides accept queue-gated placement `constraint`/`exclude`/`nodelist`; never submits or returns a job id |
 | `computeMCP_job_diagnose(job_id, environment?)` | Owned job state/reason/estimate and safe suggestion; never cancels or resubmits; v2 environment must match |
 | `computeMCP_job_list(target?)` | List your private jobs plus shared jobs |
 | `computeMCP_job_status(job_id)` | One job's state, effective settings and additive readiness fields (`scheduler_running`/`endpoint_published`/`authenticated_ready`), never internal correlation state |

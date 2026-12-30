@@ -71,10 +71,13 @@ without running any scheduler command. `--version`, `--capabilities` and
   `exclude` and `nodelist` options are carried in the plan `constraints` mapping
   and must match the rendered argv; the operator-configured srun constraint is
   carried separately as `srun_constraint` and must match the frozen
-  `COMPUTEMCP_SRUN_ARGS` (so identical operator sbatch/srun constraints remain
-  valid while agent-only or composed sbatch placement leaked into srun is
-  rejected before `sbatch`).  The helper rejects mismatches and unexpected
-  placement options.  `SUBMIT` additionally requires the
+  `COMPUTEMCP_SRUN_ARGS` on both SUBMIT and TEST_ONLY (TEST_ONLY carries the
+  same bounded newline-separated carrier as a closed `settings` object holding
+  only `COMPUTEMCP_SRUN_ARGS`, rejecting unknown keys and over-long values, so
+  identical operator sbatch/srun constraints remain valid while agent-only or
+  composed sbatch placement leaked into srun is rejected before `sbatch`).
+  The helper rejects mismatches and unexpected placement options and advertises
+  `test_only_placement_verify_v1` for the TEST_ONLY parity path.  `SUBMIT` additionally requires the
   additive `sbatch_argv`/`sbatch_script` fields, a non-null validated plan
   `constraints` mapping and a non-null `partition` binding
   (`missing_constraints`/`partition_required`; no legacy omission path),
@@ -173,7 +176,7 @@ without running any scheduler command. `--version`, `--capabilities` and
   values; `DerivedExitCode` maps empty to null and otherwise requires `n:m`;
   `Reason` reuses the 128-character sanitized reason/null-normalized rule and
   `Comment` remains non-identity. Parser version strings are pinned in
-  `bundle-manifest.json` (`computemcp-slurm-ops-parser-v7` overall, with
+  `bundle-manifest.json` (`computemcp-slurm-ops-parser-v8` overall, with
   `squeue-binding-v4`, `sacct-binding-v4`, and accounting
   `sacct-delimited-v4`).
 * `sinfo -N` inventory parsing and association rows:
@@ -295,7 +298,7 @@ without running any scheduler command. `--version`, `--capabilities` and
   action.
 * `bundle-manifest.json` pins the renderer revision
   (`computemcp-slurm-renderer-v3`), `inspect_kinds` and parser version
-  (`computemcp-slurm-ops-parser-v7`) consumed by the gateway, plus
+  (`computemcp-slurm-ops-parser-v8`) consumed by the gateway, plus
   `parser_versions`. The mux honors validated `timeout_s` for every typed
   operation and uses the 900 s provision default when managed lifecycle
   requests, including `OBSERVE` and `CANCEL`, omit it; one-query operations
@@ -303,10 +306,11 @@ without running any scheduler command. `--version`, `--capabilities` and
   `environment_support`, `job_name_binding_v1`, `stdout_stderr_separated`,
   `test_only_estimate`, `build_manifest_v2`, `headless_jobs_v1`,
   `target_workspace_v1`, `data_mounts_v1`, `job_artifacts_v1`,
-  `data_source_create_v1` and `placement_overrides_v1` advertise
+  `data_source_create_v1`, `placement_overrides_v1` and
+  `test_only_placement_verify_v1` advertise
   optional helper behavior, and `inspect_kinds` lists the exact advertised
   inspection kinds;
-  `bundle_revision` is `7`, while `helper_protocol` and
+  `bundle_revision` is `8`, while `helper_protocol` and
   `min_helper_protocol` stay `1` for the typed helper JSON contract; mux protocol is `3` with minimum `3`, so
   older mux protocol-2/helper peers fail closed
   (`unsupported_protocol`/`unsupported_capability`) with no legacy fallback.
@@ -319,9 +323,11 @@ without running any scheduler command. `--version`, `--capabilities` and
   probe. Revision 5 added `placement_overrides_v1` and renderer
   `computemcp-slurm-renderer-v3` on top of revision 4's
   `data_source_create_v1`/`DATA_CREATE_SOURCE`; revision 6 added the closed
-  `nodes` inspection kind and parser `nodes-delimited-v1`, and revision 7 adds
-  the explicit `sacct` node-failure accounting fields and `sacct-delimited-v4`;
-  deploy the gateway before bundle revision 7 because an old gateway rejects unknown manifest keys or
+  `nodes` inspection kind and parser `nodes-delimited-v1`, revision 7 added
+  the explicit `sacct` node-failure accounting fields and `sacct-delimited-v4`,
+  and revision 8 adds `test_only_placement_verify_v1` with TEST_ONLY
+  srun-placement verification;
+  deploy the gateway before bundle revision 8 because an old gateway rejects unknown manifest keys or
   operations fail-closed. A new gateway reading an old deployed manifest treats
   `data_source_create_v1`/`placement_overrides_v1` as false (and an old
   renderer mismatch fails closed) and fails missing-source approval or

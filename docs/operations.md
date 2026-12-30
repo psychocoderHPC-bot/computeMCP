@@ -565,7 +565,7 @@ Revocation and release behavior:
   log-paging retrieval rechecks current grants before and after the helper
   result and requires the recorded `data_plan_digest`; shared workspace
   retrieval also rechecks current shared-use before and after. Upgrade the
-  gateway before deploying bundle revision 7 with `job_artifacts_v1` and
+  gateway before deploying bundle revision 8 with `job_artifacts_v1` and
   `data_source_create_v1`; an old gateway rejects the unknown manifest key or
   `DATA_CREATE_SOURCE` operation fail-closed, while a new gateway reading an
   old deployed manifest returns 409 `unsupported_capability` for artifacts and
@@ -1608,7 +1608,7 @@ active until the cutover is validated explicitly. Deploy the new gateway before
 installing nested `limits` or preset tables; old strict parsers reject those
 keys and old readers reject schema-4+ preset records fail closed, so drain or finish
 affected records before downgrade and never rewrite schema 4 or redirect an
-alias job to a direct target. Parser v7 requires a bundle
+alias job to a direct target. Parser v8 requires a bundle
 redeploy and old v3 helper output fails closed. Schema-7 placement-override
 jobs fail closed on older readers: drain or finish them before downgrading.
 Queue placement overrides are available by default when the `placement` table
@@ -1623,8 +1623,14 @@ source revision and fragments. A present placement table without `mode`
 revision once on upgrade; existing durable records on rotating queues fail
 closed on reconstruction, so drain or finish affected jobs before upgrading.
 Operator stage `constraint` values must now be strings and malformed
-expressions such as `a,,b` or `^` fail config load; bundle revision 7/renderer
-v3 is required for queue placement and deploys gateway-first. Full v2 steps are in
+expressions such as `a,,b` or `^` fail config load; bundle revision 8/renderer
+v3 is required for queue placement and deploys gateway-first. Runnable queue
+scheduler tests admit queue-gated placement overrides under the same policy and
+require `placement_overrides_v1`, `test_only_placement_verify_v1`, renderer v3
+and the expected `sbatch-delimited-v1` parser identity; the helper verifies the
+bounded operator `COMPUTEMCP_SRUN_ARGS` carrier on TEST_ONLY so a leaked srun
+placement is rejected exactly like submit; drafts, persisted revisions, shared
+jobs, preset aliases and discovery stubs still reject placement. Full v2 steps are in
 [config-v2.md](config-v2.md#12-rollback).
 
 The hermetic repository test suite uses fake Slurm fixtures and temporary

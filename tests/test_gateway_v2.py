@@ -262,6 +262,10 @@ class FakeTransport:
             "target_workspace_v1": True,
             "job_artifacts_v1": True,
             "placement_overrides_v1": self.placement_overrides_v1,
+            "test_only_placement_verify_v1": True,
+            "renderer_revision": "computemcp-slurm-renderer-v3",
+            "parser_version": "computemcp-slurm-ops-parser-v8",
+            "bundle_revision": 8,
             "parser_versions": {
                 "sinfo": "fake-v2",
                 "nodes": "nodes-delimited-v1",
@@ -270,7 +274,7 @@ class FakeTransport:
                 "sacctmgr": "fake-v2",
                 "squeue_binding": "squeue-binding-v4",
                 "sacct_binding": "sacct-binding-v4",
-                "sbatch": "fake-v2",
+                "sbatch": "sbatch-delimited-v1",
             },
         }
 
@@ -325,7 +329,7 @@ class FakeTransport:
                 }
             ],
             observed_at=OBSERVED,
-            parser_version="fake-v2",
+            parser_version="sbatch-delimited-v1",
             remote_cost=1,
         )
 
@@ -7668,6 +7672,86 @@ async def test_gateway_placement_absent_table_defaults_allow(tmp_path):
     finally:
         await client.close()
         await env.gw.stop()
+
+
+async def test_gateway_sbatch_test_queue_placement_policy(tmp_path):
+    env = await open_gateway(
+        tmp_path / "accepted",
+        raw=_placement_gateway_raw(),
+        transport=FakeTransport(),
+    )
+    client = await http_client(env.gw, env.gw.create_app())
+    try:
+        accepted = await client.post(
+            "/v1/targets/rosi/sbatch-test",
+            headers=auth("tok-alpaka"),
+            json={
+                "queue": "q-v100",
+                "environment": "development",
+                "overrides": {"constraint": "gpu", "exclude": "gv003"},
+            },
+        )
+        assert accepted.status == 200, await accepted.text()
+        accepted_body = await accepted.json()
+        assert accepted_body["status"] == "passed"
+        assert accepted_body["submitted"] is False
+        assert accepted_body["resources_allocated"] is False
+        assert len(env.transport.test_calls) == 1
+        request = env.transport.test_calls[0]
+        assert request.constraints.constraint == "gpu"
+        assert request.constraints.exclude == "gv003"
+        assert "--constraint=gpu" in request.sbatch_argv
+        assert "--exclude=gv003" in request.sbatch_argv
+
+        # Allowlist membership is enforced end-to-end and never dispatches.
+        disallowed = await client.post(
+            "/v1/targets/rosi/sbatch-test",
+            headers=auth("tok-alpaka"),
+            json={
+                "queue": "q-v100",
+                "environment": "development",
+                "overrides": {"constraint": "cpu"},
+            },
+        )
+        assert disallowed.status in (400, 403, 409, 422), await disallowed.text()
+        assert (await disallowed.json())["code"] in (
+            "plan_invalid",
+            "invalid_request",
+        )
+        assert len(env.transport.test_calls) == 1
+        assert env.transport.submits == []
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+    deny_raw = _placement_gateway_raw()
+    deny_raw["targets"]["rosi"]["queues"]["q-v100"]["placement"] = {
+        "mode": "deny"
+    }
+    denied_env = await open_gateway(
+        tmp_path / "denied", raw=deny_raw, transport=FakeTransport()
+    )
+    denied_client = await http_client(denied_env.gw, denied_env.gw.create_app())
+    try:
+        denied = await denied_client.post(
+            "/v1/targets/rosi/sbatch-test",
+            headers=auth("tok-alpaka"),
+            json={
+                "queue": "q-v100",
+                "environment": "development",
+                "overrides": {"constraint": "gpu"},
+            },
+        )
+        assert denied.status in (400, 403, 409, 422), await denied.text()
+        assert (await denied.json())["code"] in (
+            "plan_invalid",
+            "invalid_request",
+        )
+        assert denied_env.transport.test_calls == []
+        assert denied_env.transport.submits == []
+    finally:
+        await denied_client.close()
+        await denied_env.gw.stop()
 
 
 async def test_gateway_placement_submit_fails_closed_without_helper_capability(

@@ -268,13 +268,14 @@ until reconcile/operator action.
 Closed direct/mux routes report `route_not_connected`; missing manifests,
 tools or deploy layout report `operator_action_required`. The manifest pins helper
 protocol 1, renderer revision `computemcp-slurm-renderer-v3`, parser version
-`computemcp-slurm-ops-parser-v7` with per-scheduler `parser_versions`
+`computemcp-slurm-ops-parser-v8` with per-scheduler `parser_versions`
 (including `squeue-delimited-v4`, `sacct-delimited-v4` and
-`sinfo-delimited-v2`, `nodes-delimited-v1`), `inspect_kinds`, bundle revision 7, and additive capabilities
+`sinfo-delimited-v2`, `nodes-delimited-v1`), `inspect_kinds`, bundle revision 8, and additive capabilities
 `environment_support`, `job_name_binding_v1`, `stdout_stderr_separated`,
 `test_only_estimate`, `build_manifest_v2`, `headless_jobs_v1`,
-`target_workspace_v1`, `data_mounts_v1`, `job_artifacts_v1` and
-`data_source_create_v1` and `placement_overrides_v1`; its operation list adds `DATA_CREATE_SOURCE` at
+`target_workspace_v1`, `data_mounts_v1`, `job_artifacts_v1`,
+`data_source_create_v1`, `placement_overrides_v1` and
+`test_only_placement_verify_v1`; its operation list adds `DATA_CREATE_SOURCE` at
 remote cost 0 for pending-request approval of a missing single-level source. It
 participates in the bundle content digest so an upgraded bundle is redeployed
 on the next connect. Deploy the gateway before deploying this bundle revision:
@@ -339,7 +340,7 @@ job with a missing, malformed, tampered or digest-mismatched plan file fails
 closed, while an empty selection keeps baseline startup (see the bundle README's
 data-directory section for source/destination checks and argv encoding). An
 explicit `inspect_kinds` list is authoritative and generic `INSPECT` never
-widens it. A helper without parser v7 or `job_name_binding_v1` fails closed and
+widens it. A helper without parser v8 or `job_name_binding_v1` fails closed and
 requires a bundle redeploy; no numeric cancel fallback exists. Mux mode carries
 the typed streams `INSPECT`, `TEST_ONLY`, `SUBMIT`, `OBSERVE`, `CANCEL`,
 `DATA_PROBE`, `DATA_CREATE_SOURCE`, `DATA_ACTIVATE`, `ATTACH` and `DETACH` on
@@ -1202,7 +1203,7 @@ D/writable/<generation>/shared/sandbox/                shared job root
   `build_manifest_v2`, `job_name_binding_v1`, `job_artifacts_v1`,
   `headless_jobs_v1`, `target_workspace_v1`, `data_mounts_v1`,
   `data_source_create_v1`, a matching
-  `renderer_revision`, an exact `inspect_kinds` set or matching parser v7
+  `renderer_revision`, an exact `inspect_kinds` set or matching parser v8
   contracts as required by the operation, canonical actions fail closed with
   `unsupported` / `unsupported_capability` and no numeric fallback.
   Missing-source approval also requires `data_source_create_v1` and fails
@@ -1376,7 +1377,7 @@ filesystem flock support with token/inode fencing and live-local-pid lease autho
 and array/step fail-closed handling, known-ID exact accounting versus no-ID
 lookback recovery, OBSERVE/CANCEL 905 s client deadline, container
 POST-start cleanup and minimal-`PATH`
-failure propagation, parser v7 row/partition/node-state/GRES formats (including `ALLOCATED+`/`ALLOC+`,
+failure propagation, parser v8 row/partition/node-state/GRES formats (including `ALLOCATED+`/`ALLOC+`,
 corrected suffix flags with planned and degraded capacity, sinfo row isolation
 bounds and distinct-row node counts, comma-QoS associations and blank
 `MaxNodes`), and scheduler output/timezone/accounting formats on the real site

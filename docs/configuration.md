@@ -1094,9 +1094,10 @@ the managed-queue placement filters `constraint`, `exclude` and `nodelist`
 `allow`/`allowlist`/`deny` and empty-list opt-out control restrictions;
 native Slurm expression/hostlist grammar rules are in `docs/config-v2.md`).
 Nonempty
-placement overrides persist in schema-7 job records; draft and scheduler-test
-overrides reject placement keys, while draft source revision/fragments include
-the queue placement policy for freshness.
+placement overrides persist in schema-7 job records; drafts, persisted draft
+revisions and discovery-stub tests reject placement keys, while runnable queue
+scheduler tests admit them under the same queue placement policy and draft
+source revision/fragments include the queue placement policy for freshness.
 Unknown keys are rejected. Overrides resolve before mapping: they feed the
 mappings, never the other way around; a multi-node plan with an explicit
 partial GPU/CPU override conflicts with `multi-node = "full"`.
@@ -1409,7 +1410,7 @@ capability error and require redeploy. Pending listings print a suggested
 `data-approve ID` command. There are no new TOML keys for data grants: grants
 and requests live in the gateway state root under `<state-root>/data/`, and
 helper capabilities `data_mounts_v1` and `data_source_create_v1` gate
-application. Deploy the gateway before bundle revision 7 because an old
+application. Deploy the gateway before bundle revision 8 because an old
 gateway rejects the unknown `data_source_create_v1` manifest key or
 `DATA_CREATE_SOURCE` operation fail-closed.
 
@@ -1436,7 +1437,8 @@ gateway rejects the unknown `data_source_create_v1` manifest key or
   `nodes`, `gpus-per-node`, `cpus-per-node`, `mem-per-node`, `mode`, plus the
   private placement filters `constraint`, `exclude` and `nodelist` (available
   by default; restrictable or deniable per queue via `placement.mode` or an
-  empty list; scheduler tests/drafts reject them; see `docs/config-v2.md`).
+  empty list; queue `job_test` accepts them under queue policy while drafts and
+  persisted revisions reject them; see `docs/config-v2.md`).
   `target-open` accepts the flag for symmetry but never allocates, so it
   ignores it.
 - `--timeout SECONDS`: per-request timeout override. For connect/refresh/open
@@ -2016,14 +2018,15 @@ no target inventory. New routes return structured JSON errors; rate limits use
 `EnrollmentBusy` is 409. Full request, response and error details are in
 [slurm-managed-queues.md](slurm-managed-queues.md#7-cli-mcp-http-and-shim-reference).
 Managed helper consolidation adds parser version
-`computemcp-slurm-ops-parser-v7`, per-scheduler `parser_versions` (including
+`computemcp-slurm-ops-parser-v8`, per-scheduler `parser_versions` (including
 `squeue-delimited-v4`, `sacct-delimited-v4`, `sinfo-delimited-v2` and
 `nodes-delimited-v1`), and
 capabilities `job_name_binding_v1`, `stdout_stderr_separated`,
 `test_only_estimate`, `build_manifest_v2`, `headless_jobs_v1`,
-`target_workspace_v1`, `data_mounts_v1`, `job_artifacts_v1` and
-`data_source_create_v1` (alongside `environment_support`); bundle revision is
-7. Deploy the gateway before bundle revision 7 because an old gateway rejects
+`target_workspace_v1`, `data_mounts_v1`, `job_artifacts_v1`,
+`data_source_create_v1`, `placement_overrides_v1` and
+`test_only_placement_verify_v1` (alongside `environment_support`); bundle
+revision is 8. Deploy the gateway before bundle revision 8 because an old gateway rejects
 the unknown manifest key or `DATA_CREATE_SOURCE` operation fail-closed. The
 accounting projection adds optional `NodeList,DerivedExitCode,Reason` fields
 and `TimedOut` only when the installed `sacct --helpformat` lists it (Slurm
@@ -2042,7 +2045,7 @@ no snapshot/TTL/gateway copy, is owner-only for logs and artifacts with no
 admin bypass, rechecks data grants/shared workspace shared-use before and
 after the helper result, requires a live route and `job_artifacts_v1`, and
 never allocates a second job or mutates state.
-Parser v7 uses unit-separated (`0x1F`) squeue/squeue-binding rows so pipes in
+Parser v8 uses unit-separated (`0x1F`) squeue/squeue-binding rows so pipes in
 names/comments cannot shift fields, isolates malformed ordinary rows with
 bounded skip warnings while managed rows fail closed, accepts bounded
 comma-separated partition lists and documented node-state suffixes, and splits

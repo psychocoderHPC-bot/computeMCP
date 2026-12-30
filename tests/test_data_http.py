@@ -102,6 +102,7 @@ class DataFakeTransport:
                 "job_artifacts_v1": False,
                 "data_source_create_v1": False,
                 "placement_overrides_v1": False,
+                "test_only_placement_verify_v1": False,
                 "parser_versions": {},
             }
         operations = [
@@ -136,6 +137,7 @@ class DataFakeTransport:
             "job_artifacts_v1": True,
             "data_source_create_v1": self.data_source_create_v1,
             "placement_overrides_v1": True,
+            "test_only_placement_verify_v1": True,
             "parser_versions": {"squeue_binding": "squeue-binding-v4"},
         }
 

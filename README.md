@@ -894,7 +894,7 @@ computeMCP-slurm --target rosi sacct --job-id job-example
   states in observe, cancel and stop. Strict cancel requires a unique active
   non-terminal squeue row with the exact tracked id, user and canonical job
   name; accounting-only or absent rows never authorize scancel.
-  Parser v7 uses unit-separated (`0x1F`) squeue/squeue-binding
+  Parser v8 uses unit-separated (`0x1F`) squeue/squeue-binding
   projections so pipes in job names/comments cannot shift fields, isolates
   malformed ordinary rows with bounded skip warnings (64 skips/10 warnings;
   all-malformed/over-limit pages and conflicting duplicates fail closed) while
@@ -956,20 +956,27 @@ computeMCP-slurm --target rosi sacct --job-id job-example
   capabilities add `job_name_binding_v1`, `stdout_stderr_separated`,
   `test_only_estimate`, `build_manifest_v2`, `headless_jobs_v1`,
   `target_workspace_v1`, `data_mounts_v1`, `job_artifacts_v1`,
-  `data_source_create_v1` and `placement_overrides_v1`; the bundle manifest
-  `bundle_revision` is 7 (revision 5 added `placement_overrides_v1` and
+  `data_source_create_v1`, `placement_overrides_v1` and
+  `test_only_placement_verify_v1`; the bundle manifest
+  `bundle_revision` is 8 (revision 5 added `placement_overrides_v1` and
   renderer `computemcp-slurm-renderer-v3`; revision 6 added the closed `nodes`
-  inspection kind and `nodes-delimited-v1` parser; revision 7 adds the
-  explicit `sacct` node-failure accounting fields and `sacct-delimited-v4`).
+  inspection kind and `nodes-delimited-v1` parser; revision 7 added the
+  explicit `sacct` node-failure accounting fields and `sacct-delimited-v4`;
+  revision 8 adds `test_only_placement_verify_v1` and helper TEST_ONLY
+  srun-placement verification).
   Deploy the gateway before
-  bundle revision 7: an old gateway rejects unknown manifest keys or operations
+  bundle revision 8: an old gateway rejects unknown manifest keys or operations
   fail-closed, while a new gateway treats missing capabilities as false on an
   old deployed manifest and fails
   approval of a missing source closed with `data_capability_missing` or an
   unsupported capability error. The manifest also pins
   `renderer_revision` and `inspect_kinds`, whose mismatch fails closed. Nonempty
   placement overrides persist in schema-7 job records with frozen digests and
-  are rejected on shared/preset/draft/test paths. Placement overrides are
+  are rejected on shared/preset/draft/persisted-revision/stub-test paths, while
+  runnable queue `job_test` admits them under the queue placement policy with
+  the same capability gate (`placement_overrides_v1`,
+  `test_only_placement_verify_v1`, renderer v3 and the expected sbatch parser
+  identity) and helper TEST_ONLY srun verification as submit. Placement overrides are
   available by default when the `placement` table is absent (`mode = "allow"`);
   the closed `mode` enum can restrict to an `"allowlist"`, disable them with
   `"deny"`, or an empty list can opt out per option. A queue whose effective
@@ -980,7 +987,7 @@ computeMCP-slurm --target rosi sacct --job-id job-example
   queues fail closed on reconstruction after the rotation until drained or
   reconciled. The manifest pins
   parser version
-  `computemcp-slurm-ops-parser-v7` and per-scheduler `parser_versions`
+  `computemcp-slurm-ops-parser-v8` and per-scheduler `parser_versions`
   (including `squeue-delimited-v4`, `sacct-delimited-v4` and
   `sinfo-delimited-v2` and `nodes-delimited-v1`). Artifact list/read helper records use
   `computemcp-slurm-artifact-list-v1` and
@@ -1825,7 +1832,7 @@ partition.
   dirs/homes/old referenced generations, or rollback schema-3/schema-4 work to
   an incompatible parser. Deploy the new gateway before installing nested
   `limits` or preset tables; old strict parsers reject them and old readers
-  reject schema-4 records fail closed. Parser v7 requires a bundle redeploy and
+  reject schema-4 records fail closed. Parser v8 requires a bundle redeploy and
   incompatible helper output fails closed. A pending-trust adoption commits both config
   pin and record binding; revert only by reviewed config restore/reload.
   Prior frozen deployment identities lacking `container.host_home` or target
