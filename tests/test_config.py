@@ -2542,6 +2542,46 @@ def test_config_example_loads_as_complete_v2():
     assert config.targets
 
 
+def test_shipped_examples_placement_blocks_load_when_uncommented(tmp_path):
+    repo = Path(__file__).resolve().parents[1]
+    tokens = tmp_path / "tokens.toml"
+    tokens.write_text(
+        '[tokens]\n'
+        'alpaka = "token-alpaka"\n'
+        'restricted = "token-restricted"\n'
+        'newci = "token-newci"\n'
+    )
+    header = "# [targets.rosi.queues.gpu-v100.placement]"
+    for rel in ("config.example.toml", "examples/config-v2.example.toml"):
+        text = (repo / rel).read_text()
+        assert header in text, rel
+        lines = text.splitlines()
+        start = lines.index(header)
+        active = [header[2:]]
+        for line in lines[start + 1 : start + 5]:
+            assert line.startswith("# "), (rel, line)
+            active.append(line[2:])
+        joined = "\n".join(active)
+        for key in ("mode =", "allowed-constraints =", "nodelist-nodes =", "excludable-nodes ="):
+            assert key in joined, (rel, key)
+        variant_path = tmp_path / rel.replace("/", "_")
+        variant_path.write_text(
+            text.replace(
+                "\n".join(lines[start : start + 5]),
+                "\n".join(active),
+                1,
+            )
+        )
+        config = load_config(variant_path, token_file=str(tokens))
+        placement = config.policy_snapshot.targets["rosi"].queues[
+            "gpu-v100"
+        ].placement
+        assert placement.mode == "allow"
+        assert placement.allowed_constraints == ()
+        assert placement.nodelist_nodes == ()
+        assert placement.excludable_nodes == ()
+
+
 def test_shipped_v2_examples_load(tmp_path):
     repo = Path(__file__).resolve().parents[1]
     tokens = tmp_path / "tokens.toml"

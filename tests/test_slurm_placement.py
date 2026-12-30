@@ -448,6 +448,67 @@ def test_operator_constraint_and_composition_and_option_conflicts():
             _plan(snap_op, {key: value})
 
 
+def test_default_allow_operator_composition_conflicts_and_rejections():
+    # Absent placement table (default allow) keeps operator constraint
+    # composition and same-option operator hostlist conflicts.
+    raw = _v2_raw()
+    raw["targets"]["site"]["slurm"]["sbatch"]["constraint"] = "gpu"
+    snap = _snapshot(raw)
+    assert snap.targets["site"].queues["q1"].placement.mode == "allow"
+    plan = _plan(snap, {"constraint": "v100"})
+    assert "--constraint=(gpu)&(v100)" in plan.rendered.sbatch_argv
+
+    raw_paren = _v2_raw()
+    raw_paren["targets"]["site"]["slurm"]["sbatch"]["constraint"] = "(gpu|v100)"
+    with pytest.raises(PlanInvalid, match="cannot be combined"):
+        _plan(_snapshot(raw_paren), {"constraint": "v100"})
+
+    for key, value in (("exclude", "gv003"), ("nodelist", "gv001")):
+        raw_conflict = _v2_raw()
+        raw_conflict["targets"]["site"]["slurm"]["sbatch"][key] = value
+        snap_conflict = _snapshot(raw_conflict)
+        with pytest.raises(PlanInvalid, match="conflicts with the configured"):
+            _plan(snap_conflict, {key: value})
+
+    # Shared jobs, scheduler tests, drafts and preset aliases still reject
+    # placement under the absent-table default.
+    absent = _snapshot(_v2_raw())
+    shared_raw = _v2_raw()
+    shared_raw["targets"]["site"]["slurm"]["shared-queue"] = "q1"
+    shared_raw["clients"]["ci"]["access"]["site"]["queues"]["q1"][
+        "shared-use"
+    ] = True
+    shared_snap = _snapshot(shared_raw)
+    with pytest.raises(PolicyError) as shared_exc:
+        _plan(shared_snap, {"constraint": "gpu"}, kind="shared")
+    assert shared_exc.value.code == "invalid_request"
+    with pytest.raises(PolicyError, match="scheduler tests"):
+        _plan(
+            absent,
+            {"constraint": "gpu"},
+            queue="q-next",
+            environment=None,
+            mode="test",
+        )
+    from compute_mcp.slurm_cli import build_draft_body
+    from compute_mcp.slurm_policy import _validate_alias_envelope
+
+    with pytest.raises(Exception):
+        validate_sbatch_test_request(
+            {"queue": "q1", "overrides": {"constraint": "gpu"}}
+        )
+    with pytest.raises(Exception):
+        build_draft_body("p1", "name", overrides={"constraint": "gpu"})
+    with pytest.raises(PolicyError, match="preset aliases"):
+        _validate_alias_envelope(
+            PlanInput(
+                principal="ci",
+                target="alias",
+                overrides={"constraint": "gpu"},
+            )
+        )
+
+
 def test_placement_rejected_on_shared_test_draft_and_alias_paths():
     snap = _snapshot(_raw_with_placement())
     with pytest.raises(PolicyError):

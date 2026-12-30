@@ -332,7 +332,7 @@ Unknown mode values (including different case) are rejected at config load.
 
 ```toml
 [targets.rosi.queues.gpu-v100.placement]
-mode = "allowlist"  # omit to allow all; "deny" disables all three
+mode = "allowlist"  # omit the table for allow; "deny" disables all three
 allowed-constraints = ["gpu", "v100"]
 nodelist-nodes = ["gv001", "gv002"]
 excludable-nodes = ["gv001", "gv003", "gv004"]
@@ -344,10 +344,13 @@ excludable-nodes = ["gv001", "gv003", "gv004"]
   canonical policy digest/revision covers the effective mode and the placement
   table, so changing the mode or any list rotates the policy revision, and
   `allow` and `allowlist` policies cannot share a revision. A queue with the
-  default `allow` mode and no configured keys omits the `placement` canonical
-  section, so unconfigured queues keep their prior policy revision and existing
-  durable records remain reconstructable on upgrade; any other mode or explicit
-  key (including an empty list) enters the canonical payload.
+  default `allow` mode and no configured keys (an absent table) omits the
+  `placement` canonical section, so unconfigured queues keep their prior policy
+  revision and existing durable records remain reconstructable on upgrade; any
+  other mode or explicit key (including an empty list) enters the canonical
+  payload. A table that is present with no list keys and no `mode` resolves to
+  `allowlist`, serializes that mode and rotates the policy revision once on
+  upgrade.
   `allowed-constraints` entries are literal feature atoms
   matching `[A-Za-z0-9][A-Za-z0-9_.:+-]{0,63}`; node lists are literal host
   names matching `[A-Za-z0-9][A-Za-z0-9_.-]{0,127}` (no ranges, wildcards or
@@ -411,6 +414,21 @@ excludable-nodes = ["gv001", "gv003", "gv004"]
   identical operator sbatch/srun constraint stays valid while leaked agent
   placement in srun fails before `sbatch`. The managed `srun` allowlist is
   unchanged and rejects placement options.
+
+#### 2.4.2 Rollout and residual risks for shared clusters
+
+Review the placement impact before upgrading a shared cluster. Setting
+`mode = "deny"` or a present empty `[targets.<target>.queues.<alias>.placement]`
+table keeps the old restrictive default (all three overrides rejected); a
+present table without `mode` keeps legacy `allowlist` semantics. With the
+default-allow absent table, operators accept these residual risks: `nodelist`
+can pin exact nodes on shared partitions; queue aliases backed by one physical
+partition lose isolation between aliases when overrides are allowed; a large
+`exclude` list can approximate a `nodelist`; the managed constraint grammar and
+AND/OR precedence are stricter than Slurm's own parser; pending jobs hold quota
+and rate; validation errors can reveal alternative node names; and preview can
+show placement that an old helper without `placement_overrides_v1` rejects at
+submit.
 
 ### 2.5 Build manifest v2 and image generations
 
@@ -2704,11 +2722,12 @@ bundle revision 5/renderer `computemcp-slurm-renderer-v3`: an old deployed
 manifest/renderer fails capability negotiation on the new gateway (and old
 helpers fail closed for placement operations), while an old gateway rejects the
 new manifest key or operation fail-closed. Placement overrides are available
-by default when the placement table is absent (`mode = "allow"`); a queue with
-no placement table or explicit keys omits the canonical section and keeps its
-policy revision and existing records unchanged across the upgrade, while any
-explicit mode or key (including an empty list) rotates its policy revision as
-documented above.
+by default when the placement table is absent (`mode = "allow"`). Only a queue
+with an absent placement table omits the canonical section and keeps its
+policy revision and existing records unchanged across the upgrade; a present
+table with no list keys still resolves to `mode = "allowlist"`, serializes
+that mode and rotates the policy revision once, and any other explicit mode or
+key (including an empty list) rotates as documented above.
 Operator stage `constraint` validation is stricter at config
 load: non-string TOML values and malformed expressions such as `a,,b` or `^`
 are rejected and must be corrected before reload; draft `source_revision` and

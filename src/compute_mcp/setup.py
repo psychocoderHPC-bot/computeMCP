@@ -1369,7 +1369,7 @@ TARGET_QUEUE_V2_OPTIONALS: tuple[tuple[str, object, str], ...] = (
     ("node", {}, "optional complete queue-local node replacement"),
     ("allocation", {}, "optional complete queue-local allocation replacement"),
     ("stages", {}, "optional complete sbatch and srun replacement"),
-    ("placement", {}, "optional queue-local placement allowlists; omit a key to allow, [] denies"),
+    ("placement", {}, "optional queue placement policy; absent table=allow, present table without mode=allowlist"),
     ("provision-env", {}, "optional queue-local login and compute hooks"),
     ("test", {}, "optional queue-local bounded test policy"),
     ("environments", {}, "queue-local environment tables"),
