@@ -21,6 +21,7 @@ path = [
     "docs/architecture.md",
     "docs/boundary-inventory.md",
     "docs/config-v2.md",
+    "docs/maintenance/simplification-campaign.md",
     "docs/slurm-managed-queues.md",
     "docs/typing.md",
     "examples/README.md",
