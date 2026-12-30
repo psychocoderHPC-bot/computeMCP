@@ -79,7 +79,6 @@ DATA_DOC_PATHS = (
     DOCS / "configuration.md",
     DOCS / "config-v2.md",
     DOCS / "architecture.md",
-    DOCS / "boundary-inventory.md",
     DOCS / "troubleshooting.md",
     DOCS / "live-stack-testing.md",
     SKILL,

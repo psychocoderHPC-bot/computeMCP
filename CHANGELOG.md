@@ -38,6 +38,9 @@ semantic versioning.
 
 ### Changed
 
+- Removed the stale `docs/boundary-inventory.md` and `docs/typing.md`
+  contributor snapshots; the schema models, tests, `pyrightconfig.json` and
+  rendered documentation now state the current boundary contracts.
 - Managed Apptainer fakeroot jobs now defer login-side writable-sandbox/home
   configuration for interactive and headless jobs alike (freshly writing a
   per-job `writable-deferred` marker) and wait for the persistent writable
