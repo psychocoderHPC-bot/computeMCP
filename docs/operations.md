@@ -565,7 +565,7 @@ Revocation and release behavior:
   log-paging retrieval rechecks current grants before and after the helper
   result and requires the recorded `data_plan_digest`; shared workspace
   retrieval also rechecks current shared-use before and after. Upgrade the
-  gateway before deploying bundle revision 5 with `job_artifacts_v1` and
+  gateway before deploying bundle revision 6 with `job_artifacts_v1` and
   `data_source_create_v1`; an old gateway rejects the unknown manifest key or
   `DATA_CREATE_SOURCE` operation fail-closed, while a new gateway reading an
   old deployed manifest returns 409 `unsupported_capability` for artifacts and
@@ -1597,7 +1597,7 @@ active until the cutover is validated explicitly. Deploy the new gateway before
 installing nested `limits` or preset tables; old strict parsers reject those
 keys and old readers reject schema-4+ preset records fail closed, so drain or finish
 affected records before downgrade and never rewrite schema 4 or redirect an
-alias job to a direct target. Parser v5 requires a bundle
+alias job to a direct target. Parser v6 requires a bundle
 redeploy and old v3 helper output fails closed. Schema-7 placement-override
 jobs fail closed on older readers: drain or finish them before downgrading.
 Queue placement overrides are available by default when the `placement` table
@@ -1612,7 +1612,7 @@ source revision and fragments. A present placement table without `mode`
 revision once on upgrade; existing durable records on rotating queues fail
 closed on reconstruction, so drain or finish affected jobs before upgrading.
 Operator stage `constraint` values must now be strings and malformed
-expressions such as `a,,b` or `^` fail config load; bundle revision 5/renderer
+expressions such as `a,,b` or `^` fail config load; bundle revision 6/renderer
 v3 is required for queue placement and deploys gateway-first. Full v2 steps are in
 [config-v2.md](config-v2.md#12-rollback).
 
@@ -1668,7 +1668,7 @@ plaintext token in the tokens file).
 | `target-open <target>` | Open or reuse the login route, reconcile jobs, never submit |
 | `target-shared <target>` | Get or create the target's shared job on an already open route; optional v2 `--environment` (pins the fixed shared queue/default environment), repeatable `--data-handle HANDLE` (explicit sorted selection, <= 32; requires audience-wide compatible grants and exact reuse); `--dry-run` sends `kind = "shared"` on managed v2 targets; no `--preset` flag; no `--2fa` |
 | `target-sbatch <target>` | Submit one private Slurm job for the caller on an already open route; optional `--queue`, v2 `--environment`, `--set` typed overrides, `--walltime` and repeatable `--data-handle HANDLE` (explicit sorted selection, <= 32; included in idempotency); `--set gpus-per-node=0` is valid for CPU-only presets (gateway decides lock/range); `--root-mode`/`--clean-home`; `--dry-run` stays offline; a granted preset alias uses the target selector; no `--2fa` |
-| `slurm-inspect <target> <operation>` | Read-only managed inspection (`partitions`, `jobs`, `accounting`, `diagnose`, `discover_partitions`, `own_associations`) with `--queue`, `--job-id`, `--partition`, `--cursor`, and v2 `--environment` |
+| `slurm-inspect <target> <operation>` | Read-only managed inspection (`partitions`, `jobs`, `accounting`, `diagnose`, `discover_partitions`, `own_associations`, `nodes`; `nodes` is enabled by default when target `slurm.inspect.operations` is omitted, an explicit list omitting `nodes` opts out, and every `nodes` call requires an explicit authorized `--queue` alias) with `--queue`, `--job-id`, `--partition`, `--cursor`, and v2 `--environment` |
 | `target-draft <source>` | Generate an offline immutable draft target with `--partition`, `--name`, optional `--set`, `--walltime`, association flags, `--previous`, and v2 `--environment` |
 | `target-sbatch-test <target>` | Dedicated scheduler TEST_ONLY validation with either `--draft-id`+`--revision` or `--queue`+v2 `--environment`+optional `--walltime`/`--set`; exit 0 only for `passed` |
 | `job-list [--target T]` | List the caller's private jobs plus each shared job |

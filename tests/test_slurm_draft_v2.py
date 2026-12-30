@@ -406,6 +406,7 @@ class StubTransport:
                     "diagnose",
                     "discover_partitions",
                     "own_associations",
+                    "nodes",
                 }
             ),
             available=True,
@@ -4620,3 +4621,70 @@ async def test_draft_source_revision_and_fragment_include_queue_placement(
         allow_draft_revisions["allow-optout"]
         != allow_draft_revisions["deny"]
     )
+
+
+async def test_draft_emits_default_five_operations_when_operations_omitted(
+    tmp_path,
+):
+    association = {"account": "project123", "qos": "normal"}
+    raw = raw_without_hooks()
+    del raw["targets"]["rosi"]["slurm"]["inspect"]["operations"]
+    env = make_v2_env(tmp_path / "default-ops", raw=raw)
+    draft = await env.service.create(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-default-ops",
+        association=association,
+        association_confirmed=True,
+        now=env.clock.now(),
+    )
+    parsed = tomllib.loads(draft.artifacts.toml_fragment)
+    ops = parsed["targets"]["rosi-default-ops"]["slurm"]["inspect"][
+        "operations"
+    ]
+    assert ops == ["accounting", "diagnose", "jobs", "nodes", "partitions"]
+
+
+async def test_draft_inherits_nodes_inspect_operation_only_when_source_enabled(
+    tmp_path,
+):
+    association = {"account": "project123", "qos": "normal"}
+    base_env = make_v2_env(tmp_path / "base", raw=raw_without_hooks())
+    base_draft = await base_env.service.create(
+        base_env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-nodes-base",
+        association=association,
+        association_confirmed=True,
+        now=base_env.clock.now(),
+    )
+    base_parsed = tomllib.loads(base_draft.artifacts.toml_fragment)
+    base_ops = base_parsed["targets"]["rosi-nodes-base"]["slurm"]["inspect"][
+        "operations"
+    ]
+    assert base_ops == ["accounting", "diagnose", "jobs", "partitions"]
+    assert "nodes" not in base_ops
+
+    raw = raw_without_hooks()
+    raw["targets"]["rosi"]["slurm"]["inspect"]["operations"].append("nodes")
+    env = make_v2_env(tmp_path / "nodes", raw=raw)
+    draft = await env.service.create(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-nodes-enabled",
+        association=association,
+        association_confirmed=True,
+        now=env.clock.now(),
+    )
+    parsed = tomllib.loads(draft.artifacts.toml_fragment)
+    ops = parsed["targets"]["rosi-nodes-enabled"]["slurm"]["inspect"][
+        "operations"
+    ]
+    assert ops == ["accounting", "diagnose", "jobs", "nodes", "partitions"]
+    assert draft.source_revision != base_draft.source_revision

@@ -6257,6 +6257,89 @@ def test_v2_renderers_canonicalize_durations_memory_and_enforce_inspect_caps():
         render_inspect_block("rosi", ("partitions",), max_output_bytes=1048577)
 
 
+def test_inspect_operations_default_is_commented_opt_out():
+    from compute_mcp.setup import render_inspect_block, render_v2_policy_snippet
+
+    answers = _v2_target_answers()
+    plain = TargetAnswers(
+        **{**answers.__dict__, "inspect_operations": (), "discovery_fields": ()}
+    )
+    plain_text = render_target_file(plain, config_version=2)
+    assert "opt out of node inspection" in plain_text
+    snippet = render_v2_policy_snippet("rosi")
+    assert 'operations = ["partitions", "jobs", "accounting", "diagnose", "nodes"]' in snippet
+    assert 'omit "nodes" from an explicit list to opt out of node inspection' in snippet
+
+    # Wizard default renders the default five operations commented out under
+    # an active inspect table so the loader default applies.
+    from compute_mcp.config import DEFAULT_INSPECT_OPERATIONS
+
+    default_wizard = TargetAnswers(
+        **{
+            **answers.__dict__,
+            "inspect_operations": DEFAULT_INSPECT_OPERATIONS,
+            "inspect_operations_commented": True,
+        }
+    )
+    rendered = render_target_file(default_wizard, config_version=2)
+    parsed_raw = tomllib.loads(rendered)["targets"]["rosi"]["slurm"]["inspect"]
+    assert "operations" not in parsed_raw
+    assert parsed_raw["fields"] == [
+        "partition-limits",
+        "node-shapes",
+        "gpu-types",
+        "own-associations",
+    ]
+    assert (
+        '# operations = ["partitions", "jobs", "accounting", "diagnose", "nodes"]'
+        in rendered
+    )
+    assert 'omit "nodes" from an explicit list to opt out of node inspection' in rendered
+
+    # Explicit operator-provided operations stay active.
+    active_text = render_target_file(
+        TargetAnswers(
+            **{
+                **answers.__dict__,
+                "inspect_operations": ("partitions", "jobs", "accounting", "diagnose"),
+            }
+        ),
+        config_version=2,
+    )
+    inspect_section = active_text.split("[targets.rosi.slurm.inspect]", 1)[1].split(
+        "\n[", 1
+    )[0]
+    operations_line = next(
+        line for line in inspect_section.splitlines() if line.startswith("operations =")
+    )
+    assert '"nodes"' not in operations_line
+
+    block = render_inspect_block("rosi", ("partitions", "nodes"))
+    parsed = tomllib.loads(block)["targets"]["rosi"]["slurm"]["inspect"]
+    assert parsed["operations"] == ["partitions", "nodes"]
+
+
+def test_nonrunnable_queue_target_omits_commented_inspect_block():
+    from compute_mcp.setup import QueueProfileAnswers
+
+    answers = _v2_target_answers()
+    stub_only = TargetAnswers(
+        **{
+            **answers.__dict__,
+            "inspect_operations": (),
+            "discovery_fields": (),
+            "default_queue": None,
+            "shared_queue": None,
+            "queue_profiles": (
+                QueueProfileAnswers(name="stub", partition="stub", stub=True),
+            ),
+        }
+    )
+    rendered = render_target_block(stub_only, config_version=2)
+    assert "[targets.rosi.slurm.inspect]" not in rendered
+    assert "# [targets.rosi.slurm.inspect]" not in rendered
+
+
 def test_v2_test_policy_site_default_and_json_pairs_validation():
     from compute_mcp.setup import render_v2_queue_block
 

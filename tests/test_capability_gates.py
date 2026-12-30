@@ -423,8 +423,9 @@ async def test_deployed_manifest_parser_version_mismatch_fails_closed(tmp_path):
             "renderer_revision", "computemcp-slurm-renderer-v0"
         ),
         lambda raw: raw["inspect_kinds"].remove("accounting"),
+        lambda raw: raw["inspect_kinds"].remove("nodes"),
     ],
-    ids=["stale-renderer", "inspect-kinds"],
+    ids=["stale-renderer", "inspect-kinds", "inspect-kinds-nodes"],
 )
 async def test_deployed_manifest_renderer_or_inspect_contract_mismatch(
     tmp_path, mutate
@@ -471,13 +472,23 @@ async def test_old_deployed_manifest_blocks_stdout_stderr_gate(tmp_path, mutate)
         await gw.stop()
 
 
-async def test_deployed_manifest_parser_versions_mismatch_fails_closed(tmp_path):
-    deploy_dir = _deploy_dir(
-        tmp_path,
+@pytest.mark.parametrize(
+    "mutate",
+    [
         lambda raw: raw["parser_versions"].__setitem__(
             "squeue_binding", "squeue-binding-v1"
         ),
-    )
+        lambda raw: raw["parser_versions"].pop("nodes"),
+        lambda raw: raw["parser_versions"].__setitem__(
+            "nodes", "nodes-delimited-v0"
+        ),
+    ],
+    ids=["squeue-binding", "missing-nodes", "stale-nodes"],
+)
+async def test_deployed_manifest_parser_versions_mismatch_fails_closed(
+    tmp_path, mutate
+):
+    deploy_dir = _deploy_dir(tmp_path, mutate)
     cfg = _target_config(tmp_path, deploy_dir)
     target = cfg.targets["rosi"]
     transport = SlurmOpsTransport(
@@ -487,6 +498,49 @@ async def test_deployed_manifest_parser_versions_mismatch_fails_closed(tmp_path)
     assert caps.available is False
     assert caps.reason == "unsupported_capability"
     assert caps.operations == frozenset()
+
+
+async def test_old_manifest_without_nodes_rejects_nodes_kind_before_dispatch(
+    tmp_path,
+):
+    manifest = load_bundle_manifest("computemcp-container")
+    old_manifest = dataclasses.replace(
+        manifest,
+        inspect_kinds=tuple(
+            kind for kind in manifest.inspect_kinds if kind != "nodes"
+        ),
+        parser_versions={
+            key: value
+            for key, value in manifest.parser_versions.items()
+            if key != "nodes"
+        },
+    )
+    target = _target_config(tmp_path, tmp_path).targets["rosi"]
+    calls: list[object] = []
+
+    async def fake_runner(*args, **kwargs):
+        calls.append(args)
+        raise AssertionError("old manifest must reject nodes before dispatch")
+
+    client = TransportClient(
+        target,
+        helper_runner=fake_runner,
+        deploy_dir="/scratch/agent/bundle",
+        manifest=old_manifest,
+    )
+    denied = await client.inspect(
+        target,
+        bundle_module.InspectRequest(
+            request_id="old-gateway-nodes",
+            kind="nodes",
+            filters=bundle_module.InspectFilters(
+                partition="gpu-long", queue="short"
+            ),
+        ),
+    )
+    assert denied.status == "unsupported"
+    assert denied.code == "unsupported_kind"
+    assert calls == []
 
 
 def test_test_only_result_parser_version_mismatch_is_unsupported():

@@ -797,16 +797,17 @@ def _read_json(path, default):
 
 def _parser_for(op, request):
     if not isinstance(request, dict):
-        return "computemcp-slurm-ops-parser-v5"
+        return "computemcp-slurm-ops-parser-v6"
     if op == "INSPECT":
         return {
             "partitions": "sinfo-delimited-v2",
             "discover_partitions": "sinfo-delimited-v2",
+            "nodes": "nodes-delimited-v1",
             "jobs": "squeue-delimited-v4",
             "diagnose": "squeue-delimited-v4",
             "accounting": "sacct-delimited-v3",
             "own_associations": "sacctmgr-delimited-v1",
-        }.get(request.get("kind"), "computemcp-slurm-ops-parser-v5")
+        }.get(request.get("kind"), "computemcp-slurm-ops-parser-v6")
     if op in ("TEST_ONLY", "SUBMIT"):
         return "sbatch-delimited-v1"
     if op == "OBSERVE":
@@ -817,7 +818,7 @@ def _parser_for(op, request):
         return "computemcp-provision-attach-v1"
     if op == "DETACH":
         return "computemcp-provision-detach-v1"
-    return "computemcp-slurm-ops-parser-v5"
+    return "computemcp-slurm-ops-parser-v6"
 
 
 def _base(request_id, op, request=None):
@@ -968,16 +969,17 @@ if __name__ == "__main__":
 
 def _parser_version_for(op, request):
     if not isinstance(request, Mapping):
-        return "computemcp-slurm-ops-parser-v5"
+        return "computemcp-slurm-ops-parser-v6"
     if op == "INSPECT":
         return {
             "partitions": "sinfo-delimited-v2",
             "discover_partitions": "sinfo-delimited-v2",
+            "nodes": "nodes-delimited-v1",
             "jobs": "squeue-delimited-v4",
             "diagnose": "squeue-delimited-v4",
             "accounting": "sacct-delimited-v3",
             "own_associations": "sacctmgr-delimited-v1",
-        }.get(request.get("kind"), "computemcp-slurm-ops-parser-v5")
+        }.get(request.get("kind"), "computemcp-slurm-ops-parser-v6")
     if op in ("TEST_ONLY", "SUBMIT"):
         return "sbatch-delimited-v1"
     if op == "OBSERVE":
@@ -988,7 +990,7 @@ def _parser_version_for(op, request):
         return "computemcp-provision-attach-v1"
     if op == "DETACH":
         return "computemcp-provision-detach-v1"
-    return "computemcp-slurm-ops-parser-v5"
+    return "computemcp-slurm-ops-parser-v6"
 
 
 class RecordingSlurmHelper:

@@ -126,6 +126,7 @@ class ScriptedManagedTransport:
                 "diagnose",
                 "discover_partitions",
                 "own_associations",
+                "nodes",
             ],
             "protocol": 1,
             "helper_protocol": 1,
@@ -141,6 +142,7 @@ class ScriptedManagedTransport:
             "job_artifacts_v1": True,
             "parser_versions": {
                 "sinfo": "sinfo-delimited-v2",
+                "nodes": "nodes-delimited-v1",
                 "squeue": "squeue-delimited-v4",
                 "sacct": "sacct-delimited-v3",
                 "sacctmgr": "sacctmgr-delimited-v1",
@@ -166,7 +168,7 @@ class ScriptedManagedTransport:
             "diagnose": "squeue-delimited-v4",
             "accounting": "sacct-delimited-v3",
             "own_associations": "sacctmgr-delimited-v1",
-        }.get(kind, "computemcp-slurm-ops-parser-v5")
+        }.get(kind, "computemcp-slurm-ops-parser-v6")
         return result("ok", "ok", records, parser_version=parser)
 
     async def test_only(self, target, request, *, timeout=None):

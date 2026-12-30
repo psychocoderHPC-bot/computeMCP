@@ -116,7 +116,10 @@ A pure stub target may omit `[container]` only with that explicit bundle
 deploy dir; runnable queues still require container runtime and storage-root.
 Route open (`target-open`, no job) deploys the fixed inspection helper. Allowed
 operations are route open, `slurm.inspect` (`partitions`, `jobs`, `accounting`,
-`diagnose`), `discover_partitions`, `own_associations` when explicitly granted,
+`diagnose`, `nodes` — enabled by default when a present `slurm.inspect` table
+omits `operations`, and disabled by an explicit list omitting `nodes`),
+`discover_partitions`, `own_associations` (queue-scoped `nodes` requires an
+explicit authorized queue alias) when explicitly granted,
 and offline drafts. Jobs/preview/submit/test, exec, PTY, SFTP, native host
 access and raw host shells remain unavailable. `admin = true` synthesizes full
 target/queue/environment and private-job access across configured targets; for
@@ -258,9 +261,9 @@ until reconcile/operator action.
 Closed direct/mux routes report `route_not_connected`; missing manifests,
 tools or deploy layout report `operator_action_required`. The manifest pins helper
 protocol 1, renderer revision `computemcp-slurm-renderer-v3`, parser version
-`computemcp-slurm-ops-parser-v5` with per-scheduler `parser_versions`
+`computemcp-slurm-ops-parser-v6` with per-scheduler `parser_versions`
 (including `squeue-delimited-v4`, `sacct-delimited-v3` and
-`sinfo-delimited-v2`), `inspect_kinds`, bundle revision 5, and additive capabilities
+`sinfo-delimited-v2`, `nodes-delimited-v1`), `inspect_kinds`, bundle revision 6, and additive capabilities
 `environment_support`, `job_name_binding_v1`, `stdout_stderr_separated`,
 `test_only_estimate`, `build_manifest_v2`, `headless_jobs_v1`,
 `target_workspace_v1`, `data_mounts_v1`, `job_artifacts_v1` and
@@ -329,7 +332,7 @@ job with a missing, malformed, tampered or digest-mismatched plan file fails
 closed, while an empty selection keeps baseline startup (see the bundle README's
 data-directory section for source/destination checks and argv encoding). An
 explicit `inspect_kinds` list is authoritative and generic `INSPECT` never
-widens it. A helper without parser v5 or `job_name_binding_v1` fails closed and
+widens it. A helper without parser v6 or `job_name_binding_v1` fails closed and
 requires a bundle redeploy; no numeric cancel fallback exists. Mux mode carries
 the typed streams `INSPECT`, `TEST_ONLY`, `SUBMIT`, `OBSERVE`, `CANCEL`,
 `DATA_PROBE`, `DATA_CREATE_SOURCE`, `DATA_ACTIVATE`, `ATTACH` and `DETACH` on
@@ -1192,7 +1195,7 @@ D/writable/<generation>/shared/sandbox/                shared job root
   `build_manifest_v2`, `job_name_binding_v1`, `job_artifacts_v1`,
   `headless_jobs_v1`, `target_workspace_v1`, `data_mounts_v1`,
   `data_source_create_v1`, a matching
-  `renderer_revision`, an exact `inspect_kinds` set or matching parser v5
+  `renderer_revision`, an exact `inspect_kinds` set or matching parser v6
   contracts as required by the operation, canonical actions fail closed with
   `unsupported` / `unsupported_capability` and no numeric fallback.
   Missing-source approval also requires `data_source_create_v1` and fails
@@ -1366,7 +1369,7 @@ filesystem flock support with token/inode fencing and live-local-pid lease autho
 and array/step fail-closed handling, known-ID exact accounting versus no-ID
 lookback recovery, OBSERVE/CANCEL 905 s client deadline, container
 POST-start cleanup and minimal-`PATH`
-failure propagation, parser v5 row/partition/node-state/GRES formats (including `ALLOCATED+`/`ALLOC+`,
+failure propagation, parser v6 row/partition/node-state/GRES formats (including `ALLOCATED+`/`ALLOC+`,
 corrected suffix flags with planned and degraded capacity, sinfo row isolation
 bounds and distinct-row node counts, comma-QoS associations and blank
 `MaxNodes`), and scheduler output/timezone/accounting formats on the real site

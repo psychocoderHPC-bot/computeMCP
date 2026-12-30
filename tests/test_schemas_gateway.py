@@ -47,6 +47,7 @@ from compute_mcp.schemas.gateway import (
     SlurmDiagnoseRequest,
     SlurmDiscoverPartitionsRequest,
     SlurmJobsRequest,
+    SlurmNodesRequest,
     SlurmOwnAssociationsRequest,
     SlurmPartitionsRequest,
     StopRequest,
@@ -201,6 +202,7 @@ CLOSED_MODELS: list[type[BaseModel]] = [
     SlurmDiagnoseRequest,
     SlurmDiscoverPartitionsRequest,
     SlurmOwnAssociationsRequest,
+    SlurmNodesRequest,
 ]
 
 
@@ -269,6 +271,7 @@ def test_round_trip_and_closed_unknown_field_rejection() -> None:
                 "operation": "own_associations",
                 "partition": "gpu",
             },
+            SlurmNodesRequest: {"operation": "nodes", "queue": "short"},
         }
     )
     for model in CLOSED_MODELS:
@@ -287,6 +290,7 @@ def test_closed_models_declare_additional_properties_false() -> None:
         SlurmDiagnoseRequest,
         SlurmDiscoverPartitionsRequest,
         SlurmOwnAssociationsRequest,
+        SlurmNodesRequest,
         DraftTestRequest,
         QueueTestRequest,
     ):
@@ -577,6 +581,7 @@ def test_slurm_operation_discriminated_union_and_filters() -> None:
             {"operation": "own_associations", "partition": "gpu"},
             SlurmOwnAssociationsRequest,
         ),
+        ({"operation": "nodes", "queue": "short"}, SlurmNodesRequest),
     ]
     for payload, variant in cases:
         parsed = GatewaySlurmRequest.model_validate(payload)
@@ -597,6 +602,12 @@ def test_slurm_operation_discriminated_union_and_filters() -> None:
         {"operation": "discover_partitions", "partition": "gpu"}
     )
     assert discover_case.partition == "gpu"
+    nodes_case = GatewaySlurmRequest.model_validate(
+        {"operation": "nodes", "queue": "short"}
+    )
+    assert nodes_case.queue == "short"
+    assert nodes_case.partition is None
+    assert nodes_case.job_id is None
 
     _invalid(GatewaySlurmRequest, {"operation": "bogus"})
     _invalid(GatewaySlurmRequest, {})
@@ -613,6 +624,12 @@ def test_slurm_operation_discriminated_union_and_filters() -> None:
     _invalid(
         GatewaySlurmRequest,
         {"operation": "partitions", "queue": 1},
+    )
+    _invalid(GatewaySlurmRequest, {"operation": "nodes"})
+    _invalid(GatewaySlurmRequest, {"operation": "nodes", "queue": None})
+    _invalid(
+        GatewaySlurmRequest,
+        {"operation": "nodes", "queue": "short", "partition": "gpu"},
     )
 
 

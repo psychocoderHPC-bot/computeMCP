@@ -159,7 +159,7 @@ def test_t04_clean_venv_install_built_wheel_entry_points_help_packaged_helpers_r
     manifest = json.loads(
         (bundle_dir / "bundle-manifest.json").read_text(encoding="utf-8")
     )
-    assert manifest["bundle_revision"] == 5
+    assert manifest["bundle_revision"] == 6
     assert manifest["helper_protocol"] == 1
     assert manifest["renderer_revision"] == "computemcp-slurm-renderer-v3"
     assert manifest["operations"] == [

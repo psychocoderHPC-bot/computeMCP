@@ -73,7 +73,7 @@ import unicodedata
 MIN_PYTHON = (3, 8)
 PROTOCOL_VERSION = 1
 HELPER_NAME = "computemcp-slurm-ops"
-PARSER_VERSION = "computemcp-slurm-ops-parser-v5"
+PARSER_VERSION = "computemcp-slurm-ops-parser-v6"
 RENDERER_REVISION = "computemcp-slurm-renderer-v3"
 
 OPERATIONS = (
@@ -95,6 +95,7 @@ INSPECT_KINDS = (
     "diagnose",
     "discover_partitions",
     "own_associations",
+    "nodes",
 )
 INSPECT_COSTS = {
     "partitions": 1,
@@ -103,6 +104,7 @@ INSPECT_COSTS = {
     "diagnose": 1,
     "discover_partitions": 2,
     "own_associations": 1,
+    "nodes": 1,
 }
 
 # Request/response bounds.  The gateway applies the same limits before sending;
@@ -139,6 +141,7 @@ SYSTEM_PATH_DIRS = ("/usr/local/bin", "/usr/bin", "/bin")
 # fields.  Parsers are versioned through parser_version.
 SQUEUE_DELIMITER = "\x1f"
 UNIFIED_SINFO_FORMAT = "%N|%P|%a|%l|%D|%T|%c|%m|%G|%f"
+NODES_SINFO_FORMAT = "%N|%P|%a|%T|%E|%c|%m|%G|%f"
 SQUEUE_FORMAT = SQUEUE_DELIMITER.join(
     ("%i", "%T", "%P", "%j", "%u", "%C", "%D", "%M", "%r", "%N", "%S", "%k")
 )
@@ -165,6 +168,7 @@ MAX_ACCOUNTING_LOOKBACK_SECONDS = 30 * 24 * 60 * 60
 BINDING_JOB_NAME_PREFIX = "computemcp-"
 
 SINFO_PARSER = "sinfo-delimited-v2"
+NODES_PARSER = "nodes-delimited-v1"
 SQUEUE_PARSER = "squeue-delimited-v4"
 SACCT_PARSER = "sacct-delimited-v3"
 SACCTMGR_PARSER = "sacctmgr-delimited-v1"
@@ -405,6 +409,7 @@ JOB_ARTIFACTS_CAPABILITY = "job_artifacts_v1"
 PLACEMENT_OVERRIDES_CAPABILITY = "placement_overrides_v1"
 PARSER_VERSIONS = {
     "sinfo": SINFO_PARSER,
+    "nodes": NODES_PARSER,
     "squeue": SQUEUE_PARSER,
     "sacct": SACCT_PARSER,
     "sacctmgr": SACCTMGR_PARSER,
@@ -1976,6 +1981,102 @@ def parse_sinfo_rows(text, *, warnings=None):
     return rows
 
 
+def _validate_nodes_row_line(line):
+    """Reject delimiter/control characters before splitting node fields."""
+    if line.count("|") != NODES_SINFO_FORMAT.count("|"):
+        raise ParserError(
+            "nodes row has %d fields" % (line.count("|") + 1)
+        )
+    for ch in line:
+        if ch == "|":
+            continue
+        code = ord(ch)
+        if (
+            code < 0x20
+            or 0x7F <= code <= 0x9F
+            or unicodedata.category(ch) in ("Cc", "Cf", "Cs", "Zl", "Zp")
+        ):
+            raise ParserError("invalid character in nodes row")
+
+
+def _parse_nodes_row(line):
+    _validate_nodes_row_line(line)
+    fields = line.split("|")
+    if len(fields) != 9:
+        raise ParserError("nodes row has %d fields" % len(fields))
+    (
+        node_raw,
+        partition_raw,
+        avail_raw,
+        state_raw,
+        reason_raw,
+        cpus_raw,
+        memory_raw,
+        gres_raw,
+        features_raw,
+    ) = fields
+    partition = _validate_partition_field(
+        partition_raw, "partition name", strip_star=True
+    )
+    if "," in partition:
+        raise ParserError("invalid partition name")
+    node = node_raw.strip()
+    if not node or not _SAFE_WORD_RE.match(node):
+        raise ParserError("invalid node name")
+    partition_state, partition_unavailable = normalize_partition_state(
+        avail_raw
+    )
+    state, flags, unavailable = normalize_node_state(state_raw)
+    reason = _normalize_reason(reason_raw, unwrap=True)
+    cpus = _parse_positive_int(cpus_raw.strip(), "cpus")
+    memory_text = memory_raw.strip()
+    if memory_text == "":
+        memory_mib = None
+    else:
+        memory_mib = _parse_nonnegative_int(memory_text, "memory")
+    gres_text, gpus, gpu_count = parse_gres(gres_raw)
+    features = parse_features(features_raw)
+    return {
+        "partition": partition,
+        "node": node,
+        "state": state,
+        "state_flags": flags,
+        "unavailable": unavailable,
+        "reason": reason,
+        "cpus": cpus,
+        "memory_mib": memory_mib,
+        "gres": gres_text,
+        "gpus": gpus,
+        "gpu_count": gpu_count,
+        "features": features,
+        "partition_state": partition_state,
+        "partition_unavailable": partition_unavailable,
+    }
+
+
+def parse_nodes_rows(text):
+    """Parse fixed per-node ``sinfo -N -p`` rows fail-closed.
+
+    Every row must be well-formed; malformed rows and wrong field counts
+    raise instead of producing a partial page.  Conflicting duplicate
+    ``(partition, node)`` rows also fail closed.
+    """
+    rows = []
+    seen = {}
+    for line in _split_records_isolated(text):
+        row = _parse_nodes_row(line)
+        key = (row["partition"], row["node"])
+        previous = seen.get(key)
+        if previous is not None:
+            if previous != row:
+                raise ParserError("conflicting duplicate node row")
+            continue
+        seen[key] = row
+        rows.append(row)
+    rows.sort(key=lambda row: (row["partition"], row["node"]))
+    return rows
+
+
 def _sanitize_text_field(value, field):
     if not isinstance(value, str):
         raise ParserError("%s must be string" % field)
@@ -1999,21 +2100,48 @@ def _parse_state_token(raw, field="state"):
     return state, normalize_scheduler_state(state), scheduler_state_class(state)
 
 
-def _parse_reason_field(raw):
-    text = _sanitize_text_field(raw.strip(), "reason")
-    if not text or text.lower() in ("none", "(null)", "n/a"):
+REASON_MAX_LENGTH = 128
+_REASON_RE = re.compile(r"^[A-Za-z0-9_.:+@ ,()/\[\]-]{1,128}$")
+_REASON_NULL_TOKENS = ("none", "(null)", "n/a")
+
+
+def _validate_reason_characters(value, field="reason"):
+    if not isinstance(value, str):
+        raise ParserError("%s must be string" % field)
+    for ch in value:
+        code = ord(ch)
+        if (
+            code < 0x20
+            or 0x7F <= code <= 0x9F
+            or unicodedata.category(ch) in ("Cc", "Cf", "Cs", "Zl", "Zp")
+        ):
+            raise ParserError("control character in %s" % field)
+    return value
+
+
+def _normalize_reason(raw, *, unwrap=False):
+    """Apply the one shared reason rule: controls, 128 cap, null tokens."""
+    if not isinstance(raw, str):
+        raise ParserError("reason must be string")
+    _validate_reason_characters(raw, "reason")
+    text = raw.strip()
+    if not text or text.lower() in _REASON_NULL_TOKENS:
         return None
-    if len(text) > 128:
-        raise ParserError("job reason too long")
-    if text.startswith("(") and text.endswith(")"):
+    if len(text) > REASON_MAX_LENGTH:
+        raise ParserError("reason too long")
+    if unwrap and text.startswith("(") and text.endswith(")"):
         inner = text[1:-1].strip()
         if "(" not in inner and ")" not in inner:
             text = inner
-            if not text or text.lower() in ("none", "(null)", "n/a"):
+            if not text or text.lower() in _REASON_NULL_TOKENS:
                 return None
-    if not re.match(r"^[A-Za-z0-9_.:+@ ,()/\[\]-]{1,128}$", text):
-        raise ParserError("invalid job reason")
+    if not _REASON_RE.match(text):
+        raise ParserError("invalid reason")
     return text
+
+
+def _parse_reason_field(raw):
+    return _normalize_reason(raw, unwrap=True)
 
 
 def _require_plain_job_id(raw, field):
@@ -3324,6 +3452,24 @@ def _inspect_sinfo(filters, timeout_s, max_output_bytes):
     )
 
 
+def _inspect_nodes_sinfo(filters, timeout_s, max_output_bytes):
+    # ``nodes`` is queue-scoped by the gateway: query only the selected
+    # physical partition with a fixed projection.  The gateway still
+    # intersects returned rows with the caller-authorized partition.
+    partition = filters["partition"]
+    if partition is None:
+        raise RequestRejected("missing_required_filter")
+    args = ["-h", "-N", "-p", partition, "-o", NODES_SINFO_FORMAT]
+    if filters.get("cluster") is not None:
+        args.append("--clusters=" + filters["cluster"])
+    return run_fixed_command(
+        "sinfo",
+        args,
+        timeout_s=timeout_s,
+        max_output_bytes=max_output_bytes,
+    )
+
+
 def _squeue_argv(user, filters):
     # ``squeue --all`` includes jobs in hidden partitions so configured queue
     # jobs remain visible to INSPECT jobs/diagnose.
@@ -3495,12 +3641,17 @@ def handle_inspect(obj):
     if kind == "accounting":
         if filters["managed_job_id"] is None or filters["scheduler_id"] is None:
             raise RequestRejected("missing_required_filter")
+    if kind == "nodes" and filters["partition"] is None:
+        raise RequestRejected("missing_required_filter")
 
     cost = _failure_cost(kind)
 
     if kind in ("partitions", "discover_partitions"):
         outcome = _inspect_sinfo(filters, timeout_s, max_output_bytes)
         parser = SINFO_PARSER
+    elif kind == "nodes":
+        outcome = _inspect_nodes_sinfo(filters, timeout_s, max_output_bytes)
+        parser = NODES_PARSER
     elif kind in ("jobs", "diagnose"):
         if kind == "diagnose" and filters["scheduler_id"] is None:
             raise RequestRejected("missing_required_filter")
@@ -3545,6 +3696,14 @@ def handle_inspect(obj):
     try:
         if kind in ("partitions", "discover_partitions"):
             rows = parse_sinfo_rows(text, warnings=warnings)
+            if filters["partition"] is not None:
+                rows = [
+                    row
+                    for row in rows
+                    if row["partition"] == filters["partition"]
+                ]
+        elif kind == "nodes":
+            rows = parse_nodes_rows(text)
             if filters["partition"] is not None:
                 rows = [
                     row

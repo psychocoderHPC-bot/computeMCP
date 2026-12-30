@@ -819,6 +819,7 @@ def _node_row(partition_name, partition_cfg, node):
             else node.get("threads_per_core")
         ),
         "%r": node.get("reason") or "",
+        "%E": node.get("reason") or "",
         "%e": (
             ""
             if node.get("alloc_memory_mib") is None
@@ -912,6 +913,8 @@ def _configured_sinfo_rows(state_dir):
             "G": "%G",
             "FEATURES": "%f",
             "F": "%f",
+            "REASON": "%E",
+            "%E": "%E",
         }
         for item in explicit:
             if not isinstance(item, dict):

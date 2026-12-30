@@ -1523,7 +1523,7 @@ async def test_t04_bundle_ships_typed_helper_manifest_revision_and_modes(tmp_pat
     assert manifest.helper_protocol == 1
     assert manifest.min_helper_protocol == 1
     assert manifest.renderer_revision == "computemcp-slurm-renderer-v3"
-    assert manifest.parser_version == "computemcp-slurm-ops-parser-v5"
+    assert manifest.parser_version == "computemcp-slurm-ops-parser-v6"
     assert manifest.job_name_binding_v1 is True
     assert manifest.stdout_stderr_separated is True
     assert manifest.test_only_estimate is True

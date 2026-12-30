@@ -1409,7 +1409,7 @@ capability error and require redeploy. Pending listings print a suggested
 `data-approve ID` command. There are no new TOML keys for data grants: grants
 and requests live in the gateway state root under `<state-root>/data/`, and
 helper capabilities `data_mounts_v1` and `data_source_create_v1` gate
-application. Deploy the gateway before bundle revision 5 because an old
+application. Deploy the gateway before bundle revision 6 because an old
 gateway rejects the unknown `data_source_create_v1` manifest key or
 `DATA_CREATE_SOURCE` operation fail-closed.
 
@@ -1970,7 +1970,7 @@ New `computeMCP-gatewayctl` commands:
 
 | Command | Key flags |
 |---|---|
-| `slurm-inspect TARGET OPERATION` | `--queue`, `--job-id`, `--partition`, `--cursor`, v2 `--environment`; operation is one of `partitions`, `jobs`, `accounting`, `diagnose`, `discover_partitions`, `own_associations`. |
+| `slurm-inspect TARGET OPERATION` | `--queue`, `--job-id`, `--partition`, `--cursor`, v2 `--environment`; operation is one of `partitions`, `jobs`, `accounting`, `diagnose`, `discover_partitions`, `own_associations`, `nodes` (`nodes` requires an explicit authorized `--queue` alias and is enabled by default when target `slurm.inspect.operations` is omitted; an explicit list omitting `nodes` opts out). |
 | `target-draft SOURCE` | `--partition`, `--name`, `--set`, `--walltime`, `--account`/`--use-site-account`, `--qos`/`--use-site-qos`, `--previous`, v2 `--environment`. |
 | `target-sbatch-test TARGET` | draft selector `--draft-id` + `--revision`, or queue selector `--queue` + optional `--environment`/`--walltime`/`--set`; `--timeout`. Exit 0 only for `status == "passed"`. |
 | `job-diagnose JOB_ID` | Owned managed job projection; `--environment` matches schema-3/schema-4 records and schema 5/6/7 records; schema-4 alias diagnosis requires current direct visibility or an active preset grant, and revoked/no-grant callers receive hidden 404. |
@@ -2016,13 +2016,14 @@ no target inventory. New routes return structured JSON errors; rate limits use
 `EnrollmentBusy` is 409. Full request, response and error details are in
 [slurm-managed-queues.md](slurm-managed-queues.md#7-cli-mcp-http-and-shim-reference).
 Managed helper consolidation adds parser version
-`computemcp-slurm-ops-parser-v5`, per-scheduler `parser_versions` (including
-`squeue-delimited-v4`, `sacct-delimited-v3` and `sinfo-delimited-v2`), and
+`computemcp-slurm-ops-parser-v6`, per-scheduler `parser_versions` (including
+`squeue-delimited-v4`, `sacct-delimited-v3`, `sinfo-delimited-v2` and
+`nodes-delimited-v1`), and
 capabilities `job_name_binding_v1`, `stdout_stderr_separated`,
 `test_only_estimate`, `build_manifest_v2`, `headless_jobs_v1`,
 `target_workspace_v1`, `data_mounts_v1`, `job_artifacts_v1` and
 `data_source_create_v1` (alongside `environment_support`); bundle revision is
-4. Deploy the gateway before bundle revision 5 because an old gateway rejects
+4. Deploy the gateway before bundle revision 6 because an old gateway rejects
 the unknown manifest key or `DATA_CREATE_SOURCE` operation fail-closed.
 Headless artifact list/read
 records use `computemcp-slurm-artifact-list-v1` and
@@ -2032,7 +2033,7 @@ no snapshot/TTL/gateway copy, is owner-only for logs and artifacts with no
 admin bypass, rechecks data grants/shared workspace shared-use before and
 after the helper result, requires a live route and `job_artifacts_v1`, and
 never allocates a second job or mutates state.
-Parser v5 uses unit-separated (`0x1F`) squeue/squeue-binding rows so pipes in
+Parser v6 uses unit-separated (`0x1F`) squeue/squeue-binding rows so pipes in
 names/comments cannot shift fields, isolates malformed ordinary rows with
 bounded skip warnings while managed rows fail closed, accepts bounded
 comma-separated partition lists and documented node-state suffixes, and splits

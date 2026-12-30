@@ -179,8 +179,10 @@ queues still require container runtime and storage-root at load.
 
 Minimal mode allows route open (`target-open`/`target-connect` route-only, no
 job), deployment of the fixed inspection helper bundle, `slurm.inspect`
-operations `partitions`, `jobs`, `accounting`, `diagnose`, `discover_partitions`
-and `own_associations` when explicitly granted, and offline drafts. It never
+operations `partitions`, `jobs`, `accounting`, `diagnose`, `discover_partitions`,
+`own_associations` and queue-scoped `nodes` (enabled by default when a present
+`slurm.inspect` table omits `operations`; an explicit list omitting `nodes`
+opts out) when explicitly granted, and offline drafts. It never
 grants preview/submit/test jobs, exec, PTY, SFTP, native host access or a raw
 host shell. No client grants or tokens are written. `admin = true` synthesizes
 full target/queue/environment access across every configured target and
@@ -203,7 +205,7 @@ Current inspection scope covers only configured, visible stub partitions, so
 supply one stub per partition to inspect; there is no wildcard or unscoped
 partition discovery (`@all-visible` is unimplemented and rejected as a literal
 name). After granting access and reloading, open the route and inspect with
-`computeMCP_slurm(operation="partitions"|"discover_partitions"|"own_associations")`
+`computeMCP_slurm(operation="partitions"|"discover_partitions"|"own_associations"|"nodes")`
 or `computeMCP-gatewayctl slurm-inspect`. Then generate a full reviewed target
 TOML with `target-draft`/`computeMCP_target_draft` (or by hand), adding
 `[container]` runtime/storage-root, image or clean recipe, node/allocation/stage
@@ -892,7 +894,7 @@ computeMCP-slurm --target rosi sacct --job-id job-example
   states in observe, cancel and stop. Strict cancel requires a unique active
   non-terminal squeue row with the exact tracked id, user and canonical job
   name; accounting-only or absent rows never authorize scancel.
-  Parser v5 uses unit-separated (`0x1F`) squeue/squeue-binding
+  Parser v6 uses unit-separated (`0x1F`) squeue/squeue-binding
   projections so pipes in job names/comments cannot shift fields, isolates
   malformed ordinary rows with bounded skip warnings (64 skips/10 warnings;
   all-malformed/over-limit pages and conflicting duplicates fail closed) while
@@ -906,7 +908,13 @@ computeMCP-slurm --target rosi sacct --job-id job-example
   `own_associations` comma-separated QoS sets are matched literals per policy
   intersection and blank/unlimited `MaxNodes` normalize to unlimited; parser
   version strings `sinfo-delimited-v2` and `sacctmgr-delimited-v1` stay
-  unchanged. Federated accounting projections include `Cluster` (13 fields)
+  unchanged. The `nodes` inspection kind (enabled by default when a present
+  `slurm.inspect` table omits `operations`; an explicit operations list
+  omitting `nodes` opts out) uses `nodes-delimited-v1` and
+  `sinfo -h -N -p <partition> -o '%N|%P|%a|%T|%E|%c|%m|%G|%f'`: it requires
+  the target operation entry, an explicit caller queue alias,
+  gateway-side partition intersection, and fails closed on any malformed row
+  or invalid `%E` reason. Federated accounting projections include `Cluster` (13 fields)
   and `sacct` is scoped `--clusters=<cluster>` or `--local` with row
   filtering; the time parser accepts minutes above 59 and day forms with
   post-dash hours while rejecting non-zero seconds, and protected scheduler-id
@@ -937,9 +945,10 @@ computeMCP-slurm --target rosi sacct --job-id job-example
   `test_only_estimate`, `build_manifest_v2`, `headless_jobs_v1`,
   `target_workspace_v1`, `data_mounts_v1`, `job_artifacts_v1`,
   `data_source_create_v1` and `placement_overrides_v1`; the bundle manifest
-  `bundle_revision` is 5 (revision 5 adds `placement_overrides_v1` and
-  renderer `computemcp-slurm-renderer-v3`). Deploy the gateway before bundle
-  revision 5: an old gateway rejects unknown manifest keys or operations
+  `bundle_revision` is 6 (revision 5 added `placement_overrides_v1` and
+  renderer `computemcp-slurm-renderer-v3`; revision 6 adds the closed `nodes`
+  inspection kind and `nodes-delimited-v1` parser). Deploy the gateway before
+  bundle revision 6: an old gateway rejects unknown manifest keys or operations
   fail-closed, while a new gateway treats missing capabilities as false on an
   old deployed manifest and fails
   approval of a missing source closed with `data_capability_missing` or an
@@ -957,9 +966,9 @@ computeMCP-slurm --target rosi sacct --job-id job-example
   queues fail closed on reconstruction after the rotation until drained or
   reconciled. The manifest pins
   parser version
-  `computemcp-slurm-ops-parser-v5` and per-scheduler `parser_versions`
+  `computemcp-slurm-ops-parser-v6` and per-scheduler `parser_versions`
   (including `squeue-delimited-v4`, `sacct-delimited-v3` and
-  `sinfo-delimited-v2`). Artifact list/read helper records use
+  `sinfo-delimited-v2` and `nodes-delimited-v1`). Artifact list/read helper records use
   `computemcp-slurm-artifact-list-v1` and
   `computemcp-slurm-artifact-read-v1`; paged logs keep
   `computemcp-slurm-logs-v1`. Mux honors validated `timeout_s` for every typed
@@ -1802,7 +1811,7 @@ partition.
   dirs/homes/old referenced generations, or rollback schema-3/schema-4 work to
   an incompatible parser. Deploy the new gateway before installing nested
   `limits` or preset tables; old strict parsers reject them and old readers
-  reject schema-4 records fail closed. Parser v5 requires a bundle redeploy and
+  reject schema-4 records fail closed. Parser v6 requires a bundle redeploy and
   incompatible helper output fails closed. A pending-trust adoption commits both config
   pin and record binding; revert only by reviewed config restore/reload.
   Prior frozen deployment identities lacking `container.host_home` or target

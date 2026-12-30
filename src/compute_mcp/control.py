@@ -1421,7 +1421,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--queue", default=None, metavar="QUEUE",
-        help="configured queue alias for partitions/jobs views",
+        help="configured queue alias for partitions/jobs views, required for nodes",
     )
     p.add_argument(
         "--environment", default=None, metavar="ENVIRONMENT",

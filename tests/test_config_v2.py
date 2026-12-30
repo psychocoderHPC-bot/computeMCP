@@ -3898,3 +3898,81 @@ def test_v2_loaded_stage_mappings_and_gpus_are_immutable_snapshots():
     assert target.container.gpus == ("nvidia",)
     with pytest.raises(AttributeError):
         target.container.gpus = ("amd",)
+
+
+def test_inspect_operations_accept_nodes_only_when_selected():
+    raw = _v2_raw()
+    cfg = parse_config_v2(raw)
+    assert cfg.targets["site"].slurm_policy.inspect.operations == frozenset(
+        {"partitions", "jobs", "accounting", "diagnose"}
+    )
+    raw["targets"]["site"]["slurm"]["inspect"]["operations"].append("nodes")
+    cfg_nodes = parse_config_v2(raw)
+    assert cfg_nodes.targets["site"].slurm_policy.inspect.operations == frozenset(
+        {"partitions", "jobs", "accounting", "diagnose", "nodes"}
+    )
+    raw["targets"]["site"]["slurm"]["inspect"]["operations"].append("bogus")
+    with pytest.raises(ConfigError, match="unsupported operation"):
+        parse_config_v2(raw)
+
+
+def test_inspect_operations_absent_defaults_to_all_five_and_rotates_canonically():
+    default_five = {"partitions", "jobs", "accounting", "diagnose", "nodes"}
+    raw_absent_ops = _v2_raw()
+    del raw_absent_ops["targets"]["site"]["slurm"]["inspect"]["operations"]
+    cfg_absent = parse_config_v2(raw_absent_ops)
+    assert cfg_absent.policy_snapshot.targets["site"].inspect.operations == frozenset(
+        default_five
+    )
+
+    raw_explicit_default = _v2_raw()
+    raw_explicit_default["targets"]["site"]["slurm"]["inspect"]["operations"] = [
+        "partitions",
+        "jobs",
+        "accounting",
+        "diagnose",
+        "nodes",
+    ]
+    cfg_explicit_default = parse_config_v2(raw_explicit_default)
+    assert cfg_explicit_default.policy_snapshot.targets["site"].inspect.operations == frozenset(
+        default_five
+    )
+    assert (
+        cfg_absent.policy_snapshot.revision
+        == cfg_explicit_default.policy_snapshot.revision
+    )
+
+    raw_four = _v2_raw()
+    cfg_four = parse_config_v2(raw_four)
+    assert cfg_four.policy_snapshot.targets["site"].inspect.operations == frozenset(
+        {"partitions", "jobs", "accounting", "diagnose"}
+    )
+    assert cfg_four.policy_snapshot.revision != cfg_absent.policy_snapshot.revision
+
+    # Absent inspect table keeps inspection disabled and keeps no inspect policy.
+    raw_no_table = _v2_raw()
+    del raw_no_table["targets"]["site"]["slurm"]["inspect"]
+    raw_no_table["clients"]["ci"]["access"]["site"]["queues"]["q-next"].pop(
+        "associations", None
+    )
+    cfg_no_table = parse_config_v2(raw_no_table)
+    assert cfg_no_table.policy_snapshot.targets["site"].inspect is None
+    caps = cfg_no_table.policy_snapshot.capabilities("ci", "site")
+    assert caps.inspect_operations == frozenset()
+    assert "inspect" not in caps.operations
+
+
+@pytest.mark.parametrize(
+    ("operations", "message"),
+    (
+        ([], "must not be empty"),
+        ("partitions", "must be an array"),
+        (["partitions", "partitions"], "contains duplicate"),
+        ([1], "unsupported operation"),
+    ),
+)
+def test_inspect_operations_validation_errors_preserved(operations, message):
+    raw = _v2_raw()
+    raw["targets"]["site"]["slurm"]["inspect"]["operations"] = operations
+    with pytest.raises(ConfigError, match=message):
+        parse_config_v2(raw)

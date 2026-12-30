@@ -445,6 +445,7 @@ SlurmOperation: TypeAlias = Literal[
     "diagnose",
     "discover_partitions",
     "own_associations",
+    "nodes",
 ]
 
 
@@ -472,13 +473,19 @@ class SlurmOwnAssociationsRequest(_SlurmPartitionScopedRequest):
     operation: Literal["own_associations"]
 
 
+class SlurmNodesRequest(_SlurmBaseRequest):
+    queue: str
+    operation: Literal["nodes"]
+
+
 SlurmPayload: TypeAlias = Annotated[
     SlurmPartitionsRequest
     | SlurmJobsRequest
     | SlurmAccountingRequest
     | SlurmDiagnoseRequest
     | SlurmDiscoverPartitionsRequest
-    | SlurmOwnAssociationsRequest,
+    | SlurmOwnAssociationsRequest
+    | SlurmNodesRequest,
     Field(discriminator="operation"),
 ]
 
@@ -509,7 +516,10 @@ class GatewaySlurmRequest(RootModel[SlurmPayload]):
 
     @property
     def queue(self) -> str | None:
-        if isinstance(self.root, (SlurmPartitionsRequest, SlurmJobsRequest)):
+        if isinstance(
+            self.root,
+            (SlurmPartitionsRequest, SlurmJobsRequest, SlurmNodesRequest),
+        ):
             return self.root.queue
         return None
 
@@ -834,6 +844,7 @@ __all__ = [
     "SlurmDiagnoseRequest",
     "SlurmDiscoverPartitionsRequest",
     "SlurmJobsRequest",
+    "SlurmNodesRequest",
     "SlurmOwnAssociationsRequest",
     "SlurmPartitionsRequest",
     "StopRequest",

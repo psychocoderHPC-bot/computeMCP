@@ -38,7 +38,11 @@ without running any scheduler command. `--version`, `--capabilities` and
 
 * Requests use only typed fields. `INSPECT` uses fixed `sinfo -h -N -a`
   (partition filters are applied to parsed rows client-side because Slurm
-  rejects `-a` with `-p`),
+  rejects `-a` with `-p`), while the `nodes` kind (enabled by default in the
+  default inspect policy; omit it from an explicit operations list to opt out)
+  uses scoped
+  `sinfo -h -N -p <partition> -o '%N|%P|%a|%T|%E|%c|%m|%G|%f'` and requires
+  the resolved partition filter,
   `squeue -h -o ... -u <user> --all` (optional `-j`/`-p`; hidden partitions and
   states are visible), `sacct -X -n -P -j <id> -u <user>` and `sacctmgr -n -P
   show assoc where user=<user>` templates. A validated `cluster` filter scopes
@@ -138,8 +142,9 @@ without running any scheduler command. `--version`, `--capabilities` and
   (`90`, `90:00`, `1-12` = 2160); a non-zero seconds field remains a lossy
   rejection. Protected scheduler-id row matching is exact or array/step-prefix
   on the first delimited job-id field only, so timestamps or longer unrelated
-  ids cannot over-mark malformed rows.  `sinfo-delimited-v2` and
-  `sacct-delimited-v3` cover inventory and accounting, `sacctmgr-delimited-v1`
+  ids cannot over-mark malformed rows.  `sinfo-delimited-v2` and `nodes-delimited-v1` cover inventory and
+  per-node state/reason, `sacct-delimited-v3` covers accounting,
+  `sacctmgr-delimited-v1`
   covers association inventory and `sbatch-delimited-v1` covers submission
   acknowledgment parsing.  Job state normalization maps leading tokens,
   strips trailing `+`/` by <uid>`/parentheses and `CANCELED` to `CANCELLED`,
@@ -151,7 +156,7 @@ without running any scheduler command. `--version`, `--capabilities` and
   binding rows include `Cluster`) and normalize timestamps with explicit
   `Z`/offsets or numeric epochs to canonical UTC ISO with preserved fractional
   precision; missing/unparseable times remain null. Parser version strings are
-  pinned in `bundle-manifest.json` (`computemcp-slurm-ops-parser-v5` overall,
+  pinned in `bundle-manifest.json` (`computemcp-slurm-ops-parser-v6` overall,
   with `squeue-binding-v4`, `sacct-binding-v4`, and accounting
   `sacct-delimited-v3`).
 * `sinfo -N` inventory parsing and association rows:
@@ -178,7 +183,10 @@ without running any scheduler command. `--version`, `--capabilities` and
     `unlimited`, `infinite` and `-1` `MaxNodes` values to `max_nodes = null`
     with `max_nodes_unlimited = true`.
   Parser version strings remain `sinfo-delimited-v2` and
-  `sacctmgr-delimited-v1`.
+  `sacctmgr-delimited-v1`; `nodes` uses `nodes-delimited-v1` with fixed
+  `sinfo -h -N -p <partition> -o '%N|%P|%a|%T|%E|%c|%m|%G|%f'`, rejects
+  delimiter/control/bidi/overlong `%E` reasons, null-normalizes empty/`none`/
+  `(null)`/`n/a`, and fails closed on any malformed row (no partial page).
 * `OBSERVE` with a known scheduler id treats only squeue's bounded single-id
   invalid-job response as a purged job and performs bounded own-user `sacct`
   accounting lookup; controller outage (`scheduler_unavailable`), permission
@@ -270,7 +278,7 @@ without running any scheduler command. `--version`, `--capabilities` and
   action.
 * `bundle-manifest.json` pins the renderer revision
   (`computemcp-slurm-renderer-v3`), `inspect_kinds` and parser version
-  (`computemcp-slurm-ops-parser-v5`) consumed by the gateway, plus
+  (`computemcp-slurm-ops-parser-v6`) consumed by the gateway, plus
   `parser_versions`. The mux honors validated `timeout_s` for every typed
   operation and uses the 900 s provision default when managed lifecycle
   requests, including `OBSERVE` and `CANCEL`, omit it; one-query operations
@@ -281,7 +289,7 @@ without running any scheduler command. `--version`, `--capabilities` and
   `data_source_create_v1` and `placement_overrides_v1` advertise
   optional helper behavior, and `inspect_kinds` lists the exact advertised
   inspection kinds;
-  `bundle_revision` is `5`, while `helper_protocol` and
+  `bundle_revision` is `6`, while `helper_protocol` and
   `min_helper_protocol` stay `1` for the typed helper JSON contract; mux protocol is `3` with minimum `3`, so
   older mux protocol-2/helper peers fail closed
   (`unsupported_protocol`/`unsupported_capability`) with no legacy fallback.
@@ -291,10 +299,11 @@ without running any scheduler command. `--version`, `--capabilities` and
   or mismatched instead of falling back; an explicit `inspect_kinds` list is
   authoritative (generic `INSPECT` never widens it and an empty list fails
   closed); `--capabilities` is an operator diagnostic, not a gateway runtime
-  probe.  `bundle_revision` 5 adds `placement_overrides_v1` and renderer
+  probe. Revision 5 added `placement_overrides_v1` and renderer
   `computemcp-slurm-renderer-v3` on top of revision 4's
-  `data_source_create_v1`/`DATA_CREATE_SOURCE`; deploy the gateway before
-  bundle revision 5 because an old gateway rejects unknown manifest keys or
+  `data_source_create_v1`/`DATA_CREATE_SOURCE`; revision 6 adds the closed
+  `nodes` inspection kind and parser `nodes-delimited-v1`; deploy the gateway before
+  bundle revision 6 because an old gateway rejects unknown manifest keys or
   operations fail-closed. A new gateway reading an old deployed manifest treats
   `data_source_create_v1`/`placement_overrides_v1` as false (and an old
   renderer mismatch fails closed) and fails missing-source approval or

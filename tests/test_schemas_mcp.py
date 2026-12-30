@@ -78,6 +78,7 @@ from compute_mcp.schemas.mcp import (
     SlurmDiagnoseRequest,
     SlurmDiscoverPartitionsRequest,
     SlurmJobsRequest,
+    SlurmNodesRequest,
     SlurmOwnAssociationsRequest,
     SlurmPartitionsRequest,
     SlurmRequest,
@@ -210,6 +211,7 @@ ROOT_VARIANTS: list[type[BaseModel]] = [
     SlurmDiagnoseRequest,
     SlurmDiscoverPartitionsRequest,
     SlurmOwnAssociationsRequest,
+    SlurmNodesRequest,
 ]
 
 
@@ -802,6 +804,7 @@ def test_slurm_operation_discriminated_union() -> None:
         {"target": "rosi", "operation": "diagnose", "job_id": "J7"},
         {"target": "rosi", "operation": "discover_partitions", "partition": "gpu"},
         {"target": "rosi", "operation": "own_associations", "partition": "gpu"},
+        {"target": "rosi", "operation": "nodes", "queue": "short"},
     )
     for payload in payloads:
         parsed = SlurmRequest.model_validate(payload)
@@ -832,6 +835,10 @@ def test_slurm_operation_discriminated_union() -> None:
         {"target": "rosi", "operation": "diagnose", "queue": "short"},
         {"target": "rosi", "operation": "discover_partitions", "queue": "short"},
         {"target": "rosi", "operation": "own_associations", "job_id": "J7"},
+        {"target": "rosi", "operation": "nodes", "queue": "short", "partition": "gpu"},
+        {"target": "rosi", "operation": "nodes", "queue": "short", "job_id": "J7"},
+        {"target": "rosi", "operation": "nodes"},
+        {"target": "rosi", "operation": "nodes", "queue": None},
         {"target": "rosi", "operation": "partitions", "raw": True},
     ):
         _invalid(SlurmRequest, payload)
@@ -1172,6 +1179,7 @@ def test_wire_field_names_and_closed_json_schemas() -> None:
         "diagnose",
         "discover_partitions",
         "own_associations",
+        "nodes",
     ]
 
     start_schema = _schema(JobStartRequest)

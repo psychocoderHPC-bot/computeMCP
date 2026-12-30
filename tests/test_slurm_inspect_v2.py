@@ -408,6 +408,27 @@ def node_record(partition, node=None, **overrides):
     return row
 
 
+def nodes_row(partition, node=None, **overrides):
+    row = {
+        "partition": partition,
+        "node": node or f"{partition}-n1",
+        "state": "idle",
+        "state_flags": [],
+        "unavailable": False,
+        "reason": None,
+        "cpus": 48,
+        "memory_mib": 300000,
+        "gres": "",
+        "gpus": [],
+        "gpu_count": 0,
+        "features": [],
+        "partition_state": "up",
+        "partition_unavailable": False,
+    }
+    row.update(overrides)
+    return row
+
+
 def job_row(scheduler_id="500", **overrides):
     state = overrides.get("state", "PENDING")
     row = {
@@ -4341,3 +4362,412 @@ async def test_two_queue_multi_target_grants_union_no_cross_leak_and_association
         )
     assert hidden_principal.value.code == "not_found"
     assert len(transport.calls) == calls
+
+
+# ---------------------------------------------------------------------------
+# B1: closed queue-scoped per-node inspection
+# ---------------------------------------------------------------------------
+
+
+def _raw_with_nodes():
+    raw = base_v2_raw()
+    raw["targets"]["rosi"]["slurm"]["inspect"]["operations"].append("nodes")
+    return raw
+
+
+async def test_nodes_operation_default_enabled_when_operations_omitted(tmp_path):
+    raw = base_v2_raw()
+    del raw["targets"]["rosi"]["slurm"]["inspect"]["operations"]
+    snap = snapshot_for(raw)
+    caps = snap.capabilities("alpaka", "rosi")
+    assert "nodes" in caps.inspect_operations
+    clock = FakeClock()
+    transport = StubTransport(
+        lambda target, request: result([nodes_row("gpu-v100-int", "n1")])
+    )
+    env = make_service(
+        tmp_path / "default-enabled",
+        snapshot=snap,
+        transport=transport,
+    )
+    page = await env.service.inspect(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "nodes",
+        queue="q-v100",
+        now=clock.now(),
+    )
+    assert page.unavailable is False
+    assert [row["node"] for row in page.rows] == ["n1"]
+
+
+async def test_old_helper_without_nodes_fails_nodes_only(tmp_path):
+    raw = _raw_with_nodes()
+    snap = snapshot_for(raw)
+    clock = FakeClock()
+
+    class OldHelperTransport(StubTransport):
+        def capabilities(self, target):
+            return {
+                "available": True,
+                "stdout_stderr_separated": True,
+                "operations": ["INSPECT"],
+                "inspect_kinds": ["partitions"],
+                "parser_versions": {"sinfo": "sinfo-delimited-v2"},
+            }
+
+        async def inspect(self, target, request):
+            self.calls.append(SimpleNamespace(target=target, request=request))
+            return result([], parser_version="sinfo-delimited-v2")
+
+    transport = OldHelperTransport()
+    env = make_service(
+        tmp_path / "old-helper",
+        snapshot=snap,
+        transport=transport,
+    )
+    denied = await env.service.inspect(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "nodes",
+        queue="q-v100",
+        now=clock.now(),
+    )
+    assert denied.unavailable is True
+    assert denied.rows == ()
+    assert transport.calls == []
+    allowed = await env.service.inspect(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "partitions",
+        queue="q-v100",
+        now=clock.now(),
+    )
+    assert allowed.unavailable is False
+    assert transport.calls
+
+
+async def test_nodes_operation_requires_target_enable_and_authorized_queue(
+    tmp_path,
+):
+    clock = FakeClock()
+    # Default v2 config does not enable nodes: target inspection is closed.
+    snap_default = snapshot_for()
+    transport_default = StubTransport(
+        lambda target, request: result([nodes_row("gpu-v100-int", "n1")])
+    )
+    env_default = make_service(
+        tmp_path / "default",
+        snapshot=snap_default,
+        transport=transport_default,
+    )
+    with pytest.raises(PolicyError) as disabled:
+        await env_default.service.inspect(
+            env_default.snapshot,
+            "alpaka",
+            "rosi",
+            "nodes",
+            queue="q-v100",
+            now=clock.now(),
+        )
+    assert disabled.value.code == "operation_denied"
+    assert transport_default.calls == []
+
+    raw = _raw_with_nodes()
+    snap = snapshot_for(raw)
+    rows = [
+        nodes_row(
+            "gpu-v100-int",
+            "n2",
+            state="mixed",
+            state_flags=["drain"],
+            unavailable=True,
+            reason="Incorrect node config",
+            gres="(null)",
+        ),
+        nodes_row("gpu-v100-int", "n1", reason=None),
+        # Decoys from a hidden partition and another queue's partition.
+        nodes_row("hidden-part", "secret01", reason="secret reason"),
+        nodes_row("gpu-h100", "gh001", reason="other queue reason"),
+    ]
+    transport = StubTransport(lambda target, request: result(rows))
+    env = make_service(tmp_path / "enabled", snapshot=snap, transport=transport)
+    page = await env.service.inspect(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "nodes",
+        queue="q-v100",
+        now=clock.now(),
+    )
+    assert page.unavailable is False
+    assert page.operation == "nodes"
+    assert page.stale is False
+    assert [row["node"] for row in page.rows] == ["n1", "n2"]
+    assert all(row["partition"] == "gpu-v100-int" for row in page.rows)
+    assert all(row["queues"] == ["q-v100"] for row in page.rows)
+    first = page.rows[0]
+    assert first["reason"] is None
+    assert first["state"] == "idle"
+    second = page.rows[1]
+    assert second["reason"] == "Incorrect node config"
+    assert second["state"] == "mixed"
+    assert second["state_flags"] == ["drain"]
+    assert second["unavailable"] is True
+    assert second["gres"] == ""
+    assert set(page.selection["queues"]) == {"q-v100"}
+    call = transport.calls[0]
+    assert call.request.kind == "nodes"
+    assert call.request.filters.partition == "gpu-v100-int"
+    assert call.request.filters.queue == "q-v100"
+    assert call.request.filters.cluster is None
+    dumped = json.dumps(page.to_dict(), sort_keys=True)
+    for hidden in ("hidden-part", "secret01", "gpu-h100", "gh001", "other queue reason"):
+        assert hidden not in dumped
+
+    # Explicit queue selector is mandatory and must be caller-authorized.
+    calls = len(transport.calls)
+    with pytest.raises(PolicyError) as missing_queue:
+        await env.service.inspect(
+            env.snapshot, "alpaka", "rosi", "nodes", now=clock.now()
+        )
+    assert missing_queue.value.code == "invalid_request"
+    for principal, queue in (
+        ("restricted", "q-h100"),
+        ("restricted", "no-such-queue"),
+        ("cpuonly", "q-v100"),
+    ):
+        with pytest.raises(PolicyError) as hidden:
+            await env.service.inspect(
+                env.snapshot,
+                principal,
+                "rosi",
+                "nodes",
+                queue=queue,
+                now=clock.now(),
+            )
+        assert hidden.value.code == "not_found"
+    assert len(transport.calls) == calls
+
+
+async def test_nodes_rejects_filter_combination_and_fails_closed_on_rows(
+    tmp_path,
+):
+    raw = _raw_with_nodes()
+    snap = snapshot_for(raw)
+    clock = FakeClock()
+    valid = nodes_row("gpu-v100-int", "n1")
+    invalid_records = (
+        [valid, {**nodes_row("gpu-v100-int", "n2"), "extra": 1}],
+        [{k: v for k, v in valid.items() if k != "reason"}],
+        [valid, nodes_row("gpu-v100-int", "n2", reason="bad|reason")],
+        [valid, nodes_row("gpu-v100-int", "n2", reason="R" * 129)],
+        [valid, nodes_row("gpu-v100-int", "n2", reason="bad\treason")],
+        [valid, nodes_row("gpu-v100-int", "n2", reason="bad\u202ereason")],
+        [valid, nodes_row("gpu-v100-int", "n2", reason="bad\u009breason")],
+        [valid, nodes_row("gpu-v100-int", "n2", reason="bad;reason")],
+        [valid, nodes_row("gpu-v100-int", "n1", state="mixed")],
+        [valid, nodes_row("gpu-v100-int", "n2", gpu_count=1)],
+    )
+    for index, records in enumerate(invalid_records):
+        env = make_service(
+            tmp_path / f"invalid-{index}",
+            snapshot=snap,
+            transport=StubTransport(lambda t, r, records=records: result(records)),
+        )
+        page = await env.service.inspect(
+            env.snapshot,
+            "alpaka",
+            "rosi",
+            "nodes",
+            queue="q-v100",
+            now=clock.now(),
+        )
+        assert page.unavailable is True, (index, page)
+        assert page.rows == ()
+        assert page.next_cursor is None
+
+    # Gateway null-normalizes the four documented reason tokens.
+    normalized = [
+        nodes_row("gpu-v100-int", f"n{index}", reason=token)
+        for index, token in enumerate(("", "none", "(null)", "n/a"), 1)
+    ]
+    env = make_service(
+        tmp_path / "normalize",
+        snapshot=snap,
+        transport=StubTransport(lambda t, r: result(normalized)),
+    )
+    page = await env.service.inspect(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "nodes",
+        queue="q-v100",
+        now=clock.now(),
+    )
+    assert page.unavailable is False
+    assert [row["reason"] for row in page.rows] == [None, None, None, None]
+
+    # Filter combinations are rejected locally.
+    for kwargs in (
+        {"partition": "gpu-v100-int"},
+        {"job_id": "job-1"},
+    ):
+        with pytest.raises(PolicyError) as bad_filter:
+            await env.service.inspect(
+                env.snapshot,
+                "alpaka",
+                "rosi",
+                "nodes",
+                queue="q-v100",
+                now=clock.now(),
+                **kwargs,
+            )
+        assert bad_filter.value.code == "invalid_request"
+
+
+async def test_nodes_advertised_kind_and_parser_mismatch_fail_closed(tmp_path):
+    raw = _raw_with_nodes()
+    snap = snapshot_for(raw)
+    clock = FakeClock()
+    row = nodes_row("gpu-v100-int", "n1")
+    cases = (
+        # Old helper advertised no nodes kind.
+        {
+            "available": True,
+            "stdout_stderr_separated": True,
+            "operations": ["INSPECT"],
+            "inspect_kinds": ["partitions"],
+            "parser_versions": {"sinfo": "sinfo-delimited-v2"},
+        },
+        # Kind advertised but parser key missing.
+        {
+            "available": True,
+            "stdout_stderr_separated": True,
+            "operations": ["INSPECT"],
+            "inspect_kinds": ["nodes"],
+            "parser_versions": {"sinfo": "sinfo-delimited-v2"},
+        },
+        # Wrong parser identity for the nodes parser key.
+        {
+            "available": True,
+            "stdout_stderr_separated": True,
+            "operations": ["INSPECT"],
+            "inspect_kinds": ["nodes"],
+            "parser_versions": {"nodes": "nodes-delimited-v0"},
+        },
+    )
+
+    for index, caps in enumerate(cases):
+        class CapsTransport(StubTransport):
+            def __init__(self, caps):
+                super().__init__(lambda t, r: result([row]))
+                self.caps = caps
+
+            def capabilities(self, target):
+                return self.caps
+
+        transport = CapsTransport(caps)
+        env = make_service(
+            tmp_path / f"caps-{index}",
+            snapshot=snap,
+            transport=transport,
+        )
+        page = await env.service.inspect(
+            env.snapshot,
+            "alpaka",
+            "rosi",
+            "nodes",
+            queue="q-v100",
+            now=clock.now(),
+        )
+        assert page.unavailable is True, (index, page)
+        assert page.rows == ()
+
+    class GoodCapsTransport(StubTransport):
+        def capabilities(self, target):
+            return {
+                "available": True,
+                "stdout_stderr_separated": True,
+                "operations": ["INSPECT"],
+                "inspect_kinds": ["nodes"],
+                "parser_versions": {"nodes": "nodes-delimited-v1"},
+            }
+
+        async def inspect(self, target, request):
+            self.calls.append(SimpleNamespace(target=target, request=request))
+            return result([row], parser_version="nodes-delimited-v1")
+
+    good = GoodCapsTransport()
+    env = make_service(
+        tmp_path / "caps-good",
+        snapshot=snap,
+        transport=good,
+    )
+    allowed = await env.service.inspect(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "nodes",
+        queue="q-v100",
+        now=clock.now(),
+    )
+    assert allowed.unavailable is False
+    assert [r["node"] for r in allowed.rows] == ["n1"]
+
+
+async def test_nodes_pagination_is_bounded_and_ordered(tmp_path):
+    raw = _raw_with_nodes()
+    raw["pagination"] = {
+        "default": 1,
+        "max": 1,
+        "cursor-ttl-seconds": 600,
+        "cursor-max-offset": 10,
+    }
+    snap = snapshot_for(raw)
+    rows = [
+        nodes_row("gpu-v100-int", "n3"),
+        nodes_row("gpu-v100-int", "n1"),
+        nodes_row("gpu-v100-int", "n2"),
+    ]
+    env = make_service(
+        tmp_path,
+        snapshot=snap,
+        transport=StubTransport(lambda t, r: result(rows)),
+    )
+    clock = FakeClock()
+    first = await env.service.inspect(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "nodes",
+        queue="q-v100",
+        now=clock.now(),
+    )
+    assert [row["node"] for row in first.rows] == ["n1"]
+    assert first.next_cursor is not None
+    second = await env.service.inspect(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "nodes",
+        queue="q-v100",
+        cursor=first.next_cursor,
+        now=clock.now(),
+    )
+    assert [row["node"] for row in second.rows] == ["n2"]
+    assert second.next_cursor is not None
+    third = await env.service.inspect(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "nodes",
+        queue="q-v100",
+        cursor=second.next_cursor,
+        now=clock.now(),
+    )
+    assert [row["node"] for row in third.rows] == ["n3"]
+    assert third.next_cursor is None

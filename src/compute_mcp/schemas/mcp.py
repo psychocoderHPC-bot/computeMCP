@@ -1453,7 +1453,7 @@ class _SlurmPartitionScopedRequest(_SlurmBaseRequest):
 
 _SLURM_OPERATION_DESCRIPTION = (
     "Closed read-only Slurm inspection operation: partitions, jobs, "
-    "accounting, diagnose, discover_partitions or own_associations."
+    "accounting, diagnose, discover_partitions, own_associations or nodes."
 )
 
 
@@ -1493,13 +1493,23 @@ class SlurmOwnAssociationsRequest(_SlurmPartitionScopedRequest):
     )
 
 
+class SlurmNodesRequest(_SlurmBaseRequest):
+    queue: NonEmptyStr = Field(
+        description="Configured queue alias selector (required for nodes)."
+    )
+    operation: Literal["nodes"] = Field(
+        description=_SLURM_OPERATION_DESCRIPTION
+    )
+
+
 SlurmPayload: TypeAlias = Annotated[
     SlurmPartitionsRequest
     | SlurmJobsRequest
     | SlurmAccountingRequest
     | SlurmDiagnoseRequest
     | SlurmDiscoverPartitionsRequest
-    | SlurmOwnAssociationsRequest,
+    | SlurmOwnAssociationsRequest
+    | SlurmNodesRequest,
     Field(discriminator="operation"),
 ]
 
@@ -1537,6 +1547,7 @@ class SlurmRequest(RootModel[SlurmPayload]):
                 SlurmDiagnoseRequest,
                 SlurmDiscoverPartitionsRequest,
                 SlurmOwnAssociationsRequest,
+                SlurmNodesRequest,
             ),
             by_alias=by_alias,
         )
@@ -1553,6 +1564,7 @@ class SlurmRequest(RootModel[SlurmPayload]):
         "diagnose",
         "discover_partitions",
         "own_associations",
+        "nodes",
     ]:
         return self.root.operation
 
@@ -1567,7 +1579,8 @@ class SlurmRequest(RootModel[SlurmPayload]):
     @property
     def queue(self) -> str | None:
         if isinstance(
-            self.root, (SlurmPartitionsRequest, SlurmJobsRequest)
+            self.root,
+            (SlurmPartitionsRequest, SlurmJobsRequest, SlurmNodesRequest),
         ):
             return self.root.queue
         return None
@@ -2289,6 +2302,7 @@ __all__ = [
     "SlurmDiagnoseRequest",
     "SlurmDiscoverPartitionsRequest",
     "SlurmJobsRequest",
+    "SlurmNodesRequest",
     "SlurmOwnAssociationsRequest",
     "SlurmPartitionsRequest",
     "SlurmRequest",

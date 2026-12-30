@@ -2100,6 +2100,7 @@ def build_server(client: GatewayClient) -> MCPServer:
             "diagnose",
             "discover_partitions",
             "own_associations",
+            "nodes",
         ],
         queue: str | None = None,
         environment: str | None = None,
@@ -2129,7 +2130,13 @@ def build_server(client: GatewayClient) -> MCPServer:
           - `own_associations`: authorized own billing associations for a
             physical `partition` when the operator granted
             `own-associations`; optional `partition` filter (not a queue
-            alias).
+            alias);
+          - `nodes`: per-node scheduler state and sanitized `%E` reason for
+            one authorized configured `queue` alias (queue is required);
+            rows outside the authorized partition are omitted while
+            node-level visibility remains site-controlled by Slurm
+            filtering/`PrivateData`; malformed rows fail closed; no
+            `partition` or `job_id` filter.
 
         Optional `environment` filters v2 inventory/accounting views to one
         permitted queue-local environment; hidden names are not disclosed.

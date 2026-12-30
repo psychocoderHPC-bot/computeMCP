@@ -119,10 +119,11 @@ INSPECT_OPERATIONS: tuple[str, ...] = (
     "diagnose",
     "discover_partitions",
     "own_associations",
+    "nodes",
 )
 
 _INSPECT_POLICY_OPERATIONS = frozenset(
-    {"partitions", "jobs", "accounting", "diagnose"}
+    {"partitions", "jobs", "accounting", "diagnose", "nodes"}
 )
 #: Operations that may serve an expired cache entry (stale=True) up to the
 #: maximum stale display age when the refresh fails.  Accounting, diagnose and
@@ -196,6 +197,24 @@ _PARTITION_KEYS = frozenset(
         "partition_time_limit_minutes",
         "partition_time_limit_unlimited",
         "partition_node_count",
+    }
+)
+_NODE_KEYS = frozenset(
+    {
+        "partition",
+        "node",
+        "state",
+        "state_flags",
+        "unavailable",
+        "reason",
+        "cpus",
+        "memory_mib",
+        "gres",
+        "gpus",
+        "gpu_count",
+        "features",
+        "partition_state",
+        "partition_unavailable",
     }
 )
 _JOB_KEYS = frozenset(
@@ -1514,6 +1533,163 @@ class _NodeRow:
         return self.hardware_key() + (tuple(sorted(self.features)),)
 
 
+@dataclass(frozen=True)
+class _NodeInventoryRow:
+    partition: str
+    node: str
+    state: str
+    state_flags: tuple[str, ...]
+    unavailable: bool
+    reason: str | None
+    cpus: int
+    memory_mib: int | None
+    gres: str
+    gpus: tuple[_GpuEntry, ...]
+    gpu_count: int
+    features: tuple[str, ...]
+    partition_state: str
+    partition_unavailable: bool
+
+
+def _validate_node_reason(raw: object) -> str | None:
+    """Validate one node ``%E`` reason with the shared helper rule."""
+    if raw is None:
+        return None
+    value = _clean_str(
+        raw,
+        field="reason",
+        max_len=128,
+        allow_none=True,
+        allow_empty=True,
+    )
+    if value is None:
+        return None
+    text = value.strip()
+    if not text or text.lower() in ("none", "(null)", "n/a"):
+        return None
+    if not _REASON_RE.match(text):
+        raise _ProjectionError("invalid node reason")
+    return text
+
+
+def _validate_node_records(
+    records: Sequence[Mapping[str, object]],
+) -> tuple[_NodeInventoryRow, ...]:
+    normalized: list[_NodeInventoryRow] = []
+    seen: dict[tuple[str, str], _NodeInventoryRow] = {}
+    for raw in records:
+        _require_keys(raw, _NODE_KEYS, "nodes")
+        partition = _clean_partition_field(
+            raw.get("partition"), field="partition"
+        )
+        assert partition is not None
+        if "," in partition:
+            raise _ProjectionError("invalid node partition")
+        node = _clean_str(raw.get("node"), field="node", max_len=256)
+        assert node is not None
+        if not _SAFE_WORD_RE.match(node):
+            raise _ProjectionError("invalid node name")
+        state = _clean_str(raw.get("state"), field="state", max_len=64)
+        assert state is not None
+        flags_raw = raw.get("state_flags")
+        if not isinstance(flags_raw, (list, tuple)):
+            raise _ProjectionError("state_flags must be a list")
+        if len(flags_raw) > 32:
+            raise _ProjectionError("too many state flags")
+        flags: list[str] = []
+        for entry in flags_raw:
+            text = _clean_str(entry, field="state_flag", max_len=64)
+            assert text is not None
+            if not _SAFE_WORD_RE.match(text):
+                raise _ProjectionError("invalid state flag")
+            flags.append(text)
+        unavailable = _clean_bool(raw.get("unavailable"), field="unavailable")
+        reason = _validate_node_reason(raw.get("reason"))
+        cpus = _clean_int(raw.get("cpus"), field="cpus", minimum=1)
+        assert cpus is not None
+        memory_mib = _clean_int(
+            raw.get("memory_mib"),
+            field="memory_mib",
+            minimum=0,
+            allow_none=True,
+        )
+        gres_value = _clean_str(
+            raw.get("gres"), field="gres", max_len=256, allow_empty=True
+        )
+        assert gres_value is not None
+        if gres_value.strip().lower() in ("", "(null)", "n/a", "none"):
+            gres_value = ""
+        gpus_raw = raw.get("gpus")
+        if not isinstance(gpus_raw, (list, tuple)):
+            raise _ProjectionError("gpus must be a list")
+        if len(gpus_raw) > 64:
+            raise _ProjectionError("too many gpu entries")
+        gpus: list[_GpuEntry] = []
+        for entry in gpus_raw:
+            if not isinstance(entry, Mapping):
+                raise _ProjectionError("gpu entry must be an object")
+            _require_keys(entry, _GPU_ENTRY_KEYS, "gpu")
+            gtype = entry.get("type")
+            if gtype is not None:
+                if not isinstance(gtype, str) or not _IDENT_RE.match(gtype):
+                    raise _ProjectionError("invalid gpu type")
+            gcount = _clean_int(
+                entry.get("count"), field="gpu count", minimum=1
+            )
+            assert gcount is not None
+            gpus.append(_GpuEntry(type=gtype, count=gcount))
+        gpu_count = _clean_int(
+            raw.get("gpu_count"), field="gpu_count", minimum=0
+        )
+        assert gpu_count is not None
+        if gpu_count != sum(entry.count for entry in gpus):
+            raise _ProjectionError("gpu_count does not match gpus")
+        features_raw = raw.get("features")
+        if not isinstance(features_raw, (list, tuple)):
+            raise _ProjectionError("features must be a list")
+        if len(features_raw) > 128:
+            raise _ProjectionError("too many features")
+        features: list[str] = []
+        for entry in features_raw:
+            text = _clean_str(entry, field="feature", max_len=256)
+            assert text is not None
+            if not _FEATURE_RE.match(text):
+                raise _ProjectionError("invalid feature")
+            features.append(text)
+        partition_state = _clean_str(
+            raw.get("partition_state"), field="partition_state", max_len=64
+        )
+        assert partition_state is not None
+        partition_unavailable = _clean_bool(
+            raw.get("partition_unavailable"), field="partition_unavailable"
+        )
+        row = _NodeInventoryRow(
+            partition=partition,
+            node=node,
+            state=state,
+            state_flags=tuple(flags),
+            unavailable=unavailable,
+            reason=reason,
+            cpus=cpus,
+            memory_mib=memory_mib,
+            gres=gres_value,
+            gpus=tuple(gpus),
+            gpu_count=gpu_count,
+            features=tuple(features),
+            partition_state=partition_state,
+            partition_unavailable=partition_unavailable,
+        )
+        key = (partition, node)
+        previous = seen.get(key)
+        if previous is not None:
+            if previous != row:
+                raise _ProjectionError("conflicting duplicate node row")
+            continue
+        seen[key] = row
+        normalized.append(row)
+    return tuple(normalized)
+
+
 def _validate_partition_records(
     records: Sequence[Mapping[str, object]],
 ) -> tuple[_NodeRow, ...]:
@@ -2470,6 +2646,7 @@ _VALID_REMOTE_STATUSES = frozenset(
 _INSPECT_PARSER_KEYS = {
     "partitions": "sinfo",
     "discover_partitions": "sinfo",
+    "nodes": "nodes",
     "jobs": "squeue",
     "diagnose": "squeue",
     "accounting": "sacct",
@@ -3511,6 +3688,12 @@ class SlurmInspectionService:
             if job_id is not None:
                 raise _invalid("job_id filter is not allowed for this operation")
             return self._prepare_partitions(context, queue=queue)
+        if operation == "nodes":
+            if partition is not None:
+                raise _invalid("partition filter is not allowed for this operation")
+            if job_id is not None:
+                raise _invalid("job_id filter is not allowed for this operation")
+            return self._prepare_nodes(context, queue=queue)
         if operation == "jobs":
             if partition is not None:
                 raise _invalid("partition filter is not allowed for this operation")
@@ -3680,6 +3863,127 @@ class SlurmInspectionService:
             route_key=route_key,
             operation="partitions",
             helper_kind="partitions",
+            filters=filters,
+            cache_extra=cache_extra,
+            timeout_s=timeout,
+            max_output_bytes=max_output,
+            cache_seconds=cache_seconds,
+            project=project,
+            selection=selection,
+        )
+
+    def _prepare_nodes(
+        self, context: dict[str, object], *, queue: object
+    ) -> _PreparedOperation:
+        snapshot: PolicySnapshot = context["snapshot"]  # type: ignore[assignment]
+        principal: str = context["principal"]  # type: ignore[assignment]
+        target: str = context["target"]  # type: ignore[assignment]
+        target_config: TargetConfig = context["target_config"]  # type: ignore[assignment]
+        target_policy: TargetSlurmPolicy = context["target_policy"]  # type: ignore[assignment]
+        client_policy: ClientSlurmPolicy = context["client_policy"]  # type: ignore[assignment]
+        route_key: str = context["route_key"]  # type: ignore[assignment]
+        _require_inspect_operation(target_policy, "nodes")
+        if queue is None:
+            raise _invalid("queue filter is required for nodes")
+        v2 = _v2_slurm(snapshot, target_policy)
+        env_filter: str | None = context.get("environment")  # type: ignore[assignment]
+        (
+            queue_name,
+            selected,
+            rpc_partition,
+            queue_map,
+            scoped_aliases,
+        ) = self._standard_queue_scope(context, queue)
+        if (
+            queue_name is None
+            or selected is None
+            or rpc_partition is None
+        ):
+            raise _not_found()
+        selection = (
+            _v2_selection(
+                context, env_filter, queue_name, scoped_aliases
+            )
+            if v2
+            else None
+        )
+        allowed_partitions = frozenset(selected)
+        filters = _filters(
+            partition=rpc_partition,
+            queue=queue_name,
+            # Like partitions, avoid sinfo --clusters accounting-storage open.
+            cluster=None,
+        )
+        timeout, max_output, cache_seconds = _inspect_policy_values(
+            target_policy
+        )
+
+        def project(
+            records: tuple[Mapping[str, object], ...], observed_at: str
+        ) -> _ProjectionResult:
+            node_rows = _validate_node_records(records)
+            output: list[dict[str, object]] = []
+            for row in node_rows:
+                # Hidden/unauthorized partition rows are omitted server-side.
+                if row.partition not in allowed_partitions:
+                    continue
+                gpus_sorted = sorted(
+                    row.gpus,
+                    key=lambda entry: (
+                        entry.type is not None,
+                        entry.type or "",
+                        entry.count,
+                    ),
+                )
+                output.append(
+                    {
+                        "node": row.node,
+                        "partition": row.partition,
+                        "queues": sorted(queue_map.get(row.partition, ())),
+                        "state": row.state,
+                        "state_flags": list(row.state_flags),
+                        "unavailable": (
+                            row.unavailable or row.partition_unavailable
+                        ),
+                        "reason": row.reason,
+                        "cpus": row.cpus,
+                        "memory_mib": row.memory_mib,
+                        "gres": row.gres,
+                        "gpus": [
+                            {"type": entry.type, "count": entry.count}
+                            for entry in gpus_sorted
+                        ],
+                        "gpu_count": row.gpu_count,
+                        "features": sorted(row.features),
+                        "partition_state": row.partition_state,
+                        "partition_unavailable": row.partition_unavailable,
+                    }
+                )
+            output.sort(
+                key=lambda item: (
+                    str(item["partition"]),
+                    str(item["node"]),
+                )
+            )
+            return _ProjectionResult(tuple(output))
+
+        cache_extra: tuple[object, ...] = (
+            sorted(allowed_partitions),
+            queue_name,
+        )
+        if v2:
+            cache_extra += (
+                env_filter,
+                sorted(scoped_aliases),
+            )
+        return self._build_prepared(
+            snapshot=snapshot,
+            principal=principal,
+            target=target,
+            target_policy=target_policy,
+            route_key=route_key,
+            operation="nodes",
+            helper_kind="nodes",
             filters=filters,
             cache_extra=cache_extra,
             timeout_s=timeout,

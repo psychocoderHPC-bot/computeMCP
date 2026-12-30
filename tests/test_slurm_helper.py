@@ -699,7 +699,9 @@ def test_helper_version_capabilities_and_help():
     assert payload["test_only_estimate"] is True
     assert payload["job_artifacts_v1"] is True
     assert payload["data_source_create_v1"] is True
-    assert payload["parser_version"] == "computemcp-slurm-ops-parser-v5"
+    assert payload["parser_version"] == "computemcp-slurm-ops-parser-v6"
+    assert "nodes" in payload["inspect_kinds"]
+    assert payload["parser_versions"]["nodes"] == "nodes-delimited-v1"
     assert payload["parser_versions"]["squeue"] == "squeue-delimited-v4"
     assert payload["parser_versions"]["sacct_binding"] == "sacct-binding-v4"
     assert payload["parser_versions"]["squeue_binding"] == "squeue-binding-v4"
@@ -4600,10 +4602,11 @@ def test_bundle_manifest_matches_helper_capabilities_and_files():
     assert payload["inspect_kinds"] == manifest["inspect_kinds"]
     assert payload["parser_version"] == manifest["parser_version"]
     assert payload["parser_versions"] == manifest["parser_versions"]
-    assert manifest["bundle_revision"] == 5
+    assert manifest["bundle_revision"] == 6
     assert manifest["job_artifacts_v1"] is True
     assert manifest["data_source_create_v1"] is True
     assert manifest["remote_costs"]["OBSERVE"] == 1
+    assert manifest["remote_costs"]["nodes"] == 1
     assert manifest["remote_costs"]["DATA_CREATE_SOURCE"] == 0
     assert payload["job_name_binding_v1"] == manifest["job_name_binding_v1"]
     assert payload["stdout_stderr_separated"] == manifest["stdout_stderr_separated"]
@@ -4997,6 +5000,142 @@ def test_sinfo_allocated_plus_row_isolation_and_partition_node_counts(
         module.parse_sinfo_rows(
             valid + "n1|gpu|up|01:00:00|1|mixed|96|256000||\n"
         )
+
+
+NODES_OUTPUT = (
+    "gpu-node1|gpu-long*|up|idle|None|96|256000|gpu:a100:4|gpu,volta\n"
+    "gpu-node2|gpu-long|up|mixed+drain|(Incorrect node config)|96|256000|(null)|\n"
+    "gpu-node3|gpu-long|up|down*|n/a|96|256000||\n"
+)
+
+
+def test_inspect_nodes_uses_scoped_fixed_sinfo_and_projects_reason(scheduler):
+    scheduler.set_behavior("sinfo", stdout=NODES_OUTPUT)
+    _proc, result = scheduler.call(
+        inspect_request("nodes", {"partition": "gpu-long", "queue": "short"})
+    )
+    assert result["status"] == "ok", result
+    assert result["code"] == "ok"
+    assert result["remote_cost"] == 1
+    assert result["parser_version"] == "nodes-delimited-v1"
+    assert result.get("warnings", []) == []
+    rows = result["records"]
+    assert [row["node"] for row in rows] == [
+        "gpu-node1",
+        "gpu-node2",
+        "gpu-node3",
+    ]
+    assert set(rows[0]) == {
+        "partition",
+        "node",
+        "state",
+        "state_flags",
+        "unavailable",
+        "reason",
+        "cpus",
+        "memory_mib",
+        "gres",
+        "gpus",
+        "gpu_count",
+        "features",
+        "partition_state",
+        "partition_unavailable",
+    }
+    assert rows[0]["partition"] == "gpu-long"
+    assert rows[0]["state"] == "idle"
+    assert rows[0]["reason"] is None
+    assert rows[0]["cpus"] == 96
+    assert rows[0]["memory_mib"] == 256000
+    assert rows[0]["gpu_count"] == 4
+    assert rows[0]["gpus"] == [{"type": "a100", "count": 4}]
+    assert rows[0]["features"] == ["gpu", "volta"]
+    assert rows[1]["state"] == "mixed"
+    assert "drain" in rows[1]["state_flags"]
+    assert rows[1]["unavailable"] is True
+    assert rows[1]["reason"] == "Incorrect node config"
+    assert rows[1]["gres"] == ""
+    assert rows[2]["state"] == "down"
+    assert "not_responding" in rows[2]["state_flags"]
+    assert rows[2]["reason"] is None
+    invocation = scheduler.invocations("sinfo")[-1]
+    assert invocation["argv"] == [
+        "-h",
+        "-N",
+        "-p",
+        "gpu-long",
+        "-o",
+        "%N|%P|%a|%T|%E|%c|%m|%G|%f",
+    ]
+    assert "-a" not in invocation["argv"]
+
+    # Helper-side queue scope requires the resolved physical partition.
+    _proc, result = scheduler.call(inspect_request("nodes", {}))
+    assert result["status"] == "rejected", result
+    assert result["code"] == "missing_required_filter"
+
+
+def test_inspect_nodes_fails_closed_on_malformed_and_wrong_field_count(
+    scheduler,
+):
+    valid = "n1|gpu-long|up|idle|None|96|256000||gpu\n"
+    cases = (
+        valid + "broken-row\n",
+        valid + "n2|gpu-long|up|idle|Bad|pipe|reason|96|256000||gpu\n",
+        valid + "n2|gpu-long|up|idle|too|few|fields\n",
+        valid + "n2|gpu-long|up|idle|control\x07reason|96|256000||gpu\n",
+        valid + "n1|gpu-long|up|mixed|None|96|256000||gpu\n",
+        valid + "n2|gpu-long|up|idle|tab\treason|96|256000||gpu\n",
+        valid + "n2|gpu-long|up|idle|bidi\u202ereason|96|256000||gpu\n",
+    )
+    for stdout in cases:
+        scheduler.set_behavior("sinfo", stdout=stdout)
+        _proc, result = scheduler.call(
+            inspect_request("nodes", {"partition": "gpu-long"})
+        )
+        assert result["status"] == "inconclusive", (stdout, result)
+        assert result["code"] == "parser_error"
+        assert result["records"] == []
+        assert not result.get("warnings")
+
+
+def test_inspect_nodes_reason_rule_null_normalization_and_bounds():
+    module = _load_helper_module()
+    for token in ("", "  ", "none", "None", "(null)", "n/a", " N/A "):
+        assert module._normalize_reason(token) is None
+        row = module.parse_nodes_rows(
+            "n1|gpu|up|idle|%s|8|1000||\n" % token
+        )[0]
+        assert row["reason"] is None
+    for token in ("Resources", "(Incorrect node config)"):
+        row = module.parse_nodes_rows(
+            "n1|gpu|up|idle|%s|8|1000||\n" % token
+        )[0]
+        assert row["reason"] == token.strip("()")
+    accepted = module.parse_nodes_rows(
+        "n1|gpu|up|idle|%s|8|1000||\n" % ("R" * 128)
+    )[0]
+    assert accepted["reason"] == "R" * 128
+    bad_reasons = [
+        "R" * 129,
+        "bad;reason",
+        "bad|reason",
+        "bad\treason",
+        "bad\nreason",
+        "bad\x00reason",
+        "bad\x85reason",
+        "bad\u009breason",
+        "bad\u202ereason",
+        "bad\u200breason",
+        "bad\u2028reason",
+        "bad\u2029reason",
+    ]
+    for reason in bad_reasons:
+        with pytest.raises(module.ParserError):
+            module.parse_nodes_rows(
+                "n1|gpu|up|idle|%s|8|1000||\n" % reason
+            )
+        with pytest.raises(module.ParserError):
+            module._normalize_reason(reason)
 
 
 def test_inspect_own_associations_normalizes_blank_unlimited_max_nodes(
@@ -5909,7 +6048,7 @@ def test_job_name_token_format_length_and_gateway_helper_parity():
     module = _load_helper_module()
     assert module.SQUEUE_BINDING_PARSER == "squeue-binding-v4"
     assert module.SACCT_BINDING_PARSER == "sacct-binding-v4"
-    assert module.PARSER_VERSION == "computemcp-slurm-ops-parser-v5"
+    assert module.PARSER_VERSION == "computemcp-slurm-ops-parser-v6"
     assert module.RENDERER_REVISION == "computemcp-slurm-renderer-v3"
     assert module.SQUEUE_BINDING_FORMAT == "%i\x1f%T\x1f%P\x1f%j\x1f%u"
     assert module.SACCT_BINDING_FORMAT == (
@@ -6796,9 +6935,9 @@ def test_job_artifacts_manifest_and_capabilities_contract():
         "DATA_ACTIVATE",
         "DATA_CREATE_SOURCE",
     ]
-    assert caps["parser_version"] == "computemcp-slurm-ops-parser-v5"
+    assert caps["parser_version"] == "computemcp-slurm-ops-parser-v6"
     manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
-    assert manifest["bundle_revision"] == 5
+    assert manifest["bundle_revision"] == 6
     assert manifest["job_artifacts_v1"] is True
     assert manifest["data_source_create_v1"] is True
     assert manifest["operations"] == caps["operations"]

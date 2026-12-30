@@ -78,6 +78,25 @@ PARTITION_SHAPES = {
     "cpu-new": (48, 300000, 0),
 }
 
+
+def nodes_record(partition, node):
+    return {
+        "partition": partition,
+        "node": node,
+        "state": "mixed" if partition == "gpu-v100-int" else "idle",
+        "state_flags": ["drain"] if partition == "gpu-v100-int" else [],
+        "unavailable": partition == "gpu-v100-int",
+        "reason": "Incorrect node config" if partition == "gpu-v100-int" else None,
+        "cpus": 48,
+        "memory_mib": 300000,
+        "gres": "",
+        "gpus": [],
+        "gpu_count": 0,
+        "features": ["v100"],
+        "partition_state": "up",
+        "partition_unavailable": False,
+    }
+
 LEGACY_PREVIEW_KEYS = (
     "target",
     "connected",
@@ -228,6 +247,7 @@ class FakeTransport:
                 "diagnose",
                 "discover_partitions",
                 "own_associations",
+                "nodes",
             ],
             "protocol": 1,
             "helper_protocol": 1,
@@ -244,6 +264,7 @@ class FakeTransport:
             "placement_overrides_v1": self.placement_overrides_v1,
             "parser_versions": {
                 "sinfo": "fake-v2",
+                "nodes": "nodes-delimited-v1",
                 "squeue": "fake-v2",
                 "sacct": "fake-v2",
                 "sacctmgr": "fake-v2",
@@ -259,6 +280,7 @@ class FakeTransport:
         filters = getattr(request, "filters", None)
         partition = getattr(filters, "partition", None) if filters is not None else None
         records = []
+        parser_version = "fake-v2"
         if kind in ("partitions", "discover_partitions"):
             for name, (cpus, memory_mib, gpus) in PARTITION_SHAPES.items():
                 if partition and partition != name:
@@ -272,12 +294,18 @@ class FakeTransport:
                         gpus=gpus,
                     )
                 )
+        elif kind == "nodes":
+            # Intentionally over-broad: the gateway must retain only rows of
+            # the authorized queue partition.
+            for name in ("gpu-v100-int", "gpu-h100", "hidden-part"):
+                records.append(nodes_record(name, f"node-{name}"))
+            parser_version = "nodes-delimited-v1"
         return SimpleNamespace(
             status="ok",
             code="ok",
             records=tuple(records),
             observed_at=OBSERVED,
-            parser_version="fake-v2",
+            parser_version=parser_version,
             remote_cost=1,
         )
 
@@ -927,6 +955,56 @@ async def test_policy_http_two_users_environment_isolation_cache_and_no_disclosu
         )
         assert resp.status == 404
         assert len(env.transport.inspect_calls) == calls_before + 2
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+
+async def test_gateway_http_slurm_nodes_requires_queue_and_filters_partition(
+    tmp_path,
+):
+    raw = gateway_raw()
+    raw["targets"]["rosi"]["slurm"]["inspect"]["operations"].append("nodes")
+    env = await open_gateway(tmp_path, raw=raw)
+    client = await http_client(env.gw, env.gw.create_app())
+    try:
+        resp = await client.post(
+            "/v1/targets/rosi/slurm",
+            headers=auth("tok-alpaka"),
+            json={"operation": "nodes", "queue": "q-v100"},
+        )
+        assert resp.status == 200, await resp.text()
+        body = await resp.json()
+        assert body["operation"] == "nodes"
+        assert [row["node"] for row in body["rows"]] == ["node-gpu-v100-int"]
+        assert [row["partition"] for row in body["rows"]] == ["gpu-v100-int"]
+        assert body["rows"][0]["queues"] == ["q-v100"]
+        assert body["rows"][0]["reason"] == "Incorrect node config"
+        assert set(body["selection"]["queues"]) == {"q-v100"}
+        dumped = json.dumps(body, sort_keys=True)
+        for hidden in ("gpu-h100", "hidden-part", "node-gpu-h100", "node-hidden-part"):
+            assert hidden not in dumped
+        request = env.transport.inspect_calls[-1]
+        assert request.kind == "nodes"
+        assert request.filters.partition == "gpu-v100-int"
+        assert request.filters.queue == "q-v100"
+
+        calls = len(env.transport.inspect_calls)
+        unauthorized = await client.post(
+            "/v1/targets/rosi/slurm",
+            headers=auth("tok-restricted"),
+            json={"operation": "nodes", "queue": "q-h100"},
+        )
+        assert unauthorized.status == 404, await unauthorized.text()
+        assert (await unauthorized.json())["code"] == "not_found"
+        missing_queue = await client.post(
+            "/v1/targets/rosi/slurm",
+            headers=auth("tok-alpaka"),
+            json={"operation": "nodes"},
+        )
+        assert missing_queue.status in (400, 422), await missing_queue.text()
+        assert (await missing_queue.json())["code"] == "invalid_request"
+        assert len(env.transport.inspect_calls) == calls
     finally:
         await client.close()
         await env.gw.stop()

@@ -131,13 +131,9 @@ def test_wizard_bootstrap_rosi_slurm_target_is_inspectable_and_submittable(tmp_p
         "nodes": "nodes",
         "cpus-per-node": "cpus-per-task",
     }
+    assert '# operations = ["partitions", "jobs", "accounting", "diagnose", "nodes"]' in target_text
     inspect_raw = target_raw["slurm"]["inspect"]
-    assert inspect_raw["operations"] == [
-        "partitions",
-        "jobs",
-        "accounting",
-        "diagnose",
-    ]
+    assert "operations" not in inspect_raw
     assert inspect_raw["fields"] == [
         "partition-limits",
         "node-shapes",
@@ -160,7 +156,7 @@ def test_wizard_bootstrap_rosi_slurm_target_is_inspectable_and_submittable(tmp_p
     assert profile.provision_env == QueueProvisionEnv()
     assert policy_target.inspect is not None
     assert policy_target.inspect.operations == frozenset(
-        {"partitions", "jobs", "accounting", "diagnose"}
+        {"partitions", "jobs", "accounting", "diagnose", "nodes"}
     )
     assert policy_target.inspect.fields == frozenset(
         {"partition-limits", "node-shapes", "gpu-types", "own-associations"}
@@ -373,12 +369,12 @@ def test_add_target_fwk388_docker_and_rosi_slurm_generated_configs_load(tmp_path
         "nodes": "nodes",
         "cpus-per-node": "cpus-per-task",
     }
-    assert rosi_raw["slurm"]["inspect"]["operations"] == [
-        "partitions",
-        "jobs",
-        "accounting",
-        "diagnose",
-    ]
+    rosi_text = (tmp_path / "systems" / "rosi_wiz.toml").read_text()
+    assert '# operations = ["partitions", "jobs", "accounting", "diagnose", "nodes"]' in rosi_text
+    assert "operations" not in rosi_raw["slurm"]["inspect"]
+    assert cfg.policy_snapshot.targets["rosi_wiz"].inspect.operations == frozenset(
+        {"partitions", "jobs", "accounting", "diagnose", "nodes"}
+    )
     assert rosi_raw["bundle"]["provision-env"] == list(ROSI_HOOKS)
     assert "provision-env" not in rosi_raw["queues"][ROSI_QUEUE]
     profile = cfg.policy_snapshot.targets["rosi_wiz"].queues[ROSI_QUEUE]

@@ -256,10 +256,17 @@ computeMCP_slurm(target, "accounting", job_id)
 computeMCP_slurm(target, "diagnose", job_id)
 computeMCP_slurm(target, "discover_partitions", partition?)
 computeMCP_slurm(target, "own_associations", partition?)
+computeMCP_slurm(target, "nodes", queue)  # enabled by default; queue alias required
 ```
 
 Operation filters are strict: `partitions`/`jobs` accept an authorized queue
-alias; `accounting`/`diagnose` require an owned `job_id` and reject queue or
+alias; `nodes` is enabled by default when a present `slurm.inspect` table
+omits `operations` (an explicit list omitting `nodes` opts out), requires an
+explicit authorized `queue` alias, and rejects partition/job filters; its rows are
+intersected with that queue's authorized partition (rows outside it are
+omitted), while node-level visibility remains site-controlled by Slurm
+filtering/`PrivateData`; malformed rows or `%E` reasons fail closed.
+`accounting`/`diagnose` require an owned `job_id` and reject queue or
 partition filters; `discover_partitions`/`own_associations` use a physical
 partition and reject queue/job filters. `cursor` continues a paginated result
 and is bound to you, the filter, the policy revision and the observed row set
@@ -422,7 +429,7 @@ Headless private jobs and workspaces:
   `target_workspace_v1`, `job_artifacts_v1` and (for data mounts)
   `data_mounts_v1` and `data_source_create_v1`; missing `job_artifacts_v1`
   fails artifact and log-paging retrieval closed with 409
-  `unsupported_capability` while legacy logs work. Bundle revision is 5;
+  `unsupported_capability` while legacy logs work. Bundle revision is 6 (revision 6 adds the closed `nodes` inspection kind with parser `nodes-delimited-v1`);
   deploy the gateway before the bundle (an old gateway rejects the unknown
   manifest key or `DATA_CREATE_SOURCE` operation fail-closed). Old deployed
   manifests report `job_artifacts_v1=false` and `data_source_create_v1=false`;
@@ -581,9 +588,9 @@ Safety rules for managed Slurm:
   as rejected; CLI test-only text renders `estimate_status:`. Runner output
   separates machine stdout from bounded sanitized stderr `diagnostics`, and
   helper capabilities add `job_name_binding_v1`, `stdout_stderr_separated`,
-  `test_only_estimate`, `build_manifest_v2` and parser v5
-  (`computemcp-slurm-ops-parser-v5`) with per-scheduler `parser_versions`.
-  Parser v5 uses unit-separated (`0x1F`) squeue rows, isolates malformed
+  `test_only_estimate`, `build_manifest_v2` and parser v6
+  (`computemcp-slurm-ops-parser-v6`) with per-scheduler `parser_versions`.
+  Parser v6 uses unit-separated (`0x1F`) squeue rows, isolates malformed
   ordinary rows with bounded warnings (64 skips/10 warnings; all-malformed,
   over-limit and conflicting duplicate pages fail closed) while managed rows
   fail closed, accepts bounded partition lists, `ALLOCATED+`/`ALLOC+` and
@@ -595,7 +602,7 @@ Safety rules for managed Slurm:
   splits GRES only outside parentheses, and matches comma-separated
   `own_associations` QoS entries per literal policy intersection (blank
   `MaxNodes` unlimited). Parser version strings are pinned in
-  `bundle-manifest.json` (overall `computemcp-slurm-ops-parser-v5`, binding v4).
+  `bundle-manifest.json` (overall `computemcp-slurm-ops-parser-v6`, binding v4).
   Mux honors
   validated `timeout_s` for every typed operation. Binding lookback config is
   operator-owned (`accounting-lookback-seconds`, default 86400); missing
@@ -1623,7 +1630,7 @@ writable sandboxes are upgraded in place by `configure`.
 | `computeMCP_job_artifacts(job_id, mount, path="", recursive=false, cursor=null, limit=50)` | Owner-only terminal headless listing of recorded `workspace` or exact recorded `data_...` handle; relative POSIX paths, entries path/type/size, page limit 1..100, canonical cursor <= 4096 chars, 5000-entry/8-depth caps, symlinks/special files skipped, guarded result; no job/endpoint/mount mutation |
 | `computeMCP_job_artifact_download(job_id, mount, path, local_path)` | Owner-only atomic exact-current-bytes download of one recorded workspace/data-handle file to a local Terok path via bounded read pages; refuses symlink/directory destination, removes temp on failure, returns size, bytes_written, cumulative sha256, complete/truncated, pages and guarded result |
 | `computeMCP_job_preview(target, kind?, queue?, walltime?, overrides?, root_mode?, clean_home?, environment?, run_mode?, command?, env?, cwd?, workspace?, data_handles?)` | Sanitized preview; `target` also accepts a granted locked-preset alias; adds selector/preset locks/digests/budgets, v2 `queue_limits` and projected `data_mounts` additively; validates the same explicit `data_handles` as start; never reserves, opens, probes or submits |
-| `computeMCP_slurm(target, operation, queue?, job_id?, partition?, cursor?, environment?)` | Read-only closed inspection operation (`partitions`, `jobs`, `accounting`, `diagnose`, `discover_partitions`, `own_associations`); v2 environment narrows scope |
+| `computeMCP_slurm(target, operation, queue?, job_id?, partition?, cursor?, environment?)` | Read-only closed inspection operation (`partitions`, `jobs`, `accounting`, `diagnose`, `discover_partitions`, `own_associations`, `nodes`); `nodes` is enabled by default when `slurm.inspect.operations` is omitted, disabled by an explicit list omitting it, and requires an explicit authorized `queue` alias; v2 environment narrows scope |
 | `computeMCP_target_draft(source_target, partition, name, overrides?, walltime?, association?, previous?, environment?)` | Offline immutable target draft; no live writes, redacted artifacts may be incomplete; v2 pending trust omits pins/hooks/secrets |
 | `computeMCP_job_test(target, draft_id?, revision?, queue?, walltime?, overrides?, environment?)` | Dedicated scheduler TEST_ONLY validation; exactly one selector (draft form rejects environment); never submits or returns a job id |
 | `computeMCP_job_diagnose(job_id, environment?)` | Owned job state/reason/estimate and safe suggestion; never cancels or resubmits; v2 environment must match |

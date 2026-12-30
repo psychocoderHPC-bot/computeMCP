@@ -2704,6 +2704,7 @@ INSPECT_KINDS = frozenset(
         "diagnose",
         "discover_partitions",
         "own_associations",
+        "nodes",
     }
 )
 INSPECT_OPERATIONS = frozenset(TYPED_HELPER_OPERATIONS)

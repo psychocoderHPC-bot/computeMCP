@@ -3866,7 +3866,7 @@ async def test_transport_capabilities_and_v2_nodelist_rows(
     assert manifest.job_name_binding_v1 is True
     assert manifest.stdout_stderr_separated is True
     assert manifest.test_only_estimate is True
-    assert manifest.parser_version == "computemcp-slurm-ops-parser-v5"
+    assert manifest.parser_version == "computemcp-slurm-ops-parser-v6"
     assert manifest.parser_versions["squeue"] == "squeue-delimited-v4"
     assert manifest.parser_versions["sacct"] == "sacct-delimited-v3"
     assert manifest.parser_versions["squeue_binding"] == "squeue-binding-v4"
