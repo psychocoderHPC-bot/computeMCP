@@ -328,11 +328,11 @@ def test_symbolic_protected_path_text_bounds_and_control_errors() -> None:
 
 def test_runtime_type_checks_are_data_path_errors() -> None:
     with pytest.raises(DataPathError) as excinfo:
-        validate_destination(123)  # type: ignore[arg-type]
+        validate_destination(123)
     assert excinfo.value.code == "data_source_invalid"
     assert excinfo.value.message == "path must be a string"
     with pytest.raises(DataPathError) as excinfo:
-        canonical_mount_key(123, "/data/a", "/mnt/a")  # type: ignore[arg-type]
+        canonical_mount_key(123, "/data/a", "/mnt/a")
     assert excinfo.value.code == "data_source_invalid"
     assert excinfo.value.message == "target is invalid"
     with pytest.raises(DataPathError) as excinfo:
