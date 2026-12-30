@@ -230,7 +230,7 @@ def test_manifest_advertises_data_mounts_capability_and_operations():
     assert {"DATA_PROBE", "DATA_CREATE_SOURCE", "DATA_ACTIVATE"} <= set(
         manifest.operations
     )
-    assert manifest.bundle_revision == 6
+    assert manifest.bundle_revision == 7
     assert manifest.remote_costs["DATA_CREATE_SOURCE"] == 0
 
     caps = CapabilitySet(
@@ -1726,7 +1726,7 @@ def test_data_activate_transport_builder_validates_and_dispatches(tmp_path):
 
 def test_data_source_create_manifest_legacy_deployed_and_packaged_strictness():
     manifest = load_bundle_manifest("computemcp-container")
-    assert manifest.bundle_revision == 6
+    assert manifest.bundle_revision == 7
     assert manifest.data_source_create_v1 is True
     assert "DATA_CREATE_SOURCE" in manifest.operations
     assert manifest.remote_costs["DATA_CREATE_SOURCE"] == 0

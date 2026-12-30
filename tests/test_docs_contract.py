@@ -1787,10 +1787,10 @@ def test_build_manifest_v2_example_and_helper_capabilities(tmp_path):
     )
 
     manifest = json.loads((BUNDLE / "bundle-manifest.json").read_text())
-    assert manifest["bundle_revision"] == 6
+    assert manifest["bundle_revision"] == 7
     assert manifest["helper_protocol"] == 1
     assert manifest["renderer_revision"] == "computemcp-slurm-renderer-v3"
-    assert manifest["parser_version"] == "computemcp-slurm-ops-parser-v6"
+    assert manifest["parser_version"] == "computemcp-slurm-ops-parser-v7"
     assert "DATA_CREATE_SOURCE" in manifest["operations"]
     for capability in (
         "environment_support",
@@ -1810,7 +1810,7 @@ def test_build_manifest_v2_example_and_helper_capabilities(tmp_path):
         "sinfo": "sinfo-delimited-v2",
         "nodes": "nodes-delimited-v1",
         "squeue": "squeue-delimited-v4",
-        "sacct": "sacct-delimited-v3",
+        "sacct": "sacct-delimited-v4",
         "sacctmgr": "sacctmgr-delimited-v1",
         "squeue_binding": "squeue-binding-v4",
         "sacct_binding": "sacct-binding-v4",
@@ -1827,7 +1827,7 @@ def test_build_manifest_v2_example_and_helper_capabilities(tmp_path):
         "placement_overrides_v1",
         "DATA_CREATE_SOURCE",
         '"TZ": "UTC"',
-        "computemcp-slurm-ops-parser-v6",
+        "computemcp-slurm-ops-parser-v7",
     ):
         assert term in helper_source, f"helper omits {term}"
 

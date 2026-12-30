@@ -198,7 +198,7 @@ name a configured target, and an arbitrary SSH hostname is never accepted.
   query/cancel/reconcile receive the exact managed record; known-ID observe,
   inspection, accounting and cancel verify partition, cluster, exact canonical
   job-name token (`computemcp-<20hex>`, non-secret) and site user; comments are
-  ignored. Old deployed manifests without `job_name_binding_v1` or parser v6,
+  ignored. Old deployed manifests without `job_name_binding_v1` or parser v7,
   or with a
   different `renderer_revision` or `inspect_kinds` set, fail closed without
   numeric cancel fallback; capability gates also fail closed with
@@ -518,7 +518,7 @@ A protocol-incompatible helper is rejected; the gateway never opens a second
 login, never falls back to a live submission or numeric cancellation, and never
 downgrades `TEST_ONLY` into `SUBMIT`. The bundle
 manifest pins helper protocol 1, renderer `computemcp-slurm-renderer-v3`,
-bundle revision 6, parser version `computemcp-slurm-ops-parser-v6` with
+bundle revision 7, parser version `computemcp-slurm-ops-parser-v7` with
 `parser_versions`, `inspect_kinds`, and additive capabilities
 `environment_support`, `job_name_binding_v1`, `stdout_stderr_separated`,
 `test_only_estimate`, `build_manifest_v2`, `headless_jobs_v1`,
@@ -533,7 +533,7 @@ Helper artifact list/read records use
 `bundle-manifest.json` (enforcing response `parser_version` where expected) and
 treats helper `--capabilities` as an operator diagnostic; all bundle files,
 including `computemcp-slurm-ops.py` and `bundle-manifest.json`, participate in
-the bundle content digest. Deploy the gateway before the bundle revision 6:
+the bundle content digest. Deploy the gateway before the bundle revision 7:
 an old gateway rejects the unknown manifest key or `DATA_CREATE_SOURCE`
 operation fail-closed, while a new gateway reading an old deployed manifest
 treats `job_artifacts_v1`, `data_source_create_v1` and
@@ -902,7 +902,7 @@ Data-directory access is a separate explicit flow from job/queue policy:
    `DATA_CREATE_SOURCE` is gated by `data_source_create_v1`, and missing-source
    approval fails closed with `data_capability_missing`/unsupported capability
    on old manifests, helpers or mux peers; deploy the gateway before bundle
-   revision 6. Headless artifact/log retrieval over a data handle requires a valid
+   revision 7. Headless artifact/log retrieval over a data handle requires a valid
    recorded `data_plan_digest`, rechecks current grants before and after the
    helper result and binds the persisted plan digest; a shared workspace
    rechecks current shared-use before and after, and retrieval never
@@ -1145,7 +1145,7 @@ update, and end-to-end `computeMCP-handshake` against a live gateway), plus
 provisioning-bridge and SSH-backend unit tests. Policy and lifecycle suites
 cover policy resolution and rendering, nested queue limits, locked presets and
 schema 4/5/6/7 jobs, pool admission and crash recovery, typed helper and mux protocol
-version 3, parser v6 row/partition/node-state/GRES projections, scoped
+version 3, parser v7 row/partition/node-state/GRES projections, scoped
 inspection, drafts and installer artifacts, CLI/MCP/shim parity and
 documentation contracts. Config v2 suites cover queue-local
 recipe/allocation resolution, access trees/stubs, deployment
@@ -1155,7 +1155,7 @@ semantics, exact managed binding/identity, per-job dial accounts, serialized
 transitions, pending-trust adoption, snapshot unavailable reporting,
 stdout/stderr separation and build manifest v2/protected host identity.
 Headless retrieval suites cover owner-only artifact list/download and log
-paging over workspace and data handles, `job_artifacts_v1` and bundle revision 6
+paging over workspace and data handles, `job_artifacts_v1` and bundle revision 7
 compatibility, current-bytes mutation detection, bounded ANSI CSI/UTF-8 log
 paging, traversal/symlink rejection, grant and shared-workspace rechecks,
 route-closed/expired unavailable codes and absence of extra job allocation.

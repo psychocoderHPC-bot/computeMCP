@@ -73,7 +73,7 @@ import unicodedata
 MIN_PYTHON = (3, 8)
 PROTOCOL_VERSION = 1
 HELPER_NAME = "computemcp-slurm-ops"
-PARSER_VERSION = "computemcp-slurm-ops-parser-v6"
+PARSER_VERSION = "computemcp-slurm-ops-parser-v7"
 RENDERER_REVISION = "computemcp-slurm-renderer-v3"
 
 OPERATIONS = (
@@ -145,10 +145,76 @@ NODES_SINFO_FORMAT = "%N|%P|%a|%T|%E|%c|%m|%G|%f"
 SQUEUE_FORMAT = SQUEUE_DELIMITER.join(
     ("%i", "%T", "%P", "%j", "%u", "%C", "%D", "%M", "%r", "%N", "%S", "%k")
 )
-SACCT_FORMAT = (
-    "JobID,State,Partition,Account,User,Elapsed,ExitCode,Start,End,"
-    "Submit,JobName,Comment,Cluster"
+#: Fixed owned-job accounting projections.  Slurm 23.11 ``sacct`` does not
+#: expose the ``TimedOut`` field (it was added in 24.05), so the helper probes
+#: the site's ``sacct --helpformat`` once per process and selects exactly one
+#: of these variants.  The parser accepts only the selected variant's field
+#: count for that process; ``NodeList``, ``DerivedExitCode`` and ``Reason``
+#: are required in both variants.
+SACCT_BASE_FIELDS = (
+    "JobID",
+    "State",
+    "Partition",
+    "Account",
+    "User",
+    "Elapsed",
+    "ExitCode",
+    "Start",
+    "End",
+    "Submit",
+    "JobName",
+    "Comment",
+    "Cluster",
+    "NodeList",
+    "DerivedExitCode",
+    "Reason",
 )
+SACCT_TIMED_OUT_FIELDS = (
+    "JobID",
+    "State",
+    "Partition",
+    "Account",
+    "User",
+    "Elapsed",
+    "ExitCode",
+    "Start",
+    "End",
+    "Submit",
+    "JobName",
+    "Comment",
+    "Cluster",
+    "NodeList",
+    "TimedOut",
+    "DerivedExitCode",
+    "Reason",
+)
+SACCT_VARIANT_TIMED_OUT = "timed_out"
+SACCT_VARIANT_BASE = "base"
+SACCT_VARIANTS = {
+    SACCT_VARIANT_TIMED_OUT: {
+        "fields": SACCT_TIMED_OUT_FIELDS,
+        "format": ",".join(SACCT_TIMED_OUT_FIELDS),
+        "has_timed_out": True,
+    },
+    SACCT_VARIANT_BASE: {
+        "fields": SACCT_BASE_FIELDS,
+        "format": ",".join(SACCT_BASE_FIELDS),
+        "has_timed_out": False,
+    },
+}
+SACCT_FORMAT_TIMED_OUT = SACCT_VARIANTS[SACCT_VARIANT_TIMED_OUT]["format"]
+SACCT_FORMAT_BASE = SACCT_VARIANTS[SACCT_VARIANT_BASE]["format"]
+# Legacy alias used by direct embedders/tests; the active variant is selected
+# per process by the sacct probe and defaults to the 17-field variant only
+# until the probe resolves the site's field list.
+SACCT_FORMAT = SACCT_FORMAT_TIMED_OUT
+SACCT_FIELDS = SACCT_TIMED_OUT_FIELDS
+SACCT_FIELD_COUNT = len(SACCT_FIELDS)
+_SACCT_JOBID_INDEX = SACCT_FIELDS.index("JobID")
+_SACCT_JOBNAME_INDEX = SACCT_FIELDS.index("JobName")
+_SACCT_ACTIVE_VARIANT = SACCT_VARIANT_TIMED_OUT
+_SACCT_PROBE_CACHE = None
+SACCT_PROBE_FORMAT_MAX_OUTPUT_BYTES = 65536
 SACCTMGR_FORMAT = "User,Account,Partition,QOS,DefaultQOS,MaxNodes"
 # Fixed binding-recovery projections: own user only, no caller-supplied job
 # id or filter. The managed binding is verified through the canonical
@@ -170,7 +236,7 @@ BINDING_JOB_NAME_PREFIX = "computemcp-"
 SINFO_PARSER = "sinfo-delimited-v2"
 NODES_PARSER = "nodes-delimited-v1"
 SQUEUE_PARSER = "squeue-delimited-v4"
-SACCT_PARSER = "sacct-delimited-v3"
+SACCT_PARSER = "sacct-delimited-v4"
 SACCTMGR_PARSER = "sacctmgr-delimited-v1"
 SQUEUE_BINDING_PARSER = "squeue-binding-v4"
 SACCT_BINDING_PARSER = "sacct-binding-v4"
@@ -673,35 +739,60 @@ def _validate_hostlist_range(content):
             raise ParserError("invalid hostlist range item")
 
 
+_HOSTLIST_MAX_NODES = 256
+
+
+def _hostlist_range_node_count(content):
+    total = 0
+    for item in content.split(","):
+        item_text, _sep, stride_text = item.partition(":")
+        stride = int(stride_text) if stride_text else 1
+        if "-" in item_text:
+            low, high = item_text.split("-", 1)
+            total += (int(high) - int(low)) // stride + 1
+        else:
+            total += 1
+        if total > _HOSTLIST_MAX_NODES:
+            raise ParserError("hostlist expands to too many nodes")
+    return total
+
+
 def validate_slurm_nodelist(raw):
     """Validate a bounded Slurm hostlist and return it unexpanded (or None).
 
     Supports plain names, comma-separated groups and bracketed numeric ranges
     such as ``gpu[01-02,06]`` and ``rack[1-2]node[01-02]``.  Ranges are never
-    expanded and the whole node list is bounded to 512 bytes / 64 groups.
+    expanded and the whole node list is bounded to 512 bytes, 64 groups and
+    256 expanded nodes.
     """
     if not isinstance(raw, str):
         raise ParserError("nodelist must be string")
     value = raw.strip()
     if value.lower() in ("", "(null)", "none", "n/a", "unknown"):
         return None
-    if len(value) > 512:
+    if len(value.encode("utf-8")) > 512:
         raise ParserError("nodelist too long")
     for ch in value:
         if ord(ch) < 0x20 or ord(ch) >= 0x7F or ch.isspace():
             raise ParserError("invalid character in nodelist")
+    total_nodes = 0
     for group in _split_hostlist_groups(value):
         if not group or len(group) > 256:
             raise ParserError("invalid nodelist group")
         index = 0
         outside = []
+        group_nodes = 1
         while index < len(group):
             ch = group[index]
             if ch == "[":
                 end = group.find("]", index + 1)
                 if end == -1:
                     raise ParserError("unterminated hostlist range")
-                _validate_hostlist_range(group[index + 1 : end])
+                content = group[index + 1 : end]
+                _validate_hostlist_range(content)
+                group_nodes *= _hostlist_range_node_count(content)
+                if group_nodes > _HOSTLIST_MAX_NODES:
+                    raise ParserError("hostlist expands to too many nodes")
                 outside.append("[range]")
                 index = end + 1
             elif ch == "]":
@@ -721,6 +812,9 @@ def validate_slurm_nodelist(raw):
                 raise ParserError("invalid hostlist group")
             if skeleton.startswith("-") or skeleton.startswith("."):
                 raise ParserError("invalid hostlist group")
+        total_nodes += group_nodes
+        if total_nodes > _HOSTLIST_MAX_NODES:
+            raise ParserError("hostlist expands to too many nodes")
     return value
 
 
@@ -1253,6 +1347,7 @@ def make_result(
     parser_version=PARSER_VERSION,
     remote_cost=0,
     warnings=None,
+    sacct_field_variant=None,
 ):
     result = {
         "status": status,
@@ -1264,6 +1359,8 @@ def make_result(
     }
     if warnings:
         result["warnings"] = list(warnings)[:MAX_ROW_WARNINGS]
+    if sacct_field_variant is not None:
+        result["sacct_field_variant"] = sacct_field_variant
     return result
 
 
@@ -2262,16 +2359,27 @@ def parse_squeue_rows(text, *, warnings=None, protected_scheduler_id=None):
     return rows
 
 
+def _sacct_variant_spec(variant=None):
+    key = _SACCT_ACTIVE_VARIANT if variant is None else variant
+    spec = SACCT_VARIANTS.get(key)
+    if spec is None:
+        raise ParserError("invalid sacct field variant")
+    fields = spec["fields"]
+    return key, spec, fields
+
+
 def _sacct_row_mentions_managed(
     line,
     fields,
     *,
+    variant=None,
     managed_job_id=None,
     protected_scheduler_id=None,
 ):
     """Whether a parsed sacct row claims the managed binding identity."""
-    jobid_field = fields[0].strip()
-    job_name = fields[10].strip()
+    _key, _spec, expected_fields = _sacct_variant_spec(variant)
+    jobid_field = fields[expected_fields.index("JobID")].strip()
+    job_name = fields[expected_fields.index("JobName")].strip()
     if protected_scheduler_id and (
         jobid_field == protected_scheduler_id
         or any(
@@ -2324,17 +2432,37 @@ def _sacct_line_mentions_managed(
     return False
 
 
+def _validate_sacct_row_line(line, field_count):
+    """Reject delimiter/control/bidi characters before splitting fields."""
+    if line.count("|") != field_count - 1:
+        raise ParserError(
+            "sacct row has %d fields" % (line.count("|") + 1)
+        )
+    for ch in line:
+        if ch == "|":
+            continue
+        code = ord(ch)
+        if (
+            code < 0x20
+            or 0x7F <= code <= 0x9F
+            or unicodedata.category(ch) in ("Cc", "Cf", "Cs", "Zl", "Zp")
+        ):
+            raise ParserError("control character in sacct row")
+
+
 def _parse_sacct_row(
     line,
     *,
+    variant=None,
     managed_job_id=None,
     protected_scheduler_id=None,
 ):
+    key, spec, expected_fields = _sacct_variant_spec(variant)
+    field_count = len(expected_fields)
+    _validate_sacct_row_line(line, field_count)
     fields = line.split("|")
-    if len(fields) != 13:
+    if len(fields) != field_count:
         raise ParserError("sacct row has %d fields" % len(fields))
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in line):
-        raise ParserError("control character in sacct row")
     (
         jobid_raw,
         state_raw,
@@ -2349,7 +2477,30 @@ def _parse_sacct_row(
         job_name,
         comment,
         cluster_raw,
-    ) = fields
+        node_list_raw,
+        derived_exit_code_raw,
+        reason_raw,
+    ) = (
+        fields[0],
+        fields[1],
+        fields[2],
+        fields[3],
+        fields[4],
+        fields[5],
+        fields[6],
+        fields[7],
+        fields[8],
+        fields[9],
+        fields[10],
+        fields[11],
+        fields[12],
+        fields[expected_fields.index("NodeList")],
+        fields[expected_fields.index("DerivedExitCode")],
+        fields[expected_fields.index("Reason")],
+    )
+    timed_out_raw = None
+    if spec["has_timed_out"]:
+        timed_out_raw = fields[expected_fields.index("TimedOut")]
     jobid, is_plain = parse_scheduler_job_id(
         jobid_raw, field="sacct job id"
     )
@@ -2357,6 +2508,7 @@ def _parse_sacct_row(
         if _sacct_row_mentions_managed(
             line,
             fields,
+            variant=key,
             managed_job_id=managed_job_id,
             protected_scheduler_id=protected_scheduler_id,
         ):
@@ -2398,7 +2550,28 @@ def _parse_sacct_row(
         cluster = None
     if cluster is not None and not _IDENT_RE.match(cluster):
         raise ParserError("invalid sacct cluster")
-    return {
+    node_list = validate_slurm_nodelist(node_list_raw)
+    if spec["has_timed_out"]:
+        timed_out_text = timed_out_raw.strip()
+        if timed_out_text == "":
+            timed_out = None
+        elif timed_out_text == "0":
+            timed_out = False
+        elif timed_out_text == "1":
+            timed_out = True
+        else:
+            raise ParserError("invalid sacct timed out")
+    else:
+        timed_out = None
+    derived_exit_code_text = derived_exit_code_raw.strip()
+    if derived_exit_code_text == "":
+        derived_exit_code = None
+    elif re.match(r"^[0-9]{1,4}:[0-9]{1,4}$", derived_exit_code_text):
+        derived_exit_code = derived_exit_code_text
+    else:
+        raise ParserError("invalid sacct derived exit code")
+    reason = _parse_reason_field(reason_raw)
+    row = {
         "source": "sacct",
         "scheduler_id": jobid,
         "state": state,
@@ -2415,12 +2588,19 @@ def _parse_sacct_row(
         "job_name": job_name,
         "comment": comment,
         "cluster": cluster,
+        "node_list": node_list,
+        "derived_exit_code": derived_exit_code,
+        "reason": reason,
     }
+    if spec["has_timed_out"]:
+        row["timed_out"] = timed_out
+    return row
 
 
 def parse_sacct_rows(
     text,
     *,
+    variant=None,
     managed_job_id=None,
     protected_scheduler_id=None,
     warnings=None,
@@ -2431,6 +2611,7 @@ def parse_sacct_rows(
         try:
             row = _parse_sacct_row(
                 line,
+                variant=variant,
                 managed_job_id=managed_job_id,
                 protected_scheduler_id=protected_scheduler_id,
             )
@@ -3494,7 +3675,87 @@ def _inspect_squeue(filters, timeout_s, max_output_bytes, user):
     )
 
 
-def _sacct_argv(user, scheduler_id, cluster=None):
+class _SacctFieldProbeError(Exception):
+    """Raised when the site's sacct field list cannot be determined."""
+
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+def _parse_sacct_helpformat_fields(text):
+    """Return the field names listed by ``sacct --helpformat`` or raise."""
+    if not isinstance(text, str) or not text.strip():
+        raise _SacctFieldProbeError("accounting_unavailable")
+    if "|" in text:
+        raise _SacctFieldProbeError("accounting_unavailable")
+    for ch in text:
+        if ch in "\n\t":
+            continue
+        code = ord(ch)
+        if (
+            code < 0x20
+            or 0x7F <= code <= 0x9F
+            or unicodedata.category(ch) in ("Cc", "Cf", "Cs", "Zl", "Zp")
+        ):
+            raise _SacctFieldProbeError("accounting_unavailable")
+    tokens = set(re.findall(r"[A-Za-z][A-Za-z0-9_]*", text))
+    if not set(SACCT_BASE_FIELDS).issubset(tokens):
+        raise _SacctFieldProbeError("accounting_unavailable")
+    return tokens
+
+
+def _resolve_sacct_field_variant(timeout_s):
+    """Probe ``sacct --helpformat`` once per helper process and cache it.
+
+    The helper handles one JSON request per process, so the cache normally
+    avoids nothing across requests; it guarantees a single probe even if a
+    request path resolves the variant more than once.  Any probe failure is
+    cached and raised as fail-closed ``accounting_unavailable`` (or the
+    scheduler permission/tool-path error), never silently downgraded.
+    """
+    global _SACCT_ACTIVE_VARIANT, _SACCT_PROBE_CACHE
+    if _SACCT_PROBE_CACHE is not None:
+        status, value = _SACCT_PROBE_CACHE
+        if status == "error":
+            raise _SacctFieldProbeError(value)
+        _SACCT_ACTIVE_VARIANT = value
+        return value
+    probe_timeout = min(timeout_s, 10)
+    outcome = run_fixed_command(
+        "sacct",
+        ["--helpformat"],
+        timeout_s=probe_timeout,
+        max_output_bytes=SACCT_PROBE_FORMAT_MAX_OUTPUT_BYTES,
+    )
+    if outcome.status != "ok" or outcome.returncode != 0:
+        code = _command_failure_code(outcome, "accounting_unavailable")
+        if getattr(outcome, "code", None) == "tool_path_invalid":
+            code = "tool_path_invalid"
+        _SACCT_PROBE_CACHE = ("error", code)
+        raise _SacctFieldProbeError(code)
+    try:
+        text = outcome.stdout.decode("utf-8")
+    except UnicodeDecodeError:
+        _SACCT_PROBE_CACHE = ("error", "accounting_unavailable")
+        raise _SacctFieldProbeError("accounting_unavailable")
+    try:
+        tokens = _parse_sacct_helpformat_fields(text)
+    except _SacctFieldProbeError as exc:
+        _SACCT_PROBE_CACHE = ("error", exc.code)
+        raise
+    variant = (
+        SACCT_VARIANT_TIMED_OUT
+        if "TimedOut" in tokens
+        else SACCT_VARIANT_BASE
+    )
+    _SACCT_PROBE_CACHE = ("variant", variant)
+    _SACCT_ACTIVE_VARIANT = variant
+    return variant
+
+
+def _sacct_argv(user, scheduler_id, cluster=None, variant=None):
+    _key, spec, _fields = _sacct_variant_spec(variant)
     args = [
         "-X",
         "-n",
@@ -3503,7 +3764,7 @@ def _sacct_argv(user, scheduler_id, cluster=None):
         scheduler_id,
         "-u",
         user,
-        "--format=" + SACCT_FORMAT,
+        "--format=" + spec["format"],
     ]
     if cluster is not None:
         args.append("--clusters=" + cluster)
@@ -3514,10 +3775,15 @@ def _sacct_argv(user, scheduler_id, cluster=None):
     return args
 
 
-def _inspect_sacct(filters, timeout_s, max_output_bytes, user):
+def _inspect_sacct(filters, timeout_s, max_output_bytes, user, variant=None):
     return run_fixed_command(
         "sacct",
-        _sacct_argv(user, filters["scheduler_id"], filters.get("cluster")),
+        _sacct_argv(
+            user,
+            filters["scheduler_id"],
+            filters.get("cluster"),
+            variant,
+        ),
         timeout_s=timeout_s,
         max_output_bytes=max_output_bytes,
     )
@@ -3645,6 +3911,7 @@ def handle_inspect(obj):
         raise RequestRejected("missing_required_filter")
 
     cost = _failure_cost(kind)
+    sacct_variant = None
 
     if kind in ("partitions", "discover_partitions"):
         outcome = _inspect_sinfo(filters, timeout_s, max_output_bytes)
@@ -3660,7 +3927,22 @@ def handle_inspect(obj):
         )
         parser = SQUEUE_PARSER
     elif kind == "accounting":
-        outcome = _inspect_sacct(filters, timeout_s, max_output_bytes, user)
+        try:
+            sacct_variant = _resolve_sacct_field_variant(timeout_s)
+        except _SacctFieldProbeError as exc:
+            return make_result(
+                "unavailable",
+                exc.code,
+                parser_version=SACCT_PARSER,
+                remote_cost=cost,
+            )
+        outcome = _inspect_sacct(
+            filters,
+            timeout_s,
+            max_output_bytes,
+            user,
+            sacct_variant,
+        )
         parser = SACCT_PARSER
     else:  # own_associations
         outcome = _inspect_sacctmgr(
@@ -3724,6 +4006,7 @@ def handle_inspect(obj):
             rows = _filter_sacct_rows(
                 parse_sacct_rows(
                     text,
+                    variant=sacct_variant,
                     managed_job_id=filters["managed_job_id"],
                     protected_scheduler_id=filters["scheduler_id"],
                     warnings=warnings,
@@ -3751,6 +4034,7 @@ def handle_inspect(obj):
             parser_version=parser,
             remote_cost=cost,
             warnings=warnings,
+            sacct_field_variant=sacct_variant,
         )
     )
 

@@ -870,7 +870,7 @@ class QETransport:
                 "sinfo": "sinfo-delimited-v2",
                 "nodes": "nodes-delimited-v1",
                 "squeue": "squeue-delimited-v4",
-                "sacct": "sacct-delimited-v3",
+                "sacct": "sacct-delimited-v4",
                 "sacctmgr": "sacctmgr-delimited-v1",
                 "squeue_binding": "squeue-binding-v4",
                 "sacct_binding": "sacct-binding-v4",
@@ -904,9 +904,9 @@ class QETransport:
             "discover_partitions": "sinfo-delimited-v2",
             "jobs": "squeue-delimited-v4",
             "diagnose": "squeue-delimited-v4",
-            "accounting": "sacct-delimited-v3",
+            "accounting": "sacct-delimited-v4",
             "own_associations": "sacctmgr-delimited-v1",
-        }.get(kind, "computemcp-slurm-ops-parser-v6")
+        }.get(kind, "computemcp-slurm-ops-parser-v7")
         return SimpleNamespace(
             status="ok",
             code="ok",

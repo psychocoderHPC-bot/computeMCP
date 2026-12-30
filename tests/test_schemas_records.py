@@ -1692,9 +1692,31 @@ def test_slurm_inspect_rows_and_file_entries() -> None:
             "comment": None,
             "managed_job_id": _JOB_ID,
             "cluster": "cluster-a",
+            "node_list": "gpu[01-02,06]",
+            "timed_out": True,
+            "derived_exit_code": "1:2",
+            "reason": "NodeFailure",
         },
     )
     assert sacct.state == "COMPLETED" and sacct.exit_code == "0:0"
+    assert sacct.node_list == "gpu[01-02,06]"
+    assert sacct.timed_out is True
+    assert sacct.derived_exit_code == "1:2"
+    assert sacct.reason == "NodeFailure"
+
+    legacy_sacct = parse_response(
+        SacctJobRow,
+        {
+            "source": "sacct",
+            "scheduler_id": "12345",
+            "state": "COMPLETED",
+            "exit_code": "0:0",
+        },
+    )
+    assert legacy_sacct.node_list is None
+    assert legacy_sacct.timed_out is None
+    assert legacy_sacct.derived_exit_code is None
+    assert legacy_sacct.reason is None
 
     association = parse_response(
         SacctmgrAssociationRow,

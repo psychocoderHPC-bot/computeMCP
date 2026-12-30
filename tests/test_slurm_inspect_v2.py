@@ -374,6 +374,7 @@ def result(
     observed_at=OBSERVED,
     parser_version="stub-parser-v1",
     remote_cost=1,
+    sacct_field_variant=None,
 ):
     return SimpleNamespace(
         status=status,
@@ -382,6 +383,7 @@ def result(
         observed_at=observed_at,
         parser_version=parser_version,
         remote_cost=remote_cost,
+        sacct_field_variant=sacct_field_variant,
     )
 
 
@@ -470,6 +472,10 @@ def accounting_row(scheduler_id="500", **overrides):
         "job_name": "job",
         "comment": "",
         "cluster": None,
+        "node_list": "gpu-v100-int-n1",
+        "timed_out": False,
+        "derived_exit_code": "0:0",
+        "reason": None,
     }
     row.update(overrides)
     return row
@@ -4771,3 +4777,405 @@ async def test_nodes_pagination_is_bounded_and_ordered(tmp_path):
     )
     assert [row["node"] for row in third.rows] == ["n3"]
     assert third.next_cursor is None
+
+
+# ---------------------------------------------------------------------------
+# C1: explicit owned-job sacct node-failure fields (optional projection)
+# ---------------------------------------------------------------------------
+
+
+async def test_accounting_optional_node_failure_fields_project_and_old_rows_validate(
+    tmp_path,
+):
+    snap = snapshot_for()
+    rec = make_job_record(
+        "alpaka",
+        request_id="acct-new-fields",
+        queue="q-v100",
+        partition="gpu-v100-int",
+        environment="development",
+        sid="640",
+    )
+    store = MemoryStore([rec])
+    new_row = managed_accounting(
+        rec,
+        scheduler_id="640",
+        comment="computemcp-" + "0" * 20,
+        node_list="gpu[01-02,06]",
+        timed_out=True,
+        derived_exit_code="1:15",
+        reason="NodeFailure",
+    )
+    transport = StubTransport(lambda target, request: result([new_row]))
+    env = make_service(
+        tmp_path / "new-fields",
+        snapshot=snap,
+        transport=transport,
+        store=store,
+    )
+    clock = FakeClock()
+    page = await env.service.inspect(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "accounting",
+        job_id=rec.job_id,
+        now=clock.now(),
+    )
+    assert page.unavailable is False
+    row = page.rows[0]
+    assert row["node_list"] == "gpu[01-02,06]"
+    assert row["timed_out"] is True
+    assert row["derived_exit_code"] == "1:15"
+    assert row["reason"] == "NodeFailure"
+
+    # Old 13-field records omitting the four optional keys still validate and
+    # keep the old projected shape.
+    legacy_row = managed_accounting(rec, scheduler_id="640")
+    for key in ("node_list", "timed_out", "derived_exit_code", "reason"):
+        legacy_row.pop(key)
+    legacy_transport = StubTransport(
+        lambda target, request: result([legacy_row])
+    )
+    legacy_env = make_service(
+        tmp_path / "legacy-fields",
+        snapshot=snap,
+        transport=legacy_transport,
+        store=store,
+    )
+    legacy = await legacy_env.service.inspect(
+        legacy_env.snapshot,
+        "alpaka",
+        "rosi",
+        "accounting",
+        job_id=rec.job_id,
+        now=clock.now(),
+    )
+    assert legacy.unavailable is False
+    legacy_page_row = legacy.rows[0]
+    assert not any(
+        key in legacy_page_row
+        for key in ("node_list", "timed_out", "derived_exit_code", "reason")
+    )
+
+    # Null normalizations and explicit false/empty values round-trip.
+    null_row = managed_accounting(
+        rec,
+        scheduler_id="640",
+        node_list="(null)",
+        timed_out=None,
+        derived_exit_code="",
+        reason="n/a",
+    )
+    null_transport = StubTransport(lambda target, request: result([null_row]))
+    null_env = make_service(
+        tmp_path / "null-fields",
+        snapshot=snap,
+        transport=null_transport,
+        store=store,
+    )
+    nulls = await null_env.service.inspect(
+        null_env.snapshot,
+        "alpaka",
+        "rosi",
+        "accounting",
+        job_id=rec.job_id,
+        now=clock.now(),
+    )
+    assert nulls.unavailable is False
+    assert nulls.rows[0]["node_list"] is None
+    assert nulls.rows[0]["timed_out"] is None
+    assert nulls.rows[0]["derived_exit_code"] is None
+    assert nulls.rows[0]["reason"] is None
+
+
+async def test_accounting_advertised_field_variants_validate_and_reject_mismatch(
+    tmp_path,
+):
+    snap = snapshot_for()
+    rec = make_job_record(
+        "alpaka",
+        request_id="acct-variants",
+        queue="q-v100",
+        partition="gpu-v100-int",
+        environment="development",
+        sid="644",
+    )
+    store = MemoryStore([rec])
+    clock = FakeClock()
+
+    base_row = managed_accounting(rec, scheduler_id="644")
+    base_row.pop("timed_out")
+    base_transport = StubTransport(
+        lambda target, request: result(
+            [base_row], sacct_field_variant="base"
+        )
+    )
+    base_env = make_service(
+        tmp_path / "base-variant",
+        snapshot=snap,
+        transport=base_transport,
+        store=store,
+    )
+    base_page = await base_env.service.inspect(
+        base_env.snapshot,
+        "alpaka",
+        "rosi",
+        "accounting",
+        job_id=rec.job_id,
+        now=clock.now(),
+    )
+    assert base_page.unavailable is False
+    assert "timed_out" not in base_page.rows[0]
+    assert base_page.rows[0]["node_list"] == "gpu-v100-int-n1"
+
+    timed_row = managed_accounting(rec, scheduler_id="644", timed_out=True)
+    timed_transport = StubTransport(
+        lambda target, request: result(
+            [timed_row], sacct_field_variant="timed_out"
+        )
+    )
+    timed_env = make_service(
+        tmp_path / "timed-variant",
+        snapshot=snap,
+        transport=timed_transport,
+        store=store,
+    )
+    timed_page = await timed_env.service.inspect(
+        timed_env.snapshot,
+        "alpaka",
+        "rosi",
+        "accounting",
+        job_id=rec.job_id,
+        now=clock.now(),
+    )
+    assert timed_page.unavailable is False
+    assert timed_page.rows[0]["timed_out"] is True
+
+    # A row missing only the already-optional timed_out key still validates.
+    missing_timed_row = managed_accounting(rec, scheduler_id="644")
+    missing_timed_row.pop("timed_out")
+    missing_transport = StubTransport(
+        lambda target, request: result([missing_timed_row])
+    )
+    missing_env = make_service(
+        tmp_path / "missing-timed-out",
+        snapshot=snap,
+        transport=missing_transport,
+        store=store,
+    )
+    missing_page = await missing_env.service.inspect(
+        missing_env.snapshot,
+        "alpaka",
+        "rosi",
+        "accounting",
+        job_id=rec.job_id,
+        now=clock.now(),
+    )
+    assert missing_page.unavailable is False
+    assert "timed_out" not in missing_page.rows[0]
+
+    # Unknown variants and a base advert carrying timed_out fail closed.
+    for index, (variant, row) in enumerate(
+        (
+            ("bogus", timed_row),
+            (12, timed_row),
+            ("base", timed_row),
+        )
+    ):
+        transport = StubTransport(
+            lambda target, request, variant=variant, row=row: result(
+                [row], sacct_field_variant=variant
+            )
+        )
+        env = make_service(
+            tmp_path / f"bad-variant-{index}",
+            snapshot=snap,
+            transport=transport,
+            store=store,
+        )
+        page = await env.service.inspect(
+            env.snapshot,
+            "alpaka",
+            "rosi",
+            "accounting",
+            job_id=rec.job_id,
+            now=clock.now(),
+        )
+        assert page.unavailable is True
+        assert page.code == "accounting_unavailable"
+        assert page.rows == ()
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"node_list": "gpu["},
+        {"node_list": ",".join(["n"] * 300)},
+        {"node_list": "gpu[1-257]"},
+        {"node_list": "rack[1-2]node[1-200]"},
+        {"node_list": "gpu[1-2]\x1b"},
+        {"timed_out": "1"},
+        {"timed_out": 1},
+        {"timed_out": "(null)"},
+        {"derived_exit_code": "1"},
+        {"derived_exit_code": "a:b"},
+        {"derived_exit_code": 5},
+        {"derived_exit_code": "(null)"},
+        {"reason": "r" * 129},
+        {"reason": "bad|reason"},
+        {"reason": "bad\u202ereason"},
+        {"unexpected_key": "value"},
+    ],
+)
+async def test_accounting_new_field_validation_fails_closed(tmp_path, overrides):
+    snap = snapshot_for()
+    rec = make_job_record(
+        "alpaka",
+        request_id="acct-invalid-" + next(iter(overrides)),
+        queue="q-v100",
+        partition="gpu-v100-int",
+        environment="development",
+        sid="641",
+    )
+    row = managed_accounting(rec, scheduler_id="641", **overrides)
+    transport = StubTransport(lambda target, request: result([row]))
+    env = make_service(
+        tmp_path / ("invalid-" + next(iter(overrides))),
+        snapshot=snap,
+        transport=transport,
+        store=MemoryStore([rec]),
+    )
+    clock = FakeClock()
+    page = await env.service.inspect(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "accounting",
+        job_id=rec.job_id,
+        now=clock.now(),
+    )
+    assert page.unavailable is True
+    assert page.code == "accounting_unavailable"
+    assert page.rows == ()
+
+
+async def test_accounting_rejects_cross_user_rows(tmp_path):
+    snap = snapshot_for()
+    rec = make_job_record(
+        "alpaka",
+        request_id="acct-cross-user",
+        queue="q-v100",
+        partition="gpu-v100-int",
+        environment="development",
+        sid="642",
+    )
+    foreign = managed_accounting(
+        rec,
+        scheduler_id="642",
+        user="other-user",
+        node_list="gpu[01-02]",
+        timed_out=True,
+        derived_exit_code="1:15",
+        reason="NodeFailure",
+    )
+    transport = StubTransport(lambda target, request: result([foreign]))
+    env = make_service(
+        tmp_path / "cross-user",
+        snapshot=snap,
+        transport=transport,
+        store=MemoryStore([rec]),
+    )
+    clock = FakeClock()
+    page = await env.service.inspect(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "accounting",
+        job_id=rec.job_id,
+        now=clock.now(),
+    )
+    assert page.unavailable is True
+    assert page.code == "accounting_unavailable"
+    assert page.rows == ()
+
+
+def _nodelist_of_bytes(total, groups=32):
+    base = total - (groups - 1)
+    length, extra = divmod(base, groups)
+    names = []
+    for index in range(groups):
+        prefix = "n%02d" % index
+        name_length = length + (1 if index < extra else 0)
+        assert name_length >= len(prefix)
+        names.append(prefix + "0" * (name_length - len(prefix)))
+    value = ",".join(names)
+    assert len(value.encode("utf-8")) == total
+    return value
+
+
+async def test_accounting_nodelist_byte_and_expansion_boundaries(tmp_path):
+    snap = snapshot_for()
+    rec = make_job_record(
+        "alpaka",
+        request_id="acct-nodelist-boundaries",
+        queue="q-v100",
+        partition="gpu-v100-int",
+        environment="development",
+        sid="643",
+    )
+    clock = FakeClock()
+    exact_512 = _nodelist_of_bytes(512)
+    for index, node_list in enumerate(
+        (exact_512, "gpu[1-256]", "rack[1-2]node[1-128]")
+    ):
+        row = managed_accounting(
+            rec,
+            scheduler_id="643",
+            node_list=node_list,
+        )
+        transport = StubTransport(lambda target, request, row=row: result([row]))
+        env = make_service(
+            tmp_path / f"valid-boundary-{index}",
+            snapshot=snap,
+            transport=transport,
+            store=MemoryStore([rec]),
+        )
+        page = await env.service.inspect(
+            env.snapshot,
+            "alpaka",
+            "rosi",
+            "accounting",
+            job_id=rec.job_id,
+            now=clock.now(),
+        )
+        assert page.unavailable is False
+        assert page.rows[0]["node_list"] == node_list
+
+    exact_513 = _nodelist_of_bytes(513)
+    for index, node_list in enumerate(
+        (exact_513, "gpu[1-257]", "rack[1-2]node[1-200]")
+    ):
+        row = managed_accounting(
+            rec,
+            scheduler_id="643",
+            node_list=node_list,
+        )
+        transport = StubTransport(lambda target, request, row=row: result([row]))
+        env = make_service(
+            tmp_path / f"invalid-boundary-{index}",
+            snapshot=snap,
+            transport=transport,
+            store=MemoryStore([rec]),
+        )
+        page = await env.service.inspect(
+            env.snapshot,
+            "alpaka",
+            "rosi",
+            "accounting",
+            job_id=rec.job_id,
+            now=clock.now(),
+        )
+        assert page.unavailable is True
+        assert page.code == "accounting_unavailable"
+        assert page.rows == ()

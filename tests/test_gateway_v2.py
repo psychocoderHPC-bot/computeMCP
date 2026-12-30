@@ -266,7 +266,7 @@ class FakeTransport:
                 "sinfo": "fake-v2",
                 "nodes": "nodes-delimited-v1",
                 "squeue": "fake-v2",
-                "sacct": "fake-v2",
+                "sacct": "sacct-delimited-v4",
                 "sacctmgr": "fake-v2",
                 "squeue_binding": "squeue-binding-v4",
                 "sacct_binding": "sacct-binding-v4",
@@ -300,6 +300,8 @@ class FakeTransport:
             for name in ("gpu-v100-int", "gpu-h100", "hidden-part"):
                 records.append(nodes_record(name, f"node-{name}"))
             parser_version = "nodes-delimited-v1"
+        elif kind == "accounting":
+            parser_version = "sacct-delimited-v4"
         return SimpleNamespace(
             status="ok",
             code="ok",

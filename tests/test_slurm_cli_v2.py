@@ -2781,3 +2781,49 @@ async def test_target_shared_dry_run_sets_kind_shared_on_v2_only(
             if req["path"] == "/v1/targets/rosi/preview"
         }
         assert legacy_forms == {json.dumps({"set": {"nodes": 1}}, sort_keys=True)}
+
+
+def test_render_inspection_page_accounting_optional_node_failure_columns():
+    from compute_mcp import slurm_cli
+
+    page = {
+        "rows": [
+            {
+                "managed_job_id": "job-1",
+                "scheduler_id": "12345",
+                "state": "NODE_FAIL",
+                "partition": "gpu-long",
+                "account": "proj",
+                "elapsed": "00:10:00",
+                "exit_code": "1:15",
+                "start": "2026-12-17T12:00:00Z",
+                "end": "2026-12-17T12:10:00Z",
+                "node_list": "gpu[01-02,06]",
+                "timed_out": True,
+                "derived_exit_code": "1:15",
+                "reason": "NodeFailure",
+            },
+            {
+                "managed_job_id": "job-2",
+                "scheduler_id": "12346",
+                "state": "COMPLETED",
+            },
+        ],
+        "observed_at": "2026-12-17T12:15:00Z",
+        "stale": False,
+        "unavailable": False,
+        "zero_capacity": False,
+    }
+    rendered = slurm_cli.render_inspection_page("accounting", page)
+    header = rendered.splitlines()[0]
+    for column in (
+        "NODE_LIST",
+        "TIMED_OUT",
+        "DERIVED_EXIT_CODE",
+        "REASON",
+    ):
+        assert column in header
+    assert "gpu[01-02,06]" in rendered
+    assert "NodeFailure" in rendered
+    # Old rows without the optional keys still render with blank cells.
+    assert "12346" in rendered

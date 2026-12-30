@@ -215,6 +215,7 @@ fake_slurm.clear_command_behavior(command=None)
 
 fake_slurm.set_accounting_mode("ok" | "unavailable" | "malformed" | "truncated")
 fake_slurm.set_sacctmgr_mode("ok" | "unavailable" | "malformed" | "truncated")
+fake_slurm.set_sacct_timed_out_supported(bool = True)  # False models 23.11
 fake_slurm.set_accounting_rows([...])
 fake_slurm.add_accounting_row({...})
 fake_slurm.set_clock_epoch(epoch_or_None)
@@ -367,14 +368,20 @@ least one row, only those explicit rows are returned (plus their `_steps`).
 
 Explicit row fields: any of `JobID, JobName, State, User, UID, Account, QOS,
 Partition, Cluster, Comment, Submit, Start, End, Elapsed, NodeList, ExitCode,
-Reason, AllocCPUS, AllocGPUS, ReqCPUS, ReqMem, WorkDir, EstimatedStart,
-private, _steps`. A `_steps` list creates step rows (e.g. `500.batch`); `-X` /
+TimedOut, DerivedExitCode, Reason, AllocCPUS, AllocGPUS, ReqCPUS, ReqMem,
+WorkDir, EstimatedStart, private, _steps`. A `_steps` list creates step rows (e.g. `500.batch`); `-X` /
 `--allocations` selects allocation rows only (`JobID` without `.`). Multiple
 rows may share a scheduler `JobID` (recycled IDs) and the same `User`/`UID`
 (shared login) with different `Comment`/submission identity. `private: true`
 rows are filtered out when a `-u/--user` query names a different user.
 `Reason` supports unknown values; empty/missing `EstimatedStart` is returned as
 empty (missing estimate).
+
+`--helpformat` lists the supported field names (used by the helper probe).
+By default the fake advertises the Slurm 24.05+ field set including
+`TimedOut`; `set_sacct_timed_out_supported(False)` models Slurm 23.11 by
+omitting `TimedOut` from `--helpformat` and rejecting any query whose
+`--format` requests it with `Invalid field requested: "TimedOut"`.
 
 Supported fixed flags/options: `-X/--allocations`, `-n/--noheader`,
 `-P/--parsable2` (no trailing delimiter), `-p/--parsable` (trailing `|`),

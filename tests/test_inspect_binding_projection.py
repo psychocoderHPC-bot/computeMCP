@@ -330,6 +330,10 @@ def _sacct_line(
     job_name=None,
     comment=None,
     cluster=None,
+    node_list="gpu[01-02]",
+    timed_out="0",
+    derived_exit_code="0:0",
+    reason="None",
 ):
     if cluster is None:
         cluster = record.cluster or "testcluster"
@@ -338,7 +342,7 @@ def _sacct_line(
         f"{elapsed}|{exit_code}|{start}|{end}|{submit}|"
         f"{job_name if job_name is not None else managed_job_name(record.job_id)}|"
         f"{comment if comment is not None else 'ignored-comment'}|"
-        f"{cluster}\n"
+        f"{cluster}|{node_list}|{timed_out}|{derived_exit_code}|{reason}\n"
     )
 
 
@@ -1070,6 +1074,9 @@ async def test_projection_real_helper_rows_nodelist_states_and_arrays(
         "gpu[1-2],,gpu3",
         "gpu[1-99999999999999999999]",
         "gpu[[1-2]]",
+        "gpu[1-257]",
+        "rack[1-2]node[1-200]",
+        ",".join(["n"] * 300),
     ):
         with pytest.raises(Exception):
             helper.validate_slurm_nodelist(bad)

@@ -894,7 +894,7 @@ computeMCP-slurm --target rosi sacct --job-id job-example
   states in observe, cancel and stop. Strict cancel requires a unique active
   non-terminal squeue row with the exact tracked id, user and canonical job
   name; accounting-only or absent rows never authorize scancel.
-  Parser v6 uses unit-separated (`0x1F`) squeue/squeue-binding
+  Parser v7 uses unit-separated (`0x1F`) squeue/squeue-binding
   projections so pipes in job names/comments cannot shift fields, isolates
   malformed ordinary rows with bounded skip warnings (64 skips/10 warnings;
   all-malformed/over-limit pages and conflicting duplicates fail closed) while
@@ -914,8 +914,20 @@ computeMCP-slurm --target rosi sacct --job-id job-example
   `sinfo -h -N -p <partition> -o '%N|%P|%a|%T|%E|%c|%m|%G|%f'`: it requires
   the target operation entry, an explicit caller queue alias,
   gateway-side partition intersection, and fails closed on any malformed row
-  or invalid `%E` reason. Federated accounting projections include `Cluster` (13 fields)
-  and `sacct` is scoped `--clusters=<cluster>` or `--local` with row
+  or invalid `%E` reason. Federated accounting projections include the fixed
+  16- or 17-field projection (`JobID,State,Partition,Account,User,Elapsed,
+  ExitCode,Start,End,Submit,JobName,Comment,Cluster,NodeList,DerivedExitCode,
+  Reason`, plus `TimedOut` between `NodeList` and `DerivedExitCode` only when
+  the site's `sacct --helpformat` lists it: Slurm 24.05+ lists it, Slurm 23.11
+  omits it). The helper probes `--helpformat` once per process, fails closed
+  on probe failure, and advertises `sacct_field_variant` (`timed_out`/`base`);
+  the gateway rejects unknown or mismatched variants. `NodeList` is a validated
+  native hostlist bounded to 512 bytes and 256 expanded nodes, `TimedOut`
+  accepts `0`/`1`/empty as bool/null, `DerivedExitCode` is empty or `n:m`,
+  and `Reason` reuses the 128-character sanitized reason rule with null
+  normalization (`Comment` remains non-identity); the four new fields are
+  optional for old records and
+  `sacct` is scoped `--clusters=<cluster>` or `--local` with row
   filtering; the time parser accepts minutes above 59 and day forms with
   post-dash hours while rejecting non-zero seconds, and protected scheduler-id
   row matching uses only the first delimited job-id field. Scheduler rows accept bounded Slurm host lists and ignore
@@ -945,10 +957,12 @@ computeMCP-slurm --target rosi sacct --job-id job-example
   `test_only_estimate`, `build_manifest_v2`, `headless_jobs_v1`,
   `target_workspace_v1`, `data_mounts_v1`, `job_artifacts_v1`,
   `data_source_create_v1` and `placement_overrides_v1`; the bundle manifest
-  `bundle_revision` is 6 (revision 5 added `placement_overrides_v1` and
-  renderer `computemcp-slurm-renderer-v3`; revision 6 adds the closed `nodes`
-  inspection kind and `nodes-delimited-v1` parser). Deploy the gateway before
-  bundle revision 6: an old gateway rejects unknown manifest keys or operations
+  `bundle_revision` is 7 (revision 5 added `placement_overrides_v1` and
+  renderer `computemcp-slurm-renderer-v3`; revision 6 added the closed `nodes`
+  inspection kind and `nodes-delimited-v1` parser; revision 7 adds the
+  explicit `sacct` node-failure accounting fields and `sacct-delimited-v4`).
+  Deploy the gateway before
+  bundle revision 7: an old gateway rejects unknown manifest keys or operations
   fail-closed, while a new gateway treats missing capabilities as false on an
   old deployed manifest and fails
   approval of a missing source closed with `data_capability_missing` or an
@@ -966,8 +980,8 @@ computeMCP-slurm --target rosi sacct --job-id job-example
   queues fail closed on reconstruction after the rotation until drained or
   reconciled. The manifest pins
   parser version
-  `computemcp-slurm-ops-parser-v6` and per-scheduler `parser_versions`
-  (including `squeue-delimited-v4`, `sacct-delimited-v3` and
+  `computemcp-slurm-ops-parser-v7` and per-scheduler `parser_versions`
+  (including `squeue-delimited-v4`, `sacct-delimited-v4` and
   `sinfo-delimited-v2` and `nodes-delimited-v1`). Artifact list/read helper records use
   `computemcp-slurm-artifact-list-v1` and
   `computemcp-slurm-artifact-read-v1`; paged logs keep
@@ -1811,7 +1825,7 @@ partition.
   dirs/homes/old referenced generations, or rollback schema-3/schema-4 work to
   an incompatible parser. Deploy the new gateway before installing nested
   `limits` or preset tables; old strict parsers reject them and old readers
-  reject schema-4 records fail closed. Parser v6 requires a bundle redeploy and
+  reject schema-4 records fail closed. Parser v7 requires a bundle redeploy and
   incompatible helper output fails closed. A pending-trust adoption commits both config
   pin and record binding; revert only by reviewed config restore/reload.
   Prior frozen deployment identities lacking `container.host_home` or target

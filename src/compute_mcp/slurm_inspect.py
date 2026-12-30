@@ -265,7 +265,22 @@ _ACCOUNTING_OPTIONAL_KEYS = frozenset(
         "comment",
         "cluster",
         "managed_job_id",
+        "node_list",
+        "timed_out",
+        "derived_exit_code",
+        "reason",
     }
+)
+_ACCOUNTING_NEW_KEYS = (
+    "node_list",
+    "timed_out",
+    "derived_exit_code",
+    "reason",
+)
+_SACCT_FIELD_VARIANT_TIMED_OUT = "timed_out"
+_SACCT_FIELD_VARIANT_BASE = "base"
+_SACCT_FIELD_VARIANTS = frozenset(
+    {_SACCT_FIELD_VARIANT_TIMED_OUT, _SACCT_FIELD_VARIANT_BASE}
 )
 _ASSOCIATION_KEYS = frozenset(
     {
@@ -596,6 +611,24 @@ def _validate_hostlist_range(content: str) -> None:
             raise _ProjectionError("invalid hostlist range item")
 
 
+_HOSTLIST_MAX_NODES = 256
+
+
+def _hostlist_range_node_count(content: str) -> int:
+    total = 0
+    for item in content.split(","):
+        item_text, _sep, stride_text = item.partition(":")
+        stride = int(stride_text) if stride_text else 1
+        if "-" in item_text:
+            low, high = item_text.split("-", 1)
+            total += (int(high) - int(low)) // stride + 1
+        else:
+            total += 1
+        if total > _HOSTLIST_MAX_NODES:
+            raise _ProjectionError("hostlist expands to too many nodes")
+    return total
+
+
 def _validate_slurm_nodelist(raw: object) -> str | None:
     """Bounded Slurm hostlist validation aligned with the helper grammar."""
     if raw is None:
@@ -605,23 +638,29 @@ def _validate_slurm_nodelist(raw: object) -> str | None:
     value = raw.strip()
     if value.lower() in ("", "(null)", "none", "n/a", "unknown"):
         return None
-    if len(value) > 512:
+    if len(value.encode("utf-8")) > 512:
         raise _ProjectionError("nodelist too long")
     for ch in value:
         if ord(ch) < 0x20 or ord(ch) >= 0x7F or ch.isspace():
             raise _ProjectionError("invalid character in nodelist")
+    total_nodes = 0
     for group in _split_hostlist_groups(value):
         if not group or len(group) > 256:
             raise _ProjectionError("invalid nodelist group")
         index = 0
         outside: list[str] = []
+        group_nodes = 1
         while index < len(group):
             ch = group[index]
             if ch == "[":
                 end = group.find("]", index + 1)
                 if end == -1:
                     raise _ProjectionError("unterminated hostlist range")
-                _validate_hostlist_range(group[index + 1 : end])
+                content = group[index + 1 : end]
+                _validate_hostlist_range(content)
+                group_nodes *= _hostlist_range_node_count(content)
+                if group_nodes > _HOSTLIST_MAX_NODES:
+                    raise _ProjectionError("hostlist expands to too many nodes")
                 outside.append("[range]")
                 index = end + 1
             elif ch == "]":
@@ -640,6 +679,9 @@ def _validate_slurm_nodelist(raw: object) -> str | None:
                 raise _ProjectionError("invalid hostlist group")
             if skeleton.startswith("-") or skeleton.startswith("."):
                 raise _ProjectionError("invalid hostlist group")
+        total_nodes += group_nodes
+        if total_nodes > _HOSTLIST_MAX_NODES:
+            raise _ProjectionError("hostlist expands to too many nodes")
     return value
 
 
@@ -2248,6 +2290,29 @@ def _validate_accounting_records(
                 row["cluster"] = _clean_identifier(
                     cluster_raw, field="cluster", required=False
                 )
+        if "node_list" in raw:
+            row["node_list"] = _validate_slurm_nodelist(raw.get("node_list"))
+        if "timed_out" in raw:
+            timed_out = raw.get("timed_out")
+            if timed_out is not None and not isinstance(timed_out, bool):
+                raise _ProjectionError("timed_out must be a boolean")
+            row["timed_out"] = timed_out
+        if "derived_exit_code" in raw:
+            derived_raw = raw.get("derived_exit_code")
+            if derived_raw is None or derived_raw == "":
+                row["derived_exit_code"] = None
+            else:
+                derived_exit_code = _clean_str(
+                    derived_raw,
+                    field="derived_exit_code",
+                    max_len=16,
+                )
+                assert derived_exit_code is not None
+                if not _EXIT_CODE_RE.match(derived_exit_code):
+                    raise _ProjectionError("invalid derived exit code")
+                row["derived_exit_code"] = derived_exit_code
+        if "reason" in raw:
+            row["reason"] = _validate_node_reason(raw.get("reason"))
         normalized.append(row)
     return tuple(normalized)
 
@@ -3438,6 +3503,16 @@ class SlurmInspectionService:
             return None, None
         if expected_parser_version is not None and parser_version != expected_parser_version:
             return None, None
+        sacct_variant = _rget(result, "sacct_field_variant", None)
+        if (
+            prepared.helper_kind == "accounting"
+            and sacct_variant is not None
+            and (
+                not isinstance(sacct_variant, str)
+                or sacct_variant not in _SACCT_FIELD_VARIANTS
+            )
+        ):
+            return None, "accounting_unavailable"
         try:
             observed_at = _validate_observed_at(
                 _rget(result, "observed_at", None)
@@ -3446,6 +3521,15 @@ class SlurmInspectionService:
             # records expand (key names, booleans, integers, nested GPU lists)
             # and need an independent structural bound.
             records = _records_within_bounds(_rget(result, "records", None))
+            if (
+                prepared.helper_kind == "accounting"
+                and sacct_variant == _SACCT_FIELD_VARIANT_BASE
+                and any(
+                    isinstance(raw, Mapping) and "timed_out" in raw
+                    for raw in records
+                )
+            ):
+                return None, "accounting_unavailable"
             projected = prepared.project(records, observed_at)
             rows = _copy_rows(projected.rows)
             node_shapes = _copy_rows(projected.node_shapes)
@@ -4522,6 +4606,9 @@ class SlurmInspectionService:
                 "start": matched["start"],
                 "end": matched["end"],
             }
+            for key in _ACCOUNTING_NEW_KEYS:
+                if key in matched:
+                    output[key] = matched[key]
             if v2:
                 output["queue"] = record.queue
                 output["environment"] = _record_environment(record)

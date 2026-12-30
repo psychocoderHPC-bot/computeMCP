@@ -482,8 +482,18 @@ async def test_old_deployed_manifest_blocks_stdout_stderr_gate(tmp_path, mutate)
         lambda raw: raw["parser_versions"].__setitem__(
             "nodes", "nodes-delimited-v0"
         ),
+        lambda raw: raw["parser_versions"].pop("sacct"),
+        lambda raw: raw["parser_versions"].__setitem__(
+            "sacct", "sacct-delimited-v3"
+        ),
     ],
-    ids=["squeue-binding", "missing-nodes", "stale-nodes"],
+    ids=[
+        "squeue-binding",
+        "missing-nodes",
+        "stale-nodes",
+        "missing-sacct",
+        "stale-sacct",
+    ],
 )
 async def test_deployed_manifest_parser_versions_mismatch_fails_closed(
     tmp_path, mutate
@@ -498,6 +508,55 @@ async def test_deployed_manifest_parser_versions_mismatch_fails_closed(
     assert caps.available is False
     assert caps.reason == "unsupported_capability"
     assert caps.operations == frozenset()
+
+
+async def test_accounting_manifest_contract_mismatch_fails_closed_both_directions(
+    tmp_path,
+):
+    manifest = load_bundle_manifest("computemcp-container")
+    old_manifest = dataclasses.replace(
+        manifest,
+        parser_version="computemcp-slurm-ops-parser-v6",
+        parser_versions={
+            **dict(manifest.parser_versions),
+            "sacct": "sacct-delimited-v3",
+        },
+    )
+
+    # Old deployed manifest (old helper) against the new gateway contract.
+    old_deploy = _deploy_dir(
+        tmp_path / "old-deploy",
+        lambda raw: (
+            raw.__setitem__("parser_version", old_manifest.parser_version),
+            raw["parser_versions"].__setitem__(
+                "sacct", old_manifest.parser_versions["sacct"]
+            ),
+        ),
+    )
+    old_cfg = _target_config(tmp_path / "old-cfg", old_deploy)
+    old_target = old_cfg.targets["rosi"]
+    old_transport = SlurmOpsTransport(
+        old_target, helper_runner=_noop_runner, deploy_dir=str(old_deploy)
+    )
+    old_caps = await old_transport.deployed_capabilities(old_target)
+    assert old_caps.available is False
+    assert old_caps.reason == "unsupported_capability"
+    assert old_caps.operations == frozenset()
+
+    # New deployed manifest (new helper) against an old gateway local contract.
+    new_deploy = _deploy_dir(tmp_path / "new-deploy")
+    new_cfg = _target_config(tmp_path / "new-cfg", new_deploy)
+    new_target = new_cfg.targets["rosi"]
+    old_local_transport = SlurmOpsTransport(
+        new_target,
+        helper_runner=_noop_runner,
+        deploy_dir=str(new_deploy),
+        manifest=old_manifest,
+    )
+    new_caps = await old_local_transport.deployed_capabilities(new_target)
+    assert new_caps.available is False
+    assert new_caps.reason == "unsupported_capability"
+    assert new_caps.operations == frozenset()
 
 
 async def test_old_manifest_without_nodes_rejects_nodes_kind_before_dispatch(

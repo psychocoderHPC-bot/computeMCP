@@ -115,7 +115,9 @@ without running any scheduler command. `--version`, `--capabilities` and
   partition, authenticated user, exact numeric scheduler id and, when supplied,
   cluster (squeue is scoped with
   `--clusters=<cluster>` and accounting carries `Cluster`) before returning
-  state. Federated accounting projections include `Cluster`; `sacct` runs with
+  state. Federated accounting projections include `Cluster`, `NodeList`,
+  `DerivedExitCode` and `Reason`, plus `TimedOut` when the site's `sacct`
+  exposes that field; `sacct` runs with
   `--clusters=<cluster>` when a cluster filter/route is known and `--local`
   otherwise, and rows are filtered by `Cluster`. Known-ID and recovery binding
   as well as the shell helper use `--local` when no cluster is tracked, and
@@ -143,7 +145,7 @@ without running any scheduler command. `--version`, `--capabilities` and
   rejection. Protected scheduler-id row matching is exact or array/step-prefix
   on the first delimited job-id field only, so timestamps or longer unrelated
   ids cannot over-mark malformed rows.  `sinfo-delimited-v2` and `nodes-delimited-v1` cover inventory and
-  per-node state/reason, `sacct-delimited-v3` covers accounting,
+  per-node state/reason, `sacct-delimited-v4` covers accounting,
   `sacctmgr-delimited-v1`
   covers association inventory and `sbatch-delimited-v1` covers submission
   acknowledgment parsing.  Job state normalization maps leading tokens,
@@ -152,13 +154,28 @@ without running any scheduler command. `--version`, `--capabilities` and
   `NODE_FAIL`, `PREEMPTED`, `OUT_OF_MEMORY`, `BOOT_FAIL`, `DEADLINE` and
   `REVOKED`; requeue, signal, stage, reservation-hold, suspend, canceling,
   power-up, `SPECIAL_EXIT` and unknown states stay non-terminal.  Accounting
-  rows include `Submit,JobName,Comment,Cluster` (13 accounting fields;
-  binding rows include `Cluster`) and normalize timestamps with explicit
+  rows include `Submit,JobName,Comment,Cluster,NodeList,DerivedExitCode,Reason`
+  and, on sites whose `sacct --helpformat` lists `TimedOut` (Slurm 24.05+),
+  `TimedOut` between `NodeList` and `DerivedExitCode` (17 accounting fields);
+  Slurm 23.11 lacks `TimedOut`, so the helper selects the 16-field projection
+  without it (binding rows include `Cluster` and stay 10 fields). The helper
+  probes `sacct --helpformat` once per process and caches the result; probe
+  failure fails closed as `accounting_unavailable` without a silent fallback.
+  The accounting response advertises the selected variant in
+  `sacct_field_variant` (`timed_out` or `base`), and the gateway rejects
+  unknown or row-mismatched variants. Site operators confirm the installed
+  `sacct --helpformat` field list; `NodeList`, `DerivedExitCode` and `Reason`
+  are always requested. Rows normalize timestamps with explicit
   `Z`/offsets or numeric epochs to canonical UTC ISO with preserved fractional
-  precision; missing/unparseable times remain null. Parser version strings are
-  pinned in `bundle-manifest.json` (`computemcp-slurm-ops-parser-v6` overall,
-  with `squeue-binding-v4`, `sacct-binding-v4`, and accounting
-  `sacct-delimited-v3`).
+  precision; missing/unparseable times remain null. `NodeList` is a validated
+  native hostlist bounded to 512 bytes and 256 expanded nodes; `TimedOut`
+  (17-field variant only) maps `0`/`1`/empty to bool/null and rejects other
+  values; `DerivedExitCode` maps empty to null and otherwise requires `n:m`;
+  `Reason` reuses the 128-character sanitized reason/null-normalized rule and
+  `Comment` remains non-identity. Parser version strings are pinned in
+  `bundle-manifest.json` (`computemcp-slurm-ops-parser-v7` overall, with
+  `squeue-binding-v4`, `sacct-binding-v4`, and accounting
+  `sacct-delimited-v4`).
 * `sinfo -N` inventory parsing and association rows:
   - accepts a single trailing empty `+` segment (`ALLOCATED+`/`ALLOC+`
     completing flag); other empty or interior `+` segments are malformed;
@@ -278,7 +295,7 @@ without running any scheduler command. `--version`, `--capabilities` and
   action.
 * `bundle-manifest.json` pins the renderer revision
   (`computemcp-slurm-renderer-v3`), `inspect_kinds` and parser version
-  (`computemcp-slurm-ops-parser-v6`) consumed by the gateway, plus
+  (`computemcp-slurm-ops-parser-v7`) consumed by the gateway, plus
   `parser_versions`. The mux honors validated `timeout_s` for every typed
   operation and uses the 900 s provision default when managed lifecycle
   requests, including `OBSERVE` and `CANCEL`, omit it; one-query operations
@@ -289,7 +306,7 @@ without running any scheduler command. `--version`, `--capabilities` and
   `data_source_create_v1` and `placement_overrides_v1` advertise
   optional helper behavior, and `inspect_kinds` lists the exact advertised
   inspection kinds;
-  `bundle_revision` is `6`, while `helper_protocol` and
+  `bundle_revision` is `7`, while `helper_protocol` and
   `min_helper_protocol` stay `1` for the typed helper JSON contract; mux protocol is `3` with minimum `3`, so
   older mux protocol-2/helper peers fail closed
   (`unsupported_protocol`/`unsupported_capability`) with no legacy fallback.
@@ -301,9 +318,10 @@ without running any scheduler command. `--version`, `--capabilities` and
   closed); `--capabilities` is an operator diagnostic, not a gateway runtime
   probe. Revision 5 added `placement_overrides_v1` and renderer
   `computemcp-slurm-renderer-v3` on top of revision 4's
-  `data_source_create_v1`/`DATA_CREATE_SOURCE`; revision 6 adds the closed
-  `nodes` inspection kind and parser `nodes-delimited-v1`; deploy the gateway before
-  bundle revision 6 because an old gateway rejects unknown manifest keys or
+  `data_source_create_v1`/`DATA_CREATE_SOURCE`; revision 6 added the closed
+  `nodes` inspection kind and parser `nodes-delimited-v1`, and revision 7 adds
+  the explicit `sacct` node-failure accounting fields and `sacct-delimited-v4`;
+  deploy the gateway before bundle revision 7 because an old gateway rejects unknown manifest keys or
   operations fail-closed. A new gateway reading an old deployed manifest treats
   `data_source_create_v1`/`placement_overrides_v1` as false (and an old
   renderer mismatch fails closed) and fails missing-source approval or

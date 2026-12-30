@@ -134,6 +134,10 @@ _ACCOUNTING_HEADER = (
     "EXIT_CODE",
     "START",
     "END",
+    "NODE_LIST",
+    "TIMED_OUT",
+    "DERIVED_EXIT_CODE",
+    "REASON",
 )
 _ASSOCIATIONS_HEADER = (
     "ACCOUNT",

@@ -1409,7 +1409,7 @@ capability error and require redeploy. Pending listings print a suggested
 `data-approve ID` command. There are no new TOML keys for data grants: grants
 and requests live in the gateway state root under `<state-root>/data/`, and
 helper capabilities `data_mounts_v1` and `data_source_create_v1` gate
-application. Deploy the gateway before bundle revision 6 because an old
+application. Deploy the gateway before bundle revision 7 because an old
 gateway rejects the unknown `data_source_create_v1` manifest key or
 `DATA_CREATE_SOURCE` operation fail-closed.
 
@@ -2016,15 +2016,24 @@ no target inventory. New routes return structured JSON errors; rate limits use
 `EnrollmentBusy` is 409. Full request, response and error details are in
 [slurm-managed-queues.md](slurm-managed-queues.md#7-cli-mcp-http-and-shim-reference).
 Managed helper consolidation adds parser version
-`computemcp-slurm-ops-parser-v6`, per-scheduler `parser_versions` (including
-`squeue-delimited-v4`, `sacct-delimited-v3`, `sinfo-delimited-v2` and
+`computemcp-slurm-ops-parser-v7`, per-scheduler `parser_versions` (including
+`squeue-delimited-v4`, `sacct-delimited-v4`, `sinfo-delimited-v2` and
 `nodes-delimited-v1`), and
 capabilities `job_name_binding_v1`, `stdout_stderr_separated`,
 `test_only_estimate`, `build_manifest_v2`, `headless_jobs_v1`,
 `target_workspace_v1`, `data_mounts_v1`, `job_artifacts_v1` and
 `data_source_create_v1` (alongside `environment_support`); bundle revision is
-4. Deploy the gateway before bundle revision 6 because an old gateway rejects
-the unknown manifest key or `DATA_CREATE_SOURCE` operation fail-closed.
+7. Deploy the gateway before bundle revision 7 because an old gateway rejects
+the unknown manifest key or `DATA_CREATE_SOURCE` operation fail-closed. The
+accounting projection adds optional `NodeList,DerivedExitCode,Reason` fields
+and `TimedOut` only when the installed `sacct --helpformat` lists it (Slurm
+24.05+; Slurm 23.11 uses the 16-field variant without `TimedOut`). The helper
+probes `sacct --helpformat` once per process, fails closed on probe failure,
+and advertises `sacct_field_variant` (`timed_out`/`base`); the gateway rejects
+unknown or mismatched variants. `NodeList` has a 512-byte/256-expanded-node
+cap, timeout/derived-exit encodings are strict, `Reason` is a 128-character
+sanitized reason, and old records without the four fields still validate.
+Site operators verify the installed `sacct --helpformat` field list.
 Headless artifact list/read
 records use `computemcp-slurm-artifact-list-v1` and
 `computemcp-slurm-artifact-read-v1`, and paged logs keep
@@ -2033,7 +2042,7 @@ no snapshot/TTL/gateway copy, is owner-only for logs and artifacts with no
 admin bypass, rechecks data grants/shared workspace shared-use before and
 after the helper result, requires a live route and `job_artifacts_v1`, and
 never allocates a second job or mutates state.
-Parser v6 uses unit-separated (`0x1F`) squeue/squeue-binding rows so pipes in
+Parser v7 uses unit-separated (`0x1F`) squeue/squeue-binding rows so pipes in
 names/comments cannot shift fields, isolates malformed ordinary rows with
 bounded skip warnings while managed rows fail closed, accepts bounded
 comma-separated partition lists and documented node-state suffixes, and splits

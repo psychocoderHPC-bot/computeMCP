@@ -429,7 +429,10 @@ Headless private jobs and workspaces:
   `target_workspace_v1`, `job_artifacts_v1` and (for data mounts)
   `data_mounts_v1` and `data_source_create_v1`; missing `job_artifacts_v1`
   fails artifact and log-paging retrieval closed with 409
-  `unsupported_capability` while legacy logs work. Bundle revision is 6 (revision 6 adds the closed `nodes` inspection kind with parser `nodes-delimited-v1`);
+  `unsupported_capability` while legacy logs work. Bundle revision is 7
+  (revision 6 added the closed `nodes` inspection kind with parser
+  `nodes-delimited-v1`; revision 7 adds the explicit `sacct` node-failure
+  accounting fields and `sacct-delimited-v4`);
   deploy the gateway before the bundle (an old gateway rejects the unknown
   manifest key or `DATA_CREATE_SOURCE` operation fail-closed). Old deployed
   manifests report `job_artifacts_v1=false` and `data_source_create_v1=false`;
@@ -588,9 +591,9 @@ Safety rules for managed Slurm:
   as rejected; CLI test-only text renders `estimate_status:`. Runner output
   separates machine stdout from bounded sanitized stderr `diagnostics`, and
   helper capabilities add `job_name_binding_v1`, `stdout_stderr_separated`,
-  `test_only_estimate`, `build_manifest_v2` and parser v6
-  (`computemcp-slurm-ops-parser-v6`) with per-scheduler `parser_versions`.
-  Parser v6 uses unit-separated (`0x1F`) squeue rows, isolates malformed
+  `test_only_estimate`, `build_manifest_v2` and parser v7
+  (`computemcp-slurm-ops-parser-v7`) with per-scheduler `parser_versions`.
+  Parser v7 uses unit-separated (`0x1F`) squeue rows, isolates malformed
   ordinary rows with bounded warnings (64 skips/10 warnings; all-malformed,
   over-limit and conflicting duplicate pages fail closed) while managed rows
   fail closed, accepts bounded partition lists, `ALLOCATED+`/`ALLOC+` and
@@ -601,8 +604,19 @@ Safety rules for managed Slurm:
   partition counts from distinct accepted rows via `configured_node_count`,
   splits GRES only outside parentheses, and matches comma-separated
   `own_associations` QoS entries per literal policy intersection (blank
-  `MaxNodes` unlimited). Parser version strings are pinned in
-  `bundle-manifest.json` (overall `computemcp-slurm-ops-parser-v6`, binding v4).
+  `MaxNodes` unlimited). Accounting rows use the fixed 16- or 17-field `sacct`
+  projection selected by a once-per-process `sacct --helpformat` probe:
+  `TimedOut` (`0`/`1`/empty as bool/null) is included only when the site's
+  `sacct` lists it (Slurm 24.05+; Slurm 23.11 uses 16 fields without it), while
+  optional `NodeList` (hostlist <=512 bytes/<=256 expanded nodes, no
+  truncation), `DerivedExitCode` (empty or `n:m`), and 128-character
+  sanitized/null-normalized `Reason` (`Comment` remains non-identity) are
+  always requested. Probe failure fails closed; the response advertises
+  `sacct_field_variant` (`timed_out`/`base`) and the gateway rejects unknown
+  or mismatched variants; the four fields are optional in gateway records for
+  old rows. Parser version strings are pinned
+  in `bundle-manifest.json` (overall `computemcp-slurm-ops-parser-v7`,
+  binding v4).
   Mux honors
   validated `timeout_s` for every typed operation. Binding lookback config is
   operator-owned (`accounting-lookback-seconds`, default 86400); missing
