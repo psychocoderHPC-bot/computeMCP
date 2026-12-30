@@ -4440,6 +4440,44 @@ async def test_draft_source_revision_and_fragment_include_queue_placement(
         "targets"
     ]["rosi-placement"]["queues"]["q-v100"]
 
+    # An explicit table with only mode="allow" is absent-equivalent: it keeps
+    # the base source revision and omits the placement table from the fragment.
+    explicit_allow_raw = raw_without_hooks()
+    explicit_allow_raw["targets"]["rosi"]["queues"]["q-v100"]["placement"] = {
+        "mode": "allow"
+    }
+    explicit_allow_env = make_v2_env(
+        tmp_path / "explicit-allow", raw=explicit_allow_raw
+    )
+    explicit_allow_draft = await explicit_allow_env.service.create(
+        explicit_allow_env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-placement",
+        association=association,
+        association_confirmed=True,
+        now=explicit_allow_env.clock.now(),
+    )
+    assert explicit_allow_draft.source_revision == base_draft.source_revision
+    assert "placement" not in tomllib.loads(
+        explicit_allow_draft.artifacts.toml_fragment
+    )["targets"]["rosi-placement"]["queues"]["q-v100"]
+    merged_explicit_allow = validate_merged_artifact(
+        tmp_path,
+        explicit_allow_raw,
+        explicit_allow_draft.artifacts.toml_fragment,
+        explicit_allow_draft.artifacts.acl_patch,
+        "rosi-placement",
+    )
+    explicit_allow_queue = merged_explicit_allow.targets[
+        "rosi-placement"
+    ].slurm_policy.queues["q-v100"]
+    assert explicit_allow_queue.placement.mode == "allow"
+    assert explicit_allow_queue.placement.allowed_constraints is None
+    assert explicit_allow_queue.placement.nodelist_nodes is None
+    assert explicit_allow_queue.placement.excludable_nodes is None
+
     # A present empty placement table defaults to legacy allowlist mode (deny)
     # and serializes its effective mode into source revision and fragment.
     empty_raw = raw_without_hooks()
