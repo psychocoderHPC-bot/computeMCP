@@ -1352,9 +1352,9 @@ The canonical JobName token is durable without site accounting flags; run the
   `binding_not_found` with the charge kept.
 
 In the hermetic offline suite, site-dependent checks remain fake-tested only:
-the GitHub-hosted live-stack workflow adds real single-host Docker/Apptainer,
-Slurm, MariaDB/`slurmdbd` and localhost SSH route coverage
-(see [live-stack-testing.md](live-stack-testing.md)), while site-specific
+the GitHub-hosted live-stack workflow adds real single-host
+Docker/Podman/Apptainer, Slurm, MariaDB/`slurmdbd` and localhost SSH route
+coverage (see [live-stack-testing.md](live-stack-testing.md)), while site-specific
 checks still require operator verification. Verify Apptainer 1.x/fakeroot,
 prepared SIF content and SHA-256, UID/GID and home permissions, protected
 operator-only host-identity storage and read-only bind, module initialization

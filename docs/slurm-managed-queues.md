@@ -16,7 +16,7 @@ All examples are synthetic. Do not copy placeholder paths, tokens or
 fingerprints into production. The hermetic offline suite contacts no real
 scheduler: **site-dependent checks are fake-tested only** in that suite. The
 GitHub-hosted live-stack workflow exercises a real single-host Slurm,
-MariaDB/`slurmdbd`, Munge, Docker/Apptainer and localhost SSH stack
+MariaDB/`slurmdbd`, Munge, Docker/Podman/Apptainer and localhost SSH stack
 ([live-stack-testing.md](live-stack-testing.md)), but site-dependent behavior
 must still be verified by the site operator before any grant or queue is
 enabled. See
@@ -395,8 +395,10 @@ accounting-lookback-seconds = 86400
 
 `fields` is a subset of `partition-limits`, `node-shapes`, `gpu-types` and
 `own-associations`; an empty or omitted list loads and disables discovery,
-while `computeMCP-gateway --bootstrap`/`--add-target --minimal` require a
-non-empty list. `own-associations` gates the
+while the `computeMCP-gateway --bootstrap` and
+`computeMCP-gatewayctl --add-target --minimal`/`target-add --minimal` wizards
+write the four default fields and reject only an explicitly empty list.
+`own-associations` gates the
 `own_associations` operation and also requires a client `associations = true`
 queue grant. Inspect operations are bounded by timeout/output/cache settings;
 `cache-seconds = 0` disables caching. `timeout-seconds` (default 10) must be an
@@ -1834,7 +1836,11 @@ In a managed headless job, a wrapper script uploaded into the mounted workspace
 (for example `computeMCP_file_upload(target, local_path="/tmp/run.sh",
 remote_path="/computemcp/workspace/run.sh")`) can set `PATH`, export variables
 and `cd`; invoke it with
-`command=["/bin/bash", "/computemcp/workspace/run.sh"]`. The script is user
+`command=["/bin/bash", "/computemcp/workspace/run.sh"]`. The example requires
+the job to use `workspace={"scope": "shared", ...}` plus the shared-use
+grant: the upload targets the shared workspace, while a private-scope
+headless job mounts `workspaces/agents/<client>` at
+`/computemcp/workspace` and cannot see the script. The script is user
 content: the gateway validates the request fields (`command`, `env`, `cwd`),
 not the script body; the script cannot select mounts or provide central
 validation, and `workspace` and `data_handles` stay explicit per job because
@@ -2300,15 +2306,15 @@ shell-quoted suggested `data-approve ID` command.
 
 ```bash
 computeMCP-gatewayctl --client operator --json data-requests
-computeMCP-gatewayctl data-request dreq_123
-computeMCP-gatewayctl data-approve dreq_123
-computeMCP-gatewayctl data-approve dreq_123 --read-only
-computeMCP-gatewayctl data-approve dreq_123 --read-write
-computeMCP-gatewayctl data-approve dreq_123 --mount-at /mounts/input
-computeMCP-gatewayctl data-approve dreq_123 --path /project/plasma/input
-computeMCP-gatewayctl data-request-cancel dreq_123 --reason "No longer needed"
-computeMCP-gatewayctl data-deny dreq_123 --reason "Use the project dataset"
-computeMCP-gatewayctl data-revoke dgrant_123 --reason "Campaign finished"
+computeMCP-gatewayctl data-request dreq_aaaaaaaaaaaaaaaa
+computeMCP-gatewayctl data-approve dreq_aaaaaaaaaaaaaaaa
+computeMCP-gatewayctl data-approve dreq_aaaaaaaaaaaaaaaa --read-only
+computeMCP-gatewayctl data-approve dreq_aaaaaaaaaaaaaaaa --read-write
+computeMCP-gatewayctl data-approve dreq_aaaaaaaaaaaaaaaa --mount-at /mounts/input
+computeMCP-gatewayctl data-approve dreq_aaaaaaaaaaaaaaaa --path /project/plasma/input
+computeMCP-gatewayctl data-request-cancel dreq_aaaaaaaaaaaaaaaa --reason "No longer needed"
+computeMCP-gatewayctl data-deny dreq_aaaaaaaaaaaaaaaa --reason "Use the project dataset"
+computeMCP-gatewayctl data-revoke dgrant_aaaaaaaaaaaaaaaa --reason "Campaign finished"
 computeMCP-gatewayctl data-grant jupiter --for-client picongpu-agent --path /project/plasma/input --read-only --label picongpu-input
 computeMCP-gatewayctl data-requests --status approved --target jupiter
 computeMCP-gatewayctl data-requests --status all --for-client picongpu-agent
@@ -2319,13 +2325,13 @@ computeMCP-gatewayctl data-grants --target jupiter --for-client picongpu-agent
 
 | Command | Flags | Behavior |
 |---|---|---|
-| `data-requests` | `--status` (`pending` default, `approved`, `denied`, `cancelled`, `all`), `--target`, `--for-client` xor `--client-regex`, `--path` xor `--path-regex`, `--approved-by`, `--cursor`, `--limit` 1..200 (default 50) | Calls `GET /v1/data/requests`; admin sees all, non-admin only own. Exact/regex variants of the same field are mutually exclusive; different filters AND; regex is case-sensitive, bounded <= 256 chars with linear-time/isolated evaluation and <= 50000 scanned records; unsupported/invalid regex -> `invalid_regex` (exit 2 locally). Request path matching checks requested or approved effective path and returns `matched_field` (`requested`/`approved`). Cursor binds principal/filters/sort. |
+| `data-requests` | `--status` (`pending` default, `approved`, `denied`, `cancelled`, `all`), `--target`, `--for-client` xor `--client-regex`, `--path` xor `--path-regex`, `--approved-by`, `--cursor`, `--limit` 1..200 (default 50) | Calls `GET /v1/data/requests`; admin sees all, non-admin only own. Exact/regex variants of the same field are mutually exclusive; different filters AND; regex is case-sensitive, bounded <= 256 chars with linear-time/isolated evaluation and <= 50000 scanned records; empty, oversized or uncompilable expressions fail locally with `invalid_regex` (exit 2), while nested quantifiers, backreferences and control characters are rejected by the gateway with HTTP 400 (`invalid_regex`, CLI exit 1). Request path matching checks requested or approved effective path and returns `matched_field` (`requested`/`approved`). Cursor binds principal/filters/sort. |
 | `data-request REQUEST_ID` | exact ID | Calls `GET /v1/data/requests/{id}`; shows requested vs effective path/mode, destination, decision and linked grant state. Foreign/unknown -> `data_not_found`. |
 | `data-approve REQUEST_ID` | optional `--read-only` xor `--read-write`, `--path`, `--mount-at`, `--label`, `--reason` | Calls `POST /v1/data/requests/{id}/approve`. No mode flag inherits request; explicit `ro`->`rw` elevation is printed and audited. `--path` without `--mount-at` sets destination to corrected source. Source verified on an already-open authorized route or returns `route_required` (no silent 2FA). |
 | `data-request-cancel REQUEST_ID` | optional `--reason` | Calls `POST .../cancel`; pending only (caller/admin). Cancelled repeat is idempotent; approved returns `request_state_conflict` instructing grant revocation. |
 | `data-deny REQUEST_ID` | optional `--reason` | Calls `POST .../deny` (admin); pending only, identical repeat idempotent, differing decision conflict. |
 | `data-revoke GRANT_ID` | optional `--reason` | Calls `POST /v1/data/grants/{id}/revoke` (admin or owner relinquishing); idempotent; prints `affected.queued`, `affected.in_flight` and `affected.running` job lists plus running-job notice and closed shared-session count. |
-| `data-grant TARGET` | required `--for-client`, `--path`, exactly one of `--read-only`/`--read-write`; optional `--mount-at`, `--label`, `--reason` | Calls `POST /v1/data/grants` on a physical target (admin). Proactive provision without a request; mode must be chosen. Identical active grant returns same record; mode change creates audited revision. |
+| `data-grant TARGET` | required `--for-client`, `--path`, exactly one of `--read-only`/`--read-write`; optional `--mount-at`, `--label`, `--reason` | Calls `POST /v1/data/grants` on a physical target or granted preset alias (admin); the alias resolves to its physical target. Proactive provision without a request; mode must be chosen. Identical active grant returns same record; mode change creates audited revision. |
 | `data-grants` | `--status` (`active` default, `revoked`, `all`), other filters as `data-requests` | Calls `GET /v1/data/grants`; path filters effective resource `native_path`; admin sees all, non-admin own. |
 
 Mutations take exact IDs (no regex/wildcard/bulk). CLI errors follow existing
@@ -2960,7 +2966,7 @@ New commands and flags:
 | `data-requests` / `data-grants` | `--status`, `--target`, `--for-client` xor `--client-regex`, `--path` xor `--path-regex`, `--approved-by`, `--cursor`, `--limit` 1..200 | List requests (`pending` default) or grants (`active` default) over `GET /v1/data/requests` / `/v1/data/grants`; admin sees all, non-admin own; pending output prints suggested `data-approve ID` commands. |
 | `data-request ID` / `data-approve ID` | exact ID; approve optional `--read-only` xor `--read-write`, `--path`, `--mount-at`, `--label`, `--reason` | Inspect one request or approve it (admin); mode inheritance by default, explicit `ro`->`rw` elevation displayed/audited; source override without `--mount-at` sets destination. |
 | `data-request-cancel ID` / `data-deny ID` / `data-revoke ID` | exact ID, optional `--reason` | Cancel own/admin pending request, deny pending request (admin), or revoke/release grant (admin or owner); revoke idempotent and prints affected queued/in-flight/running job IDs. |
-| `data-grant TARGET` | required `--for-client`, `--path`, one of `--read-only`/`--read-write`; optional `--mount-at`, `--label`, `--reason` | Admin proactive grant on a physical target via `POST /v1/data/grants`. |
+| `data-grant TARGET` | required `--for-client`, `--path`, one of `--read-only`/`--read-write`; optional `--mount-at`, `--label`, `--reason` | Admin proactive grant on a physical target or granted preset alias via `POST /v1/data/grants`; the alias resolves to its physical target. |
 | `target-sbatch` / `target-shared` | adds repeatable `--data-handle HANDLE` (including `--dry-run`; sorted unique, <= 32; empty/omitted = no mounts) | Explicit job mount selection on private/shared submission/preview; shared requires audience-wide compatible grants and exact reuse matching; no raw mount options or `--set` mount keys. |
 
 New-route errors use structured JSON (`{"code","message"[,"retry_after"[,"path","reason","correlation_id"]]}`)
@@ -4175,7 +4181,7 @@ version or plugin, verify real accounting visibility, prove site-default
 syntax, check real host-key pins or verify filesystem durability on the
 production gateway host. The GitHub-hosted live-stack workflow provides real
 single-host localhost coverage for Slurm, MariaDB/`slurmdbd`, Munge,
-Docker/Apptainer, SSH routes and config v2
+Docker/Podman/Apptainer, SSH routes and config v2
 (see [live-stack-testing.md](live-stack-testing.md)); site-specific checks
 remain the site operator's responsibility before enabling any queue or grant.
 
