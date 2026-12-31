@@ -5,20 +5,27 @@ description: Use computeMCP for remote builds, tests, debugging, PTY sessions, f
 
 # computeMCP
 
-Read this skill before the first compute call or remote delegation. Use the
-tools exposed by your client: e.g. Terok's `compute` server may prefix
-`computeMCP_exec` as `compute_computeMCP_exec`. Examples use server names
-and named arguments; substitute discovered names, returned IDs and real paths.
+**Start every independent task with discovery, even if the user gives a
+target name, permissions or connection state.** Read through §6 before
+calling tools or delegating. If the file is truncated, read the rest in chunks.
 
 ## 1. Discover the target first
 
-1. Call `computeMCP_targets(detail="minimal")` first. Use only returned
-   targets and explicitly granted presets. Minimal rows give `name`, `state`,
-   `sharing`, `connected` and `remaining_jobs` (null means unknown).
-2. Call `computeMCP_status(target)` for the chosen system, or use the default
-   full discovery rows. Check state, route, rights, and runtime before acting.
-   Stop on suspended targets. Report missing targets, errors and safe
-   correlation IDs rather than guessing names or bypassing the gateway.
+Begin every new workflow with these calls. The examples below §1 continue
+**after** discovery; they are not standalone starting points.
+
+```python
+computeMCP_targets(detail="minimal")
+# Only if "hal" appears in the response:
+computeMCP_status(target="hal")
+```
+
+1. Use only returned targets and explicitly granted presets. Minimal rows give
+   `name`, `state`, `sharing`, `connected` and `remaining_jobs` (null means
+   unknown). Default full discovery can supply details for all targets.
+2. Check state, route, rights and runtime before acting. Stop on suspended
+   targets. Report missing targets, errors and safe correlation IDs rather
+   than guessing names or bypassing the gateway.
 3. Choose the execution context:
    - **Direct target:** omit `job_id`. Paths and commands normally refer to
      the remote container. With `native_access = true` they run **unsandboxed**
@@ -29,6 +36,12 @@ and named arguments; substitute discovered names, returned IDs and real paths.
      job. A session's supplied job ID must match. Headless jobs have no endpoint.
    - **User-named directory for a job:** check §3's directory preflight
      **before planning, preview or submission**. Never submit to probe a path.
+
+Use the exact tool name and named arguments from §5. Don't copy parameters
+between related tools. A client may add a prefix, e.g. Terok's `compute`
+server may expose `computeMCP_exec` as `compute_computeMCP_exec`. Substitute
+discovered names, returned IDs and real paths in examples. Copy IDs exactly
+from results; never shorten them or pass placeholders.
 
 If isolation is unclear, confirm it with the operator before running work.
 The gateway handles SSH. Never use direct SSH, bypass host-key checks,
@@ -80,11 +93,12 @@ computeMCP_session_read(session_id="s1", wait=30, clean=True)
   `max_bytes=0` drains complete UTF-8. `clean=True` adds per-chunk `text` to
   raw `data`; prompts and echo can remain.
 - Repeat waiting reads until completion. Output, close, command completion
-  **or timeout** can wake a read. With shell integration, wait for
-  `running=false` and check `command_exit_status` for the foreground command.
+  **or timeout** can wake a read. `wait` limits the read, not the command.
+  With shell integration, wait for `running=false` and check the foreground
+  command's `command_exit_status`.
   `exit_status` belongs to the whole shell. If `shell_integration=false`,
-  `running` can be null; redirect output and write a completion marker with
-  the exit code instead.
+  don't rely on either field. Have the shell write the exit code to a fresh
+  marker file after the command, then read the file.
 - Close every session you create with `computeMCP_session_close` when done;
   closing terminates the remote process.
 
@@ -103,9 +117,13 @@ computeMCP_file_download(target="myTargetHost", remote_path="/work/results.dat",
 - Stable tree: `file_upload_tar` streams one archive; avoid links, special
   files and unsafe modes. Extraction is not atomic; inspect partial results.
 - Incremental tree: `file_upload_tree` creates directories and overwrites by
-  default. Filter with `include`/`exclude`; `skip_existing=True` skips even
-  changed files. `overwrite=False` is a non-atomic precheck. For directory
-  downloads use `recursive=True`.
+  default. It is already recursive: **no `recursive` argument**. Use
+  `include=["*.py"]` or `exclude=["build/*"]`. `skip_existing=True` skips even
+  changed files. Existence checks are not atomic. For directory downloads
+  use `recursive=True`.
+- **Empty-only removal:** use `computeMCP_exec` with `rmdir -- /work/empty`
+  on a POSIX target and check `exit_status`. Never list then `file_remove`:
+  that tool deletes recursively, including files added after the check.
 - Check permitted egress to the package source first. Install directly if
   reachable. Otherwise ask about approved proxies or stage dependencies
   locally. Match remote architecture, OS, Python ABI and libc. For compatible
@@ -128,7 +146,8 @@ not runnable; a test grant is not a submission grant. Hidden/absent names
 can both return `not_found`. Omit queue or environment only for a permitted
 default; there is no fallback to another partition or environment.
 
-- Set duration with `walltime`. Typed `overrides`: `nodes`, `gpus-per-node`,
+- Pass `walltime` as a Slurm duration **string**, e.g. `"01:30:00"`, not a number.
+  Typed `overrides`: `nodes`, `gpus-per-node`,
   `cpus-per-node`, `mem-per-node`, `mode`. Never pass raw scheduler options,
   batch scripts, account, QoS, partition or arbitrary parameters as overrides.
 - Placement filters (`constraint`, `exclude`, `nodelist`) are queue-policy
@@ -155,8 +174,8 @@ use that path. Otherwise, before preparing a job:
 1. Require `slurm_capabilities.data.mounts` and
    `slurm_capabilities.helper_protocol_capabilities.data_mounts_v1`.
    Top-level `data.mounts` indicates eligibility only. List active grants
-   (`path` filters an exact native root); resolve the native path and required
-   access, including subdirectories.
+   (`path` filters an exact native root). Even if that list is empty, resolve
+   the path and access: a parent directory grant may cover it.
 2. On ambiguity, clarify the intended grant. On `no_match`, confirm the exact
    native directory with the user and check `computeMCP_data_requests` for
    pending duplicates. Listing, resolving and requesting do not probe storage.
@@ -166,16 +185,25 @@ use that path. Otherwise, before preparing a job:
 ```python
 computeMCP_data_list(target="rosi")
 computeMCP_data_resolve(target="rosi", path="/data/run42", access="ro")
+# On no match, check pending requests before requesting access:
+computeMCP_data_requests(target="rosi", status="pending")
 # Only if no matching grant or pending request:
 computeMCP_data_request(target="rosi", path="/data/run42", access="ro",
                         reason="Read run 42 input spectra for analysis")
+# Poll using only the issued ID:
+computeMCP_data_request_status(request_id="dreq_aaaaaaaaaaaaaaaa")
+# Only after approval, refresh the grant and resolve the actual input:
+computeMCP_data_list(target="rosi")
+computeMCP_data_resolve(target="rosi", path="/data/run42/raw/spectrum.csv", access="ro")
 ```
 
 3. Give the user the returned `dreq_...` ID for the operator:
    `computeMCP-gatewayctl data-approve ID`. Poll `computeMCP_data_request_status`
    with that ID, not the optional client idempotency key. **Wait for approval**;
    stop on denial or failure. Re-list and resolve to verify effective access.
-   Use the returned `container_path`, not the native path, inside the job.
+   Resolve the full input path. Use the returned `container_path` verbatim:
+   if `/data/run42` mounts at `/mnt/input`, the file above is
+   `/mnt/input/raw/spectrum.csv`, not `/mnt/input/spectrum.csv`.
 4. Pass the same explicit `data_handles` to **both** preview and start, for
    private interactive, headless and shared jobs. At most 32 unique handles,
    normalized to sorted order. No implicit mounts: omitted, null or empty
@@ -213,7 +241,9 @@ through that mount rather than preventing external writers.
   `workspace={"scope":"private","mode":"rw"}`. Choose `ro` for read-only;
   `shared` scope requires `shared-use`. Stage files from an interactive job
   with the **same target and scope**; queues can differ. Check helper support
-  (`headless_jobs_v1`, `target_workspace_v1`).
+  (`headless_jobs_v1`, `target_workspace_v1`). Mounting does not select a
+  working directory. To retrieve a file as `mount="workspace", path="out.csv"`,
+  write to `/computemcp/workspace/out.csv` or set `cwd="/computemcp/workspace"`.
 - **Shared**: `kind="shared"` gets or creates the single pinned shared job
   with its default environment and shared read-write workspace. Use requires
   `shared-use` and the environment grant; creation also needs `shared-create`
@@ -300,7 +330,9 @@ computeMCP_job_start(target="rosi", kind="shared", data_handles=["data_aaaaaaaaa
   artifacts choose recorded `mount="workspace"` or an exact selected data
   handle. Use relative POSIX paths only, no traversal, links or special files.
   Current data grants and shared workspace rights are rechecked.
-- List with `job_artifacts` and follow `next_cursor`; check `truncated` even
+- `job_artifacts` lists a **directory**; omit `path` for the mount root.
+  For a known file, download directly instead. For listings, follow
+  `next_cursor`; check `truncated` even
   without a cursor (5000 entries, depth 8). Download one file atomically with
   `job_artifact_download`; check `complete`, `bytes_written` and `sha256`.
   Reads return current live bytes, not a completion snapshot. Report changes
@@ -330,10 +362,30 @@ computeMCP_job_test(target="rosi", queue="gpu-v100", environment="benchmark",
   `sinfo`, `squeue` and `sacct` with the same grants (`--environment` to narrow).
   Never fall back to native scheduler commands.
 - `target_draft` builds an offline immutable revision from authorized inventory
-  for a physical partition. `previous` links revisions. It never writes live
-  config. Redacted, incomplete or pending-trust drafts are not deployable.
+  for a physical partition. It never writes live config. Redacted,
+  incomplete or pending-trust drafts are not deployable.
   Client-proposed associations need operator confirmation before testing or
   export. Stop on stale, expired or revoked drafts.
+
+For a new draft omit `previous`. To revise the latest version, keep the same
+source target, partition and name; pass the draft ID and current integer
+revision together. If proposing an `association`, supply exactly one
+of `account` or `use-site-account=True` and one of `qos` or `use-site-qos=True`.
+These are draft fields, **not** job overrides.
+
+```python
+computeMCP_target_draft(source_target="rosi", partition="gpu-long", name="rosi-long",
+                        previous={"draft_id":"draft-aaaaaaaaaaaaaaaaaaaaaaaa","revision":1},
+                        association={"account":"science","use-site-qos":True})
+```
+
+Only after operator confirmation and permission to test, use the **returned**
+draft ID and revision, not the previous pair:
+
+```python
+computeMCP_job_test(target="rosi", draft_id="draft-aaaaaaaaaaaaaaaaaaaaaaaa", revision=2)
+```
+
 - Scheduler TEST_ONLY (`job_test`) takes **either** a queue with optional
   environment, walltime and typed overrides **or** `draft_id` and `revision`
   alone alongside the target. Check `status` (passed, rejected, inconclusive,
@@ -343,10 +395,12 @@ computeMCP_job_test(target="rosi", queue="gpu-v100", environment="benchmark",
 
 ## 5. Tool reference
 
-Use named arguments. `?` means optional in the signature, **not** valid in
-every combination. Check the tool schema for types. On Slurm job targets, pass
-the managed `job_id` to exec, sessions and files for private work; omitting
-it when selecting an endpoint means shared. Direct targets reject `job_id`.
+For each new task, call `computeMCP_targets` first and inspect the chosen
+target (§1). Use named arguments. `?` means optional in the signature,
+**not** valid in every combination. Check the tool schema for types.
+On Slurm job targets, pass the managed `job_id` to exec, sessions and files
+for private work; omitting it when selecting an endpoint means shared.
+Direct targets reject `job_id`.
 
 ### Discovery and commands
 
@@ -382,12 +436,12 @@ the job artifact tools instead.
 | `computeMCP_file_write(target, path, content, encoding?, job_id?)` | Create or overwrite a file and return metadata. Supply UTF-8 text by default or base64 text with `encoding="base64"`. |
 | `computeMCP_file_upload(target, local_path, remote_path, append?, parents?, recursive?, job_id?)` | Stream one file, replacing by default; `append=True` appends, `parents=True` creates parents. For directories use `recursive=True` without append; existing files found by precheck appear in `failed`. |
 | `computeMCP_file_upload_tar(target, local_path, remote_path, parents?, job_id?)` | Stream a stable directory in one request. Creates the destination by default. No symlinks or special files; failed extraction can leave partial contents. |
-| `computeMCP_file_upload_tree(target, local_path, remote_path, overwrite?, skip_existing?, parents?, max_files?, include?, exclude?, job_id?)` | Upload per file with optional glob filters. Always creates directories; overwrites by default. `skip_existing=True` skips even changed files. Check `failed`. |
+| `computeMCP_file_upload_tree(target, local_path, remote_path, overwrite?, skip_existing?, parents?, max_files?, include?, exclude?, job_id?)` | Upload recursively with glob filters; no `recursive` flag. Always creates directories; overwrites by default. `skip_existing=True` skips even changed files. Check `failed`. |
 | `computeMCP_file_download(target, remote_path, local_path, recursive?, job_id?)` | Stream a file to disk, replacing the local file on success. For a tree use `recursive=True` and check `downloaded` and `failed`. |
 | `computeMCP_file_mkdir(target, path, job_id?)` | Create the directory and missing parents. An existing destination is an error. |
 | `computeMCP_file_rename(target, source, destination, job_id?)` | Move or rename a remote path on the same endpoint. Supply both remote paths. |
 | `computeMCP_file_chmod(target, path, mode, job_id?)` | Set permissions with an octal string such as `"755"`, not a decimal number. |
-| `computeMCP_file_remove(target, path, job_id?)` | Delete a file or **recursively delete a directory**. Verify the path first. A symlink is unlinked without deleting its target. |
+| `computeMCP_file_remove(target, path, job_id?)` | Delete a file or **recursively delete a directory**. Use `rmdir` via exec for empty-only removal. A symlink is unlinked without deleting its target. |
 
 ### Directory access before preview (§3)
 
@@ -500,3 +554,9 @@ the job artifact tools instead.
 When changing computeMCP code, validate external interfaces with Pydantic,
 type internal interfaces, satisfy backend Protocols in
 `src/compute_mcp/contracts.py`, and run `python -m pyright` and relevant pytest groups.
+
+Before sending or handing off a sequence of calls, check each independent
+workflow: targets then status (or full discovery), authorized operations,
+data resolution before requesting access and again after approval, matching
+preview/start settings, and exact IDs on follow-up calls. For headless jobs,
+verify the command actually writes the file you plan to retrieve.
