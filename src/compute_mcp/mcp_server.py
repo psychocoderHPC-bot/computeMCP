@@ -2592,8 +2592,9 @@ def build_server(client: GatewayClient) -> MCPServer:
 
         `max_bytes=0` drains all complete UTF-8 currently buffered; an
         incomplete trailing UTF-8 sequence stays buffered while the session
-        is open, and closing the session flushes the tail with replacement
-        characters. `exit_status` is
+        is open, and after the PTY exits and the session is closed a read
+        drains the remaining tail decoded with replacement characters.
+        `exit_status` is
         the PTY shell process exit status and is set only when the whole
         session closes; it is not the exit status of a foreground command.
 
