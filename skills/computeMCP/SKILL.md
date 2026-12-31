@@ -1441,9 +1441,10 @@ computeMCP_session_close(sid)              # terminates the remote process
 
 Rules of thumb:
 
-- `computeMCP_session_write` sends raw input; end commands with `\n`. A write
-  that ends in a newline immediately reports `running=true` on the session API
-  until the shell returns to its prompt.
+- `computeMCP_session_write` sends raw input; end commands with `\n`. With
+  shell integration active, a write that ends in a newline immediately reports
+  `running=true` on the session API until the shell returns to its prompt;
+  without integration `running` stays `null`.
 - `computeMCP_session_read` **returns and clears** the buffer. Pass `wait=<seconds>`
   to block until new output arrives, the session closes, a foreground command
   completes (even with redirect or no output), or the timeout - this is the
@@ -1503,7 +1504,8 @@ computeMCP_file_write(target="myTargetHost", path="/work/x.bin", content="<base6
 ```
 
 Inline `file_read`/`file_read_base64` content is capped at 8 MiB
-(`MAX_INLINE_READ`); larger files fail with a file-too-large error and must use
+(`MAX_INLINE_READ`); larger files fail on the gateway side with an HTTP 502
+plain-text file-too-large error from the remote read and must use
 `file_download` (or HTTP `?encoding=stream`).
 
 **Large / binary / artifacts - streamed, nothing in context:**
@@ -1532,8 +1534,10 @@ or re-run after a failure. `computeMCP_file_upload_tree`
 mirrors a directory tree incrementally: re-run with `skip_existing=True` to
 send only files still missing remotely, and use `include=["*.cpp", "*.h"]` /
 `exclude=["build/*", "*.o"]` to filter. Defaults are overwrite=True,
-skip_existing=False, parents=True and max_files=0 (no limit); overwrite=False
-refuses existing files after a best-effort non-atomic stat pre-check.
+skip_existing=False, parents=True and max_files=0 (no limit); `parents` is
+accepted but not read, because tree uploads always create the destination root
+and intermediate directories. overwrite=False refuses existing files after a
+best-effort non-atomic stat pre-check.
 `computeMCP_file_download(..., recursive=True)` mirrors a remote tree to disk.
 
 - For `computeMCP_file_upload`/`computeMCP_file_download`, `local_path` is **in this
@@ -1717,7 +1721,7 @@ writable sandboxes are upgraded in place by `configure`.
 | `computeMCP_file_write(target, path, content, encoding?, job_id?)` | Write text/base64 |
 | `computeMCP_file_upload(target, local_path, remote_path, append?, parents?, recursive?, job_id?)` | Stream upload (file or dir) |
 | `computeMCP_file_upload_tar(target, local_path, remote_path, parents?, job_id?)` | One-request streaming tar folder upload/extract |
-| `computeMCP_file_upload_tree(target, local_path, remote_path, overwrite?, skip_existing?, parents?, max_files?, include?, exclude?, job_id?)` | Recursive incremental upload |
+| `computeMCP_file_upload_tree(target, local_path, remote_path, overwrite?, skip_existing?, parents?, max_files?, include?, exclude?, job_id?)` | Recursive incremental upload (ignores `parents`; always creates directories) |
 | `computeMCP_file_download(target, remote_path, local_path, recursive?, job_id?)` | Stream download (file or dir) |
 | `computeMCP_file_chmod(target, path, mode, job_id?)` | Change permissions |
 | `computeMCP_file_list(target, path, job_id?)` | List directory |

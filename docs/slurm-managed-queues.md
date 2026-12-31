@@ -186,9 +186,11 @@ visible stub partitions, so add one stub per partition; wildcard/unscoped
 discovery is not implemented. After reload, `target-open` opens the route and
 deploys the fixed helper without starting a container or job; then
 `slurm-inspect`/`computeMCP_slurm` can run `partitions`, `jobs`, `accounting`,
-`diagnose`, `discover_partitions` and (with `associations = true`)
-`own_associations`, and `target-draft`/`computeMCP_target_draft` can produce an
-incomplete full TOML fragment. Drafts from a container-less source report
+`diagnose`, `discover_partitions`, queue-scoped `nodes` (enabled by default
+because the minimal wizard leaves `operations` commented out; an explicit list
+omitting `nodes` opts out) and (with `associations = true`) `own_associations`,
+and `target-draft`/`computeMCP_target_draft` can produce an incomplete full
+TOML fragment. Drafts from a container-less source report
 `container_runtime_required` and `environment_image_required`; the operator
 adds `[container]` runtime/storage-root, image or clean recipe, node/allocation
 stages and queue-local environment pins before enabling runnable queues.
@@ -397,8 +399,9 @@ accounting-lookback-seconds = 86400
 `own-associations`; an empty or omitted list loads and disables discovery,
 while the `computeMCP-gateway --bootstrap` and
 `computeMCP-gatewayctl --add-target --minimal`/`target-add --minimal` wizards
-write the four default fields and reject only an explicitly empty list.
-`own-associations` gates the
+write the four default fields and omit an empty answers value; a fields list
+with empty operations is rejected (`config v2 inspect fields require
+inspect_operations`). `own-associations` gates the
 `own_associations` operation and also requires a client `associations = true`
 queue grant. Inspect operations are bounded by timeout/output/cache settings;
 `cache-seconds = 0` disables caching. `timeout-seconds` (default 10) must be an
@@ -2284,14 +2287,16 @@ State lives under `<state-root>/data/` (`requests/`, `resources/`, `grants/`,
 `identities.json`, `activation/`, `tx/`, `.lock`, `.cursor_key`) with strict
 versioned Pydantic record schemas (`schema_version = 1`), exclusive `flock`
 mutations, temp-file + fsync + atomic replacement and corrupt-file
-quarantine: affected operations fail closed (`state_corrupt`), never broadly
-permit access. Client identities carry generations (`idg_<hex>`): token
-rotation for a present client keeps grants; client removal revokes its grants
-with a durable tombstone, so recreating the same name gets a new generation
-and never resurrects old grants. Grants and activation evidence survive
-gateway restart and config reload; reload re-evaluates current client/target
-existence and authorization. A client has at most one unambiguous active grant
-per resource; modes are never implicitly unioned. Repeating an identical
+quarantine: corrupt request/resource/grant records are skipped by record scans
+and never grant access, while direct loads, identities, activation, the cursor
+key and transactions fail closed (`state_corrupt`). Client identities carry
+generations (`idg_<hex>`): token rotation for a present client keeps grants;
+client removal revokes its grants with a durable tombstone, so recreating the
+same name gets a new generation and never resurrects old grants. Grants and
+activation evidence survive gateway restart and config reload; reload
+re-evaluates current client/target existence and authorization. A client has
+at most one unambiguous active grant per resource; modes are never implicitly
+unioned. Repeating an identical
 proactive grant returns it; an explicit mode change creates an audited grant
 revision and does not change mounts frozen into running jobs.
 
@@ -2379,9 +2384,9 @@ requests. Queue/environment names in examples are placeholders; discover valid
 names first. Request/list/resolve work with granted preset aliases by resolving
 authorization through selector policy while binding resources to physical
 storage internally and projecting only permitted selectors; proactive grant
-commands use physical targets. Tool responses are structured objects, unknown
-or foreign IDs share 404, and new requests never probe the filesystem or open
-a route.
+commands accept a physical target or configured preset alias and bind to the
+physical target. Tool responses are structured objects, unknown or foreign IDs
+share 404, and new requests never probe the filesystem or open a route.
 
 Example:
 
@@ -2779,8 +2784,9 @@ Stable codes: `data_not_found` (404), `data_access_denied` (403),
 `mount_path_conflict` (409), `shared_data_access_conflict` (409),
 `data_activation_timeout` (504), `data_capability_missing` (409),
 `request_state_conflict` (409), `route_required` (409), `invalid_regex` (400),
-`invalid_cursor` (400 for malformed, expired or cross-context pagination
-cursors), plus `state_corrupt` (503). Pending request cap failures return
+`invalid_cursor` (400 for malformed, tampered or cross-context pagination
+cursors; data cursors carry no timestamp or TTL and do not expire), plus
+`state_corrupt` (503). Pending request cap failures return
 `rate_limited` (422 in the data API; scheduler rate limits remain 429).
 Hidden/foreign handles, requests and grants collapse to the same
 public not-found answer without leaking paths or existence through timing,
@@ -3831,7 +3837,7 @@ Rejected and unsupported forms:
   schema (`normalized_state`/`state_class`, separate `reason`/`nodelist`,
   canonical `start`/`end`/`submit`, `job_name`, `cluster`) and
   reject a response whose `parser_version` differs from the expected
-  `parser_versions`. The shipped helper parser contract is v5 (`0x1F` squeue
+  `parser_versions`. The shipped helper parser contract is v8 (`0x1F` squeue
   delimiter, isolated ordinary rows, partition lists, corrected node-state
   suffixes with planned and degraded capacity, depth-aware GRES/features,
   distinct-row `sinfo -N` partition counts, comma-QoS and blank-`MaxNodes`
@@ -4115,9 +4121,11 @@ Operator-only site checklist, separate from automated tests:
   `bundle-manifest.json` `environment_support`, `job_name_binding_v1`,
   `stdout_stderr_separated`, `test_only_estimate`, `build_manifest_v2`,
   `headless_jobs_v1`, `target_workspace_v1`, `data_mounts_v1`,
-  `job_artifacts_v1` and `data_source_create_v1`, `renderer_revision`/`inspect_kinds` equality and parser-version matching
-  (plus helper `--capabilities` as an operator diagnostic) with parser
-  v5/`0x1F` and capability checks, accounting `--clusters`/`--local` and
+  `job_artifacts_v1`, `data_source_create_v1`, `placement_overrides_v1` and
+  `test_only_placement_verify_v1`, `renderer_revision`/`inspect_kinds`
+  equality and parser-version matching (plus helper `--capabilities` as an
+  operator diagnostic) with parser v8/`0x1F` and capability checks,
+  accounting `--clusters`/`--local` and
   `Cluster` field checks, manifest v2 verification, mutable-tag
   source-identity boundary and `build-revision` rotation, generation/writable
   locks, and filesystem boundary isolation under `storage-root`/`home_base`.
@@ -4202,14 +4210,16 @@ Failure modes and unsupported cases:
   optional for old records.
 - Missing route, missing helper, protocol-incompatible helper, missing
   capability (`environment_support`, `job_name_binding_v1`,
-  `build_manifest_v2`, `job_artifacts_v1`, `data_mounts_v1`,
-  `data_source_create_v1`), unsupported site feature or renderer mismatch:
-  explicit
-  unavailable or unsupported result; operator action required; never fall back
-  to alternate submission, numeric cancellation, an old attach stage or a second
-  login. Helpers without `job_name_binding_v1` refuse managed known-ID
-  observe/cancel with zero `scancel` calls; missing `job_artifacts_v1` refuses
-  artifact and log-paging retrieval while legacy log tails stay available.
+  `stdout_stderr_separated`, `test_only_estimate`, `build_manifest_v2`,
+  `headless_jobs_v1`, `target_workspace_v1`, `data_mounts_v1`,
+  `job_artifacts_v1`, `data_source_create_v1`, `placement_overrides_v1`,
+  `test_only_placement_verify_v1`), unsupported site feature or renderer
+  mismatch: explicit unavailable or unsupported result; operator action
+  required; never fall back to alternate submission, numeric cancellation, an
+  old attach stage or a second login. Helpers without `job_name_binding_v1`
+  refuse managed known-ID observe/cancel with zero `scancel` calls; missing
+  `job_artifacts_v1` refuses artifact and log-paging retrieval while legacy
+  log tails stay available.
 - Missing or insecure (`group/world-readable`) per-job settings, an untrusted or
   misbound batch script, or a managed record with an incomplete frozen
   settings/binding fail closed before `sbatch`/attach/exec; inspect the job

@@ -669,7 +669,9 @@ returns early when a command completes (including redirected output). Bash
 through POSIX `/bin/sh`, so non-POSIX account shells (fish/csh/tcsh) and
 non-bash shells fall back to a plain login shell with
 `shell_integration=false` and `running=null` (and a missing `/bin/sh` uses the
-account login shell directly). A session `cwd` is limited to 4096 UTF-8 bytes;
+account login shell directly). Bash >= 4.4 with a readonly or array
+`PROMPT_COMMAND` or a readonly `PS0` also leaves hooks disabled
+(`shell_integration=false`). A session `cwd` is limited to 4096 UTF-8 bytes;
 when an integrated bootstrap would exceed the bounded SSH exec command size,
 the session starts a cwd-preserving login shell without shell integration.
 
