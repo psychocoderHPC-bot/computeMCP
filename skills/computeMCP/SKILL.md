@@ -343,53 +343,91 @@ computeMCP_job_test(target="rosi", queue="gpu-v100", environment="benchmark",
 
 ## 5. Tool reference
 
-`?` marks optional arguments. Use named arguments; the combinations allowed
-depend on job kind, operation and grants (§§1–4).
+Use named arguments. `?` means optional in the signature, **not** valid in
+every combination. Check the tool schema for types. On Slurm job targets, pass
+the managed `job_id` to exec, sessions and files for private work; omitting
+it when selecting an endpoint means shared. Direct targets reject `job_id`.
 
-| Tool | Purpose |
+### Discovery and commands
+
+| Tool | When to use it and what to check |
 | --- | --- |
-| `computeMCP_targets(detail?)` | Discover granted systems (default full) |
-| `computeMCP_status(target)` | Inspect one system |
-| `computeMCP_exec(target, command, cwd?, timeout?, env?, stdin?, job_id?)` | Run a short command |
-| `computeMCP_job_start(target, kind?, overrides?, root_mode?, clean_home?, request_id?, queue?, environment?, walltime?, run_mode?, command?, env?, cwd?, workspace?, data_handles?)` | Submit private or get/create shared |
-| `computeMCP_job_preview(target, kind?, queue?, environment?, walltime?, overrides?, root_mode?, clean_home?, run_mode?, command?, env?, cwd?, workspace?, data_handles?)` | Check plan and quota offline |
-| `computeMCP_data_request(target, path, access, reason, label?, request_id?)` | Request directory access |
-| `computeMCP_data_requests(target?, status?, cursor?, limit?)` | List requests (default pending) |
-| `computeMCP_data_request_status(request_id)` | Check decision and grant |
-| `computeMCP_data_request_cancel(request_id, reason?)` | Cancel pending request |
-| `computeMCP_data_list(target, path?, cursor?, limit?)` | List active grants |
-| `computeMCP_data_resolve(target, path, access)` | Map native to container path |
-| `computeMCP_data_release(grant_id, reason?)` | Relinquish a grant |
-| `computeMCP_slurm(target, operation, queue?, environment?, job_id?, partition?, cursor?)` | Inspect scheduler (read only) |
-| `computeMCP_target_draft(source_target, partition, name, overrides?, environment?, walltime?, association?, previous?)` | Draft from authorized inventory |
-| `computeMCP_job_test(target, draft_id?, revision?, queue?, environment?, walltime?, overrides?)` | Validate with TEST_ONLY |
-| `computeMCP_job_diagnose(job_id, environment?)` | Check job reason and estimate |
-| `computeMCP_job_list(target?)` | List visible jobs |
-| `computeMCP_job_status(job_id)` | Check state and readiness |
-| `computeMCP_job_logs(job_id, stream?, offset?, limit?)` | Read stdout/stderr and result |
-| `computeMCP_job_artifacts(job_id, mount, path?, recursive?, cursor?, limit?)` | List recorded output paths |
-| `computeMCP_job_artifact_download(job_id, mount, path, local_path)` | Fetch a single output file |
-| `computeMCP_job_wait(job_id, timeout?)` | Wait for ready or terminal (default 30 s) |
-| `computeMCP_job_stop(job_id)` | Cancel private job |
-| `computeMCP_session_create(target, cwd?, columns?, rows?, job_id?)` | Open independent PTY |
-| `computeMCP_session_write(session_id, data, job_id?)` | Send raw input |
-| `computeMCP_session_read(session_id, max_bytes?, wait?, clean?, job_id?)` | Drain buffered output |
-| `computeMCP_session_resize(session_id, columns, rows, job_id?)` | Resize PTY |
-| `computeMCP_session_close(session_id, job_id?)` | Terminate PTY |
-| `computeMCP_sessions(target?, job_id?)` | List sessions |
-| `computeMCP_file_read(target, path, job_id?)` | Read text |
-| `computeMCP_file_read_base64(target, path, job_id?)` | Read binary as base64 |
-| `computeMCP_file_write(target, path, content, encoding?, job_id?)` | Write UTF-8 or base64 |
-| `computeMCP_file_list(target, path, job_id?)` | List directory |
-| `computeMCP_file_stat(target, path, job_id?)` | Inspect metadata |
-| `computeMCP_file_mkdir(target, path, job_id?)` | Create directory and parents |
-| `computeMCP_file_remove(target, path, job_id?)` | Remove file or directory |
-| `computeMCP_file_rename(target, source, destination, job_id?)` | Move or rename |
-| `computeMCP_file_upload(target, local_path, remote_path, append?, parents?, recursive?, job_id?)` | Stream file or tree |
-| `computeMCP_file_upload_tar(target, local_path, remote_path, parents?, job_id?)` | Stream and extract folder |
-| `computeMCP_file_upload_tree(target, local_path, remote_path, overwrite?, skip_existing?, parents?, max_files?, include?, exclude?, job_id?)` | Upload incrementally |
-| `computeMCP_file_download(target, remote_path, local_path, recursive?, job_id?)` | Stream file or tree locally |
-| `computeMCP_file_chmod(target, path, mode, job_id?)` | Set octal mode (e.g. "755") |
+| `computeMCP_targets(detail?)` | Call first. Use `detail="minimal"` for names, state, sharing and remaining jobs; default `"full"` adds rights, hardware hints and agents. |
+| `computeMCP_status(target)` | Check one target's route, errors and `sharing`. Read `slurm_capabilities` for permitted queues, environments and operations before planning jobs. |
+| `computeMCP_exec(target, command, cwd?, timeout?, env?, stdin?, job_id?)` | Run a short synchronous command with optional remote `cwd`, `env` and text `stdin` (then EOF). Check `exit_status`, `stdout`, `stderr`. On timeout (seconds), partial output is lost; use a session for long work. |
+
+### Persistent terminals
+
+| Tool | When to use it and what to check |
+| --- | --- |
+| `computeMCP_session_create(target, cwd?, columns?, rows?, job_id?)` | Open an independent PTY at remote `cwd` (default size 160×50). Save `session_id` for subsequent calls. |
+| `computeMCP_session_write(session_id, data, job_id?)` | Send raw input; end shell commands with `\n`. The `written` count confirms input, not completion. |
+| `computeMCP_session_read(session_id, max_bytes?, wait?, clean?, job_id?)` | Drain buffered `data`. Set `wait` in seconds for output, completion or close; `clean=True` adds `text`. Check `running` and `command_exit_status` when shell integration is active. |
+| `computeMCP_session_resize(session_id, columns, rows, job_id?)` | Set terminal width and height in characters (1–1000 each). |
+| `computeMCP_session_close(session_id, job_id?)` | Terminate the PTY and wait for confirmed closure. A timeout does not confirm the remote process exited. |
+| `computeMCP_sessions(target?, job_id?)` | Find your session IDs and command state, optionally filtered by target or job. |
+
+### Files and transfers
+
+`path`, `source`, `destination` and `remote_path` refer to the selected
+endpoint. `local_path` refers to the MCP client. For headless outputs use
+the job artifact tools instead.
+
+| Tool | When to use it and what to check |
+| --- | --- |
+| `computeMCP_file_list(target, path, job_id?)` | List immediate directory `entries` with name, path, type, size and mode. |
+| `computeMCP_file_stat(target, path, job_id?)` | Check one path's type, size, mode, owner IDs and modification time without reading content. |
+| `computeMCP_file_read(target, path, job_id?)` | Return inline UTF-8 `content` and `stat` (8 MiB cap). Invalid bytes become replacement characters. |
+| `computeMCP_file_read_base64(target, path, job_id?)` | Return lossless base64 `content` and `stat` for small binary files. Use download above the 8 MiB read cap. |
+| `computeMCP_file_write(target, path, content, encoding?, job_id?)` | Create or overwrite a file and return metadata. Supply UTF-8 text by default or base64 text with `encoding="base64"`. |
+| `computeMCP_file_upload(target, local_path, remote_path, append?, parents?, recursive?, job_id?)` | Stream one file, replacing by default; `append=True` appends, `parents=True` creates parents. For directories use `recursive=True` without append; existing files found by precheck appear in `failed`. |
+| `computeMCP_file_upload_tar(target, local_path, remote_path, parents?, job_id?)` | Stream a stable directory in one request. Creates the destination by default. No symlinks or special files; failed extraction can leave partial contents. |
+| `computeMCP_file_upload_tree(target, local_path, remote_path, overwrite?, skip_existing?, parents?, max_files?, include?, exclude?, job_id?)` | Upload per file with optional glob filters. Always creates directories; overwrites by default. `skip_existing=True` skips even changed files. Check `failed`. |
+| `computeMCP_file_download(target, remote_path, local_path, recursive?, job_id?)` | Stream a file to disk, replacing the local file on success. For a tree use `recursive=True` and check `downloaded` and `failed`. |
+| `computeMCP_file_mkdir(target, path, job_id?)` | Create the directory and missing parents. An existing destination is an error. |
+| `computeMCP_file_rename(target, source, destination, job_id?)` | Move or rename a remote path on the same endpoint. Supply both remote paths. |
+| `computeMCP_file_chmod(target, path, mode, job_id?)` | Set permissions with an octal string such as `"755"`, not a decimal number. |
+| `computeMCP_file_remove(target, path, job_id?)` | Delete a file or **recursively delete a directory**. Verify the path first. A symlink is unlinked without deleting its target. |
+
+### Directory access before preview (§3)
+
+| Tool | When to use it and what to check |
+| --- | --- |
+| `computeMCP_data_list(target, path?, cursor?, limit?)` | List active grants with native path, `mount_path`, `access`, `handle` and `grant_id`. Optional `path` matches an exact native root. Follow `next_cursor`. |
+| `computeMCP_data_resolve(target, path, access)` | Look up a native path under approved roots for `ro` or `rw`. Use the matched `handle` and `container_path`; otherwise check `reason` and `choices`. Does not test existence. |
+| `computeMCP_data_requests(target?, status?, cursor?, limit?)` | Check for pending duplicates (default) or use `status="all"` for history. Page through `items` using `next_cursor` as `cursor`. |
+| `computeMCP_data_request(target, path, access, reason, label?, request_id?)` | Request a native directory, explicit `ro` or `rw` and specific reason. Returns a pending request, not access. Save the issued `dreq_…` ID, distinct from the optional idempotency key. |
+| `computeMCP_data_request_status(request_id)` | Poll with the issued ID. Check `state`, decision, approved path and mode, and linked grant state before proceeding. |
+| `computeMCP_data_request_cancel(request_id, reason?)` | Cancel a pending request by issued ID. For approved requests release the grant instead. |
+| `computeMCP_data_release(grant_id, reason?)` | Relinquish your grant by `dgrant_…` ID, not handle. Check `affected` jobs. Idempotent; does not delete data. |
+
+### Inspection and validation (§4)
+
+| Tool | When to use it and what to check |
+| --- | --- |
+| `computeMCP_slurm(target, operation, queue?, environment?, job_id?, partition?, cursor?)` | Read scheduler inventory. `partitions` and `jobs` allow a queue; `nodes` requires one. `accounting` and `diagnose` require a job ID. Only `discover_partitions` and `own_associations` accept a physical partition. Check `incomplete` and `next_cursor`. |
+| `computeMCP_target_draft(source_target, partition, name, overrides?, environment?, walltime?, association?, previous?)` | Propose a named target for a physical partition using authorized inventory. Supply `previous` for a new revision. Check `draft_id`, `revision`, `status` and unresolved items. No live config change. |
+| `computeMCP_job_test(target, draft_id?, revision?, queue?, environment?, walltime?, overrides?)` | Supply **either** `queue` with optional environment, walltime and overrides **or** `draft_id` plus `revision` alone with the target. Check TEST_ONLY `status` and diagnostics; no submission or job ID. |
+
+### Submission and recovery (§3)
+
+| Tool | When to use it and what to check |
+| --- | --- |
+| `computeMCP_job_preview(target, kind?, queue?, environment?, walltime?, overrides?, root_mode?, clean_home?, run_mode?, command?, env?, cwd?, workspace?, data_handles?)` | Preview a private (default) or shared plan offline. Check resources, quota and mounts; nothing is reserved. Use the same settings and explicit `data_handles` at start. |
+| `computeMCP_job_start(target, kind?, overrides?, root_mode?, clean_home?, request_id?, queue?, environment?, walltime?, run_mode?, command?, env?, cwd?, workspace?, data_handles?)` | On an open route, submit private work (default) with a stable `request_id`, or get/create the pinned `kind="shared"` job without queue or walltime. Private `run_mode="headless"` requires `command`; interactive jobs reject it. Save `job_id` even if pending. |
+| `computeMCP_job_list(target?)` | Find your private jobs and visible shared jobs, optionally by target. Check here after a lost submission response before considering a retry. |
+| `computeMCP_job_status(job_id)` | Inspect state, scheduler ID and readiness for one managed job. Scheduler execution alone does not mean an interactive endpoint is ready. |
+| `computeMCP_job_wait(job_id, timeout?)` | Wait for ready or terminal (headless: terminal only). Timeout in seconds (default 30) leaves the job intact. Check state and wait again if needed. |
+| `computeMCP_job_diagnose(job_id, environment?)` | Get an owned job's reason, optional start estimate and suggestion without changing it. Check `stale` and `unavailable`. A supplied environment must match. |
+| `computeMCP_job_stop(job_id)` | Request cancellation of your private job. Safe to repeat; shared cancellation is operator-only. |
+
+### Headless results (owner only)
+
+| Tool | When to use it and what to check |
+| --- | --- |
+| `computeMCP_job_logs(job_id, stream?, offset?, limit?)` | Read sanitized `stdout`, `stderr` or `both` (default; 32 KiB tail per stream) and result if available. For paging set byte `offset=0`, then follow each stream's `next_offset`. Limit requires offset. |
+| `computeMCP_job_artifacts(job_id, mount, path?, recursive?, cursor?, limit?)` | List terminal job outputs on `mount="workspace"` or a recorded data handle. Omit `path` for the root; otherwise use a relative directory. Check `next_cursor` and `truncated`. |
+| `computeMCP_job_artifact_download(job_id, mount, path, local_path)` | Fetch one relative file from a recorded mount to a local file atomically. Verify `complete`, `bytes_written` and `sha256`. Returns current bytes, not a snapshot. |
 
 ## 6. Troubleshooting and operator handoff
 
