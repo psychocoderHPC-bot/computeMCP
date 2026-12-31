@@ -400,8 +400,11 @@ access. Requests, resources, grants and activation evidence persist under
 `<state-root>/data/` (`requests/`, `resources/`, `grants/`,
 `identities.json`, `activation/`, `tx/`, `.lock`, `.cursor_key`) using strict
 versioned schemas, exclusive file locking, atomic replacement and a
-recoverable approval transaction journal. Corrupt files fail closed
-(`state_corrupt`), never grant access; client identity generations revoke
+recoverable approval transaction journal. Corrupt identities, transaction journal, activation files, cursor key and
+directly-addressed request/resource/grant records fail closed with
+`state_corrupt` (503); corrupt individual request/resource/grant files are
+excluded from list/scan results and never grant access, and targeted selection
+returns `data_not_found`; client identity generations revoke
 grants on client removal so recreating a client name does not resurrect old
 grants, while token rotation keeps them.
 
@@ -424,8 +427,9 @@ States and entities:
   directory and destination reuse the resource handle internally across
   clients/grant IDs without exposing other clients' grants. Moving a
   source/destination requires an explicit new approval/grant revision.
-  Availability (`unchecked`/`verified_on_route`/`verified_at_start`) is
-  reported separately from grant state.
+  Resource listings and previews report availability `unchecked` or
+  `verified_on_route`; job `data_mounts` may report `verified_at_start` after
+  activation. Availability is reported separately from grant state.
 - Grants (`dgrant_<opaque>`): `active`/`revoked`, bound to client identity
   generation, access mode (`ro`/`rw`) and resource revision. Revocation is
   idempotent. V1 has no automatic expiry; responses carry
@@ -445,23 +449,23 @@ or cancel its own requests and relinquish its own grant.
 computeMCP-gatewayctl --client operator --json data-requests
 
 # Inspect one request before deciding.
-computeMCP-gatewayctl data-request dreq_123
+computeMCP-gatewayctl data-request dreq_aaaaaaaaaaaaaaaa
 
 # Inherit requested ro/rw. No extra mode flag is required.
-computeMCP-gatewayctl data-approve dreq_123
+computeMCP-gatewayctl data-approve dreq_aaaaaaaaaaaaaaaa
 
 # Optional mutually exclusive overrides.
-computeMCP-gatewayctl data-approve dreq_123 --read-only
-computeMCP-gatewayctl data-approve dreq_123 --read-write
+computeMCP-gatewayctl data-approve dreq_aaaaaaaaaaaaaaaa --read-only
+computeMCP-gatewayctl data-approve dreq_aaaaaaaaaaaaaaaa --read-write
 
 # Explicit relocation or corrected target-side source path.
-computeMCP-gatewayctl data-approve dreq_123 --mount-at /mounts/input
-computeMCP-gatewayctl data-approve dreq_123 --path /project/plasma/input
+computeMCP-gatewayctl data-approve dreq_aaaaaaaaaaaaaaaa --mount-at /mounts/input
+computeMCP-gatewayctl data-approve dreq_aaaaaaaaaaaaaaaa --path /project/plasma/input
 
 # Remove a pending request, reject it, or remove approved access.
-computeMCP-gatewayctl data-request-cancel dreq_123 --reason "No longer needed"
-computeMCP-gatewayctl data-deny dreq_123 --reason "Use the project dataset"
-computeMCP-gatewayctl data-revoke dgrant_123 --reason "Campaign finished"
+computeMCP-gatewayctl data-request-cancel dreq_aaaaaaaaaaaaaaaa --reason "No longer needed"
+computeMCP-gatewayctl data-deny dreq_aaaaaaaaaaaaaaaa --reason "Use the project dataset"
+computeMCP-gatewayctl data-revoke dgrant_aaaaaaaaaaaaaaaa --reason "Campaign finished"
 
 # Proactively provide a directory without waiting for a request.
 computeMCP-gatewayctl data-grant jupiter \
@@ -477,6 +481,8 @@ computeMCP-gatewayctl data-requests --status approved \
 computeMCP-gatewayctl data-grants --target jupiter --for-client picongpu-agent
 ```
 
+Request IDs match `dreq_[A-Za-z0-9_-]{16,64}` and grant IDs match `dgrant_[A-Za-z0-9_-]{16,64}`; the MCP tools reject malformed IDs locally, and the CLI forwards them to the gateway (404 `data_not_found`).
+
 Command rules:
 
 - `data-requests` defaults to `pending`; `data-grants` defaults to `active`.
@@ -488,8 +494,9 @@ Command rules:
   `active`/`revoked`/`all`. Exact and regex filters combine with AND across
   fields; regex is anchored only when the expression includes anchors,
   case-sensitive and bounded (pattern <= 256 characters, <= 50000 scanned
-  records); invalid/unsupported expressions return `invalid_regex` (CLI exit
-  2 locally). Request path filters match the requested or approved effective
+  records); empty, oversized or uncompilable expressions are rejected locally
+  with exit 2; bounded-pattern violations (nested quantifiers/backreferences)
+  are rejected by the gateway as `invalid_regex` (HTTP 400, CLI exit 1). Request path filters match the requested or approved effective
   path and report `matched_field` (`requested`/`approved`); grant path filters
   use the effective source path. Pagination cursors are bound to
   principal/filters/sort.
@@ -526,8 +533,9 @@ Command rules:
   never chmods or chowns sources.
 - `data-grant TARGET` requires `--for-client`, `--path` and exactly one of
   `--read-only`/`--read-write` (no request exists to inherit), plus optional
-  `--mount-at`, `--label`, `--reason`. `TARGET` is a physical target; the
-  gateway enforces admin policy. Identical active grants return the same
+  `--mount-at`, `--label`, `--reason`. `TARGET` is normally a physical target; an
+  administrator may pass a granted preset alias, which resolves to its physical
+  target, and the gateway enforces admin policy. Identical active grants return the same
   record; changing mode within the same destination is an audited grant
   revision that does not change mounts frozen into running jobs.
 - `data-request-cancel`, `data-deny` and `data-revoke` take exact IDs, not
@@ -1676,7 +1684,7 @@ plaintext token in the tokens file).
 | `targets` | List targets allowed by the caller's ACL, with `admin = true` returning every configured target. Non-JSON output prints the same hidden-target note for non-admin clients (count-only, when the visible list is empty) or the reload suggestion for a stale admin gateway; `--json` omits it |
 | `clients` | All clients: label, target ACL, session count (admin) |
 | `client <name>` | One client: labels, short token fingerprint, ACL, sessions (admin) |
-| `sessions [target]` | The caller's sessions; `--client <name>`/`all` for admins |
+| `sessions [target]` | The caller's sessions; `--client <name>`/`--all` for admins |
 | `client-connect <name> [target]` | Connect all (or one) of a client's ACL targets |
 | `client-refresh <name> [target]` | Refresh live connections for a client's targets; targets without a live connection refuse |
 | `client-stop <name> [target]` | Stop a client's targets |
@@ -2194,8 +2202,9 @@ shield:
   written to a tracked file.
 - The gateway never accepts an SSH destination from a client; a client can only
   name a configured target.
-- Sessions are owned by the client that created them; another client's
-  session id maps to `404`.
+- Sessions are owned by the client that created them; for non-admin clients
+  another client's session id maps to 404. Administrators (`admin = true`) may
+  GET and DELETE any session by id; write/read/resize remain owner-scoped.
 - A private job is owned by the client that submitted it. A foreign job id and
   an unknown job id return the same error. Only an operator may stop the shared
   job.
@@ -2444,7 +2453,8 @@ overrides such as `{"set": {...}}` to `/preview` (or `/sbatch`), and CLI
 `target-connect --set` and `target-refresh --set` reject them with exit 2,
 including with `--dry-run`.
 `POST /v1/targets/{target}/preview` accepts the same override body plus
-optional `queue`, `walltime` and config v2 `environment` and returns the
+optional `queue`, `walltime`, config v2 `environment` and `data_handles`
+(sorted, <= 32 `data_...` IDs; omitted/null/empty = no mounts) and returns the
 rendered plan with no connection state change. Config v2 also accepts optional
 `environment` on `/sbatch`, `/shared`, `/slurm`, `/sbatch-test` (queue form),
 `/drafts` and `/jobs/{job_id}/diagnose`; `/shared` rejects `queue` and
@@ -2516,10 +2526,11 @@ See
 
 `POST /v1/targets/{target}/open` accepts `{"factor": "..."}`.
 `POST /v1/targets/{target}/shared` accepts `{"set": {...}, "environment":
-"...", "root_mode": "fakeroot|clean", "clean_home": "..."}`. `POST
+"...", "root_mode": "fakeroot|clean", "clean_home": "...", "data_handles":
+[...]}`. `POST
 /v1/targets/{target}/sbatch` accepts `{"set": {...}, "queue": "...",
 "environment": "...", "walltime": "...", "root_mode": "...", "clean_home":
-"...", "request_id": "..."}`. Config v2 canonical shared pins its fixed
+"...", "request_id": "...", "data_handles": [...]}`. Config v2 canonical shared pins its fixed
 queue/default environment and rejects overrides/root/home/environment changes.
 A rotated deployment identity (`container.host_home`, target `clean_home`, pin,
 `home_base` or `container.storage-root`)
@@ -2572,7 +2583,10 @@ to a plain login shell without integration, and a missing `/bin/sh` launches
 the account login shell. `cwd` accepts at most 4096 UTF-8 bytes; very long or
 quote-heavy paths whose integrated bootstrap would exceed the bounded SSH exec
 command size use a shorter cwd-preserving login shell launch without
-integration. `POST /v1/sessions/{session}/read` accepts an optional strict boolean
+integration. Integration is also disabled when `PROMPT_COMMAND` is readonly or
+an array, when `PS0` is readonly, and when a quote-heavy cwd would push the
+integrated bootstrap past the 8192-byte command cap (the session falls back to
+the short cwd-preserving login shell). `POST /v1/sessions/{session}/read` accepts an optional strict boolean
 `clean` (default `false`). With `clean: true`, the response keeps the raw
 `data` field and `utf-8-replace` encoding unchanged and adds `text` with
 cleaned plain text: complete OSC, DCS/string, CSI and short ESC sequences,
