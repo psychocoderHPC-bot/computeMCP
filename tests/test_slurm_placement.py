@@ -97,29 +97,155 @@ def _plan(snapshot, overrides, *, queue="q1", environment="dev", mode="preview",
     )
 
 
-def test_queue_placement_policy_absent_or_empty_denies_overrides():
+def _placement_raw(placement):
+    raw = _v2_raw()
+    raw["targets"]["site"]["queues"]["q1"]["placement"] = placement
+    return raw
+
+
+def test_queue_placement_policy_absent_allows_and_empty_denies_overrides():
     snap = _snapshot(_v2_raw())
     queue = snap.targets["site"].queues["q1"]
-    assert queue.placement.allowed_constraints == ()
-    assert queue.placement.nodelist_nodes == ()
-    assert queue.placement.excludable_nodes == ()
-    for override in (
-        {"constraint": "gpu"},
-        {"exclude": "gv001"},
-        {"nodelist": "gv001"},
-    ):
-        with pytest.raises(PlanInvalid, match="not enabled"):
-            _plan(snap, override)
+    assert queue.placement.mode == "allow"
+    assert queue.placement.allowed_constraints is None
+    assert queue.placement.nodelist_nodes is None
+    assert queue.placement.excludable_nodes is None
+    # Any grammar-valid override is accepted when the placement table is absent.
+    assert "--constraint=gpu|v100" in _plan(
+        snap, {"constraint": "gpu|v100"}
+    ).rendered.sbatch_argv
+    assert "--exclude=gv001" in _plan(
+        snap, {"exclude": "gv001"}
+    ).rendered.sbatch_argv
+    assert "--nodelist=gv001" in _plan(
+        snap, {"nodelist": "gv001"}
+    ).rendered.sbatch_argv
 
-    raw = _raw_with_placement(allowed=(), nodelist=(), excludable=())
-    snap_empty = _snapshot(raw)
-    for override in (
-        {"constraint": "gpu"},
-        {"exclude": "gv001"},
-        {"nodelist": "gv001"},
-    ):
+    # Grammar, bounds and plan invariants still apply without an allowlist.
+    with pytest.raises(PolicyError):
+        _plan(snap, {"constraint": "gpu;evil"})
+    with pytest.raises(PolicyError):
+        _plan(snap, {"exclude": "gv*"})
+    with pytest.raises(PlanInvalid, match="cannot be combined"):
+        _plan(snap, {"exclude": "gv001", "nodelist": "gv001"})
+    with pytest.raises(PlanInvalid, match="effective node count"):
+        _plan(snap, {"nodelist": "gv001,gv002"})
+
+    # Allow mode per-key opt-out: an explicit empty list denies only that key.
+    snap_optout = _snapshot(
+        _placement_raw({"mode": "allow", "allowed-constraints": []})
+    )
+    with pytest.raises(PlanInvalid, match="not enabled"):
+        _plan(snap_optout, {"constraint": "gpu"})
+    assert "--exclude=gv001" in _plan(
+        snap_optout, {"exclude": "gv001"}
+    ).rendered.sbatch_argv
+    assert "--nodelist=gv001" in _plan(
+        snap_optout, {"nodelist": "gv001"}
+    ).rendered.sbatch_argv
+
+    snap_optout_hosts = _snapshot(
+        _placement_raw(
+            {"mode": "allow", "nodelist-nodes": [], "excludable-nodes": []}
+        )
+    )
+    assert "--constraint=gpu" in _plan(
+        snap_optout_hosts, {"constraint": "gpu"}
+    ).rendered.sbatch_argv
+    for override in ({"exclude": "gv001"}, {"nodelist": "gv001"}):
         with pytest.raises(PlanInvalid, match="not enabled"):
-            _plan(snap_empty, override)
+            _plan(snap_optout_hosts, override)
+
+    assert _plan(_snapshot(_placement_raw({"mode": "allow"})), {"constraint": "gpu"})
+
+    # A present table without mode keeps legacy #554 allowlist semantics.
+    for placement in ({}, {"mode": "allowlist"}):
+        snap_allowlist = _snapshot(_placement_raw(placement))
+        assert snap_allowlist.targets["site"].queues["q1"].placement.mode == "allowlist"
+        for override in (
+            {"constraint": "gpu"},
+            {"exclude": "gv001"},
+            {"nodelist": "gv001"},
+        ):
+            with pytest.raises(PlanInvalid, match="not enabled"):
+                _plan(snap_allowlist, override)
+
+    for placement in (
+        {
+            "allowed-constraints": [],
+            "excludable-nodes": ["gv001"],
+        },
+        {
+            "mode": "allowlist",
+            "allowed-constraints": [],
+            "excludable-nodes": ["gv001"],
+        },
+    ):
+        snap_partial = _snapshot(_placement_raw(placement))
+        with pytest.raises(PlanInvalid, match="not enabled"):
+            _plan(snap_partial, {"constraint": "gpu"})
+        assert "--exclude=gv001" in _plan(
+            snap_partial, {"exclude": "gv001"}
+        ).rendered.sbatch_argv
+        with pytest.raises(PlanInvalid, match="not approved"):
+            _plan(snap_partial, {"exclude": "gv002"})
+        with pytest.raises(PlanInvalid, match="not enabled"):
+            _plan(snap_partial, {"nodelist": "gv001"})
+
+    for placement in (
+        {"allowed-constraints": ["gpu"]},
+        {"mode": "allowlist", "allowed-constraints": ["gpu"]},
+    ):
+        snap_constraint = _snapshot(_placement_raw(placement))
+        assert "--constraint=gpu" in _plan(
+            snap_constraint, {"constraint": "gpu"}
+        ).rendered.sbatch_argv
+        with pytest.raises(PlanInvalid, match="unapproved"):
+            _plan(snap_constraint, {"constraint": "v100"})
+        with pytest.raises(PlanInvalid, match="not enabled"):
+            _plan(snap_constraint, {"exclude": "gv003"})
+        with pytest.raises(PlanInvalid, match="not enabled"):
+            _plan(snap_constraint, {"nodelist": "gv003"})
+
+    # Deny mode rejects all three overrides even with lists absent or empty.
+    for placement in (
+        {"mode": "deny"},
+        {"mode": "deny", "allowed-constraints": [], "nodelist-nodes": []},
+    ):
+        snap_deny = _snapshot(_placement_raw(placement))
+        assert snap_deny.targets["site"].queues["q1"].placement.mode == "deny"
+        for override in (
+            {"constraint": "gpu"},
+            {"exclude": "gv001"},
+            {"nodelist": "gv001"},
+        ):
+            with pytest.raises(PlanInvalid, match="not enabled"):
+                _plan(snap_deny, override)
+
+    # Closed mode enum and mode/list compatibility errors.
+    for bad_placement, expected in (
+        ({"mode": "ALLOW"}, "must be one of"),
+        ({"mode": "off"}, "must be one of"),
+        ({"mode": 1}, "must be one of"),
+        (
+            {"mode": "allow", "allowed-constraints": ["gpu"]},
+            "use mode 'allowlist'",
+        ),
+        (
+            {"mode": "deny", "excludable-nodes": ["gv001"]},
+            "does not accept non-empty",
+        ),
+    ):
+        with pytest.raises(ConfigError, match=expected):
+            parse_config(_placement_raw(bad_placement))
+
+    with pytest.raises(ConfigError) as item_error:
+        parse_config(_placement_raw({"allowed-constraints": ["bad atom!"]}))
+    message = str(item_error.value)
+    assert message.startswith(
+        "[targets.site.queues.q1.placement.allowed-constraints]:"
+    )
+    assert "[targets.site.queues.q1.placement]: [" not in message
 
 
 def test_queue_placement_policy_closed_schema_and_canonical_revision():
@@ -131,6 +257,7 @@ def test_queue_placement_policy_closed_schema_and_canonical_revision():
     cfg = parse_config(raw)
     snap = load_policy_snapshot(cfg)
     queue = snap.targets["site"].queues["q1"]
+    assert queue.placement.mode == "allowlist"
     assert queue.placement.allowed_constraints == ("gpu", "v100")
     assert queue.placement.nodelist_nodes == ("gv001", "gv002")
     assert queue.placement.excludable_nodes == ("gv001", "gv003", "gv004")
@@ -151,6 +278,7 @@ def test_queue_placement_policy_closed_schema_and_canonical_revision():
         ({"nodelist-nodes": ["gv[001-002]"]}, "valid literal host name"),
         ({"excludable-nodes": ["none"]}, "special token"),
         ({"nodelist-nodes": ["gv*"]}, "valid literal host name"),
+        ({"mode": "invalid"}, "must be one of"),
     ):
         bad = _v2_raw()
         bad["targets"]["site"]["queues"]["q1"]["placement"] = bad_placement
@@ -326,6 +454,67 @@ def test_operator_constraint_and_composition_and_option_conflicts():
         snap_op = _snapshot(raw)
         with pytest.raises(PlanInvalid, match="conflicts with the configured"):
             _plan(snap_op, {key: value})
+
+
+def test_default_allow_operator_composition_conflicts_and_rejections():
+    # Absent placement table (default allow) keeps operator constraint
+    # composition and same-option operator hostlist conflicts.
+    raw = _v2_raw()
+    raw["targets"]["site"]["slurm"]["sbatch"]["constraint"] = "gpu"
+    snap = _snapshot(raw)
+    assert snap.targets["site"].queues["q1"].placement.mode == "allow"
+    plan = _plan(snap, {"constraint": "v100"})
+    assert "--constraint=(gpu)&(v100)" in plan.rendered.sbatch_argv
+
+    raw_paren = _v2_raw()
+    raw_paren["targets"]["site"]["slurm"]["sbatch"]["constraint"] = "(gpu|v100)"
+    with pytest.raises(PlanInvalid, match="cannot be combined"):
+        _plan(_snapshot(raw_paren), {"constraint": "v100"})
+
+    for key, value in (("exclude", "gv003"), ("nodelist", "gv001")):
+        raw_conflict = _v2_raw()
+        raw_conflict["targets"]["site"]["slurm"]["sbatch"][key] = value
+        snap_conflict = _snapshot(raw_conflict)
+        with pytest.raises(PlanInvalid, match="conflicts with the configured"):
+            _plan(snap_conflict, {key: value})
+
+    # Shared jobs, scheduler tests, drafts and preset aliases still reject
+    # placement under the absent-table default.
+    absent = _snapshot(_v2_raw())
+    shared_raw = _v2_raw()
+    shared_raw["targets"]["site"]["slurm"]["shared-queue"] = "q1"
+    shared_raw["clients"]["ci"]["access"]["site"]["queues"]["q1"][
+        "shared-use"
+    ] = True
+    shared_snap = _snapshot(shared_raw)
+    with pytest.raises(PolicyError) as shared_exc:
+        _plan(shared_snap, {"constraint": "gpu"}, kind="shared")
+    assert shared_exc.value.code == "invalid_request"
+    with pytest.raises(PolicyError, match="scheduler tests"):
+        _plan(
+            absent,
+            {"constraint": "gpu"},
+            queue="q-next",
+            environment=None,
+            mode="test",
+        )
+    from compute_mcp.slurm_cli import build_draft_body
+    from compute_mcp.slurm_policy import _validate_alias_envelope
+
+    with pytest.raises(Exception):
+        validate_sbatch_test_request(
+            {"queue": "q1", "overrides": {"constraint": "gpu"}}
+        )
+    with pytest.raises(Exception):
+        build_draft_body("p1", "name", overrides={"constraint": "gpu"})
+    with pytest.raises(PolicyError, match="preset aliases"):
+        _validate_alias_envelope(
+            PlanInput(
+                principal="ci",
+                target="alias",
+                overrides={"constraint": "gpu"},
+            )
+        )
 
 
 def test_placement_rejected_on_shared_test_draft_and_alias_paths():
@@ -1028,11 +1217,15 @@ def test_hostlist_constraint_boundary_and_parser_parity_matrix():
 
 
 def test_config_placement_edge_cases():
-    # Empty placement table is accepted and denies overrides.
+    # An empty placement table defaults to legacy allowlist mode and denies.
     raw = _v2_raw()
     raw["targets"]["site"]["queues"]["q1"]["placement"] = {}
     snap = _snapshot(raw)
-    assert snap.targets["site"].queues["q1"].placement.allowed_constraints == ()
+    placement = snap.targets["site"].queues["q1"].placement
+    assert placement.mode == "allowlist"
+    assert placement.allowed_constraints is None
+    assert placement.nodelist_nodes is None
+    assert placement.excludable_nodes is None
     with pytest.raises(PlanInvalid, match="not enabled"):
         _plan(snap, {"constraint": "gpu"})
 
@@ -1202,9 +1395,31 @@ def test_empty_placement_policy_does_not_rotate_canonical_policy():
     )["queues"]["q1"]
     assert "placement" not in canonical_queue
 
+    explicit_allow_raw = _v2_raw()
+    explicit_allow_raw["targets"]["site"]["queues"]["q1"]["placement"] = {
+        "mode": "allow"
+    }
+    explicit_allow_snap = load_policy_snapshot(parse_config(explicit_allow_raw))
+    assert explicit_allow_snap.revision == snap.revision
+    explicit_allow_queue = _canonical_target_policy(
+        explicit_allow_snap.targets["site"]
+    )["queues"]["q1"]
+    assert "placement" not in explicit_allow_queue
+
+    # A present empty table defaults to allowlist mode (deny) and rotates.
     empty_raw = _v2_raw()
     empty_raw["targets"]["site"]["queues"]["q1"]["placement"] = {}
-    assert load_policy_snapshot(parse_config(empty_raw)).revision == snap.revision
+    empty_snap = load_policy_snapshot(parse_config(empty_raw))
+    assert empty_snap.revision != snap.revision
+    empty_queue = _canonical_target_policy(
+        empty_snap.targets["site"]
+    )["queues"]["q1"]
+    assert empty_queue["placement"] == {
+        "mode": "allowlist",
+        "allowed_constraints": None,
+        "nodelist_nodes": None,
+        "excludable_nodes": None,
+    }
 
     placed_snap = _snapshot(
         _raw_with_placement(allowed=("gpu",), nodelist=(), excludable=())
@@ -1213,11 +1428,55 @@ def test_empty_placement_policy_does_not_rotate_canonical_policy():
         placed_snap.targets["site"]
     )["queues"]["q1"]
     assert placed_queue["placement"] == {
+        "mode": "allowlist",
         "allowed_constraints": ["gpu"],
         "nodelist_nodes": [],
         "excludable_nodes": [],
     }
     assert placed_snap.revision != snap.revision
+
+    # Partial configuration serializes the effective mode and distinguishes
+    # omitted keys (None) from explicit empty lists.
+    partial_raw = _v2_raw()
+    partial_raw["targets"]["site"]["queues"]["q1"]["placement"] = {
+        "mode": "allow",
+        "allowed-constraints": ["gpu"],
+        "nodelist-nodes": [],
+    }
+    with pytest.raises(ConfigError, match="use mode 'allowlist'"):
+        parse_config(partial_raw)
+    partial_raw["targets"]["site"]["queues"]["q1"]["placement"] = {
+        "mode": "allow",
+        "allowed-constraints": [],
+    }
+    partial_snap = _snapshot(partial_raw)
+    partial_queue = _canonical_target_policy(
+        partial_snap.targets["site"]
+    )["queues"]["q1"]
+    assert partial_queue["placement"] == {
+        "mode": "allow",
+        "allowed_constraints": [],
+        "nodelist_nodes": None,
+        "excludable_nodes": None,
+    }
+    assert partial_snap.revision != snap.revision
+    with pytest.raises(PlanInvalid, match="not enabled"):
+        _plan(partial_snap, {"constraint": "gpu"})
+    assert "--exclude=gv003" in _plan(
+        partial_snap, {"exclude": "gv003"}
+    ).rendered.sbatch_argv
+
+    # Mode changes never share a canonical policy revision.
+    allowlist_empty = _snapshot(
+        _placement_raw({"mode": "allowlist", "allowed-constraints": []})
+    )
+    deny_snap = _snapshot(_placement_raw({"mode": "deny"}))
+    revisions = {
+        snapsnap.revision
+        for snapsnap in (snap, partial_snap, allowlist_empty, deny_snap)
+    }
+    assert len(revisions) == 4
+    assert _snapshot(_placement_raw({"mode": "allow"})).revision == snap.revision
 
 
 @pytest.mark.parametrize("value", ["a,,b", "a^b"])

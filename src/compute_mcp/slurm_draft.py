@@ -1333,19 +1333,28 @@ def _v2_source_policy_payload(
                 ),
             }
             placement_policy = getattr(queue, "placement", None)
-            placement_payload = {
-                "allowed_constraints": list(
-                    getattr(placement_policy, "allowed_constraints", ()) or ()
+            placement_mode = getattr(placement_policy, "mode", "allow")
+            placement_fields = {
+                "allowed_constraints": getattr(
+                    placement_policy, "allowed_constraints", None
                 ),
-                "nodelist_nodes": list(
-                    getattr(placement_policy, "nodelist_nodes", ()) or ()
+                "nodelist_nodes": getattr(
+                    placement_policy, "nodelist_nodes", None
                 ),
-                "excludable_nodes": list(
-                    getattr(placement_policy, "excludable_nodes", ()) or ()
+                "excludable_nodes": getattr(
+                    placement_policy, "excludable_nodes", None
                 ),
             }
-            if any(placement_payload.values()):
-                queue_payload["placement"] = placement_payload
+            if placement_mode != "allow" or any(
+                value is not None for value in placement_fields.values()
+            ):
+                queue_payload["placement"] = {
+                    "mode": placement_mode,
+                    **{
+                        key: None if value is None else list(value)
+                        for key, value in placement_fields.items()
+                    },
+                }
             queues[name] = queue_payload
     inspect_payload = None
     if target_policy.inspect is not None:
@@ -3512,23 +3521,27 @@ def _v2_candidate_render_context(
     queue_placement_table: dict[str, object] | None = None
     if isinstance(source_profile, QueueProfile):
         placement_policy = source_profile.placement
+        placement_mode = getattr(placement_policy, "mode", "allow")
         placement_table: dict[str, object] = {}
-        if placement_policy.allowed_constraints:
+        if placement_policy.allowed_constraints is not None:
             placement_table["allowed-constraints"] = list(
                 placement_policy.allowed_constraints
             )
-        if placement_policy.nodelist_nodes:
+        if placement_policy.nodelist_nodes is not None:
             placement_table["nodelist-nodes"] = list(
                 placement_policy.nodelist_nodes
             )
-        if placement_policy.excludable_nodes:
+        if placement_policy.excludable_nodes is not None:
             placement_table["excludable-nodes"] = list(
                 placement_policy.excludable_nodes
             )
-        if placement_table:
-            queue_placement_table = placement_table
+        if placement_mode != "allow" or placement_table:
+            queue_placement_table = {
+                "mode": placement_mode,
+                **placement_table,
+            }
             annotations.append(
-                "inherited queue placement allowlist from source queue"
+                "inherited queue placement policy from source queue"
             )
 
     # --- non-submittable / pending trust status ----------------------------

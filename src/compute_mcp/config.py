@@ -4286,6 +4286,7 @@ _QUEUE_V2_ALLOWED = frozenset(
 )
 _QUEUE_V2_PLACEMENT_KEYS = frozenset(
     {
+        "mode",
         "allowed-constraints",
         "nodelist-nodes",
         "excludable-nodes",
@@ -4342,11 +4343,15 @@ def _load_queue_provision_env_v2(raw: object, where: str) -> "QueueProvisionEnv"
 
 
 def _parse_queue_placement_v2(raw: object, where: str) -> "PlacementPolicy":
-    """Parse the opt-in closed queue placement allowlist table.
+    """Parse the closed queue placement policy table.
 
-    Absent or empty arrays mean placement overrides are denied for the queue.
+    ``mode`` is a closed enum: ``allow`` (default when the table is absent)
+    accepts grammar-valid overrides and an explicit empty list opts out per
+    key; ``allowlist`` (default when the table is present without ``mode``)
+    restricts each override to listed entries and absent/empty lists deny;
+    ``deny`` rejects all three overrides and forbids non-empty lists.
     """
-    from .slurm_policy import PlacementPolicy
+    from .slurm_policy import PlacementPolicy, PLACEMENT_POLICY_MODES
 
     if raw is None:
         return PlacementPolicy()
@@ -4355,10 +4360,18 @@ def _parse_queue_placement_v2(raw: object, where: str) -> "PlacementPolicy":
     _reject_unknown_keys_hinted(
         raw, _QUEUE_V2_PLACEMENT_KEYS, where, _QUEUE_V2_PLACEMENT_HINTS
     )
+    mode = raw.get("mode", "allowlist")
+    if not isinstance(mode, str) or mode not in PLACEMENT_POLICY_MODES:
+        raise ConfigError(
+            f"[{where}.mode] must be one of "
+            f"{', '.join(repr(item) for item in PLACEMENT_POLICY_MODES)}"
+        )
 
-    def _parse_items(key: str, validator) -> tuple[str, ...]:
+    def _parse_items(key: str, validator) -> tuple[str, ...] | None:
         items_where = f"{where}.{key}"
-        items = raw.get(key, [])
+        if key not in raw:
+            return None
+        items = raw[key]
         if not isinstance(items, (list, tuple)):
             raise ConfigError(f"[{items_where}] must be an array of strings")
         if len(items) > placement_module.MAX_PLACEMENT_POLICY_ITEMS:
@@ -4378,17 +4391,24 @@ def _parse_queue_placement_v2(raw: object, where: str) -> "PlacementPolicy":
             normalized.append(value)
         return tuple(sorted(normalized))
 
-    return PlacementPolicy(
-        allowed_constraints=_parse_items(
-            "allowed-constraints", placement_module.validate_placement_atom
-        ),
-        nodelist_nodes=_parse_items(
-            "nodelist-nodes", placement_module.validate_placement_node_name
-        ),
-        excludable_nodes=_parse_items(
-            "excludable-nodes", placement_module.validate_placement_node_name
-        ),
+    allowed_constraints = _parse_items(
+        "allowed-constraints", placement_module.validate_placement_atom
     )
+    nodelist_nodes = _parse_items(
+        "nodelist-nodes", placement_module.validate_placement_node_name
+    )
+    excludable_nodes = _parse_items(
+        "excludable-nodes", placement_module.validate_placement_node_name
+    )
+    try:
+        return PlacementPolicy(
+            mode=mode,
+            allowed_constraints=allowed_constraints,
+            nodelist_nodes=nodelist_nodes,
+            excludable_nodes=excludable_nodes,
+        )
+    except ConfigError as exc:
+        raise ConfigError(f"[{where}]: {exc}") from exc
 
 
 def _parse_queue_limits_v2(

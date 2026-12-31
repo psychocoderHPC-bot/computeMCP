@@ -198,7 +198,7 @@ A full runnable `[targets.<target>.queues.<alias>]` owns the physical partition,
 account/QoS (or explicit site-default booleans), `default-time`, the nested
 `.limits` table (`nodes` and `time` mandatory; optional independent per-node
 caps), optional complete replacement `.node`/`.allocation`/`.stages`, optional
-`.provision-env`, optional `.test`, `default-environment`, and local
+`.placement`, `.provision-env`, `.test`, `default-environment`, and local
 `environments.<name>`. Flat or sibling cap keys are rejected; see
 [2.6 Queue limits and node ceilings](#26-queue-limits-and-node-ceilings).
 
@@ -308,41 +308,65 @@ Typed overrides accept `nodes`, `gpus-per-node`, `cpus-per-node`,
 `mem-per-node` and `mode`; account, QoS, partition, limits, scripts and raw
 scheduler flags are never overrides. A local environment cannot set scheduler
 parameters or host commands. Private managed jobs may additionally use the
-opt-in placement filter overrides `constraint`, `exclude` and `nodelist` when
-the selected queue declares the closed `placement` allowlist below.
+placement filter overrides `constraint`, `exclude` and `nodelist`, which are
+available by default and can be restricted or denied per queue by the
+`placement` table below.
 
-#### 2.4.1 Queue placement allowlists
+#### 2.4.1 Queue placement policy
 
-Agent placement filters are denied by default. A runnable queue opts in with a
-closed `placement` table; absent or empty arrays deny the corresponding
-override for that queue (`plan_invalid`):
+The closed `placement` table has an explicit `mode` enum and three optional
+list keys:
+
+- `mode = "allow"` (default when the table is absent): all three overrides are
+  accepted within the grammar, bounds and plan invariants below. An explicit
+  empty list opts out of that single option (`plan_invalid`); a non-empty list
+  is a config error and must use `"allowlist"`.
+- `mode = "allowlist"` (default when the table is present without `mode`, so
+  legacy configs keep their behaviour): only listed atoms/nodes are accepted;
+  an absent or empty list denies that override and a non-empty list restricts
+  it to its members.
+- `mode = "deny"`: all three overrides are rejected. List keys must be absent
+  or empty; non-empty lists are a config error.
+
+Unknown mode values (including different case) are rejected at config load.
 
 ```toml
 [targets.rosi.queues.gpu-v100.placement]
+mode = "allowlist"  # omit the table for allow; "deny" disables all three
 allowed-constraints = ["gpu", "v100"]
 nodelist-nodes = ["gv001", "gv002"]
 excludable-nodes = ["gv001", "gv003", "gv004"]
 ```
 
-- The only accepted keys are `allowed-constraints`, `nodelist-nodes` and
-  `excludable-nodes` (arrays of strings, at most 256 entries each). Duplicate
-  entries are rejected; entries are canonicalized sorted. The canonical policy
-  digest/revision covers the placement table, so changing any list rotates the
-  policy revision. A queue with an absent or empty placement table omits the
-  `placement` canonical section, so non-opted-in configs keep their prior
-  policy revision and existing durable records remain reconstructable on
-  upgrade; only queues with a nonempty allowlist enter the canonical payload.
+- The only accepted keys are `mode`, `allowed-constraints`, `nodelist-nodes`
+  and `excludable-nodes` (lists are arrays of strings, at most 256 entries
+  each). Duplicate entries are rejected; entries are canonicalized sorted. The
+  canonical policy digest/revision covers the effective mode and placement
+  lists, so changing to a non-default mode or changing any list rotates the
+  policy revision, and `allow` and `allowlist` policies cannot share a
+  revision. A queue whose effective policy is the default `allow` with no
+  configured list keys (an absent table, or a table containing only
+  `mode = "allow"`) omits the `placement` canonical section, so it keeps its
+  prior policy revision and existing durable records remain reconstructable on
+  upgrade; any non-default mode or explicit list key (including an empty list)
+  enters the canonical payload. A table that is present with no list keys and
+  no `mode` resolves to `allowlist`, serializes that mode and rotates the
+  policy revision once on upgrade; existing durable records on queues whose
+  canonical policy rotates fail closed on reconstruction afterward, so drain or
+  finish affected jobs before upgrading.
   `allowed-constraints` entries are literal feature atoms
   matching `[A-Za-z0-9][A-Za-z0-9_.:+-]{0,63}`; node lists are literal host
   names matching `[A-Za-z0-9][A-Za-z0-9_.-]{0,127}` (no ranges, wildcards or
   special tokens). Placement tables are runnable-queue policy only; placing one
   in a discovery stub or queue-local environment is rejected.
-- `constraint` is a native Slurm feature expression over atoms from
-  `allowed-constraints` with `&` (AND), `|` (OR) and parentheses only; at most
-  512 bytes and 16 nested parenthesis levels. Whitespace, negation
-  (`!`/`~`), wildcards, counts (`*`), brackets, commas and shell/control
-  characters are outside the managed grammar and rejected. Every atom must be
-  approved. Operator stage `constraint` values must be TOML strings; booleans,
+- `constraint` is a native Slurm feature expression over feature atoms with
+  `&` (AND), `|` (OR) and parentheses only; at most 512 bytes and 16 nested
+  parenthesis levels. Whitespace, negation (`!`/`~`), wildcards, counts (`*`),
+  brackets, commas and shell/control characters are outside the managed
+  grammar and rejected. In `allowlist` mode every atom must be approved and an
+  absent or empty list denies the override; in `allow` mode an omitted list
+  accepts any grammar-valid atom and an empty list denies the override.
+  Operator stage `constraint` values must be TOML strings; booleans,
   integers and arrays are rejected at config load with an error naming the
   field, and operator values are validated with the same bounded grammar
   (newly rejecting forms such as `a,,b` and `^`). When a composable operator
@@ -362,11 +386,12 @@ excludable-nodes = ["gv001", "gv003", "gv004"]
   Agent override values are expanded and canonicalized to a sorted
   comma-separated literal hostlist, and both the raw input and the canonical
   literal list must stay within 512 bytes; operator-configured stage values
-  are validated with the same bounded grammar and rendered verbatim. Every
-  expanded `exclude` node must be in `excludable-nodes`; every
-  expanded `nodelist` node must be in `nodelist-nodes` and the expanded node
-  count must equal the effective node count (`nodes` override/default).
-  `exclude` and `nodelist` cannot be combined.
+  are validated with the same bounded grammar and rendered verbatim. In
+  `allowlist` mode every expanded node must be in the corresponding list and an
+  absent or empty list denies the override; in `allow` mode an omitted list
+  accepts any grammar-valid hostlist and an empty list denies the override. The
+  `nodelist` expanded node count must equal the effective node count (`nodes`
+  override/default), and `exclude` and `nodelist` cannot be combined.
 - Placement filters are additive sbatch-only filters: they never alter
   partition, account, QoS, time, nodes/GPU/CPU/memory/mode, queue limits or
   quotas, never enter `srun`, and are included in normalized overrides,
@@ -378,10 +403,11 @@ excludable-nodes = ["gv001", "gv003", "gv004"]
   on the same option is a hard conflict.
 - Placement overrides are rejected for shared jobs, preset aliases, drafts and
   queue scheduler tests, and are not accepted by unmanaged targets. Draft
-  source-revision digests include the queue placement allowlist and draft
-  target fragments carry the same `placement` table (omitted when empty), so
-  changing the allowlist rotates `source_revision` and reinstalling a fragment
-  preserves it. The helper
+  source-revision digests include the queue placement policy (effective mode
+  and keys) and draft target fragments carry `mode` plus configured list keys
+  (the table is omitted only for default `allow` with no configured keys), so
+  changing the mode or lists rotates `source_revision` and reinstalling a
+  fragment preserves it. The helper
   capability `placement_overrides_v1` and renderer
   `computemcp-slurm-renderer-v3` gate submission: an old deployed helper fails
   closed with `unsupported_capability`. Effective sbatch placement options are
@@ -391,6 +417,24 @@ excludable-nodes = ["gv001", "gv003", "gv004"]
   identical operator sbatch/srun constraint stays valid while leaked agent
   placement in srun fails before `sbatch`. The managed `srun` allowlist is
   unchanged and rejects placement options.
+
+#### 2.4.2 Rollout and residual risks for shared clusters
+
+Review the placement impact before upgrading a shared cluster. Setting
+`mode = "deny"` or a present empty `[targets.<target>.queues.<alias>.placement]`
+table keeps the old restrictive default (all three overrides rejected); a
+present table without `mode` keeps legacy `allowlist` semantics. With the
+default-allow absent table, operators accept these residual risks: `nodelist`
+can pin exact nodes on shared partitions; queue aliases backed by one physical
+partition lose isolation between aliases when overrides are allowed; a large
+`exclude` list can approximate a `nodelist`; managed constraint expressions are
+validated locally (including up to 16 nested parentheses) and passed through
+unchanged, so Slurm can parse them with different precedence or reject a
+managed-grammar expression; pending jobs hold quota and rate; configured
+allowlist-mode membership errors form a generic candidate oracle for atoms and
+nodes, and default-allow submits still reveal node usability through
+accept/pending/rejected outcomes; and preview can show placement that an old
+helper without `placement_overrides_v1` rejects at submit.
 
 ### 2.5 Build manifest v2 and image generations
 
@@ -2683,14 +2727,23 @@ finish schema-7 placement jobs before downgrading. Deploy the gateway before
 bundle revision 5/renderer `computemcp-slurm-renderer-v3`: an old deployed
 manifest/renderer fails capability negotiation on the new gateway (and old
 helpers fail closed for placement operations), while an old gateway rejects the
-new manifest key or operation fail-closed. For configs without any placement
-allowlist the canonical policy omits the empty `placement` section, so their
-policy revision and existing records stay unchanged across the upgrade; a queue
-that opts into a nonempty placement allowlist rotates its policy revision as
-documented above. Operator stage `constraint` validation is stricter at config
+new manifest key or operation fail-closed. Placement overrides are available
+by default when the placement table is absent (`mode = "allow"`). A queue whose
+effective policy is the default `allow` with no list keys (an absent table, or
+a table containing only `mode = "allow"`) omits the canonical section and keeps
+its policy revision and existing records unchanged across the upgrade; a
+present table with no list keys and no `mode` (including legacy `#554`
+allowlist tables and present empty tables) resolves to `mode = "allowlist"`,
+serializes that mode and rotates the policy revision once, and any non-default
+mode or explicit list key (including an empty list) rotates as documented
+above. Existing durable records on queues whose canonical policy rotates fail
+closed on reconstruction after the upgrade; drain or finish affected jobs
+before upgrading, or expect pending/uncertain submissions to require operator
+reconciliation.
+Operator stage `constraint` validation is stricter at config
 load: non-string TOML values and malformed expressions such as `a,,b` or `^`
 are rejected and must be corrected before reload; draft `source_revision` and
-fragments include queue placement allowlists, so pre-upgrade drafts that
+fragments include queue placement policy, so pre-upgrade drafts that
 referenced placement policy are invalidated for fresh authoring.
 
 Operator actions for stuck states: keep state; use stable managed identity,

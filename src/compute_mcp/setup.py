@@ -1369,6 +1369,7 @@ TARGET_QUEUE_V2_OPTIONALS: tuple[tuple[str, object, str], ...] = (
     ("node", {}, "optional complete queue-local node replacement"),
     ("allocation", {}, "optional complete queue-local allocation replacement"),
     ("stages", {}, "optional complete sbatch and srun replacement"),
+    ("placement", {}, "optional queue placement policy; absent table=allow, present table without mode=allowlist"),
     ("provision-env", {}, "optional queue-local login and compute hooks"),
     ("test", {}, "optional queue-local bounded test policy"),
     ("environments", {}, "queue-local environment tables"),
@@ -1379,6 +1380,12 @@ TARGET_QUEUE_V2_LIMITS_OPTIONALS: tuple[tuple[str, object, str], ...] = (
     ("gpus-per-node", 4, "optional GPU ceiling; omitted derives from resolved node"),
     ("cpus-per-node", 24, "optional CPU ceiling; omitted derives from resolved node"),
     ("mem-per-node", "378000M", "optional memory ceiling; omitted derives from resolved node"),
+)
+TARGET_QUEUE_V2_PLACEMENT_OPTIONALS: tuple[tuple[str, object, str], ...] = (
+    ("mode", "allow", "allow, allowlist or deny; an absent table means allow"),
+    ("allowed-constraints", [], "approved atoms; [] denies this option in allow mode"),
+    ("nodelist-nodes", [], "approved literal nodes; [] denies this option in allow mode"),
+    ("excludable-nodes", [], "approved literal nodes; [] denies this option in allow mode"),
 )
 TARGET_QUEUE_V2_PROVISION_OPTIONALS: tuple[tuple[str, object, str], ...] = (
     ("login", ["source /etc/profile.d/modules.sh"], "hook lines on the login node"),
@@ -1518,6 +1525,7 @@ SCHEMA_OPTIONAL_KEYS: dict[str, tuple[tuple[str, object, str], ...]] = {
     "target_test": TARGET_TEST_OPTIONALS,
     "target_queue_v2": TARGET_QUEUE_V2_OPTIONALS,
     "target_queue_v2_limits": TARGET_QUEUE_V2_LIMITS_OPTIONALS,
+    "target_queue_v2_placement": TARGET_QUEUE_V2_PLACEMENT_OPTIONALS,
     "target_queue_v2_provision": TARGET_QUEUE_V2_PROVISION_OPTIONALS,
     "target_env_recipe": TARGET_ENV_RECIPE_OPTIONALS,
     "target_env_local": TARGET_ENV_LOCAL_OPTIONALS,
@@ -2757,6 +2765,19 @@ def render_v2_queue_block(
         f"# [{_toml_key_path(('targets', target, 'queues', alias, 'stages', 'srun', 'mapping'))}]",
         '# nodes = "nodes"',
         '# cpus-per-node = "cpus-per-task"',
+    ]
+    lines += [
+        "",
+        "# Optional queue placement policy (comments only). An absent table",
+        "# means allow mode: constraint, exclude and nodelist overrides are",
+        "# available by default, and an empty list opts out of that single",
+        "# option. The allowlist mode keeps restrictive legacy behaviour",
+        "# (absent or empty list denies, non-empty list restricts); deny mode",
+        "# turns all three placement overrides off. Uncommenting this whole",
+        "# block selects allow mode with empty lists and opts out of all three",
+        "# overrides; leave a list key commented to keep that option available.",
+        f"# [{_toml_key_path(('targets', target, 'queues', alias, 'placement'))}]",
+        *_commented_defaults(TARGET_QUEUE_V2_PLACEMENT_OPTIONALS),
     ]
     if profile.provision_env_login or profile.provision_env_compute:
         lines.append("")

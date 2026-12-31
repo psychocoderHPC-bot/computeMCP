@@ -2684,6 +2684,185 @@ def test_v2_wizard_renderers_roundtrip_exact_grants_and_no_secrets(tmp_path):
     assert "alpaka-v2-token" not in render_v2_access_block("empty", _v2_grants())
 
 
+def test_v2_wizard_renders_commented_placement_block_and_roundtrips(tmp_path):
+    from compute_mcp.setup import render_v2_queue_block
+
+    answers = _v2_target_answers(with_gpu_hidden=True)
+    target_text = render_target_file(answers)
+    header = "# [targets.rosi.queues.gpu-v100.placement]"
+    assert header in target_text
+    assert "# means allow mode:" in target_text
+    assert "# option. The allowlist mode keeps restrictive legacy behaviour" in target_text
+    assert "# turns all three placement overrides off." in target_text
+    assert "# block selects allow mode with empty lists and opts out of all three" in target_text
+    assert "an empty list opts out of that single" in target_text
+    assert '# mode = "allow"' in target_text
+    assert "# allowed-constraints = []" in target_text
+    assert "# nodelist-nodes = []" in target_text
+    assert "# excludable-nodes = []" in target_text
+    # Stub queues still render only their table (and optional test policy).
+    stub_text = render_v2_queue_block(
+        "rosi", QueueProfileAnswers(name="stub", partition="stub", stub=True)
+    )
+    assert stub_text == "[targets.rosi.queues.stub]\n"
+    assert "placement" not in stub_text
+
+    tokens = tmp_path / "tokens.toml"
+    tokens.write_text(
+        '[tokens]\n"alpaka" = "' + hash_token("alpaka-token") + '"\n'
+    )
+    main_text = render_gateway_config(
+        listen="127.0.0.1",
+        port=2222,
+        allow_enrollment=False,
+        client_id="alpaka",
+        client_targets=(),
+        client_label=None,
+        token_file=str(tokens),
+        include=[target_relative_path("rosi")],
+        config_version=2,
+        client_access={},
+        resource_pools=[ResourcePoolAnswers(name="rosi-site")],
+    )
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(main_text)
+    write_target_file(tmp_path, answers, config_version=2)
+    target_path = tmp_path / "systems" / "rosi.toml"
+
+    # Comments only: the absent table means allow mode and stays unrestricted.
+    queue = load_config(
+        config_path, token_file=str(tokens)
+    ).policy_snapshot.targets["rosi"].queues["gpu-v100"]
+    assert queue.placement.mode == "allow"
+    assert queue.placement.allowed_constraints is None
+    assert queue.placement.nodelist_nodes is None
+    assert queue.placement.excludable_nodes is None
+
+    # Uncomment the table and mode=allow with one empty list: only that option
+    # is denied while omitted siblings stay unrestricted.
+    variant = target_text.replace(header, header[2:], 1).replace(
+        '# mode = "allow"', 'mode = "allow"', 1
+    ).replace("# allowed-constraints = []", "allowed-constraints = []", 1)
+    target_path.write_text(variant)
+    queue = load_config(
+        config_path, token_file=str(tokens)
+    ).policy_snapshot.targets["rosi"].queues["gpu-v100"]
+    assert queue.placement.mode == "allow"
+    assert queue.placement.allowed_constraints == ()
+    assert queue.placement.nodelist_nodes is None
+    assert queue.placement.excludable_nodes is None
+
+    # Uncomment mode=allowlist with one non-empty list: listed atom allowed.
+    variant = target_text.replace(header, header[2:], 1).replace(
+        '# mode = "allow"', 'mode = "allowlist"', 1
+    ).replace(
+        "# allowed-constraints = []",
+        'allowed-constraints = ["gpu"]',
+        1,
+    )
+    target_path.write_text(variant)
+    queue = load_config(
+        config_path, token_file=str(tokens)
+    ).policy_snapshot.targets["rosi"].queues["gpu-v100"]
+    assert queue.placement.mode == "allowlist"
+    assert queue.placement.allowed_constraints == ("gpu",)
+    assert queue.placement.nodelist_nodes is None
+    assert queue.placement.excludable_nodes is None
+
+    # Uncommenting the full block with [] opts out of every override.
+    variant = target_text.replace(header, header[2:], 1).replace(
+        '# mode = "allow"', 'mode = "allow"', 1
+    )
+    for key in ("allowed-constraints", "nodelist-nodes", "excludable-nodes"):
+        variant = variant.replace(f"# {key} = []", f"{key} = []", 1)
+    target_path.write_text(variant)
+    queue = load_config(
+        config_path, token_file=str(tokens)
+    ).policy_snapshot.targets["rosi"].queues["gpu-v100"]
+    assert queue.placement.mode == "allow"
+    assert queue.placement.allowed_constraints == ()
+    assert queue.placement.nodelist_nodes == ()
+    assert queue.placement.excludable_nodes == ()
+
+
+def test_v2_wizard_placement_block_uncomment_matrix(tmp_path):
+    answers = _v2_target_answers(with_gpu_hidden=True)
+    target_text = render_target_file(answers)
+    header = "# [targets.rosi.queues.gpu-v100.placement]"
+    assert header in target_text
+
+    tokens = tmp_path / "tokens.toml"
+    tokens.write_text(
+        '[tokens]\n"alpaka" = "' + hash_token("alpaka-token") + '"\n'
+    )
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(
+        render_gateway_config(
+            listen="127.0.0.1",
+            port=2222,
+            allow_enrollment=False,
+            client_id="alpaka",
+            client_targets=(),
+            client_label=None,
+            token_file=str(tokens),
+            include=[target_relative_path("rosi")],
+            config_version=2,
+            client_access={},
+            resource_pools=[ResourcePoolAnswers(name="rosi-site")],
+        )
+    )
+    write_target_file(tmp_path, answers, config_version=2)
+    target_path = tmp_path / "systems" / "rosi.toml"
+
+    def load_placement(text):
+        target_path.write_text(text)
+        queue = load_config(
+            config_path, token_file=str(tokens)
+        ).policy_snapshot.targets["rosi"].queues["gpu-v100"]
+        return queue.placement
+
+    base_active = target_text.replace(header, header[2:], 1).replace(
+        '# mode = "allow"', 'mode = "allow"', 1
+    )
+    placement = load_placement(
+        base_active.replace(
+            "# nodelist-nodes = []", "nodelist-nodes = []", 1
+        )
+    )
+    assert placement.mode == "allow"
+    assert placement.allowed_constraints is None
+    assert placement.nodelist_nodes == ()
+    assert placement.excludable_nodes is None
+
+    placement = load_placement(
+        base_active.replace(
+            "# excludable-nodes = []", "excludable-nodes = []", 1
+        )
+    )
+    assert placement.mode == "allow"
+    assert placement.allowed_constraints is None
+    assert placement.nodelist_nodes is None
+    assert placement.excludable_nodes == ()
+
+    deny_variant = target_text.replace(header, header[2:], 1).replace(
+        '# mode = "allow"', 'mode = "deny"', 1
+    )
+    placement = load_placement(deny_variant)
+    assert placement.mode == "deny"
+    assert placement.allowed_constraints is None
+    assert placement.nodelist_nodes is None
+    assert placement.excludable_nodes is None
+
+    deny_full = deny_variant
+    for key in ("allowed-constraints", "nodelist-nodes", "excludable-nodes"):
+        deny_full = deny_full.replace(f"# {key} = []", f"{key} = []", 1)
+    placement = load_placement(deny_full)
+    assert placement.mode == "deny"
+    assert placement.allowed_constraints == ()
+    assert placement.nodelist_nodes == ()
+    assert placement.excludable_nodes == ()
+
+
 def test_v2_wizard_renderers_fail_closed_on_invalid_and_mixed_values(tmp_path):
     from compute_mcp.setup import (
         QueueEnvironmentAnswers,
