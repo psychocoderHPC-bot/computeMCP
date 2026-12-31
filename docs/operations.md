@@ -400,13 +400,14 @@ access. Requests, resources, grants and activation evidence persist under
 `<state-root>/data/` (`requests/`, `resources/`, `grants/`,
 `identities.json`, `activation/`, `tx/`, `.lock`, `.cursor_key`) using strict
 versioned schemas, exclusive file locking, atomic replacement and a
-recoverable approval transaction journal. Corrupt identities, transaction journal, activation files, cursor key and
-directly-addressed request/resource/grant records fail closed with
-`state_corrupt` (503); corrupt individual request/resource/grant files are
-excluded from list/scan results and never grant access, and scan-based
-job/handle selection returns `data_not_found`; client identity generations revoke
-grants on client removal so recreating a client name does not resurrect old
-grants, while token rotation keeps them.
+recoverable approval transaction journal. Corrupt identities, transaction
+journal, activation files, cursor key and directly-addressed
+request/resource/grant records fail closed with `state_corrupt` (503); corrupt
+individual request/resource/grant files are excluded from list/scan results
+and never grant access, and scan-based job/handle selection returns
+`data_not_found`; client identity generations revoke grants on client removal
+so recreating a client name does not resurrect old grants, while token
+rotation keeps them.
 
 States and entities:
 
@@ -427,9 +428,10 @@ States and entities:
   directory and destination reuse the resource handle internally across
   clients/grant IDs without exposing other clients' grants. Moving a
   source/destination requires an explicit new approval/grant revision.
-  Resource listings and previews report availability `unchecked` or
-  `verified_on_route`; job `data_mounts` may report `verified_at_start` after
-  activation. Availability is reported separately from grant state.
+  Resource listings report availability `unchecked` or `verified_on_route`;
+  previews report `unchecked`; job `data_mounts` may report
+  `verified_at_start` after activation. Availability is reported separately
+  from grant state.
 - Grants (`dgrant_<opaque>`): `active`/`revoked`, bound to client identity
   generation, access mode (`ro`/`rw`) and resource revision. Revocation is
   idempotent. V1 has no automatic expiry; responses carry
@@ -481,7 +483,11 @@ computeMCP-gatewayctl data-requests --status approved \
 computeMCP-gatewayctl data-grants --target jupiter --for-client picongpu-agent
 ```
 
-Request IDs match `dreq_[A-Za-z0-9_-]{16,64}` and grant IDs match `dgrant_[A-Za-z0-9_-]{16,64}`; the MCP tools reject malformed IDs locally, and the CLI rejects IDs containing characters outside `[A-Za-z0-9_-]` locally with `invalid_request` (exit 2) and forwards length-malformed format-valid IDs to the gateway (404 `data_not_found`).
+Request IDs match `dreq_[A-Za-z0-9_-]{16,64}` and grant IDs match
+`dgrant_[A-Za-z0-9_-]{16,64}`; the MCP tools reject malformed IDs locally, and
+the CLI rejects IDs containing characters outside `[A-Za-z0-9_-]` locally with
+`invalid_request` (exit 2) and forwards length-malformed format-valid IDs to
+the gateway (404 `data_not_found`).
 
 Command rules:
 
@@ -495,11 +501,12 @@ Command rules:
   fields; regex is anchored only when the expression includes anchors,
   case-sensitive and bounded (pattern <= 256 characters, <= 50000 scanned
   records); empty, oversized or uncompilable expressions are rejected locally
-  with exit 2; bounded-pattern violations (nested quantifiers/backreferences)
-  are rejected by the gateway as `invalid_regex` (HTTP 400, CLI exit 1). Request path filters match the requested or approved effective
-  path and report `matched_field` (`requested`/`approved`); grant path filters
-  use the effective source path. Pagination cursors are bound to
-  principal/filters/sort.
+  with exit 2; bounded-pattern violations (nested
+  quantifiers/backreferences/control characters) are rejected by the gateway
+  as `invalid_regex` (HTTP 400, CLI exit 1). Request path filters match the
+  requested or approved effective path and report `matched_field`
+  (`requested`/`approved`); grant path filters use the effective source path.
+  Pagination cursors are bound to principal/filters/sort.
 - `data-request REQUEST_ID` shows the caller's request (or an admin view):
   requested versus effective path and mode, destination, decision and linked
   grant state. Unknown and foreign IDs return the same `data_not_found`.
@@ -583,11 +590,15 @@ Revocation and release behavior:
   `data_capability_missing`/unsupported capability, and keeps legacy logs and
   existing-source approvals working.
 
-Top-level target status `data.{supported,request,mounts,job_kinds,max_handles}`
-reports target eligibility (multijob and policy-enabled) offline and is not
-helper-negotiated; `slurm_capabilities.data.mounts` and
-`helper_protocol_capabilities.data_mounts_v1` are the helper-gated values and
-are what callers must gate data mounts on.
+Top-level target status
+`data.{supported,request,mounts,job_kinds,max_handles,capability}` reports
+target eligibility (multijob and policy-enabled) offline and is not
+helper-negotiated; `capability` is always `"data_mounts_v1"` and does not
+imply helper support. `slurm_capabilities.data.mounts` and
+`slurm_capabilities.helper_protocol_capabilities.data_mounts_v1` are the
+helper-gated values, and are what callers must gate data mounts on (on the
+`/v1/targets/{target}/slurm-capabilities` payload,
+`helper_protocol_capabilities` is at the top level).
 
 Approval validates source and destination against protected roots and managed
 homes: `/`, credential/control/state/bundle/image/writable/identity storage,
@@ -2582,8 +2593,9 @@ hooks are active). `exit_status` keeps its previous meaning: the PTY shell
 process exit status, set only when the whole session closes. `POST
 /v1/sessions/{session}/read` with `wait > 0` returns early on output, session
 close, foreground command completion (even with redirected/no output), or its
-timeout; a timeout is not an error and returns the current state. A write ending
-in a newline reports `running=true` immediately to close the remote-start race.
+timeout; a timeout is not an error and returns the current state. When shell
+integration is active, a write ending in a newline reports `running=true`
+immediately to close the remote-start race.
 Bash sessions are started with a per-session rcfile that emits private OSC 6973
 markers, which the gateway strips before returning `data`. The bootstrap runs
 through POSIX `/bin/sh` so non-POSIX account shells (fish/csh/tcsh) parse a
