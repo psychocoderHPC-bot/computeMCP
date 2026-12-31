@@ -950,3 +950,71 @@ def test_skill_inlines_closed_schema_literals_bounds_and_safe_handle_rules() -> 
         assert key in lower, f"skill omits placement key {key!r}"
         assert key in mcp_schemas.PreservedOverrides.model_fields, key
     assert "check the tool schema for types" not in lower
+
+    # Context-anchored checks: a literal that appears in more than one place
+    # must still be present in its own §5 row or controlling sentence, so a
+    # partial deletion cannot hide behind another occurrence.
+    tool_table = _skill_tool_table()
+
+    def tool_row(tool: str) -> str:
+        for line in tool_table.splitlines():
+            if line.strip().startswith(f"| `{tool}("):
+                return re.sub(r"\s+", " ", line).lower()
+        raise AssertionError(f"§5 tool table omits row for {tool}")
+
+    upload_tree_row = tool_row("computeMCP_file_upload_tree")
+    assert 'include=["*.py"]' in upload_tree_row, upload_tree_row
+    assert 'exclude=["build/*"]' in upload_tree_row, upload_tree_row
+    assert "list" in upload_tree_row and "fnmatch glob" in upload_tree_row
+    assert "`overwrite` default true" in upload_tree_row
+    assert "`skip_existing` default false" in upload_tree_row
+    assert "`max_files` default 0" in upload_tree_row
+    # The §2 bullet carries the same array example and list-type rule.
+    section_two = text[text.index("## 2.") : text.index("## 3.")]
+    assert 'include=["*.py"], exclude=["build/*"]' in section_two
+    assert "lists** of fnmatch glob strings" in re.sub(r"\s+", " ", section_two)
+
+    data_requests_row = tool_row("computeMCP_data_requests")
+    for literal in literal_values(mcp_schemas.DataRequestsListRequest, "status"):
+        assert literal in data_requests_row, (literal, data_requests_row)
+    data_list_row = tool_row("computeMCP_data_list")
+    for model, tool, row_text in (
+        (mcp_schemas.DataRequestsListRequest, "computeMCP_data_requests", data_requests_row),
+        (mcp_schemas.DataListRequest, "computeMCP_data_list", data_list_row),
+    ):
+        minimum, maximum = bounds(model, "limit")
+        assert f"{minimum}..{maximum}" in row_text, (tool, minimum, maximum)
+        assert "default 50" in row_text, tool
+
+    override_modes = re.search(r"`mode` in \{([^}]*)\}", lower)
+    assert override_modes is not None, "skill omits anchored override mode set"
+    anchored_modes = {
+        value.strip() for value in override_modes.group(1).split(",")
+    }
+    for model in (mcp_schemas.TestOverrides, mcp_schemas.DraftOverrides):
+        for literal in literal_values(model, "mode"):
+            assert literal in anchored_modes, (model, literal, anchored_modes)
+
+    preview_row = tool_row("computeMCP_job_preview")
+    assert "`run_mode` is `interactive` or `headless`" in preview_row, preview_row
+    for literal in literal_values(mcp_schemas.PrivateJobStartRequest, "run_mode"):
+        assert literal in preview_row
+
+    job_artifacts_row = tool_row("computeMCP_job_artifacts")
+    assert "`limit` 1..100 (default 50)" in job_artifacts_row, job_artifacts_row
+    artifacts_section = text[
+        text.index("### Headless output") : text.index("## 4.")
+    ]
+    assert "limit\n  is 1..100 (default 50)" in artifacts_section or (
+        "1..100 (default 50)" in artifacts_section
+    )
+
+    for model, field, tool in (
+        (mcp_schemas.SessionReadRequest, "wait", "computeMCP_session_read"),
+        (mcp_schemas.JobWaitRequest, "timeout", "computeMCP_job_wait"),
+    ):
+        minimum, maximum = bounds(model, field)
+        row_text = tool_row(tool)
+        assert f"{minimum}..{maximum}" in row_text, (tool, minimum, maximum)
+    assert "default 0" in tool_row("computeMCP_session_read")
+    assert "default 30" in tool_row("computeMCP_job_wait")

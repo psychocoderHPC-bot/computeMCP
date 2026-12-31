@@ -11,6 +11,8 @@ calling tools or delegating. If the file is truncated, read the rest in chunks.
 
 ## 1. Discover the target first
 
+computeMCP covers discovery, exec, sessions, file transfer, data mounts,
+Slurm jobs, scheduler inspection and drafts (§5 lists tools).
 Begin every new workflow with these calls. The examples below §1 continue
 **after** discovery; they are not standalone starting points.
 
@@ -22,9 +24,10 @@ computeMCP_status(target="hal")
 
 1. Use only returned targets and explicitly granted presets; never hard-code a
    target name. A user-supplied alias is usable only where the user or
-   discovery grants it; status takes a physical target name. Minimal rows give
-   `name`, `state`, `sharing`, `connected` and `remaining_jobs` (null means
-   unknown). Default full discovery can supply details for all targets.
+   discovery grants it; status takes a physical target name. `detail` is
+   `"minimal"` or `"full"`; minimal rows give `name`, `state`, `sharing`,
+   `connected` and `remaining_jobs` (null means unknown). Default full
+   discovery can supply details for all targets.
 2. Check state, route, rights and runtime before acting. Stop on suspended
    targets. Report missing targets, errors and safe correlation IDs rather
    than guessing names or bypassing the gateway.
@@ -44,9 +47,10 @@ between related tools. A client may add a prefix, e.g. Terok's `compute`
 server may expose `computeMCP_exec` as `compute_computeMCP_exec`. Substitute
 discovered names, returned IDs and real paths in examples. Copy IDs exactly
 from results; never shorten them or pass placeholders. Tool errors use
-envelope {code, message, retry_after?, correlation_id?}; unknown keys and
-invalid literals fail locally with `invalid_request`; foreign and unknown
-job/artifact IDs return same `not_found`.
+envelope {code, message, retry_after?, path?, reason?, correlation_id?};
+`preset_locked` always sets `path` and `reason`; unknown keys and invalid
+literals fail locally with `invalid_request`; foreign and unknown job/artifact
+IDs return same `not_found`.
 
 If isolation is unclear, confirm it with the operator before running work.
 The gateway handles SSH. Never use direct SSH, bypass host-key checks,
@@ -62,10 +66,11 @@ report variance. Sibling environments (`environment_of`) can share hardware.
 
 **Delegation:** computeMCP exposes no tool that dispatches to the advertised
 remote `agent` entries; the `agent` list from full targets/status is data only.
-The client runtime delegates by invoking a configured local agent CLI inside a
-session: try entries in order with fallback until one works, scope the task,
-then verify results locally (remote agents lack local rules and skills). An
-empty list means none configured. Never invent a computeMCP delegation call.
+Delegation (where a client supports it) happens client/runtime side, not in a
+computeMCP tool: try entries in order with fallback until one works, scope the
+task, then verify results locally (remote agents lack local rules and skills).
+An empty list means none configured. Never invent a computeMCP delegation
+call.
 
 ## 2. Run commands and move files
 
@@ -77,13 +82,15 @@ computeMCP_exec(target="hal", command="wc -l", stdin="a\nb\n")
 ```
 
 Exec is synchronous and non-TTY. Set remote `cwd` and shell `env` as needed.
-The command receives EOF after the input; omitting `stdin` closes the writer
-immediately. Check `exit_status`, `stdout` and `stderr`; nonzero exit is still
-a result. Omitted timeout uses `server.exec_timeout` (default 900 s). Explicit
+`stdin` is sent literally with no added newline; include `\n` for line input
+(as in the example). The command receives EOF after the input; omitting
+`stdin` closes the writer immediately. Check `exit_status`, `stdout` and
+`stderr`; nonzero exit is still a result. Omitted timeout uses `server.exec_timeout` (default 900 s). Explicit
 timeouts are finite numbers in seconds; nonpositive expires immediately.
 For positive values the bridge waits up to `timeout + 30` s. Gateway timeout
-(HTTP 502) loses partial output, returns no handle and does not guarantee
-process termination. Check for side effects before retrying.
+(HTTP 502) returns no exit status, loses partial stdout/stderr without
+resumability, issues no handle, and may leave the process running. Check for side effects
+before retrying; use a session for long work.
 
 ### Long or interactive commands
 
@@ -105,19 +112,20 @@ computeMCP_session_read(session_id="s1", wait=30, clean=True)
   With shell integration, wait for `running=false` and check the foreground
   command's `command_exit_status`.
   `exit_status` belongs to the whole shell. If `shell_integration=false`,
-  neither `running` nor `command_exit_status` is reliable: use an open session
-  (create one if needed; writing to a closed session raises SessionError),
-  remove a stale marker with `rm -f` via exec, run the command with
-  `; echo $? > <fresh marker>`, drain with session_read, read the marker with
-  file_read and require 0; close only after that check.
+  neither `running` nor `command_exit_status` is reliable: use an open or new
+  session, `rm -f` a stale marker via exec, run the command followed by
+  `; echo $? > <fresh marker>`, drain with session_read, and require 0 from
+  file_read before closing.
 - Close every session you create with `computeMCP_session_close` when done;
   closing terminates the remote process.
 
 ### Files and installs
 
-`local_path` is resolved in the computeMCP server container (this container),
-not the MCP client host; `remote_path` and file-tool `path` are on the selected
-endpoint. Use inline text or base64 only for small files
+`local_path` and download destinations are resolved in the computeMCP server
+container (this container), not the MCP client host; `remote_path` and
+file-tool `path` are on the selected endpoint. computeMCP does not copy files
+from the user's machine: data must already be reachable from the server
+container or the endpoint. Use inline text or base64 only for small files
 (8 MiB read cap). Stream large files and binaries to keep bytes out of context.
 
 ```python
@@ -126,12 +134,14 @@ computeMCP_file_upload(target="hal", local_path="/tmp/run.sh", remote_path="/wor
 computeMCP_file_download(target="myTargetHost", remote_path="/work/results.dat", local_path="/tmp/results.dat")
 ```
 
-- Stable tree: `file_upload_tar` streams one archive; avoid links, special
-  files and unsafe modes. Extraction is not atomic; inspect partial results.
+- Stable tree: `file_upload_tar` streams one archive; extraction is not atomic,
+  so inspect partial results.
 - Incremental tree: `file_upload_tree` creates directories, overwrites by
   default, and is already recursive (**no `recursive` argument**).
-  `include`/`exclude` are fnmatch globs on the path relative to `local_path`;
-  `*` crosses `/`, so `*.h` selects nested files. Each file is atomically temp-replaced after a complete write;
+  `include`/`exclude` are **lists** of fnmatch glob strings on the path
+  relative to `local_path`, e.g. `include=["*.py"], exclude=["build/*"]`
+  (bare strings are rejected); `*` crosses `/`, so `*.h` selects nested files.
+  Each file is atomically temp-replaced after a complete write;
   `skip_existing=True` resumes and skips even changed files; `overwrite=False`
   refuses existing files after a non-atomic precheck. For directory downloads
   use the endpoint tools (`recursive=True` needs a live endpoint).
@@ -189,7 +199,8 @@ computeMCP `job_id`, not `slurm_job_id`.
   `environment-limits` span queues. Presets cannot override caps
   (`plan_invalid`). `quota_available: false` or `state_corrupt` means unavailable,
   not zero usage. Check `multi_node_scope`: all allocated nodes are charged,
-  but the container and relay launch only on the first.
+  but the container and relay launch only on the first allocated node while
+  per-node container steps and system MPI are deferred.
 
 ### Directory preflight
 
@@ -247,19 +258,20 @@ Release and operator revocation block queued/in-flight activation, deny new
 accesses/attaches and close affected shared gateway sessions, but running
 shared processes may keep mount access until the shared container stops; only
 operator cancellation removes it fully. Neither deletes the underlying
-directory. Already-running private jobs may retain their frozen mounts. These
-are mutable live directories: `ro` prevents writes through that mount rather
+directory nor recalls copies already made. Already-running private jobs may
+retain their frozen mounts. These are mutable live directories: `ro` prevents writes through that mount rather
 than preventing external writers.
 
 ### Choose job kind and workspace
 
 - **Private** (default): one client slot per job. Use `root_mode` (`clean`
   or `fakeroot`) only as allowed; `clean_home` is a non-empty relative
-  subdirectory string under your private home (e.g. `clean_home="proj7"`); a
-  leading `/` is stripped, `..` and symlink escape are rejected, and it
-  overrides the target default. Persistent writable Apptainer jobs can
-  serialize on the same sandbox lock even with free slots. Check
-  `writable_concurrency`.
+  subdirectory of your private home (a leading `/` is stripped; `..` and
+  symlink escapes are rejected) and overrides the target default. Persistent
+  writable Apptainer jobs can serialize on the same sandbox lock even with free
+  slots. `writable_concurrency`, `active_writers`, `queued_writers` and
+  `queue_behavior` are reported in the preview result, `usage` and `budgets`,
+  not in `slurm_capabilities`.
 - **Private interactive** (default): no `command`, `env` or `cwd` in the
   submission. Use endpoint tools once ready.
 - **Private headless**: set `run_mode="headless"` with `command` as a shell
@@ -277,10 +289,11 @@ than preventing external writers.
   entries; `LD_PRELOAD`, `LD_AUDIT`, shell-init and `COMPUTEMCP_*` keys
   are rejected. Host module trees are not auto-mounted; ensure tools and
   libraries exist inside the job.
-- Either private mode can mount `/computemcp/workspace` with
-  `workspace={"scope":"private","mode":"rw"}`. Choose `ro` for read-only;
-  `shared` scope requires `shared-use`. Stage files from an interactive job
-  with the **same target and scope**; queues can differ. Check helper support
+- `kind` is `"private"` or `"shared"`. Either private mode can mount
+  `/computemcp/workspace` with `workspace={"scope":"private","mode":"rw"}`;
+  `scope` is `"private"` or `"shared"`, `mode` `"ro"` or `"rw"` (both
+  required); `shared` scope requires `shared-use`. Stage files from an
+  interactive job with the **same target and scope**; queues can differ. Check helper support
   (`headless_jobs_v1`, `target_workspace_v1`). Mounting does not select a
   working directory. To retrieve a file as `mount="workspace", path="out.csv"`,
   write to `/computemcp/workspace/out.csv` or set `cwd="/computemcp/workspace"`.
@@ -329,11 +342,8 @@ computeMCP_job_start(target="rosi", queue="gpu-v100", environment="benchmark",
   no record exists, with the **same request ID and identical settings**.
 - A connected route is not a ready job. For interactive work check `ready`
   and `authenticated_ready`, not just `scheduler_running` or
-  `endpoint_published`. A detached ready job reattaches on endpoint use.
-  `job_stop` returns state `stopping` and requests cancellation, not
-  completion; confirm terminal state via `job_status` or terminal
-  `job_wait`, repeating while `stopping`. Stop only your own private jobs;
-  shared cancellation is operator-only.
+  `endpoint_published`. A detached ready job reattaches on endpoint use. Stop
+  only your own private jobs; shared cancellation is operator-only.
 - For headless work wait for terminal state, then check logs and result.
   No exec, PTY or file tools; do not start a second job to fetch output.
 
@@ -384,8 +394,10 @@ computeMCP_job_start(target="rosi", kind="shared", data_handles=["data_aaaaaaaaa
   and shared workspace rights are rechecked.
 - `job_artifacts` lists a **directory**; omit `path` for the mount root; limit
   is 1..100 (default 50), cursor <=4096 chars. No tree download; download each file. For a known file, download directly instead.
-  For listings, follow `next_cursor`; check `truncated` even without a cursor
-  (5000 entries, depth 8). Download one file atomically with
+  For listings, follow `next_cursor`; replay it only on the exact listing that
+  returned it with unchanged `mount`, `path` and `recursive` (changing filters
+  invalidates it, so restart from the first page). Check `truncated` even
+  without a cursor (5000 entries, depth 8). Download one file atomically with
   `job_artifact_download`; check `complete`, `bytes_written` and `sha256`.
   Reads return current live bytes, not a completion snapshot. Report changes
   or expired state; storage retention is site-managed.
@@ -395,12 +407,17 @@ computeMCP_job_start(target="rosi", kind="shared", data_handles=["data_aaaaaaaaa
 Use only advertised `computeMCP_slurm` operations. Narrow with an authorized
 `environment` where applicable. Do not mix selectors:
 
-| Operation | Filter |
-| --- | --- |
-| `partitions`, `jobs` | Optional `queue` alias |
-| `nodes` | Required `queue` alias |
-| `accounting`, `diagnose` | Required owned managed `job_id` (not `slurm_job_id`) |
-| `discover_partitions`, `own_associations` | Optional physical `partition`; `own_associations` needs the operator `own-associations` grant |
+| Operation | Purpose | Filter |
+| --- | --- | --- |
+| `partitions` | Queue capacity, node states, caps | Optional `queue` alias |
+| `jobs` | Caller-visible managed jobs | Optional `queue` alias |
+| `nodes` | Per-node state and sanitized reason | Required `queue` alias |
+| `accounting` | Accounting fields for one job | Required owned managed `job_id` (not `slurm_job_id`) |
+| `diagnose` | Projected state, reason, estimate | Required owned managed `job_id` (not `slurm_job_id`) |
+| `discover_partitions` | Physical partition inventory | Optional physical `partition` |
+| `own_associations` | Own billing associations | Optional physical `partition`; needs `own-associations` grant |
+
+Every slurm operation pages with `next_cursor` (unchanged filters).
 
 ```python
 computeMCP_slurm(target="rosi", operation="nodes", queue="gpu-v100")
@@ -418,17 +435,19 @@ computeMCP_job_test(target="rosi", queue="gpu-v100", environment="benchmark",
   for a physical partition. It never writes live config. Redacted,
   incomplete or pending-trust drafts are not deployable.
   Client-proposed associations need operator confirmation (admin-only gateway
-  action; no CLI subcommand here; drafts expose
-  `association_operator_confirmation_required`/`association_confirmed`) before
-  testing or export; `job_test` rejects blocked drafts with `draft_incomplete`.
+  action; no CLI subcommand or MCP field) before testing or export; the draft
+  lists `association_operator_confirmation_required` in `unresolved` and never
+  exposes `association_confirmed`, and `job_test` rejects blocked drafts with
+  `draft_incomplete`.
   Stop on stale, expired or revoked drafts.
 
 For a new draft omit `previous`; supply it only for a new immutable revision
 of the **same** draft (same source target, partition, destination name and
-source queue, and it must be the current latest revision, else `stale_draft`;
-a differently named proposal is a new draft). Flag when prior identity or
-currentness is unknown. `previous` accepts `{draft_id, revision}` or a bare
-draft id string; revisions reuse the same `draft_id` and increment `revision`.
+source queue, and it must be the current latest revision, else `stale_draft`).
+For example, a new `name="rosi-fast"` or `partition` based on an older
+revision is a new draft: omit `previous`. `previous` accepts
+`{draft_id, revision}` or a bare draft id string; revisions reuse the same
+`draft_id` and increment `revision`.
 If proposing an `association`, supply exactly one of `account` or
 `use-site-account=True` and one of `qos` or `use-site-qos=True`.
 These are draft fields, **not** job overrides.
@@ -446,10 +465,11 @@ draft ID and revision, not the previous pair:
 computeMCP_job_test(target="rosi", draft_id="draft-aaaaaaaaaaaaaaaaaaaaaaaa", revision=2)
 ```
 
-- Scheduler TEST_ONLY (`job_test`) takes **either** a queue with optional
-  environment, walltime and typed overrides **or** `draft_id` and `revision`
-  alone alongside the target. Check `status` (passed, rejected, inconclusive,
-  unsupported), not HTTP success. No allocation, submission or job ID.
+- `job_test` is scheduler TEST_ONLY (use `job_preview` for an offline
+  dry-run) and takes **either** a queue with optional environment, walltime and
+  typed overrides **or** a confirmed/authorized draft by `draft_id` and
+  `revision` alone with the target. Check `status` (passed, rejected,
+  inconclusive, unsupported), not HTTP success. No allocation, submission or job ID.
   A pass grants no authority. Respect attempt budgets and `Retry-After`;
   never create a draft to reset limits or retry a failed test as a real job.
 
@@ -470,7 +490,7 @@ Direct targets reject `job_id`.
 | --- | --- |
 | `computeMCP_targets(detail?)` | Call first. Use `detail="minimal"` for names, state, sharing and remaining jobs; default `"full"` adds rights, hardware hints and agents. |
 | `computeMCP_status(target)` | Check one target's route, errors and `sharing`. Read `slurm_capabilities` for permitted queues, environments and operations before planning jobs. |
-| `computeMCP_exec(target, command, cwd?, timeout?, env?, stdin?, job_id?)` | Run a short synchronous command with optional remote `cwd`, `env` and text `stdin` (then EOF). Check `exit_status`, `stdout`, `stderr`. On timeout (seconds), partial output is lost; use a session for long work. |
+| `computeMCP_exec(target, command, cwd?, timeout?, env?, stdin?, job_id?)` | Run a short synchronous command with optional remote `cwd`, `env` and literal text `stdin` (no added newline; EOF follows). Check `exit_status`, `stdout`, `stderr`. On timeout (seconds), partial output is lost; use a session for long work. |
 
 ### Persistent terminals
 
@@ -480,7 +500,7 @@ Direct targets reject `job_id`.
 | `computeMCP_session_write(session_id, data, job_id?)` | Send raw input; end shell commands with `\n`. The `written` count confirms input, not completion. |
 | `computeMCP_session_read(session_id, max_bytes?, wait?, clean?, job_id?)` | Drain buffered `data`. `wait` is 0..86400 s (default 0) for output, completion or close; `clean=True` adds `text` (strips ANSI, normalizes CRLF per chunk; no screen reconstruction). Check `running` and `command_exit_status` when shell integration is active. |
 | `computeMCP_session_resize(session_id, columns, rows, job_id?)` | Set terminal width and height in characters (1–1000 each). |
-| `computeMCP_session_close(session_id, job_id?)` | Terminate the PTY and wait for confirmed closure. A timeout does not confirm the remote process exited. |
+| `computeMCP_session_close(session_id, job_id?)` | Terminate the PTY and wait for confirmed closure. A timeout does not confirm the remote process exited; recheck with `computeMCP_sessions` before claiming it is gone. |
 | `computeMCP_sessions(target?, job_id?)` | Find your session IDs and command state, optionally filtered by target or job. |
 
 ### Files and transfers
@@ -497,9 +517,9 @@ outputs use the job artifact tools instead.
 | `computeMCP_file_read_base64(target, path, job_id?)` | Return lossless base64 `content` and `stat` for small binary files. Use download above the 8 MiB read cap. |
 | `computeMCP_file_write(target, path, content, encoding?, job_id?)` | Create or overwrite a file and return metadata. `encoding` is `utf-8` (default), `utf8` or `base64`. |
 | `computeMCP_file_upload(target, local_path, remote_path, append?, parents?, recursive?, job_id?)` | Stream one file, replacing by default; `append=True` appends, `parents=True` creates parents. For directories use `recursive=True` without append; existing files found by precheck appear in `failed`. |
-| `computeMCP_file_upload_tar(target, local_path, remote_path, parents?, job_id?)` | Stream a stable directory in one request. `parents` defaults true. No symlinks or special files; failed extraction can leave partial contents. |
-| `computeMCP_file_upload_tree(target, local_path, remote_path, overwrite?, skip_existing?, parents?, max_files?, include?, exclude?, job_id?)` | Upload recursively; no `recursive` flag. `overwrite` default true, `skip_existing` default false, `parents` accepted but unused, `max_files` default 0 (no limit); `include`/`exclude` are fnmatch globs relative to `local_path` where `*` crosses `/`. Check `failed`. |
-| `computeMCP_file_download(target, remote_path, local_path, recursive?, job_id?)` | Stream a file to disk, replacing the local file on success. For a tree use `recursive=True` (needs a live endpoint) and check `downloaded` and `failed`. |
+| `computeMCP_file_upload_tar(target, local_path, remote_path, parents?, job_id?)` | Stream a stable directory in one request. `parents` defaults true. Symlinks, special files and unsafe modes are rejected before upload; failed extraction can leave partial contents. |
+| `computeMCP_file_upload_tree(target, local_path, remote_path, overwrite?, skip_existing?, parents?, max_files?, include?, exclude?, job_id?)` | Upload recursively; no `recursive` flag. `overwrite` default true, `skip_existing` default false, `parents` accepted but unused, `max_files` default 0 (no limit); `include`/`exclude` are **lists** of fnmatch glob strings relative to `local_path`, e.g. `include=["*.py"], exclude=["build/*"]` (`*` crosses `/`); directory symlinks are skipped, symlinked files upload their target. Check `failed`. |
+| `computeMCP_file_download(target, remote_path, local_path, recursive?, job_id?)` | Stream a file to disk, replacing on success. A symlink or existing directory destination is refused; a failed download leaves the destination untouched. For a tree use `recursive=True` (needs a live endpoint) and check `downloaded` and `failed`. |
 | `computeMCP_file_mkdir(target, path, job_id?)` | Create the directory and missing parents. An existing destination is an error. |
 | `computeMCP_file_rename(target, source, destination, job_id?)` | Move or rename a remote path on the same endpoint. Supply both remote paths. |
 | `computeMCP_file_chmod(target, path, mode, job_id?)` | Set permissions with an octal string such as `"755"`, not a decimal number. |
@@ -507,10 +527,15 @@ outputs use the job artifact tools instead.
 
 ### Directory access before preview (§3)
 
+With `admin=true`, `data_requests`/`data_request_status`/
+`data_request_cancel`/`data_release` span all clients, but `data_list` shows
+only your own active resources; no MCP tool approves, denies or grants data
+(operator CLI only).
+
 | Tool | When to use it and what to check |
 | --- | --- |
 | `computeMCP_data_list(target, path?, cursor?, limit?)` | List only your own active grants: native path, `mount_path`, `access`, `handle`, `grant_id`, `label`, resource/grant revisions and `availability` (`verified_on_route`/`unchecked`). Optional exact-root `path`; `limit` 1..200 (default 50). Follow `next_cursor`. |
-| `computeMCP_data_resolve(target, path, access)` | Lexical lookup under approved roots for `ro` or `rw` (no existence test). Returns `matched`, `grant_id`, `relative_suffix`, `availability`; else `reason` `no_match` (empty choices) or `ambiguous` (choices). `rw` never matches an `ro` grant. |
+| `computeMCP_data_resolve(target, path, access)` | Lexical lookup under approved roots for `ro` or `rw` (no existence test). Returns `matched`, `handle`, `container_path`, `grant_id`, `relative_suffix`, `availability`; else `reason` `no_match` (empty choices) or `ambiguous` (choices). `rw` never matches an `ro` grant. |
 | `computeMCP_data_requests(target?, status?, cursor?, limit?)` | Status `pending` (default), `approved`, `denied`, `cancelled` or `all`; `limit` 1..200 (default 50). Page through `items` using `next_cursor`. |
 | `computeMCP_data_request(target, path, access, reason, label?, request_id?)` | Request a native directory, explicit `ro` or `rw` and reason. `request_id` is a 1..128 char idempotency key distinct from the issued `dreq_` ID; same key with different parameters returns `request_state_conflict`; identical pending requests deduplicate. |
 | `computeMCP_data_request_status(request_id)` | Poll with the issued `dreq_` ID. Check `state`, decision, approved path and mode, and linked grant state before proceeding. |
@@ -521,21 +546,21 @@ outputs use the job artifact tools instead.
 
 | Tool | When to use it and what to check |
 | --- | --- |
-| `computeMCP_slurm(target, operation, queue?, environment?, job_id?, partition?, cursor?)` | Read scheduler inventory. `partitions`/`jobs` allow a queue; `nodes` requires one; `accounting`/`diagnose` take the managed computeMCP `job_id`, not `slurm_job_id`. Only `discover_partitions`/`own_associations` accept a physical partition; `own_associations` needs the operator `own-associations` grant. Aliases are rejected. Follow `next_cursor` to null with unchanged filters. Check `incomplete`. |
-| `computeMCP_target_draft(source_target, partition, name, overrides?, environment?, walltime?, association?, previous?)` | Propose a named target for a physical partition using authorized inventory. Omit `previous` for a new draft; pass `{draft_id, revision}` or a bare draft id only for a new revision of the same draft (current latest, else `stale_draft`). Check `draft_id`, `revision`, `status` (complete, incomplete, expired, revoked), `expires_at`, `tested_shapes` and `unresolved`. No live config change. |
-| `computeMCP_job_test(target, draft_id?, revision?, queue?, environment?, walltime?, overrides?)` | Supply **either** `queue` with optional environment, walltime and overrides **or** `draft_id` plus `revision` alone with the target. Check TEST_ONLY `status` and diagnostics; no submission or job ID. |
+| `computeMCP_slurm(target, operation, queue?, environment?, job_id?, partition?, cursor?)` | Read scheduler inventory; §4 lists every operation and filter. Aliases are rejected. Follow `next_cursor` with unchanged filters; check `incomplete`. |
+| `computeMCP_target_draft(source_target, partition, name, overrides?, environment?, walltime?, association?, previous?)` | Propose a named target for a physical partition using authorized inventory. Omit `previous` for a new draft (including a new `name` or `partition`); pass `{draft_id, revision}` or a bare draft id only for a new revision of the same draft (current latest, else `stale_draft`). Check `draft_id`, `revision`, `status` (complete, incomplete, expired, revoked), `expires_at`, `tested_shapes` and `unresolved`; no `association_confirmed` output field. |
+| `computeMCP_job_test(target, draft_id?, revision?, queue?, environment?, walltime?, overrides?)` | Scheduler TEST_ONLY validation. Supply **either** `queue` with optional environment, walltime and overrides **or** a confirmed/authorized `draft_id` plus `revision` alone with the target. Check TEST_ONLY `status` and diagnostics; no submission or job ID. |
 
 ### Submission and recovery (§3)
 
 | Tool | When to use it and what to check |
 | --- | --- |
-| `computeMCP_job_preview(target, kind?, queue?, environment?, walltime?, overrides?, root_mode?, clean_home?, run_mode?, command?, env?, cwd?, workspace?, data_handles?)` | Preview a private (default) or shared plan offline. `run_mode` is `interactive` or `headless`. Check resources, quota and mounts; nothing is reserved. Use the same settings and explicit `data_handles` at start. |
+| `computeMCP_job_preview(target, kind?, queue?, environment?, walltime?, overrides?, root_mode?, clean_home?, run_mode?, command?, env?, cwd?, workspace?, data_handles?)` | Offline private (default) or shared plan; reports `quota_available` (`state_corrupt` means unavailable, not zero usage), reserves nothing. `run_mode` is `interactive` or `headless`. Check resources, quota and mounts; use the same settings and explicit `data_handles` at start. |
 | `computeMCP_job_start(target, kind?, overrides?, root_mode?, clean_home?, request_id?, queue?, environment?, walltime?, run_mode?, command?, env?, cwd?, workspace?, data_handles?)` | On an open route, submit private work (default) with a stable `request_id`, or get/create the pinned `kind="shared"` job without queue or walltime. Private `run_mode="headless"` requires `command`; interactive jobs reject it. Save `job_id` even if pending. |
 | `computeMCP_job_list(target?)` | Find your private jobs and visible shared jobs, optionally by target. Check here after a lost submission response before considering a retry. |
 | `computeMCP_job_status(job_id)` | Inspect `state`, `scheduler_state`, `terminal_reason`, `slurm_job_id` and readiness for one managed job. Scheduler execution alone does not mean an interactive endpoint is ready. |
 | `computeMCP_job_wait(job_id, timeout?)` | Wait for ready or terminal (headless: terminal only). Timeout 0..86400 s (default 30) leaves the job intact. Check state and wait again if needed. |
 | `computeMCP_job_diagnose(job_id, environment?)` | Get an owned job's reason, optional start estimate and suggestion without changing it. Check `stale` and `unavailable`. A supplied environment must match. |
-| `computeMCP_job_stop(job_id)` | Request cancellation of your private job; returns `stopping`, not completion. Confirm terminal state via `job_status` or terminal `job_wait`. Safe to repeat; shared cancellation is operator-only. |
+| `computeMCP_job_stop(job_id)` | Request cancellation of your private job; normally `stopping`, but an already-terminal job, aborted unsent submission or fast terminal CAS may return `terminal`, and an unsent submission with no scheduler id returns a conflict. `stopping` is not completion: always confirm terminal state via `job_status` or terminal `job_wait`. Safe to repeat; shared cancellation is operator-only. |
 
 ### Headless results (owner only)
 
