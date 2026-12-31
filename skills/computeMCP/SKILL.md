@@ -25,13 +25,13 @@ computeMCP_status(target="hal")
 1. Use only returned targets and explicitly granted presets; never hard-code a
    target name. A user-supplied alias is usable only where the user or
    discovery grants it; `status` requires the physical target name, not a
-   preset alias. `detail` is
-   `"minimal"` or `"full"`; minimal rows give `name`, `state`, `sharing`,
-   `connected` and `remaining_jobs` (null means unknown). Default full
-   discovery can supply details for all targets, but full rows omit compact
-   `remaining_jobs`/`connected`; read `usage.target.remaining` (`usage`
-   unreadable is `{unavailable:true, code:...}`, never zero; do not preview to
-   discover it).
+   preset alias. `detail` is `"minimal"` or `"full"`: minimal rows give
+   `name`, `state`, `sharing`, `connected` and `remaining_jobs` (null means
+   unknown), while default full discovery can supply details for all targets.
+   Full rows omit compact `remaining_jobs` and `connected`; read the
+   per-target remaining count from `usage.target.remaining` (an unreadable
+   `usage` is `{unavailable:true, code:...}`, never zero; do not call preview
+   to discover it).
 2. Check state, route, rights and runtime before acting. Stop on suspended
    targets: the compact row shows `suspended`, the full row `enabled:false`
    and state `disconnected`; `job_list` and `job_status` stay readable, other
@@ -54,9 +54,9 @@ Use the exact tool name and named arguments from §5. Don't copy parameters
 between related tools. A client may add a prefix, e.g. Terok's `compute`
 server may expose `computeMCP_exec` as `compute_computeMCP_exec`. Substitute
 discovered names, returned IDs and real paths in examples. Copy IDs exactly
-from results; never shorten them, pass placeholders or invent job IDs
-(`job-...` literals) - use the exact ID returned by the call or describe the
-check instead. Tool errors use
+from results; never shorten them, pass placeholders or invent job IDs such as
+`job-...` literals. Use the exact ID returned by the call, or describe the
+check instead of inventing an ID. Tool errors use
 envelope {code, message, retry_after?, path?, reason?, correlation_id?};
 `preset_locked` always sets `path` and `reason`; unknown keys and invalid
 literals fail locally with `invalid_request`; foreign and unknown job/artifact
@@ -129,8 +129,8 @@ computeMCP_session_read(session_id="s1", wait=30, clean=True)
   session (closed sessions fail: naturally closed reports closed, explicitly
   closed ID is unknown), `rm -f` a stale marker via exec, run the command followed by
   `; echo $? > <fresh marker>` (POSIX `$?`; tcsh/csh use `$status`), drain
-  with session_read, read the marker with file_read and require the marker to
-  report exit status 0 before closing.
+  with `session_read`, then read the marker with `file_read` and require it to
+  report exit status 0 before closing the session.
 - Session output lives in a RAM buffer (`output_buffer_bytes`, default 4 MiB)
   that drops the oldest output when full; idle sessions close after
   `idle_timeout` (default 3600 s). Route loss or refresh closes sessions; a
@@ -200,20 +200,28 @@ computeMCP_file_download(target="myTargetHost", remote_path="/work/results.dat",
 
 ### Check rights and select resources
 
-Read `slurm_capabilities` in status. A saved capabilities/status snapshot is
-not authorization: re-read live status before acting, and do not issue shared
-preview or start until live `shared-use`, environment, and (for creation)
-`shared-create` and positive target/queue allowances are confirmed. Use granted queue aliases and `queue_environments` only. Check `environment_support`, `runnable`,
+Read `slurm_capabilities` in status. A saved capabilities or status snapshot
+is not authorization: re-read live status before acting. Do not issue a shared
+preview or start until live `shared-use` and environment grants are confirmed,
+and confirm `shared-create` plus positive target/queue allowances before
+creating a new shared job. Use granted queue aliases and `queue_environments`
+only. Check `environment_support`, `runnable`,
 `can_submit` and `can_test`. Discovery stubs are not runnable: preview and
 start are refused, a stub has no environment (passing one is rejected), and
 a stub test is the TEST_ONLY check on that non-runnable discovery queue; a
-test grant is not a submission grant. Refusals: named-queue mode mismatch 400
-`invalid_request`; over-cap queue bounds 422 `plan_invalid` without clamping;
-pool/partition/client admission caps 409 `pool_quota_exceeded`/
-`partition_quota_exceeded`/`client_quota_exceeded`; stub preview/start 403
-`operation_denied` even with an environment, while a stub test/validation with
-an environment is 422 `plan_invalid`. Hidden/absent names can both return
-`not_found`. Omit queue or environment only for a permitted
+test grant is not a submission grant. Stub capability rows show `stub: true`,
+`discovery_only: true`, `runnable: false`, `can_submit: false`, `can_test`,
+empty `environments`, `default_environment: null`, and `reasons` containing
+`stub_not_runnable`. Refusals: a named-queue mode mismatch
+returns 400 `invalid_request`; over-cap queue bounds return 422 `plan_invalid`
+without clamping; pool, partition and client admission caps return 409
+`pool_quota_exceeded`, `partition_quota_exceeded` or `client_quota_exceeded`;
+stub preview/start returns 403 `operation_denied` even with an environment,
+while stub test/validation with an environment returns 422 `plan_invalid`.
+When `environment` is omitted and the default environment exists but is not
+granted, the source returns 403 `operation_denied` (`default environment is
+not permitted`), lists `default_environment_not_granted` in queue `reasons`,
+and never falls back to another environment or queue. Hidden/absent names can both return `not_found`. Omit queue or environment only for a permitted
 default; there is no fallback to another partition or environment. Target
 aliases are rejected for raw inspection (queue aliases are accepted only when
 configured and authorized for the caller); `accounting` and `diagnose` take
@@ -226,10 +234,12 @@ the managed computeMCP `job_id`, not `slurm_job_id`.
   no environment default sets it; `mem-per-node` a positive whole-MiB int
   or memory string `<number><unit>` with K/M/G/T and optional `i`/`B` (e.g.
   `378000M`), which must resolve exactly to whole MiB without rounding; `mode`
-  in {gpu-proportional, cpu-proportional, full, exclusive}. Walltime resolves
-  request `walltime`, then local environment `walltime`, then queue
-  `default-time`. Never pass raw scheduler options, batch scripts, account, QoS,
-  partition or arbitrary parameters as overrides.
+  in {gpu-proportional, cpu-proportional, full, exclusive}, where
+  `gpu-proportional` is the GPU-share mode and `cpu-proportional` is the
+  CPU-share mode. Walltime resolves in order: request `walltime`, then local
+  environment `walltime`, then queue `default-time`. Never pass raw scheduler
+  options, batch scripts, account, QoS, partition or arbitrary parameters as
+  overrides.
 - Placement keys `constraint`, `exclude`, `nodelist` go **inside the same
   `overrides` object** as resource keys, for private preview/start and
   `job_test` only (not shared jobs, preset aliases, drafts or stub tests).
@@ -248,19 +258,25 @@ the managed computeMCP `job_id`, not `slurm_job_id`.
   not as a `preset` argument. Omit locked fields: an omitted locked field is
   silently filled with the preset's pinned value; a supplied conflicting
   (including a smaller value; locks are equality, not ceilings), invalid or
-  unsupported-precision value raises `preset_locked`. Report the
-  locked path and the pinned value from authorized preset locks/capabilities,
-  never retry a different value on another target, and do not start unless the
-  user accepts the pinned settings. Data requests, listings and resolution also use
+  unsupported-precision value raises `preset_locked`. A `preset_locked`
+  refusal reveals only the canonical `path` and safe `reason`, never the
+  pinned or supplied value; read pinned values from authorized capabilities or
+  status (`slurm_capabilities.presets.<alias>.locks`, with `lock_paths`) or
+  preview `preset_locks`. Report the locked path and pinned value, never retry
+  a different value on another target or alias to bypass a cap (direct jobs
+  and all aliases compete for the same physical target, queue, environment and
+  pool capacity, and each alias also has its own `max-jobs` slot with
+  `preset_quota_exceeded`), and do not start unless the user accepts the
+  pinned settings. Data requests, listings and resolution also use
   authorized aliases. Use explicit matching job IDs. No shared jobs,
   inspection, tests, drafts or route control via aliases. Report
   `preset_quota_exceeded`; never switch to the physical target to bypass a
   rejection.
 - Check preview charges, nested `queue_limits`, pool and client budgets.
-  `environment-limits` span queues; pool caps aggregate across all pool queues,
-  partition caps across all queues on that physical partition, and client
-  `resource_limits` across the client's jobs in that pool. Presets
-  cannot override caps
+  `environment-limits` are target-wide across queues; pool caps sum usage
+  across all queues in the pool, partition caps sum usage across all queues on
+  that physical partition, and client `resource_limits` sum the client's jobs
+  across that pool. Presets cannot override caps
   (`plan_invalid`). `quota_available: false` or `state_corrupt` means unavailable,
   not zero usage. Check `multi_node_scope`: all allocated nodes are charged,
   but the container and relay launch only on the first allocated node while
@@ -317,8 +333,11 @@ computeMCP_data_resolve(target="rosi", path="/data/run42/raw/spectrum.csv", acce
    compatible grant; effective mode is read-only unless all have write access.
    Reuse requires exactly matching normalized mounts and plan. Job metadata
    `data_mounts[]` carries effective `access` (`ro`/`rw`) and your own
-   `grant_id` per entry; shared previews and job metadata expose your own grant
-   IDs. Shared jobless access with
+   `grant_id` per entry. Shared previews and job metadata expose your own
+   grant IDs; for shared previews, `data_mounts[]` reports each mount's
+   effective mode (`rw` only if every audience participant has `rw`, otherwise
+   `ro`) together with the caller's own `grant_id`; another client's grant
+   identity is never shown. Shared jobless access with
    selected data needs a prior selection/attach: preview alone does not
    attach; start or an explicit job id records the attach, otherwise 409
    `shared_data_access_conflict` with no inherited mounts. On conflict, report
@@ -375,12 +394,12 @@ than preventing external writers.
   write to `/computemcp/workspace/out.csv` or set `cwd="/computemcp/workspace"`.
 - **Shared**: `kind="shared"` gets or creates the single pinned shared job
   with its default environment and shared read-write workspace. Use requires
-  `shared-use` and the environment grant; creating a new shared job also needs
-  `shared-create` and positive target/queue allowances. Preview, attach and
-  reuse of an existing shared job need only `shared-use` and the environment
-  grant; without `shared-create` do not attempt creation (403
-  `operation_denied`, admission `shared_create_denied`), report the missing
-  grant and stop.
+  `shared-use` and the environment grant. Using, attaching to, previewing or
+  reusing an existing shared job requires only `shared-use` and the environment
+  grant. Creating a new shared job additionally requires `shared-create` and
+  positive target and queue allowances; without `shared-create`, do not attempt
+  creation (403 `operation_denied`, admission `shared_create_denied`) - report
+  the missing grant and stop.
   Shared accepts only `target`, `kind`,
   a granted `environment`, explicit `data_handles` and null `clean_home` (plus
   null `request_id` on `job_start`); queue, walltime, overrides, root_mode,
@@ -406,8 +425,9 @@ than preventing external writers.
 
 Preview is offline: it opens no route, reserves nothing and reports data
 availability as `unchecked`. Verify effective settings, mounts and charges. In
-a dry run, describe the shared preview/start instead of emitting them until
-live flags and allowances are observed.
+a dry run, describe the shared preview and start calls instead of emitting
+them until live capability flags and target/queue allowances have been
+observed.
 For example, after resolving the grant above on an authorized queue:
 
 ```python
@@ -564,8 +584,12 @@ computeMCP_job_test(target="rosi", draft_id="draft-aaaaaaaaaaaaaaaaaaaaaaaa", re
 - `job_test` is scheduler TEST_ONLY (use `job_preview` for an offline
   dry-run) and takes **either** a queue with optional environment, walltime and
   typed overrides **or** a confirmed/authorized draft by `draft_id` and
-  `revision` alone with the target. Check `status` (passed, rejected,
-  inconclusive, unsupported), not HTTP success. No allocation, submission or job ID.
+  `revision` alone with the target. It requires source access, a discovery
+  queue entry with `test = true`, a configured `Q.test` policy and an open
+  route; a closed route yields an inconclusive result with a route/transport
+  diagnostic, not a passing test. Check `status` (passed, rejected,
+  inconclusive, unsupported), not HTTP success. No allocation, submission or
+  job ID.
   A pass grants no authority. Respect attempt budgets and `Retry-After`;
   never create a draft to reset limits or retry a failed test as a real job.
 
@@ -623,11 +647,12 @@ outputs use the job artifact tools instead.
 
 ### Directory access before preview (§3)
 
-With `admin=true`, `data_requests`/`data_request_status`/
-`data_request_cancel`/`data_release` span all clients, but `data_list` shows your
-own active resources; no MCP tool approves, denies or grants data
-(CLI only). Use those cross-client admin tools only when the user explicitly
-asks about that other client; otherwise report it.
+With `admin=true`, `data_requests`, `data_request_status`,
+`data_request_cancel` and `data_release` span all clients, while `data_list`
+still shows only your own active resources; no MCP tool approves, denies or
+grants data (operator CLI only). Use the cross-client admin tools only when the
+user explicitly asks about that other client; otherwise report the situation
+instead of acting.
 
 | Tool | When to use it and what to check |
 | --- | --- |
@@ -645,7 +670,7 @@ asks about that other client; otherwise report it.
 | --- | --- |
 | `computeMCP_slurm(target, operation, queue?, environment?, job_id?, partition?, cursor?)` | Read scheduler inventory; §4 lists every operation and filter. Target aliases are rejected; queue aliases are accepted only when configured and authorized. Follow `next_cursor` with unchanged filters; check `incomplete`. |
 | `computeMCP_target_draft(source_target, partition, name, overrides?, environment?, walltime?, association?, previous?)` | Propose a named target for a physical partition using authorized inventory. Omit `previous` for a new draft (including a new `name` or `partition`); pass `{draft_id, revision}` or a bare draft id only for a new revision of the same draft (current latest, else `stale_draft`). Check `draft_id`, `revision`, `status` (complete, incomplete, expired, revoked), `expires_at`, `tested_shapes` and `unresolved`; no `association_confirmed` output field. |
-| `computeMCP_job_test(target, draft_id?, revision?, queue?, environment?, walltime?, overrides?)` | Scheduler TEST_ONLY validation. Supply **either** `queue` with optional environment, walltime and overrides **or** a confirmed/authorized `draft_id` plus `revision` alone with the target. Check TEST_ONLY `status` and diagnostics; no submission or job ID. |
+| `computeMCP_job_test(target, draft_id?, revision?, queue?, environment?, walltime?, overrides?)` | Scheduler TEST_ONLY validation (requires an open route). Supply **either** `queue` with optional environment, walltime and overrides **or** a confirmed/authorized `draft_id` plus `revision` alone with the target. Check TEST_ONLY `status` and diagnostics; no submission or job ID. |
 
 ### Submission and recovery (§3)
 
@@ -663,7 +688,7 @@ asks about that other client; otherwise report it.
 
 | Tool | When to use it and what to check |
 | --- | --- |
-| `computeMCP_job_logs(job_id, stream?, offset?, limit?)` | Read sanitized `stdout`, `stderr` or `both` (default; legacy 32 KiB tail per stream). Legacy tail reports `stdout_truncated`/`stderr_truncated` and `stdout_present`/`stderr_present`; paged reads report per-stream `stdout_offset`/`stderr_offset`, `stdout_next_offset`/`stderr_next_offset`, `stdout_present`/`stderr_present`, `stdout_size`/`stderr_size`, `stdout_eof`/`stderr_eof`, `stdout_complete`/`stderr_complete` and `stdout_truncated`/`stderr_truncated`. Set byte `offset` for paging (`limit` requires it, default 32768; a page may exceed `limit` by up to 1024 raw bytes to finish an ANSI sequence; `both` applies one offset to both streams); follow each `next_offset` to eof, not text length. `result` fields are `version`, `job_id`, `slurm_job_id`, `exit_code`, `state` (completed/failed), `finished_at`; paged log and artifact results are null when malformed or id-mismatched, while the legacy tail copies result fields without the id check. |
+| `computeMCP_job_logs(job_id, stream?, offset?, limit?)` | Read sanitized `stdout`, `stderr` or `both` (default; legacy 32 KiB tail per stream). Legacy tail responses report `stdout_truncated`/`stderr_truncated` and `stdout_present`/`stderr_present`. Paged responses report per-stream `stdout_offset`/`stderr_offset`, `stdout_next_offset`/`stderr_next_offset`, `stdout_present`/`stderr_present`, `stdout_size`/`stderr_size`, `stdout_eof`/`stderr_eof`, `stdout_complete`/`stderr_complete`, and `stdout_truncated`/`stderr_truncated`. Set byte `offset` for paging; `limit` requires it, defaults to 32768 bytes, and a page may exceed `limit` by up to 1024 raw bytes to finish an ANSI sequence. `stream="both"` applies the same offset to both streams; follow each `next_offset` to EOF, not returned text length. `result` fields are `version`, `job_id`, `slurm_job_id`, `exit_code`, `state` (completed/failed) and `finished_at`; paged log and artifact results are null when malformed or id-mismatched, while the legacy tail copies result fields without the id check. |
 | `computeMCP_job_artifacts(job_id, mount, path?, recursive?, cursor?, limit?)` | List terminal job outputs; `mount` is the literal `"workspace"` or a recorded data handle ID (not a path). Omit `path` for the root; relative path <=1024 UTF-8 bytes, component <=255. `limit` 1..100 (default 50), cursor <=4096 chars. Check `next_cursor` and `truncated`. |
 | `computeMCP_job_artifact_download(job_id, mount, path, local_path)` | Fetch one relative file from a recorded mount to a local file atomically. Verify `complete`, `bytes_written` and `sha256`. Returns current bytes, not a snapshot. |
 
@@ -673,8 +698,8 @@ asks about that other client; otherwise report it.
 
 - No computeMCP call is possible while the bridge is unconfigured; run the
   local CLI `computeMCP-handshake PROJECT --port PORT [--system TARGET]` with
-  the operator's settings first. Report the request ID. A human must approve it on the
-  gateway host with an explicit config v2 access tree:
+  the operator's settings first, then report the request ID. A human must
+  approve it on the gateway host with an explicit config v2 access tree:
   `computeMCP-gatewayctl approve ID --access-target TARGET`
   (also `--access-environment`, `--access-environment-limit` or `--access-json`).
   Approval never grants admin. Restart the client with the approved environment.

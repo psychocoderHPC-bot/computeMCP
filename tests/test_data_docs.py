@@ -1056,7 +1056,7 @@ def test_skill_inlines_closed_schema_literals_bounds_and_safe_handle_rules() -> 
     assert "`stdout_size`/`stderr_size`" in logs_row
     assert "`stdout_eof`/`stderr_eof`" in logs_row
     assert "`stdout_complete`/`stderr_complete`" in logs_row
-    assert "default 32768" in logs_row
+    assert "defaults to 32768 bytes" in logs_row
     assert "up to 1024 raw bytes" in logs_row
     assert "`version`, `job_id`, `slurm_job_id`, `exit_code`, `state`" in logs_row
     assert (
@@ -1067,22 +1067,22 @@ def test_skill_inlines_closed_schema_literals_bounds_and_safe_handle_rules() -> 
     section_one = lower[lower.index("## 1.") : lower.index("## 2.")]
     assert "`usage.target.remaining`" in section_one
     assert "`target_suspended`" in section_one
-    assert "full rows omit compact `remaining_jobs`/`connected`" in section_one
+    assert "full rows omit compact `remaining_jobs` and `connected`" in section_one
     section_two = lower[lower.index("## 2.") : lower.index("## 3.")]
     assert "u+fffd" in section_two
     assert "a codepoint larger than `max_bytes` returns whole on the next read" in section_two
     assert "tcsh/csh use `$status`" in section_two
     section_three = lower[lower.index("## 3.") : lower.index("## 4.")]
-    assert "a saved capabilities/status snapshot is not authorization" in section_three
+    assert "a saved capabilities or status snapshot is not authorization" in section_three
     assert (
         "shared jobless access with selected data needs a prior selection/attach"
         in section_three
     )
     assert (
-        "preview, attach and reuse of an existing shared job need only `shared-use` "
-        "and the environment grant" in section_three
+        "using, attaching to, previewing or reusing an existing shared job requires "
+        "only `shared-use` and the environment grant" in section_three
     )
-    assert "without `shared-create` do not attempt creation" in section_three
+    assert "without `shared-create`, do not attempt creation" in section_three
     assert (
         "reload rotating provisioning, hooks, renderer or deployment identity"
         in section_three
@@ -1091,11 +1091,11 @@ def test_skill_inlines_closed_schema_literals_bounds_and_safe_handle_rules() -> 
     refusals = section_three[
         section_three.index("refusals:") : section_three.index("hidden/absent names")
     ]
-    assert "over-cap queue bounds 422 `plan_invalid` without clamping" in refusals
+    assert "over-cap queue bounds return 422 `plan_invalid` without clamping" in refusals
     for code in ("pool_quota_exceeded", "partition_quota_exceeded", "client_quota_exceeded"):
         assert code in refusals, code
-    assert "stub preview/start 403 `operation_denied` even with an environment" in refusals
-    assert "stub test/validation with an environment is 422 `plan_invalid`" in refusals
+    assert "stub preview/start returns 403 `operation_denied` even with an environment" in refusals
+    assert "stub test/validation with an environment returns 422 `plan_invalid`" in refusals
     section_six = lower[lower.index("## 6.") :]
     for component in (".ssh", ".netrc", "known_hosts", "id_rsa", "tokens.toml", ".terok", ".computemcp"):
         assert f"`{component}`" in section_six, component
@@ -1105,14 +1105,14 @@ def test_skill_inlines_closed_schema_literals_bounds_and_safe_handle_rules() -> 
     assert "400 `invalid_request` with message `invalid cursor`" in lower
 
     assert "`status` requires the physical target name, not a preset alias" in section_one
-    assert "invent job ids (`job-...` literals)" in section_one
-    assert "require the marker to report exit status 0" in section_two
+    assert "invent job ids such as `job-...` literals" in section_one
+    assert "require it to report exit status 0 before closing the session" in section_two
     assert (
-        "walltime resolves request `walltime`, then local environment `walltime`, "
-        "then queue `default-time`" in section_three
+        "walltime resolves in order: request `walltime`, then local environment "
+        "`walltime`, then queue `default-time`" in section_three
     )
-    assert "pool caps aggregate across all pool queues" in section_three
-    assert "client `resource_limits` across the client's jobs in that pool" in section_three
+    assert "pool caps sum usage across all queues in the pool" in section_three
+    assert "client `resource_limits` sum the client's jobs across that pool" in section_three
     assert (
         "start/reuse of a mismatched or rotated shared profile returns "
         "`shared_profile_conflict`" in section_three
@@ -1126,10 +1126,39 @@ def test_skill_inlines_closed_schema_literals_bounds_and_safe_handle_rules() -> 
         "job metadata `data_mounts[]` carries effective `access` (`ro`/`rw`) and your own "
         "`grant_id` per entry" in section_three
     )
-    assert "in a dry run, describe the shared preview/start instead of emitting them" in section_three
+    assert "describe the shared preview and start calls instead of emitting them" in section_three
     section_five = lower[lower.index("## 5.") : lower.index("## 6.")]
     assert (
-        "use those cross-client admin tools only when the user explicitly asks "
+        "use the cross-client admin tools only when the user explicitly asks "
         "about that other client" in section_five
     )
     assert "no computemcp call is possible while the bridge is unconfigured" in section_six
+
+    # Part A readability / Part B new facts, context-anchored.
+    assert "`stream=\"both\"` applies the same offset to both streams" in logs_row
+    assert (
+        "`gpu-proportional` is the gpu-share mode and `cpu-proportional` is the "
+        "cpu-share mode" in section_three
+    )
+    assert "default_environment_not_granted" in section_three
+    assert "(`default environment is not permitted`)" in section_three
+    assert "stub: true" in section_three and "discovery_only: true" in section_three
+    assert "reasons" in section_three and "stub_not_runnable" in section_three
+    assert "requires an open route" in section_three
+    preset_section = section_three[
+        section_three.index("use a granted **locked preset**") : section_three.index(
+            "check preview charges"
+        )
+    ]
+    assert "slurm_capabilities.presets.<alias>.locks" in preset_section
+    assert "lock_paths" in preset_section
+    assert "never the pinned or supplied value" in preset_section
+    assert "direct jobs and all aliases compete for the same physical target" in preset_section
+    assert "preset_quota_exceeded" in preset_section
+    step5 = section_three[
+        section_three.index("5. for shared jobs") : section_three.index(
+            "never add a data mount"
+        )
+    ]
+    assert "for shared previews, `data_mounts[]` reports each mount's effective mode" in step5
+    assert "`rw` only if every audience participant has `rw`, otherwise `ro`" in step5
