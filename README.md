@@ -170,7 +170,7 @@ same ordered `COMPUTEMCP_SETUP_ANSWERS` file support as the full wizard.
 
 The generated include contains only the tunnel route fields, `[bundle]` with
 `source = "computemcp-container"` and an explicit `deploy-dir`, `[slurm]`
-`resource-pool`, active `[slurm.inspect]` operations/fields/timeouts, and
+`resource-pool`, active `[slurm.inspect]` fields/timeouts with the default operations emitted commented out (loader default: `partitions`, `jobs`, `accounting`, `diagnose`, `nodes`), and
 discovery-only stub queues. It emits no container, image, runnable queue,
 environment, node, allocation, stage/mapping, default-queue, shared-queue or
 provision-env. A canonical target may omit `[container]` only when every queue
@@ -589,8 +589,9 @@ computeMCP-gatewayctl job-stop job-<id>              # explicit cancel
   persistent mux helper channel instead. Use `"mux"` on sites that allow only
   one channel per SSH connection, such as Frontier (`MaxSessions=1`). Mux
   speaks protocol version 3 with minimum version 3 and carries the typed
-  operations `INSPECT`, `TEST_ONLY`, `SUBMIT`, `OBSERVE`, `CANCEL`, `ATTACH`
-  and `DETACH`; an older protocol peer fails closed with
+  operations `INSPECT`, `TEST_ONLY`, `SUBMIT`, `OBSERVE`, `CANCEL`, `ATTACH`,
+  `DETACH`, `DATA_PROBE`, `DATA_ACTIVATE`, `DATA_CREATE_SOURCE`; an older
+  protocol peer fails closed with
   `unsupported_protocol` and there is no fallback relay.
 - Older v2-only builds accepted schema versions 3 and 4 (schema 4 adds
   locked-preset provenance); current durable job records accept schema versions
@@ -1062,7 +1063,7 @@ computeMCP-slurm --target rosi sacct --job-id job-example
   state or restore a stale quota snapshot over live jobs.
 - The hermetic repository test suite uses fake Slurm fixtures and temporary
   state. In that suite **site-dependent checks are fake-tested only**; the
-  GitHub-hosted live-stack workflow adds real single-host Docker/Apptainer,
+  GitHub-hosted live-stack workflow adds real single-host Docker/Podman/Apptainer,
   Slurm, MariaDB/`slurmdbd`, host-key and MCP coverage
   ([docs/live-stack-testing.md](docs/live-stack-testing.md)). Complete the
   operator site checklist before enabling any queue or grant.
@@ -1109,8 +1110,9 @@ Data model and flow:
   schema-7) job
   records. Operator diagnostics may expose full audience evidence while
   callers see only their own grant IDs in previews and job metadata. Resource
-  availability is `unchecked`, `verified_on_route` (with `verified_at`
-  metadata) or `verified_at_start`, separate from grant state. Submission
+  listings and previews report availability `unchecked` or `verified_on_route`;
+  job `data_mounts` may report `verified_at_start` after activation.
+  Availability is reported separately from grant state. Submission
   idempotency includes the selection: reordered identical handles replay the
   same job; the same `request_id` with different mounts conflicts.
 
@@ -1120,9 +1122,9 @@ filter; `--json` is global):
 
 ```bash
 computeMCP-gatewayctl --client operator --json data-requests
-computeMCP-gatewayctl data-request dreq_123
-computeMCP-gatewayctl data-approve dreq_123
-computeMCP-gatewayctl data-approve dreq_123 --read-only --mount-at /mounts/input
+computeMCP-gatewayctl data-request dreq_aaaaaaaaaaaaaaaa
+computeMCP-gatewayctl data-approve dreq_aaaaaaaaaaaaaaaa
+computeMCP-gatewayctl data-approve dreq_aaaaaaaaaaaaaaaa --read-only --mount-at /mounts/input
 computeMCP-gatewayctl data-grant jupiter --for-client picongpu-agent \
   --path /project/plasma/input --read-write --label picongpu-input
 computeMCP-gatewayctl data-grants --target jupiter --for-client picongpu-agent
@@ -1325,7 +1327,7 @@ Validation and runtime enforcement:
   processes may retain access until the shared container stops; full removal
   needs explicit operator cancellation. Grants and activation evidence persist
   beneath `<state-root>/data/` with strict schemas, locking, atomic writes,
-  recoverable approval transactions, fail-closed corruption handling, bounded
+  recoverable approval transactions, fail-closed corruption handling for direct loads with corrupt per-record files excluded from scans, bounded
   pagination/regex filters and audit records; they survive restart and config
   reload re-evaluates client/target existence. Historical approved
   requests remain separate from active grants.
