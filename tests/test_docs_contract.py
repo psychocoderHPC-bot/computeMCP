@@ -1301,10 +1301,15 @@ def _normalized_lower(path: Path) -> str:
 
 
 def test_multijob_target_connect_documented_as_route_only():
-    for path in (REPO / "README.md", REPO / "docs" / "operations.md"):
+    route_phrase = {
+        REPO / "README.md": "route-only like `target-open`",
+        REPO / "docs" / "operations.md": "route-only like `target-open`",
+        REPO / "docs" / "troubleshooting.md": "route-only",
+    }
+    for path, expected_route in route_phrase.items():
         text = _normalized_lower(path)
         for phrase in (
-            "route-only like `target-open`",
+            expected_route,
             "never creates or starts the shared job",
             "never returns the shared-job `pending` state",
             "target-shared",
@@ -2390,3 +2395,89 @@ def test_documented_bash_receiver_treats_empty_stage_as_empty_argv(tmp_path):
         "--mem=4G",
         "batch.sh",
     ]
+
+
+def _mux_operation_enumeration_runs(
+    text: str, operations: frozenset[str]
+) -> list[list[str]]:
+    token = re.compile(
+        r"`?\b("
+        + "|".join(
+            sorted((re.escape(op) for op in operations), key=len, reverse=True)
+        )
+        + r")\b`?"
+    )
+    separator = re.compile(
+        r"(?:\s*[,|/]\s*(?:and\s+)?|\s+and\s+|\s*\n\s*(?:[-*+]\s+|\d+\.\s+)?)"
+    )
+    runs: list[list[str]] = []
+    current: list[str] = []
+    previous_end: int | None = None
+    for match in token.finditer(text):
+        if previous_end is not None and separator.fullmatch(
+            text[previous_end : match.start()]
+        ):
+            current.append(match.group(1))
+        else:
+            if current:
+                runs.append(current)
+            current = [match.group(1)]
+        previous_end = match.end()
+    if current:
+        runs.append(current)
+    return [
+        run
+        for run in runs
+        if len(set(run)) >= 4 and {"INSPECT", "TEST_ONLY"} <= set(run)
+    ]
+
+
+def test_docs_enumerating_mux_operations_match_implementation():
+    """Every doc enumeration of mux typed operations must match mux.py.
+
+    An enumeration is a contiguous run of at least four identifiers from
+    ``compute_mcp.mux.TYPED_OPERATIONS`` containing ``INSPECT`` and
+    ``TEST_ONLY``, separated only by list punctuation (commas, pipes, slashes,
+    ``and`` or bullet newlines). Prose mentions and subsets such as data-only
+    operation lists are not enumerations. Each run found in a candidate doc
+    must contain every current typed operation, so adding a mux operation
+    forces all docs to update. The covered docs below are expected to
+    enumerate the list: if one loses its enumeration run the test fails instead
+    of skipping it. Other candidate docs are asserted only when they do
+    contain an enumeration, so moving the list does not cause spurious
+    failures on docs that never enumerated it.
+    """
+    from compute_mcp.mux import TYPED_OPERATIONS
+
+    covered = (
+        REPO / "README.md",
+        REPO / "docs" / "architecture.md",
+        REPO / "docs" / "config-v2.md",
+        REPO / "docs" / "slurm-managed-queues.md",
+        BUNDLE / "README.md",
+    )
+    candidates = tuple(
+        dict.fromkeys(
+            (
+                *covered,
+                *sorted((REPO / "docs").glob("*.md")),
+                REPO / "skills" / "computeMCP" / "SKILL.md",
+                REPO / "examples" / "README.md",
+            )
+        )
+    )
+    for path in candidates:
+        runs = _mux_operation_enumeration_runs(
+            path.read_text(encoding="utf-8"), TYPED_OPERATIONS
+        )
+        if path in covered:
+            assert runs, (
+                f"{path.relative_to(REPO)} no longer enumerates the "
+                "mux typed-operation list"
+            )
+        for run in runs:
+            missing = TYPED_OPERATIONS - set(run)
+            assert not missing, (
+                f"{path.relative_to(REPO)} mux typed-operation enumeration "
+                f"omits {sorted(missing)}: {', '.join(run)}"
+            )
