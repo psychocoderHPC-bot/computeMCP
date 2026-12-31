@@ -7,14 +7,14 @@ description: Use computeMCP for remote builds, tests, debugging, PTY sessions, f
 
 **Start every independent task with discovery, even if the user gives a
 target name, permissions or connection state.** Read through §6 before
-calling tools or delegating. If the file is truncated, read the rest in chunks.
+calling tools or delegating. If truncated, read the rest in chunks.
 
 ## 1. Discover the target first
 
 computeMCP covers discovery, exec, sessions, file transfer, data mounts,
 Slurm jobs, scheduler inspection and drafts (§5 lists tools).
-Begin every new workflow with these calls. The examples below §1 continue
-**after** discovery; they are not standalone starting points.
+Begin every new workflow with these calls; examples below §1 continue
+**after** discovery, not standalone.
 
 ```python
 computeMCP_targets(detail="minimal")
@@ -81,13 +81,13 @@ computeMCP_exec(target="hal", command="nvidia-smi")
 computeMCP_exec(target="hal", command="wc -l", stdin="a\nb\n")
 ```
 
-Exec is synchronous and non-TTY. Set remote `cwd` and shell `env` as needed.
+Exec is synchronous, non-TTY. Set remote `cwd` and shell `env` as needed.
 `stdin` is sent literally with no added newline; include `\n` for line input
 (as in the example). The command receives EOF after the input; omitting
 `stdin` closes the writer immediately. Check `exit_status`, `stdout` and
 `stderr`; nonzero exit is still a result. Omitted timeout uses `server.exec_timeout` (default 900 s). Explicit
 timeouts are finite numbers in seconds; nonpositive expires immediately.
-For positive values the bridge waits up to `timeout + 30` s. Gateway timeout
+Positive values wait up to `timeout + 30` s. Gateway timeout
 (HTTP 502) returns no exit status, loses partial stdout/stderr without
 resumability, issues no handle, and may leave the process running. Check for side effects
 before retrying; use a session for long work.
@@ -95,8 +95,8 @@ before retrying; use a session for long work.
 ### Long or interactive commands
 
 Use a persistent session for builds, debuggers or streaming output. Create
-independent sessions on the same target for parallel work. For example, on a
-direct target, substitute the returned `session_id` for `s1`:
+independent sessions on the same target for parallel work. On a direct
+target, substitute the returned `session_id` for `s1`:
 
 ```python
 computeMCP_session_create(target="hal", cwd="/work/project")
@@ -107,7 +107,7 @@ computeMCP_session_read(session_id="s1", wait=30, clean=True)
 - End commands with a newline. Reads drain the buffer; save output as needed.
   `max_bytes=0` drains complete UTF-8. `clean=True` adds per-chunk `text` to
   raw `data`; prompts and echo can remain.
-- Repeat waiting reads until completion. Output, close, command completion
+- Repeat reads until completion. Output, close, command completion
   **or timeout** can wake a read. `wait` limits the read, not the command.
   With shell integration, wait for `running=false` and check the foreground
   command's `command_exit_status`.
@@ -126,7 +126,7 @@ container (this container), not the MCP client host; `remote_path` and
 file-tool `path` are on the selected endpoint. computeMCP does not copy files
 from the user's machine: data must already be reachable from the server
 container or the endpoint. Use inline text or base64 only for small files
-(8 MiB read cap). Stream large files and binaries to keep bytes out of context.
+(8 MiB read cap). Stream large files to keep bytes out of context.
 
 ```python
 computeMCP_file_write(target="myTargetHost", path="/work/notes.txt", content="hello\n")
@@ -270,8 +270,8 @@ than preventing external writers.
   symlink escapes are rejected) and overrides the target default. Persistent
   writable Apptainer jobs can serialize on the same sandbox lock even with free
   slots. `writable_concurrency`, `active_writers`, `queued_writers` and
-  `queue_behavior` are reported in the preview result, `usage` and `budgets`,
-  not in `slurm_capabilities`.
+  `queue_behavior` are reported in preview, `usage` and `budgets`, not
+  in `slurm_capabilities`.
 - **Private interactive** (default): no `command`, `env` or `cwd` in the
   submission. Use endpoint tools once ready.
 - **Private headless**: set `run_mode="headless"` with `command` as a shell
@@ -300,9 +300,10 @@ than preventing external writers.
 - **Shared**: `kind="shared"` gets or creates the single pinned shared job
   with its default environment and shared read-write workspace. Use requires
   `shared-use` and the environment grant; creation also needs `shared-create`
-  and positive target/queue allowances. Only a granted `environment` may be
-  passed; omit queue, walltime, overrides, root_mode, clean_home, workspace,
-  run_mode, command, env, cwd and request_id. Response exposes `route`,
+  and positive target/queue allowances. Shared accepts only `target`, `kind`,
+  a granted `environment` and explicit `data_handles` (null `clean_home`/
+  `request_id` equal omission); queue, walltime, overrides, root_mode,
+  workspace, run_mode, command, env and cwd are rejected. Response exposes `route`,
   `route_state`, `job` and `job_state`. Preview reports `settings_conflict`;
   a managed creation differing from the pinned plan returns
   `shared_profile_conflict`, and the gateway never replaces the shared job.
@@ -315,7 +316,7 @@ than preventing external writers.
 
 Preview is offline: it opens no route, reserves nothing and reports data
 availability as `unchecked`. Verify effective settings, mounts and charges.
-For example, after resolving the input grant above, on an authorized queue:
+For example, after resolving the grant above on an authorized queue:
 
 ```python
 computeMCP_job_preview(target="rosi", queue="gpu-v100", environment="benchmark",
@@ -347,8 +348,8 @@ computeMCP_job_start(target="rosi", queue="gpu-v100", environment="benchmark",
 - For headless work wait for terminal state, then check logs and result.
   No exec, PTY or file tools; do not start a second job to fetch output.
 
-For example, after a private interactive start, substitute the returned ID
-in both calls. Run the command only once readiness is confirmed.
+After a private interactive start, substitute the returned ID in both calls
+and run only once readiness is confirmed.
 
 ```python
 computeMCP_job_wait(job_id="job-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", timeout=60)
@@ -443,7 +444,7 @@ computeMCP_job_test(target="rosi", queue="gpu-v100", environment="benchmark",
 
 For a new draft omit `previous`; supply it only for a new immutable revision
 of the **same** draft (same source target, partition, destination name and
-source queue, and it must be the current latest revision, else `stale_draft`).
+source queue; current latest, else `stale_draft`).
 For example, a new `name="rosi-fast"` or `partition` based on an older
 revision is a new draft: omit `previous`. `previous` accepts
 `{draft_id, revision}` or a bare draft id string; revisions reuse the same
@@ -476,10 +477,10 @@ computeMCP_job_test(target="rosi", draft_id="draft-aaaaaaaaaaaaaaaaaaaaaaaa", re
 ## 5. Tool reference
 
 For each new task, call `computeMCP_targets` first and inspect the chosen
-target (§1). Use named arguments. `?` means optional in the signature,
-**not** valid in every combination. Enums, bounds and defaults needed for
-valid calls are stated inline; closed schemas reject unknown keys and
-out-of-range values locally with `invalid_request`.
+target (§1). Use named arguments. `?` means optional, **not** valid in every
+combination. Enums, bounds and defaults are stated inline
+(not exhaustive); closed schemas reject unknown keys and out-of-range
+values locally with `invalid_request`.
 On Slurm job targets, pass the managed `job_id` to exec, sessions and files
 for private work; omitting it when selecting an endpoint means shared.
 Direct targets reject `job_id`.
@@ -496,9 +497,9 @@ Direct targets reject `job_id`.
 
 | Tool | When to use it and what to check |
 | --- | --- |
-| `computeMCP_session_create(target, cwd?, columns?, rows?, job_id?)` | Open an independent PTY at remote `cwd` (<=4096 UTF-8 bytes; default size 160×50). Save `session_id` for subsequent calls. |
+| `computeMCP_session_create(target, cwd?, columns?, rows?, job_id?)` | Open an independent PTY at remote `cwd` (<=4096 UTF-8 bytes; `columns`/`rows` 1..1000 each; default 160×50). Save `session_id` thereafter. |
 | `computeMCP_session_write(session_id, data, job_id?)` | Send raw input; end shell commands with `\n`. The `written` count confirms input, not completion. |
-| `computeMCP_session_read(session_id, max_bytes?, wait?, clean?, job_id?)` | Drain buffered `data`. `wait` is 0..86400 s (default 0) for output, completion or close; `clean=True` adds `text` (strips ANSI, normalizes CRLF per chunk; no screen reconstruction). Check `running` and `command_exit_status` when shell integration is active. |
+| `computeMCP_session_read(session_id, max_bytes?, wait?, clean?, job_id?)` | Drain buffered `data`. `wait` is 0..86400 s (default 0) for output, completion or close; `clean=True` adds `text` (strips ANSI, normalizes CRLF per chunk; no screen reconstruction). Check `running` and `command_exit_status` with shell integration. |
 | `computeMCP_session_resize(session_id, columns, rows, job_id?)` | Set terminal width and height in characters (1–1000 each). |
 | `computeMCP_session_close(session_id, job_id?)` | Terminate the PTY and wait for confirmed closure. A timeout does not confirm the remote process exited; recheck with `computeMCP_sessions` before claiming it is gone. |
 | `computeMCP_sessions(target?, job_id?)` | Find your session IDs and command state, optionally filtered by target or job. |
@@ -519,7 +520,7 @@ outputs use the job artifact tools instead.
 | `computeMCP_file_upload(target, local_path, remote_path, append?, parents?, recursive?, job_id?)` | Stream one file, replacing by default; `append=True` appends, `parents=True` creates parents. For directories use `recursive=True` without append; existing files found by precheck appear in `failed`. |
 | `computeMCP_file_upload_tar(target, local_path, remote_path, parents?, job_id?)` | Stream a stable directory in one request. `parents` defaults true. Symlinks, special files and unsafe modes are rejected before upload; failed extraction can leave partial contents. |
 | `computeMCP_file_upload_tree(target, local_path, remote_path, overwrite?, skip_existing?, parents?, max_files?, include?, exclude?, job_id?)` | Upload recursively; no `recursive` flag. `overwrite` default true, `skip_existing` default false, `parents` accepted but unused, `max_files` default 0 (no limit); `include`/`exclude` are **lists** of fnmatch glob strings relative to `local_path`, e.g. `include=["*.py"], exclude=["build/*"]` (`*` crosses `/`); directory symlinks are skipped, symlinked files upload their target. Check `failed`. |
-| `computeMCP_file_download(target, remote_path, local_path, recursive?, job_id?)` | Stream a file to disk, replacing on success. A symlink or existing directory destination is refused; a failed download leaves the destination untouched. For a tree use `recursive=True` (needs a live endpoint) and check `downloaded` and `failed`. |
+| `computeMCP_file_download(target, remote_path, local_path, recursive?, job_id?)` | Stream a file to disk, replacing on success. A symlink or existing directory destination is refused; a failed download leaves the destination untouched. For a tree use `recursive=True` (needs a live endpoint) and check `downloaded` and `failed`; foreign/unknown IDs return `not_found`. |
 | `computeMCP_file_mkdir(target, path, job_id?)` | Create the directory and missing parents. An existing destination is an error. |
 | `computeMCP_file_rename(target, source, destination, job_id?)` | Move or rename a remote path on the same endpoint. Supply both remote paths. |
 | `computeMCP_file_chmod(target, path, mode, job_id?)` | Set permissions with an octal string such as `"755"`, not a decimal number. |
@@ -528,8 +529,8 @@ outputs use the job artifact tools instead.
 ### Directory access before preview (§3)
 
 With `admin=true`, `data_requests`/`data_request_status`/
-`data_request_cancel`/`data_release` span all clients, but `data_list` shows
-only your own active resources; no MCP tool approves, denies or grants data
+`data_request_cancel`/`data_release` span all clients, but `data_list` shows your
+own active resources; no MCP tool approves, denies or grants data
 (operator CLI only).
 
 | Tool | When to use it and what to check |
@@ -537,7 +538,7 @@ only your own active resources; no MCP tool approves, denies or grants data
 | `computeMCP_data_list(target, path?, cursor?, limit?)` | List only your own active grants: native path, `mount_path`, `access`, `handle`, `grant_id`, `label`, resource/grant revisions and `availability` (`verified_on_route`/`unchecked`). Optional exact-root `path`; `limit` 1..200 (default 50). Follow `next_cursor`. |
 | `computeMCP_data_resolve(target, path, access)` | Lexical lookup under approved roots for `ro` or `rw` (no existence test). Returns `matched`, `handle`, `container_path`, `grant_id`, `relative_suffix`, `availability`; else `reason` `no_match` (empty choices) or `ambiguous` (choices). `rw` never matches an `ro` grant. |
 | `computeMCP_data_requests(target?, status?, cursor?, limit?)` | Status `pending` (default), `approved`, `denied`, `cancelled` or `all`; `limit` 1..200 (default 50). Page through `items` using `next_cursor`. |
-| `computeMCP_data_request(target, path, access, reason, label?, request_id?)` | Request a native directory, explicit `ro` or `rw` and reason. `request_id` is a 1..128 char idempotency key distinct from the issued `dreq_` ID; same key with different parameters returns `request_state_conflict`; identical pending requests deduplicate. |
+| `computeMCP_data_request(target, path, access, reason, label?, request_id?)` | Request a native directory, explicit `ro` or `rw` and reason; returns a pending request, not access. `request_id` is a 1..128 char idempotency key distinct from the issued `dreq_` ID; same key with different parameters returns `request_state_conflict`; identical pending requests deduplicate. |
 | `computeMCP_data_request_status(request_id)` | Poll with the issued `dreq_` ID. Check `state`, decision, approved path and mode, and linked grant state before proceeding. |
 | `computeMCP_data_request_cancel(request_id, reason?)` | Cancel a pending request by issued ID; cancelling an approved request returns `request_state_conflict` - use `data_release`. |
 | `computeMCP_data_release(grant_id, reason?)` | Relinquish your grant by `dgrant_…` ID, not handle. Check `affected` jobs. Idempotent; does not delete data. |
@@ -554,8 +555,8 @@ only your own active resources; no MCP tool approves, denies or grants data
 
 | Tool | When to use it and what to check |
 | --- | --- |
-| `computeMCP_job_preview(target, kind?, queue?, environment?, walltime?, overrides?, root_mode?, clean_home?, run_mode?, command?, env?, cwd?, workspace?, data_handles?)` | Offline private (default) or shared plan; reports `quota_available` (`state_corrupt` means unavailable, not zero usage), reserves nothing. `run_mode` is `interactive` or `headless`. Check resources, quota and mounts; use the same settings and explicit `data_handles` at start. |
-| `computeMCP_job_start(target, kind?, overrides?, root_mode?, clean_home?, request_id?, queue?, environment?, walltime?, run_mode?, command?, env?, cwd?, workspace?, data_handles?)` | On an open route, submit private work (default) with a stable `request_id`, or get/create the pinned `kind="shared"` job without queue or walltime. Private `run_mode="headless"` requires `command`; interactive jobs reject it. Save `job_id` even if pending. |
+| `computeMCP_job_preview(target, kind?, queue?, environment?, walltime?, overrides?, root_mode?, clean_home?, run_mode?, command?, env?, cwd?, workspace?, data_handles?)` | Offline private (default) or shared plan; reports `quota_available` (`state_corrupt` means unavailable, not zero usage), reserves nothing. `run_mode` is `interactive` or `headless`. Check resources, quota and mounts; reuse settings and explicit `data_handles` at start. |
+| `computeMCP_job_start(target, kind?, overrides?, root_mode?, clean_home?, request_id?, queue?, environment?, walltime?, run_mode?, command?, env?, cwd?, workspace?, data_handles?)` | On an open route, submit private work (default) with a stable `request_id`, or get/create the pinned `kind="shared"` job. Private `run_mode="headless"` requires `command`; interactive jobs reject it. Save `job_id` even if pending. |
 | `computeMCP_job_list(target?)` | Find your private jobs and visible shared jobs, optionally by target. Check here after a lost submission response before considering a retry. |
 | `computeMCP_job_status(job_id)` | Inspect `state`, `scheduler_state`, `terminal_reason`, `slurm_job_id` and readiness for one managed job. Scheduler execution alone does not mean an interactive endpoint is ready. |
 | `computeMCP_job_wait(job_id, timeout?)` | Wait for ready or terminal (headless: terminal only). Timeout 0..86400 s (default 30) leaves the job intact. Check state and wait again if needed. |

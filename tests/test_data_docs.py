@@ -1018,3 +1018,5 @@ def test_skill_inlines_closed_schema_literals_bounds_and_safe_handle_rules() -> 
         assert f"{minimum}..{maximum}" in row_text, (tool, minimum, maximum)
     assert "default 0" in tool_row("computeMCP_session_read")
     assert "default 30" in tool_row("computeMCP_job_wait")
+    assert "1..1000" in tool_row("computeMCP_session_create")
+    assert "1–1000" in tool_row("computeMCP_session_resize")
