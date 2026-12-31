@@ -28,11 +28,6 @@ def _node_rows_i01():
             "gpu-debug", "n1", cpus=64, gpus=0, gres="",
             features=("gpu",), partition_node_count=9,
         ),
-        # Exact duplicate row must collapse.
-        H.managed_node(
-            "gpu-debug", "n1", cpus=64, gpus=0, gres="",
-            features=("gpu",), partition_node_count=9,
-        ),
         H.managed_node(
             "gpu-debug", "n2", state="mixed", cpus=64, gpus=0, gres="",
             features=("gpu",), partition_node_count=9,
@@ -478,6 +473,7 @@ async def test_i03_recycled_ids_same_uid_private_accounting_missing_estimate_unk
                 code="ok",
                 records=acct_rows,
                 observed_at="2023-11-14T22:13:20Z",
+                sacct_field_variant="base",
             )
             resp = await client.post(
                 "/v1/targets/rosi/slurm",
@@ -541,6 +537,7 @@ async def test_i03_recycled_ids_same_uid_private_accounting_missing_estimate_unk
                 code="ok",
                 records=ambiguous,
                 observed_at="2023-11-14T22:13:20Z",
+                sacct_field_variant="base",
             )
             resp = await client.post(
                 "/v1/targets/rosi/slurm",
@@ -566,6 +563,7 @@ async def test_i03_recycled_ids_same_uid_private_accounting_missing_estimate_unk
                     )
                 ],
                 observed_at="2023-11-14T22:13:20Z",
+                sacct_field_variant="base",
             )
             resp = await client.post(
                 "/v1/targets/rosi/slurm",
@@ -586,6 +584,7 @@ async def test_i03_recycled_ids_same_uid_private_accounting_missing_estimate_unk
                 code="ok",
                 records=[],
                 observed_at="2023-11-14T22:13:20Z",
+                sacct_field_variant="base",
             )
             resp = await client.post(
                 "/v1/targets/rosi/slurm",
@@ -970,3 +969,129 @@ def _inspect_calls(helper) -> int:
         for req in helper.requests
         if isinstance(req, dict) and req.get("op") == "INSPECT"
     )
+
+async def test_i01_identical_duplicate_node_rows_fail_closed_http(tmp_path):
+    env = await H.open_managed(tmp_path)
+    try:
+        row = H.managed_node(
+            "gpu-debug", "n1", cpus=64, gpus=0, gres="",
+            features=("gpu",), partition_node_count=9,
+        )
+        env.helper.set_result(
+            "INSPECT",
+            status="ok",
+            code="ok",
+            records=[row, dict(row)],
+            observed_at="2023-11-14T22:13:20Z",
+        )
+        async with H.running_client(env.gw) as client:
+            resp = await client.post(
+                "/v1/targets/rosi/slurm",
+                headers=H.auth(H.A_TOKEN),
+                json={"operation": "partitions", "queue": "short"},
+            )
+            assert resp.status == 200, await resp.text()
+            page = await resp.json()
+            assert page["unavailable"] is True
+            assert page["rows"] == []
+    finally:
+        await env.gw.stop()
+        await env.harness.close()
+
+
+async def test_i03_accounting_field_variant_round_trip_and_fail_closed_http(
+    tmp_path, monkeypatch, fake_clock
+):
+    monkeypatch.setattr("time.time", fake_clock.now)
+    raw = H.managed_raw(tmp_path)
+    raw["resource_pools"]["rosi-pool"]["max-inspections-per-minute"] = 1000
+    env = await H.open_managed(tmp_path, raw=raw)
+    modified = copy.deepcopy(raw)
+    try:
+        async with H.running_client(env.gw) as client:
+            headers = H.auth(H.A_TOKEN)
+            env.helper.set_result(
+                "SUBMIT",
+                status="ok",
+                code="accepted",
+                records=[
+                    {
+                        "scheduler_id": "700",
+                        "cluster": "testcluster",
+                        "managed_job_id": "job-x",
+                    }
+                ],
+            )
+            resp = await client.post(
+                "/v1/targets/rosi/sbatch",
+                headers=headers,
+                json={"queue": "long", "request_id": "variant-job"},
+            )
+            assert resp.status == 200, await resp.text()
+            job = await resp.json()
+            rec = _stored_record(env, job["job_id"])
+
+            async def query_variant(seq, row, **result_kwargs):
+                modified["resource_pools"]["rosi-pool"][
+                    "max-inspections-per-minute"
+                ] = 100 + seq
+                await env.gw.apply_config(H.parse_config(modified))
+                kwargs = {
+                    "status": "ok",
+                    "code": "ok",
+                    "records": [row],
+                    "observed_at": "2023-11-14T22:13:20Z",
+                }
+                kwargs.update(result_kwargs)
+                env.helper.set_result("INSPECT", **kwargs)
+                response = await client.post(
+                    "/v1/targets/rosi/slurm",
+                    headers=headers,
+                    json={
+                        "operation": "accounting",
+                        "job_id": job["job_id"],
+                    },
+                )
+                assert response.status == 200, await response.text()
+                return await response.json()
+
+            base_row = _bound_accounting_row(
+                rec, "700", partition="gpu", account="proj"
+            )
+            base_page = await query_variant(
+                1, base_row, sacct_field_variant="base"
+            )
+            assert base_page["unavailable"] is False
+            assert len(base_page["rows"]) == 1
+            assert "timed_out" not in base_page["rows"][0]
+
+            timed_row = _bound_accounting_row(
+                rec, "700", partition="gpu", account="proj",
+                timed_out=True,
+            )
+            timed_page = await query_variant(
+                2, timed_row, sacct_field_variant="timed_out"
+            )
+            assert timed_page["unavailable"] is False
+            assert timed_page["rows"][0]["timed_out"] is True
+
+            for seq, (kwargs, row) in enumerate(
+                (
+                    ({"sacct_field_variant": "bogus"}, timed_row),
+                    ({"sacct_field_variant": 12}, timed_row),
+                    ({"sacct_field_variant": "base"}, timed_row),
+                    ({}, base_row),
+                ),
+                start=3,
+            ):
+                page = await query_variant(seq, row, **kwargs)
+                assert page["unavailable"] is True, kwargs
+                assert page["rows"] == []
+                if (
+                    "sacct_field_variant" not in kwargs
+                    or kwargs["sacct_field_variant"] in ("bogus", "base")
+                ):
+                    assert page["code"] == "accounting_unavailable"
+    finally:
+        await env.gw.stop()
+        await env.harness.close()

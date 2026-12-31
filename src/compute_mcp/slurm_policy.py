@@ -6679,12 +6679,6 @@ def _resolve_canonical_plan(
         raise _invalid_request(
             "data_handles are not supported for scheduler tests"
         )
-    if mode == "test" and any(
-        key in overrides for key in _PLACEMENT_OVERRIDE_KEYS
-    ):
-        raise _invalid_request(
-            "placement overrides are not permitted for scheduler tests"
-        )
     is_alias_scope = scope is not None and scope.preset_alias is not None
     if is_alias_scope and any(
         key in overrides for key in _PLACEMENT_OVERRIDE_KEYS

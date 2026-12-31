@@ -386,6 +386,12 @@ class FakeSlurm:
             self._config["sacct_timestamp_mode"] = str(mode)
             self._write_config()
 
+    def set_sacct_timed_out_supported(self, supported: bool = True) -> None:
+        """Model Slurm 24.05+ (``TimedOut`` listed) or 23.11 (absent)."""
+        with self._config_lock:
+            self._config["sacct_timed_out_supported"] = bool(supported)
+            self._write_config()
+
     def set_accounting_rows(self, rows: Sequence[Mapping[str, Any]]) -> None:
         with self._config_lock:
             self._config["accounting_rows"] = [dict(row) for row in rows]

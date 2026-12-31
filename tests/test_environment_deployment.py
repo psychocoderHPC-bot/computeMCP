@@ -395,6 +395,7 @@ def test_helper_inspect_and_test_only_never_run_hooks_build_or_submit(
                 "ascii"
             ),
             "constraints": dict(TEST_CONSTRAINTS),
+            "settings": {"COMPUTEMCP_SRUN_ARGS": ""},
         },
     )
     assert test_only["status"] == "ok", test_only

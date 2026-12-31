@@ -102,7 +102,7 @@ class ScriptedManagedTransport:
             "parser_versions": {
                 "sinfo": "sinfo-delimited-v2",
                 "squeue": "squeue-delimited-v4",
-                "sacct": "sacct-delimited-v3",
+                "sacct": "sacct-delimited-v4",
                 "sacctmgr": "sacctmgr-delimited-v1",
                 "squeue_binding": "squeue-binding-v4",
                 "sacct_binding": "sacct-binding-v4",

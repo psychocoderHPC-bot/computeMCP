@@ -256,6 +256,7 @@ REMOTE_COSTS: Mapping[str, int] = MappingProxyType(
         "accounting": 1,
         "diagnose": 1,
         "own_associations": 1,
+        "nodes": 1,
         "discover_partitions": 2,
         "test_only": 1,
         "submit": 1,
@@ -275,6 +276,7 @@ RATE_BUCKET_BY_OPERATION: Mapping[str, str] = MappingProxyType(
         "accounting": "inspections",
         "diagnose": "inspections",
         "own_associations": "inspections",
+        "nodes": "inspections",
         "discover_partitions": "inspections",
     }
 )

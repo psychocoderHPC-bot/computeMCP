@@ -265,7 +265,9 @@ def test_collect_minimal_target_render_and_answers(tmp_path):
         "jobs",
         "accounting",
         "diagnose",
+        "nodes",
     )
+    assert answers.inspect_operations_commented is True
     assert answers.discovery_fields == (
         "partition-limits",
         "node-shapes",
@@ -297,12 +299,11 @@ def test_collect_minimal_target_render_and_answers(tmp_path):
     assert "shared-queue" not in parsed["slurm"]
     assert "sbatch" not in parsed["slurm"]
     assert "srun" not in parsed["slurm"]
-    assert parsed["slurm"]["inspect"]["operations"] == [
-        "partitions",
-        "jobs",
-        "accounting",
-        "diagnose",
-    ]
+    assert "operations" not in parsed["slurm"]["inspect"]
+    assert (
+        '# operations = ["partitions", "jobs", "accounting", "diagnose", "nodes"]'
+        in text
+    )
     assert parsed["slurm"]["inspect"]["fields"] == [
         "partition-limits",
         "node-shapes",
@@ -583,6 +584,7 @@ def test_minimal_add_target_cli_noninteractive_no_implicit_grant(
     out = capsys.readouterr().out
     assert "inspection-only target 'rosi_min'" in out
     assert "Minimal mode wrote no client grants and no tokens." in out
+    assert "operations line commented to use the opt-out default" in out
     assert "[clients.<client>.access.rosi_min]" in out
     assert "[clients.<client>.access.rosi_min.queues.v100]" in out
     assert "[clients.<client>.access.rosi_min.queues.gpu-h100]" in out
@@ -611,7 +613,7 @@ def test_minimal_add_target_cli_noninteractive_no_implicit_grant(
     assert "preview" not in caps.operations
     assert "test" not in caps.operations
     assert caps.inspect_operations == frozenset(
-        {"partitions", "jobs", "accounting", "diagnose"}
+        {"partitions", "jobs", "accounting", "diagnose", "nodes"}
     )
     assert set(caps.queue_profiles) == {"v100", "gpu-h100"}
     for profile in caps.queue_profiles.values():
@@ -651,7 +653,8 @@ def test_minimal_run_add_target_answers_and_duplicate_rejection(tmp_path):
     target_text = (tmp_path / "systems" / "rosi_min.toml").read_text()
     parsed = tomllib.loads(target_text)["targets"]["rosi_min"]
     assert "container" not in parsed
-    assert parsed["slurm"]["inspect"]["operations"]
+    assert "operations" not in parsed["slurm"]["inspect"]
+    assert "# operations = [" in target_text
     with pytest.raises(WizardAbort, match="already exists"):
         run_add_target(
             config_path, answers=MINIMAL_ANSWERS, minimal=True

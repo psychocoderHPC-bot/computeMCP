@@ -78,6 +78,7 @@ from compute_mcp.schemas.mcp import (
     SlurmDiagnoseRequest,
     SlurmDiscoverPartitionsRequest,
     SlurmJobsRequest,
+    SlurmNodesRequest,
     SlurmOwnAssociationsRequest,
     SlurmPartitionsRequest,
     SlurmRequest,
@@ -210,6 +211,7 @@ ROOT_VARIANTS: list[type[BaseModel]] = [
     SlurmDiagnoseRequest,
     SlurmDiscoverPartitionsRequest,
     SlurmOwnAssociationsRequest,
+    SlurmNodesRequest,
 ]
 
 
@@ -779,6 +781,28 @@ def test_job_test_selector_presence_and_draft_queue_union() -> None:
         "overrides": None,
     }
 
+    placed = JobTestRequest.model_validate({
+        "target": "rosi",
+        "queue": "short",
+        "overrides": {
+            "constraint": "gpu&v100",
+            "exclude": "gv[003-004]",
+            "nodelist": "gv001",
+        },
+    })
+    assert isinstance(placed.root, QueueJobTestRequest)
+    assert placed.overrides is not None
+    assert placed.overrides.constraint == "gpu&v100"
+    assert placed.overrides.exclude == "gv[003-004]"
+    assert placed.overrides.nodelist == "gv001"
+    for key in ("constraint", "exclude", "nodelist"):
+        _invalid(TestOverrides, {key: None})
+        _invalid(TestOverrides, {key: 1})
+        _invalid(TestOverrides, {key: "bad;value" if key != "exclude" else "none"})
+    _invalid(DraftOverrides, {"constraint": "gpu"})
+    _invalid(DraftOverrides, {"exclude": "gv001"})
+    _invalid(DraftOverrides, {"nodelist": "gv001"})
+
     for payload in (
         {"target": "rosi"},
         {"target": "rosi", "draft_id": DRAFT_ID},
@@ -802,6 +826,7 @@ def test_slurm_operation_discriminated_union() -> None:
         {"target": "rosi", "operation": "diagnose", "job_id": "J7"},
         {"target": "rosi", "operation": "discover_partitions", "partition": "gpu"},
         {"target": "rosi", "operation": "own_associations", "partition": "gpu"},
+        {"target": "rosi", "operation": "nodes", "queue": "short"},
     )
     for payload in payloads:
         parsed = SlurmRequest.model_validate(payload)
@@ -832,6 +857,10 @@ def test_slurm_operation_discriminated_union() -> None:
         {"target": "rosi", "operation": "diagnose", "queue": "short"},
         {"target": "rosi", "operation": "discover_partitions", "queue": "short"},
         {"target": "rosi", "operation": "own_associations", "job_id": "J7"},
+        {"target": "rosi", "operation": "nodes", "queue": "short", "partition": "gpu"},
+        {"target": "rosi", "operation": "nodes", "queue": "short", "job_id": "J7"},
+        {"target": "rosi", "operation": "nodes"},
+        {"target": "rosi", "operation": "nodes", "queue": None},
         {"target": "rosi", "operation": "partitions", "raw": True},
     ):
         _invalid(SlurmRequest, payload)
@@ -1172,6 +1201,7 @@ def test_wire_field_names_and_closed_json_schemas() -> None:
         "diagnose",
         "discover_partitions",
         "own_associations",
+        "nodes",
     ]
 
     start_schema = _schema(JobStartRequest)
@@ -1658,6 +1688,9 @@ def test_aliased_mcp_model_schemas_publish_only_wire_names() -> None:
             "cpus-per-node",
             "mem-per-node",
             "mode",
+            "constraint",
+            "exclude",
+            "nodelist",
         },
         AssociationSelector: {
             "account",

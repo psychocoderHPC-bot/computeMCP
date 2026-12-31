@@ -1104,6 +1104,7 @@ async def test_slurm_tools_registered_with_closed_schemas():
         "diagnose",
         "discover_partitions",
         "own_associations",
+        "nodes",
     ]
     start = tools["computeMCP_job_start"].input_schema["properties"]
     assert "queue" in start and "walltime" in start
@@ -1342,6 +1343,56 @@ async def test_slurm_tool_forwards_closed_operations_and_rejects_mismatches():
     assert "Extra inputs are not permitted" in str(extra.value)
 
 
+async def test_slurm_tool_nodes_forwards_required_queue_and_returns_result():
+    from compute_mcp.mcp_server import build_server
+
+    payload = {
+        "operation": "nodes",
+        "rows": [
+            {
+                "node": "node-gpu-v100-int",
+                "partition": "gpu-v100-int",
+                "queues": ["q-v100"],
+                "state": "idle",
+                "reason": "Incorrect node config",
+            }
+        ],
+    }
+    client = RecordingClient(payload)
+    server = build_server(client)
+    result = await server.call_tool(
+        "computeMCP_slurm",
+        {"target": "rosi", "operation": "nodes", "queue": "q-v100"},
+    )
+    assert client.calls[-1][:3] == (
+        "POST",
+        "/v1/targets/rosi/slurm",
+        {"operation": "nodes", "queue": "q-v100"},
+    )
+    assert _content(result) == payload
+
+    before = len(client.calls)
+    for args in (
+        {"target": "rosi", "operation": "nodes"},
+        {"target": "rosi", "operation": "nodes", "queue": None},
+        {
+            "target": "rosi",
+            "operation": "nodes",
+            "queue": "q-v100",
+            "partition": "gpu-v100-int",
+        },
+        {
+            "target": "rosi",
+            "operation": "nodes",
+            "queue": "q-v100",
+            "job_id": "job-1",
+        },
+    ):
+        with pytest.raises(Exception):
+            await server.call_tool("computeMCP_slurm", args)
+    assert len(client.calls) == before
+
+
 async def test_target_draft_tool_forwards_body_and_rejects_raw_overrides():
     from compute_mcp.mcp_server import build_server
 
@@ -1455,6 +1506,30 @@ async def test_job_test_tool_uses_dedicated_route_and_rejects_mixed_payload():
         "/v1/targets/rosi/sbatch-test",
         {"queue": "short"},
     )
+    await server.call_tool(
+        "computeMCP_job_test",
+        {
+            "target": "rosi",
+            "queue": "short",
+            "overrides": {
+                "constraint": "gpu&v100",
+                "exclude": "gv003",
+                "nodelist": "gv001",
+            },
+        },
+    )
+    assert client.calls[-1][:3] == (
+        "POST",
+        "/v1/targets/rosi/sbatch-test",
+        {
+            "queue": "short",
+            "overrides": {
+                "constraint": "gpu&v100",
+                "exclude": "gv003",
+                "nodelist": "gv001",
+            },
+        },
+    )
     assert all(path != "/v1/targets/rosi/sbatch" for _, path, _, _, _ in client.calls)
 
     before = len(client.calls)
@@ -1469,6 +1544,9 @@ async def test_job_test_tool_uses_dedicated_route_and_rejects_mixed_payload():
         {"draft_id": draft, "revision": 1, "overrides": None},
         {"queue": None},
         {"queue": "short", "overrides": {"wrap": "true"}},
+        {"queue": "short", "overrides": {"constraint": None}},
+        {"queue": "short", "overrides": {"exclude": None}},
+        {"queue": "short", "overrides": {"nodelist": None}},
         {"draft_id": draft, "revision": True},
     ):
         with pytest.raises(Exception):

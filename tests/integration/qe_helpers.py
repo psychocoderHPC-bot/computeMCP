@@ -852,6 +852,7 @@ class QETransport:
                 "diagnose",
                 "discover_partitions",
                 "own_associations",
+                "nodes",
             ],
             "protocol": 1,
             "helper_protocol": 1,
@@ -865,10 +866,14 @@ class QETransport:
             "headless_jobs_v1": True,
             "target_workspace_v1": True,
             "job_artifacts_v1": True,
+            "placement_overrides_v1": True,
+            "test_only_placement_verify_v1": True,
+            "renderer_revision": "computemcp-slurm-renderer-v3",
             "parser_versions": {
                 "sinfo": "sinfo-delimited-v2",
+                "nodes": "nodes-delimited-v1",
                 "squeue": "squeue-delimited-v4",
-                "sacct": "sacct-delimited-v3",
+                "sacct": "sacct-delimited-v4",
                 "sacctmgr": "sacctmgr-delimited-v1",
                 "squeue_binding": "squeue-binding-v4",
                 "sacct_binding": "sacct-binding-v4",
@@ -902,9 +907,19 @@ class QETransport:
             "discover_partitions": "sinfo-delimited-v2",
             "jobs": "squeue-delimited-v4",
             "diagnose": "squeue-delimited-v4",
-            "accounting": "sacct-delimited-v3",
+            "accounting": "sacct-delimited-v4",
             "own_associations": "sacctmgr-delimited-v1",
-        }.get(kind, "computemcp-slurm-ops-parser-v5")
+        }.get(kind, "computemcp-slurm-ops-parser-v8")
+        variant = None
+        if kind == "accounting":
+            variant = (
+                "timed_out"
+                if any(
+                    isinstance(row, dict) and "timed_out" in row
+                    for row in records
+                )
+                else "base"
+            )
         return SimpleNamespace(
             status="ok",
             code="ok",
@@ -912,6 +927,7 @@ class QETransport:
             observed_at=OBSERVED_AT,
             parser_version=parser,
             remote_cost=1,
+            sacct_field_variant=variant,
         )
 
     async def test_only(self, target, request, *, timeout=None):

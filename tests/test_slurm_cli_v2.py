@@ -1126,6 +1126,76 @@ def test_control_effective_rights_and_status_output_is_sanitized(capsys):
 # ---------------------------------------------------------------------------
 
 
+def test_inspection_nodes_schema_cli_and_control_parity():
+    from compute_mcp.control import build_parser as build_control_parser
+    from compute_mcp.schemas.gateway import GatewaySlurmRequest
+    from compute_mcp.schemas.mcp import SlurmRequest
+    from compute_mcp import slurm_inspect as slurm_inspect_module
+    from compute_mcp.config import INSPECT_OPERATIONS
+
+    assert "nodes" in slurm_cli.INSPECTION_OPERATIONS
+    assert "nodes" in INSPECT_OPERATIONS
+    assert "nodes" in slurm_inspect_module.INSPECT_OPERATIONS
+    assert slurm_cli.build_inspection_body(
+        "nodes", queue="q-v100"
+    ) == {"operation": "nodes", "queue": "q-v100"}
+    for kwargs in (
+        {},
+        {"queue": "q-v100", "partition": "gpu-v100-int"},
+        {"queue": "q-v100", "job_id": "job-1"},
+    ):
+        with pytest.raises(slurm_cli.InterfaceError) as excinfo:
+            slurm_cli.build_inspection_body("nodes", **kwargs)
+        assert excinfo.value.code == "invalid_request"
+
+    mcp = SlurmRequest.model_validate(
+        {"target": "rosi", "operation": "nodes", "queue": "q-v100"}
+    )
+    assert mcp.operation == "nodes"
+    assert mcp.queue == "q-v100"
+    gateway = GatewaySlurmRequest.model_validate(
+        {"operation": "nodes", "queue": "q-v100"}
+    )
+    assert gateway.operation == "nodes"
+    assert gateway.queue == "q-v100"
+
+    args = build_control_parser().parse_args(
+        ["--config", "x.toml", "slurm-inspect", "rosi", "nodes", "--queue", "q-v100"]
+    )
+    assert args.operation == "nodes"
+    assert args.queue == "q-v100"
+
+    rendered = slurm_cli.render_inspection_page(
+        "nodes",
+        {
+            "rows": [
+                {
+                    "node": "n1",
+                    "partition": "gpu-v100-int",
+                    "queues": ["q-v100"],
+                    "state": "mixed",
+                    "state_flags": ["drain"],
+                    "unavailable": True,
+                    "partition_state": "up",
+                    "reason": "Incorrect node config",
+                    "cpus": 48,
+                    "memory_mib": 300000,
+                    "gres": "",
+                    "gpus": [],
+                    "gpu_count": 0,
+                    "features": ["v100"],
+                }
+            ],
+            "observed_at": "2023-11-14T22:13:20Z",
+            "stale": False,
+            "unavailable": False,
+            "zero_capacity": False,
+        },
+    )
+    assert "n1" in rendered
+    assert "Incorrect node config" in rendered
+
+
 def test_environment_selector_validation_and_unknown_override_rejection():
     assert slurm_cli.validate_environment_name("development") == "development"
     assert slurm_cli.validate_environment_name(None) is None
@@ -1191,6 +1261,51 @@ def test_zero_gpu_override_validation_across_cli_and_draft_request_builders():
         with pytest.raises(PolicyError) as excinfo:
             validate_sbatch_test_request({"queue": "short", "overrides": bad})
         assert excinfo.value.code == "invalid_request"
+
+
+def test_sbatch_test_body_queue_placement_accepts_and_closed_cases_reject():
+    body = slurm_cli.build_sbatch_test_body(
+        queue="short",
+        overrides={
+            "constraint": "gpu&v100",
+            "exclude": "gv003",
+            "nodelist": "gv001",
+        },
+    )
+    assert body == {
+        "queue": "short",
+        "overrides": {
+            "constraint": "gpu&v100",
+            "exclude": "gv003",
+            "nodelist": "gv001",
+        },
+    }
+    for bad in (
+        {"constraint": None},
+        {"exclude": None},
+        {"nodelist": None},
+        {"constraint": "gpu;evil"},
+        {"exclude": "none"},
+        {"nodelist": "gv*"},
+    ):
+        with pytest.raises(PolicyError) as excinfo:
+            slurm_cli.build_sbatch_test_body(queue="short", overrides=bad)
+        assert excinfo.value.code == "invalid_request"
+    with pytest.raises(Exception):
+        slurm_cli.build_draft_body(
+            "gpu", "rosi-long", overrides={"constraint": "gpu"}
+        )
+    from compute_mcp.slurm_draft import validate_sbatch_test_request
+
+    with pytest.raises(PolicyError) as draft_test:
+        validate_sbatch_test_request(
+            {
+                "draft_id": "draft-" + "a" * 24,
+                "revision": 1,
+                "overrides": {"constraint": "gpu"},
+            }
+        )
+    assert draft_test.value.code == "invalid_request"
 
 
 async def test_zero_gpu_sbatch_test_body_parity_cli_mcp_http(
@@ -2711,3 +2826,49 @@ async def test_target_shared_dry_run_sets_kind_shared_on_v2_only(
             if req["path"] == "/v1/targets/rosi/preview"
         }
         assert legacy_forms == {json.dumps({"set": {"nodes": 1}}, sort_keys=True)}
+
+
+def test_render_inspection_page_accounting_optional_node_failure_columns():
+    from compute_mcp import slurm_cli
+
+    page = {
+        "rows": [
+            {
+                "managed_job_id": "job-1",
+                "scheduler_id": "12345",
+                "state": "NODE_FAIL",
+                "partition": "gpu-long",
+                "account": "proj",
+                "elapsed": "00:10:00",
+                "exit_code": "1:15",
+                "start": "2026-12-17T12:00:00Z",
+                "end": "2026-12-17T12:10:00Z",
+                "node_list": "gpu[01-02,06]",
+                "timed_out": True,
+                "derived_exit_code": "1:15",
+                "reason": "NodeFailure",
+            },
+            {
+                "managed_job_id": "job-2",
+                "scheduler_id": "12346",
+                "state": "COMPLETED",
+            },
+        ],
+        "observed_at": "2026-12-17T12:15:00Z",
+        "stale": False,
+        "unavailable": False,
+        "zero_capacity": False,
+    }
+    rendered = slurm_cli.render_inspection_page("accounting", page)
+    header = rendered.splitlines()[0]
+    for column in (
+        "NODE_LIST",
+        "TIMED_OUT",
+        "DERIVED_EXIT_CODE",
+        "REASON",
+    ):
+        assert column in header
+    assert "gpu[01-02,06]" in rendered
+    assert "NodeFailure" in rendered
+    # Old rows without the optional keys still render with blank cells.
+    assert "12346" in rendered

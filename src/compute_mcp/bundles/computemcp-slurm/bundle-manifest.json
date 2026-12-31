@@ -1,11 +1,11 @@
 {
   "bundle": "computemcp-container",
-  "bundle_revision": 5,
+  "bundle_revision": 8,
   "helper": "computemcp-slurm-ops.py",
   "helper_protocol": 1,
   "min_helper_protocol": 1,
   "renderer_revision": "computemcp-slurm-renderer-v3",
-  "parser_version": "computemcp-slurm-ops-parser-v5",
+  "parser_version": "computemcp-slurm-ops-parser-v8",
   "operations": [
     "INSPECT",
     "TEST_ONLY",
@@ -24,7 +24,8 @@
     "accounting",
     "diagnose",
     "discover_partitions",
-    "own_associations"
+    "own_associations",
+    "nodes"
   ],
   "remote_costs": {
     "partitions": 1,
@@ -33,6 +34,7 @@
     "diagnose": 1,
     "discover_partitions": 2,
     "own_associations": 1,
+    "nodes": 1,
     "TEST_ONLY": 1,
     "SUBMIT": 1,
     "OBSERVE": 1,
@@ -71,8 +73,9 @@
   "target_workspace_v1": true,
   "parser_versions": {
     "sinfo": "sinfo-delimited-v2",
+    "nodes": "nodes-delimited-v1",
     "squeue": "squeue-delimited-v4",
-    "sacct": "sacct-delimited-v3",
+    "sacct": "sacct-delimited-v4",
     "sacctmgr": "sacctmgr-delimited-v1",
     "squeue_binding": "squeue-binding-v4",
     "sacct_binding": "sacct-binding-v4",
@@ -81,5 +84,6 @@
   "data_mounts_v1": true,
   "job_artifacts_v1": true,
   "placement_overrides_v1": true,
-  "data_source_create_v1": true
+  "data_source_create_v1": true,
+  "test_only_placement_verify_v1": true
 }

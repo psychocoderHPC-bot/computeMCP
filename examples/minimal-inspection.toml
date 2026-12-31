@@ -56,7 +56,8 @@ deploy-dir = "$HOME/computemcp/bundle"
 resource-pool = "rosi-min-pool"
 
 [targets.rosi_min.slurm.inspect]
-operations = ["partitions", "jobs", "accounting", "diagnose"]
+operations = ["partitions", "jobs", "accounting", "diagnose", "nodes"]
+# omit "nodes" from an explicit operations list to opt out of node inspection
 fields = ["partition-limits", "node-shapes", "gpu-types", "own-associations"]
 timeout-seconds = 10
 max-output-bytes = 262144

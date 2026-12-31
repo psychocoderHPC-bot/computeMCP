@@ -797,16 +797,17 @@ def _read_json(path, default):
 
 def _parser_for(op, request):
     if not isinstance(request, dict):
-        return "computemcp-slurm-ops-parser-v5"
+        return "computemcp-slurm-ops-parser-v8"
     if op == "INSPECT":
         return {
             "partitions": "sinfo-delimited-v2",
             "discover_partitions": "sinfo-delimited-v2",
+            "nodes": "nodes-delimited-v1",
             "jobs": "squeue-delimited-v4",
             "diagnose": "squeue-delimited-v4",
-            "accounting": "sacct-delimited-v3",
+            "accounting": "sacct-delimited-v4",
             "own_associations": "sacctmgr-delimited-v1",
-        }.get(request.get("kind"), "computemcp-slurm-ops-parser-v5")
+        }.get(request.get("kind"), "computemcp-slurm-ops-parser-v8")
     if op in ("TEST_ONLY", "SUBMIT"):
         return "sbatch-delimited-v1"
     if op == "OBSERVE":
@@ -817,7 +818,7 @@ def _parser_for(op, request):
         return "computemcp-provision-attach-v1"
     if op == "DETACH":
         return "computemcp-provision-detach-v1"
-    return "computemcp-slurm-ops-parser-v5"
+    return "computemcp-slurm-ops-parser-v8"
 
 
 def _base(request_id, op, request=None):
@@ -913,14 +914,24 @@ def main():
             response["status"] = status
             response["code"] = code
             response["records"] = list(result.get("records", []))
-            for key in ("observed_at", "parser_version", "remote_cost"):
+            for key in (
+                "observed_at",
+                "parser_version",
+                "remote_cost",
+                "sacct_field_variant",
+            ):
                 if key in result:
                     response[key] = result[key]
     else:
         response["status"] = status
         response["code"] = code
         response["records"] = list(result.get("records", []))
-        for key in ("observed_at", "parser_version", "remote_cost"):
+        for key in (
+            "observed_at",
+            "parser_version",
+            "remote_cost",
+            "sacct_field_variant",
+        ):
             if key in result:
                 response[key] = result[key]
         if op == "SUBMIT":
@@ -968,16 +979,17 @@ if __name__ == "__main__":
 
 def _parser_version_for(op, request):
     if not isinstance(request, Mapping):
-        return "computemcp-slurm-ops-parser-v5"
+        return "computemcp-slurm-ops-parser-v8"
     if op == "INSPECT":
         return {
             "partitions": "sinfo-delimited-v2",
             "discover_partitions": "sinfo-delimited-v2",
+            "nodes": "nodes-delimited-v1",
             "jobs": "squeue-delimited-v4",
             "diagnose": "squeue-delimited-v4",
-            "accounting": "sacct-delimited-v3",
+            "accounting": "sacct-delimited-v4",
             "own_associations": "sacctmgr-delimited-v1",
-        }.get(request.get("kind"), "computemcp-slurm-ops-parser-v5")
+        }.get(request.get("kind"), "computemcp-slurm-ops-parser-v8")
     if op in ("TEST_ONLY", "SUBMIT"):
         return "sbatch-delimited-v1"
     if op == "OBSERVE":
@@ -988,7 +1000,7 @@ def _parser_version_for(op, request):
         return "computemcp-provision-attach-v1"
     if op == "DETACH":
         return "computemcp-provision-detach-v1"
-    return "computemcp-slurm-ops-parser-v5"
+    return "computemcp-slurm-ops-parser-v8"
 
 
 class RecordingSlurmHelper:
@@ -1095,6 +1107,7 @@ class RecordingSlurmHelper:
         observed_at: str | None = None,
         parser_version: str | None = None,
         remote_cost: int | None = None,
+        sacct_field_variant: object = None,
     ) -> None:
         """Configure the response for ``op``.
 
@@ -1125,6 +1138,8 @@ class RecordingSlurmHelper:
             entry["parser_version"] = str(parser_version)
         if remote_cost is not None:
             entry["remote_cost"] = int(remote_cost)
+        if sacct_field_variant is not None:
+            entry["sacct_field_variant"] = sacct_field_variant
         with self._lock:
             self._results[str(op)] = entry
             self._write_results()
@@ -1357,14 +1372,24 @@ class RecordingSlurmHelper:
                 response["status"] = status
                 response["code"] = code
                 response["records"] = list(result.get("records", []))
-                for key in ("observed_at", "parser_version", "remote_cost"):
+                for key in (
+                    "observed_at",
+                    "parser_version",
+                    "remote_cost",
+                    "sacct_field_variant",
+                ):
                     if key in result:
                         response[key] = result[key]
         else:
             response["status"] = status
             response["code"] = code
             response["records"] = list(result.get("records", []))
-            for key in ("observed_at", "parser_version", "remote_cost"):
+            for key in (
+                "observed_at",
+                "parser_version",
+                "remote_cost",
+                "sacct_field_variant",
+            ):
                 if key in result:
                     response[key] = result[key]
             if op == "SUBMIT":

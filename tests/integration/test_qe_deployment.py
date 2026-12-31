@@ -653,6 +653,7 @@ async def test_login_compute_hooks_build_paths_preview_test_never_runs_hooks(
                 "ascii"
             ),
             "constraints": dict(D.TEST_CONSTRAINTS),
+            "settings": {"COMPUTEMCP_SRUN_ARGS": ""},
         },
     )
     assert test_result["status"] == "ok", test_result

@@ -574,6 +574,10 @@ class SacctJobRow(_ResponseModel):
     comment: str | None = None
     managed_job_id: str | None = None
     cluster: str | None = None
+    node_list: str | None = None
+    timed_out: bool | None = None
+    derived_exit_code: str | None = None
+    reason: str | None = None
 
 
 class SacctmgrAssociationRow(_ResponseModel):

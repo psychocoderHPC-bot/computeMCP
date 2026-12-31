@@ -13654,6 +13654,7 @@ class Gateway:
             "job_artifacts_v1": False,
             "data_source_create_v1": False,
             "placement_overrides_v1": False,
+            "test_only_placement_verify_v1": False,
             "parser_version": "",
             "parser_versions": {},
         }
@@ -13729,6 +13730,10 @@ class Gateway:
                     caps, "placement_overrides_v1", False
                 )
                 is True,
+                "test_only_placement_verify_v1": getattr(
+                    caps, "test_only_placement_verify_v1", False
+                )
+                is True,
                 "parser_version": getattr(caps, "parser_version", ""),
                 "renderer_revision": getattr(caps, "renderer_revision", ""),
                 "bundle_revision": getattr(caps, "bundle_revision", ""),
@@ -13765,6 +13770,7 @@ class Gateway:
             "job_artifacts_v1",
             "data_source_create_v1",
             "placement_overrides_v1",
+            "test_only_placement_verify_v1",
         ):
             if capability_key not in raw:
                 raw[capability_key] = (
@@ -14164,6 +14170,9 @@ class Gateway:
             ),
             "placement_overrides_v1": bool(
                 helper.get("placement_overrides_v1")
+            ),
+            "test_only_placement_verify_v1": bool(
+                helper.get("test_only_placement_verify_v1")
             ),
         }
         payload["data"] = {

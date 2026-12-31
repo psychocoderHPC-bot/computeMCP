@@ -37,6 +37,7 @@ INSPECTION_OPERATIONS: tuple[str, ...] = (
     "diagnose",
     "discover_partitions",
     "own_associations",
+    "nodes",
 )
 
 _PLACEMENT_OVERRIDE_KEYS = placement_module.PLACEMENT_OVERRIDE_KEYS
@@ -133,6 +134,10 @@ _ACCOUNTING_HEADER = (
     "EXIT_CODE",
     "START",
     "END",
+    "NODE_LIST",
+    "TIMED_OUT",
+    "DERIVED_EXIT_CODE",
+    "REASON",
 )
 _ASSOCIATIONS_HEADER = (
     "ACCOUNT",
@@ -150,6 +155,22 @@ _DIAGNOSE_HEADER = (
     "UNAVAILABLE",
     "STALE",
     "SUGGESTION",
+)
+_NODES_HEADER = (
+    "NODE",
+    "PARTITION",
+    "QUEUES",
+    "STATE",
+    "STATE_FLAGS",
+    "UNAVAILABLE",
+    "PARTITION_STATE",
+    "REASON",
+    "CPUS",
+    "MEMORY_MIB",
+    "GRES",
+    "GPUS",
+    "GPU_COUNT",
+    "FEATURES",
 )
 
 
@@ -497,11 +518,13 @@ def build_inspection_body(
         _nonempty_str(partition, "partition")
     if cursor is not None:
         _nonempty_str(cursor, "cursor")
-    if operation in ("partitions", "jobs"):
+    if operation in ("partitions", "jobs", "nodes"):
         if partition is not None:
             raise _invalid("partition filter is not allowed for this operation")
         if job_id is not None:
             raise _invalid("job_id filter is not allowed for this operation")
+        if operation == "nodes" and queue is None:
+            raise _invalid("queue is required for nodes")
     elif operation in ("accounting", "diagnose"):
         if queue is not None or partition is not None:
             raise _invalid(
@@ -919,6 +942,9 @@ def render_inspection_page(operation: str, page: Mapping[str, object]) -> str:
     elif operation == "diagnose":
         header = _DIAGNOSE_HEADER
         rendered = [_row_cells(row, _DIAGNOSE_LOWER) for row in rows]
+    elif operation == "nodes":
+        header = _NODES_HEADER
+        rendered = [_row_cells(row, _NODES_LOWER) for row in rows]
     else:
         header = ("ROW",)
         rendered = [[json.dumps(row, sort_keys=True)] for row in rows]
@@ -943,6 +969,7 @@ _JOBS_HEADER_LOWER = tuple(header.lower() for header in _JOBS_HEADER)
 _ACCOUNTING_LOWER = tuple(header.lower() for header in _ACCOUNTING_HEADER)
 _ASSOCIATIONS_LOWER = tuple(header.lower() for header in _ASSOCIATIONS_HEADER)
 _DIAGNOSE_LOWER = tuple(header.lower() for header in _DIAGNOSE_HEADER)
+_NODES_LOWER = tuple(header.lower() for header in _NODES_HEADER)
 
 
 def render_diagnosis(body: Mapping[str, object]) -> str:

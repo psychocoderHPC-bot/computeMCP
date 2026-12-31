@@ -478,6 +478,56 @@ def test_sacct_zoneless_timestamp_mode_optional_fixture(fake_slurm_env):
     assert payload["jobs"][0]["submit"] == "2026-12-17T11:59:00"
 
 
+def test_sacct_helpformat_and_timedout_support_variants(fake_slurm_env):
+    env = fake_slurm_env
+    env.set_accounting_rows(
+        [
+            {
+                "JobID": "500",
+                "State": "COMPLETED",
+                "User": "agent",
+                "JobName": "computemcp-job-1",
+                "Comment": "tok-abc123",
+                "NodeList": "fake-node",
+                "TimedOut": "0",
+                "DerivedExitCode": "0:0",
+                "Reason": "",
+            }
+        ]
+    )
+    help_new = env.run("sacct", "--helpformat")
+    assert help_new.returncode == 0, help_new.stderr
+    assert "TimedOut" in help_new.stdout.split()
+    row_new = env.run(
+        "sacct", "-X", "-n", "-P", "-j", "500", "-o", "JobID,TimedOut"
+    )
+    assert row_new.returncode == 0, row_new.stderr
+    assert row_new.stdout == "500|0\n"
+
+    env.set_sacct_timed_out_supported(False)
+    help_old = env.run("sacct", "--helpformat")
+    assert help_old.returncode == 0, help_old.stderr
+    assert "TimedOut" not in help_old.stdout.split()
+    assert "NodeList" in help_old.stdout.split()
+    rejected = env.run(
+        "sacct", "-X", "-n", "-P", "-j", "500", "-o", "JobID,TimedOut"
+    )
+    assert rejected.returncode != 0
+    assert "Invalid field requested" in rejected.stderr
+    row_old = env.run(
+        "sacct",
+        "-X",
+        "-n",
+        "-P",
+        "-j",
+        "500",
+        "-o",
+        "JobID,NodeList,DerivedExitCode,Reason",
+    )
+    assert row_old.returncode == 0, row_old.stderr
+    assert row_old.stdout.endswith("|fake-node|0:0|\n")
+
+
 def test_squeue_jobs_option_reveals_hidden_partition_and_state(
     fake_slurm_env, tmp_path
 ):

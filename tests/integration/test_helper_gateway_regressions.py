@@ -23,7 +23,11 @@ import pytest
 
 import i1_helpers as H
 from compute_mcp import jobs as jobcore
-from compute_mcp.bundle import SlurmOpsTransport
+from compute_mcp.bundle import (
+    InspectFilters,
+    InspectRequest,
+    SlurmOpsTransport,
+)
 from compute_mcp.config import load_config
 from compute_mcp.gateway import Gateway
 
@@ -427,6 +431,136 @@ async def test_real_helper_missing_id_sacct_fallback_states_requeue_failure_rele
                 for call in env.runner.calls
             ]
             assert "CANCEL" not in ops
+    finally:
+        await env.gw.stop()
+
+
+def _variant_accounting_rows(record, *, timed_out=None):
+    now = datetime.datetime.now(datetime.timezone.utc)
+
+    def stamp(seconds):
+        return (now - datetime.timedelta(seconds=seconds)).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+
+    row = {
+        "JobID": record.slurm_job_id,
+        "State": "COMPLETED",
+        "Partition": record.partition,
+        "Account": "proj",
+        "User": getpass.getuser(),
+        "Elapsed": "00:01:00",
+        "ExitCode": "0:0",
+        "JobName": jobcore.managed_job_name(record.job_id),
+        "Comment": "",
+        "Cluster": "testcluster",
+        "NodeList": "fake-node",
+        "DerivedExitCode": "0:0",
+        "Reason": "",
+        "Submit": stamp(20),
+        "Start": stamp(10),
+        "End": stamp(1),
+    }
+    if timed_out is not None:
+        row["TimedOut"] = timed_out
+    return [row]
+
+
+async def test_real_helper_accounting_variant_reaches_gateway_and_direct_transport(
+    tmp_path, fake_slurm_env
+):
+    fake_slurm = fake_slurm_env
+    env = await _setup(tmp_path / "env", fake_slurm)
+    target = env.cfg.targets["rosi"]
+    try:
+        async with H.running_client(env.gw) as client:
+            resp = await _submit_http(client, "variant-timed-out")
+            assert resp.status == 200, await resp.text()
+            rec_timed = env.gw.job_store.load_record(
+                (await resp.json())["job_id"]
+            )
+            fake_slurm.set_sacct_timed_out_supported(True)
+            fake_slurm.set_accounting_rows(
+                _variant_accounting_rows(rec_timed, timed_out="1")
+            )
+            response = await client.post(
+                "/v1/targets/rosi/slurm",
+                headers=H.auth(H.A_TOKEN),
+                json={
+                    "operation": "accounting",
+                    "job_id": rec_timed.job_id,
+                },
+            )
+            assert response.status == 200, await response.text()
+            page = await response.json()
+            assert page["unavailable"] is False, page
+            assert page["rows"][0]["timed_out"] is True
+            direct = await env.gw.slurm_transport.inspect(
+                target,
+                InspectRequest(
+                    request_id="variant-direct-timed",
+                    op="INSPECT",
+                    kind="accounting",
+                    filters=InspectFilters(
+                        managed_job_id=rec_timed.job_id,
+                        scheduler_id=rec_timed.slurm_job_id,
+                        cluster="testcluster",
+                    ),
+                ),
+            )
+            assert direct.status == "ok", direct
+            assert direct.sacct_field_variant == "timed_out"
+            assert direct.to_dict()["sacct_field_variant"] == "timed_out"
+
+            fake_slurm.set_sacct_timed_out_supported(False)
+            fake_slurm.set_accounting_rows(
+                _variant_accounting_rows(rec_timed)
+            )
+            resp = await _submit_http(client, "variant-base")
+            assert resp.status == 200, await resp.text()
+            rec_base = env.gw.job_store.load_record(
+                (await resp.json())["job_id"]
+            )
+            fake_slurm.set_accounting_rows(
+                _variant_accounting_rows(rec_base)
+            )
+            response = await client.post(
+                "/v1/targets/rosi/slurm",
+                headers=H.auth(H.A_TOKEN),
+                json={
+                    "operation": "accounting",
+                    "job_id": rec_base.job_id,
+                },
+            )
+            assert response.status == 200, await response.text()
+            base_page = await response.json()
+            assert base_page["unavailable"] is False, base_page
+            assert "timed_out" not in base_page["rows"][0]
+            direct_base = await env.gw.slurm_transport.inspect(
+                target,
+                InspectRequest(
+                    request_id="variant-direct-base",
+                    op="INSPECT",
+                    kind="accounting",
+                    filters=InspectFilters(
+                        managed_job_id=rec_base.job_id,
+                        scheduler_id=rec_base.slurm_job_id,
+                        cluster="testcluster",
+                    ),
+                ),
+            )
+            assert direct_base.status == "ok", direct_base
+            assert direct_base.sacct_field_variant == "base"
+            assert direct_base.to_dict()["sacct_field_variant"] == "base"
+
+            sacct_calls = fake_slurm.records("sacct")
+            format_args = [
+                " ".join(rec.argv)
+                for rec in sacct_calls
+                if "--format=" in " ".join(rec.argv)
+            ]
+            assert any("TimedOut" in args for args in format_args)
+            assert any("TimedOut" not in args for args in format_args)
     finally:
         await env.gw.stop()
 

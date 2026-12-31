@@ -78,6 +78,25 @@ PARTITION_SHAPES = {
     "cpu-new": (48, 300000, 0),
 }
 
+
+def nodes_record(partition, node):
+    return {
+        "partition": partition,
+        "node": node,
+        "state": "mixed" if partition == "gpu-v100-int" else "idle",
+        "state_flags": ["drain"] if partition == "gpu-v100-int" else [],
+        "unavailable": partition == "gpu-v100-int",
+        "reason": "Incorrect node config" if partition == "gpu-v100-int" else None,
+        "cpus": 48,
+        "memory_mib": 300000,
+        "gres": "",
+        "gpus": [],
+        "gpu_count": 0,
+        "features": ["v100"],
+        "partition_state": "up",
+        "partition_unavailable": False,
+    }
+
 LEGACY_PREVIEW_KEYS = (
     "target",
     "connected",
@@ -228,6 +247,7 @@ class FakeTransport:
                 "diagnose",
                 "discover_partitions",
                 "own_associations",
+                "nodes",
             ],
             "protocol": 1,
             "helper_protocol": 1,
@@ -242,14 +262,19 @@ class FakeTransport:
             "target_workspace_v1": True,
             "job_artifacts_v1": True,
             "placement_overrides_v1": self.placement_overrides_v1,
+            "test_only_placement_verify_v1": True,
+            "renderer_revision": "computemcp-slurm-renderer-v3",
+            "parser_version": "computemcp-slurm-ops-parser-v8",
+            "bundle_revision": 8,
             "parser_versions": {
                 "sinfo": "fake-v2",
+                "nodes": "nodes-delimited-v1",
                 "squeue": "fake-v2",
-                "sacct": "fake-v2",
+                "sacct": "sacct-delimited-v4",
                 "sacctmgr": "fake-v2",
                 "squeue_binding": "squeue-binding-v4",
                 "sacct_binding": "sacct-binding-v4",
-                "sbatch": "fake-v2",
+                "sbatch": "sbatch-delimited-v1",
             },
         }
 
@@ -259,6 +284,7 @@ class FakeTransport:
         filters = getattr(request, "filters", None)
         partition = getattr(filters, "partition", None) if filters is not None else None
         records = []
+        parser_version = "fake-v2"
         if kind in ("partitions", "discover_partitions"):
             for name, (cpus, memory_mib, gpus) in PARTITION_SHAPES.items():
                 if partition and partition != name:
@@ -272,13 +298,32 @@ class FakeTransport:
                         gpus=gpus,
                     )
                 )
+        elif kind == "nodes":
+            # Intentionally over-broad: the gateway must retain only rows of
+            # the authorized queue partition.
+            for name in ("gpu-v100-int", "gpu-h100", "hidden-part"):
+                records.append(nodes_record(name, f"node-{name}"))
+            parser_version = "nodes-delimited-v1"
+        elif kind == "accounting":
+            parser_version = "sacct-delimited-v4"
+        variant = None
+        if kind == "accounting":
+            variant = (
+                "timed_out"
+                if any(
+                    isinstance(row, dict) and "timed_out" in row
+                    for row in records
+                )
+                else "base"
+            )
         return SimpleNamespace(
             status="ok",
             code="ok",
             records=tuple(records),
             observed_at=OBSERVED,
-            parser_version="fake-v2",
+            parser_version=parser_version,
             remote_cost=1,
+            sacct_field_variant=variant,
         )
 
     async def test_only(self, target, request, *, timeout=None):
@@ -295,7 +340,7 @@ class FakeTransport:
                 }
             ],
             observed_at=OBSERVED,
-            parser_version="fake-v2",
+            parser_version="sbatch-delimited-v1",
             remote_cost=1,
         )
 
@@ -927,6 +972,56 @@ async def test_policy_http_two_users_environment_isolation_cache_and_no_disclosu
         )
         assert resp.status == 404
         assert len(env.transport.inspect_calls) == calls_before + 2
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+
+async def test_gateway_http_slurm_nodes_requires_queue_and_filters_partition(
+    tmp_path,
+):
+    raw = gateway_raw()
+    raw["targets"]["rosi"]["slurm"]["inspect"]["operations"].append("nodes")
+    env = await open_gateway(tmp_path, raw=raw)
+    client = await http_client(env.gw, env.gw.create_app())
+    try:
+        resp = await client.post(
+            "/v1/targets/rosi/slurm",
+            headers=auth("tok-alpaka"),
+            json={"operation": "nodes", "queue": "q-v100"},
+        )
+        assert resp.status == 200, await resp.text()
+        body = await resp.json()
+        assert body["operation"] == "nodes"
+        assert [row["node"] for row in body["rows"]] == ["node-gpu-v100-int"]
+        assert [row["partition"] for row in body["rows"]] == ["gpu-v100-int"]
+        assert body["rows"][0]["queues"] == ["q-v100"]
+        assert body["rows"][0]["reason"] == "Incorrect node config"
+        assert set(body["selection"]["queues"]) == {"q-v100"}
+        dumped = json.dumps(body, sort_keys=True)
+        for hidden in ("gpu-h100", "hidden-part", "node-gpu-h100", "node-hidden-part"):
+            assert hidden not in dumped
+        request = env.transport.inspect_calls[-1]
+        assert request.kind == "nodes"
+        assert request.filters.partition == "gpu-v100-int"
+        assert request.filters.queue == "q-v100"
+
+        calls = len(env.transport.inspect_calls)
+        unauthorized = await client.post(
+            "/v1/targets/rosi/slurm",
+            headers=auth("tok-restricted"),
+            json={"operation": "nodes", "queue": "q-h100"},
+        )
+        assert unauthorized.status == 404, await unauthorized.text()
+        assert (await unauthorized.json())["code"] == "not_found"
+        missing_queue = await client.post(
+            "/v1/targets/rosi/slurm",
+            headers=auth("tok-alpaka"),
+            json={"operation": "nodes"},
+        )
+        assert missing_queue.status in (400, 422), await missing_queue.text()
+        assert (await missing_queue.json())["code"] == "invalid_request"
+        assert len(env.transport.inspect_calls) == calls
     finally:
         await client.close()
         await env.gw.stop()
@@ -7588,6 +7683,86 @@ async def test_gateway_placement_absent_table_defaults_allow(tmp_path):
     finally:
         await client.close()
         await env.gw.stop()
+
+
+async def test_gateway_sbatch_test_queue_placement_policy(tmp_path):
+    env = await open_gateway(
+        tmp_path / "accepted",
+        raw=_placement_gateway_raw(),
+        transport=FakeTransport(),
+    )
+    client = await http_client(env.gw, env.gw.create_app())
+    try:
+        accepted = await client.post(
+            "/v1/targets/rosi/sbatch-test",
+            headers=auth("tok-alpaka"),
+            json={
+                "queue": "q-v100",
+                "environment": "development",
+                "overrides": {"constraint": "gpu", "exclude": "gv003"},
+            },
+        )
+        assert accepted.status == 200, await accepted.text()
+        accepted_body = await accepted.json()
+        assert accepted_body["status"] == "passed"
+        assert accepted_body["submitted"] is False
+        assert accepted_body["resources_allocated"] is False
+        assert len(env.transport.test_calls) == 1
+        request = env.transport.test_calls[0]
+        assert request.constraints.constraint == "gpu"
+        assert request.constraints.exclude == "gv003"
+        assert "--constraint=gpu" in request.sbatch_argv
+        assert "--exclude=gv003" in request.sbatch_argv
+
+        # Allowlist membership is enforced end-to-end and never dispatches.
+        disallowed = await client.post(
+            "/v1/targets/rosi/sbatch-test",
+            headers=auth("tok-alpaka"),
+            json={
+                "queue": "q-v100",
+                "environment": "development",
+                "overrides": {"constraint": "cpu"},
+            },
+        )
+        assert disallowed.status in (400, 403, 409, 422), await disallowed.text()
+        assert (await disallowed.json())["code"] in (
+            "plan_invalid",
+            "invalid_request",
+        )
+        assert len(env.transport.test_calls) == 1
+        assert env.transport.submits == []
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+    deny_raw = _placement_gateway_raw()
+    deny_raw["targets"]["rosi"]["queues"]["q-v100"]["placement"] = {
+        "mode": "deny"
+    }
+    denied_env = await open_gateway(
+        tmp_path / "denied", raw=deny_raw, transport=FakeTransport()
+    )
+    denied_client = await http_client(denied_env.gw, denied_env.gw.create_app())
+    try:
+        denied = await denied_client.post(
+            "/v1/targets/rosi/sbatch-test",
+            headers=auth("tok-alpaka"),
+            json={
+                "queue": "q-v100",
+                "environment": "development",
+                "overrides": {"constraint": "gpu"},
+            },
+        )
+        assert denied.status in (400, 403, 409, 422), await denied.text()
+        assert (await denied.json())["code"] in (
+            "plan_invalid",
+            "invalid_request",
+        )
+        assert denied_env.transport.test_calls == []
+        assert denied_env.transport.submits == []
+    finally:
+        await denied_client.close()
+        await denied_env.gw.stop()
 
 
 async def test_gateway_placement_submit_fails_closed_without_helper_capability(

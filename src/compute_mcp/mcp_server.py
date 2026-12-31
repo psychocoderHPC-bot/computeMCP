@@ -2100,6 +2100,7 @@ def build_server(client: GatewayClient) -> MCPServer:
             "diagnose",
             "discover_partitions",
             "own_associations",
+            "nodes",
         ],
         queue: str | None = None,
         environment: str | None = None,
@@ -2129,7 +2130,13 @@ def build_server(client: GatewayClient) -> MCPServer:
           - `own_associations`: authorized own billing associations for a
             physical `partition` when the operator granted
             `own-associations`; optional `partition` filter (not a queue
-            alias).
+            alias);
+          - `nodes`: per-node scheduler state and sanitized `%E` reason for
+            one authorized configured `queue` alias (queue is required);
+            rows outside the authorized partition are omitted while
+            node-level visibility remains site-controlled by Slurm
+            filtering/`PrivateData`; malformed rows fail closed; no
+            `partition` or `job_id` filter.
 
         Optional `environment` filters v2 inventory/accounting views to one
         permitted queue-local environment; hidden names are not disclosed.
@@ -2233,9 +2240,11 @@ def build_server(client: GatewayClient) -> MCPServer:
 
         Supply exactly one selector form: either both `draft_id` and
         `revision`, or a configured `queue` with optional `environment`,
-        `walltime` and typed `overrides`. Mixed payloads (including a draft
-        selector with `environment`) and unknown fields are rejected locally
-        and at the gateway. The response reports `status`
+        `walltime` and typed `overrides` (the queue form accepts the
+        queue-gated placement fields `constraint`, `exclude` and `nodelist`
+        under the selected queue placement policy). Mixed payloads (including a
+        draft selector with `environment`) and unknown fields are rejected
+        locally and at the gateway. The response reports `status`
         (`passed`/`rejected`/`inconclusive`/`unsupported`), `tested_at`,
         `estimated_start` (epoch or null) and `estimate_status`
         (`parsed`/`absent`/`unparseable`/`unknown`), `plan_digest` and

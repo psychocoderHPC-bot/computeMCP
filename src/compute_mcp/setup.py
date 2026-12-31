@@ -44,6 +44,7 @@ from .config import (
     ALLOCATION_MODES,
     CONFIG_VERSION_V2,
     CONTAINER_USER_RE,
+    DEFAULT_INSPECT_OPERATIONS,
     DISCOVERY_FIELDS,
     INSPECT_OPERATIONS,
     MAX_ALLOCATION_NODES,
@@ -412,6 +413,9 @@ class TargetAnswers:
     shared_queue: str | None = None
     queue_profiles: tuple[QueueProfileAnswers, ...] = ()
     inspect_operations: tuple[str, ...] = ()
+    # Wizard defaults render the operations line commented so the loader
+    # default applies; explicit operator-provided operations stay active.
+    inspect_operations_commented: bool = False
     inspect_timeout_seconds: int | None = None
     inspect_max_output_bytes: int | None = None
     inspect_cache_seconds: int | None = None
@@ -1337,8 +1341,16 @@ TARGET_SLURM_V2_OPTIONALS: tuple[tuple[str, object, str], ...] = (
     ("default-queue", "short", "named queue used when none is requested"),
     ("shared-queue", "short", "fixed shared queue; omit to disable shared access"),
 )
+INSPECT_OPERATIONS_OPT_OUT_HINT = (
+    'allowed inspect views; absent operations defaults to all five; '
+    'omit "nodes" from an explicit list to opt out of node inspection'
+)
 TARGET_INSPECT_V2_OPTIONALS: tuple[tuple[str, object, str], ...] = (
-    ("operations", ["partitions", "jobs", "accounting", "diagnose"], "allowed inspect views"),
+    (
+        "operations",
+        list(DEFAULT_INSPECT_OPERATIONS),
+        INSPECT_OPERATIONS_OPT_OUT_HINT,
+    ),
     ("fields", ["partition-limits", "node-shapes", "gpu-types", "own-associations"], "discovery fields"),
     ("timeout-seconds", 10, "inspect command timeout"),
     ("max-output-bytes", 262144, "inspect output cap"),
@@ -1860,11 +1872,13 @@ def render_inspect_block(
     max_output_bytes: int | None = None,
     cache_seconds: int | None = None,
     fields: Sequence[str] | None = None,
+    operations_commented: bool = False,
 ) -> str:
     """Render an operator-approved config v2 ``[targets.X.slurm.inspect]`` table.
 
     ``fields`` carries the config v2 discovery fields; it is omitted when
-    ``None``.
+    ``None``.  ``operations_commented`` renders the default operations line as
+    a comment so the loader applies the documented opt-out default.
     """
     target = validate_target_name(target_name)
     ops = list(operations)
@@ -1873,9 +1887,15 @@ def render_inspect_block(
     for op in ops:
         if not isinstance(op, str) or op not in INSPECT_OPERATIONS:
             raise ConfigError(f"unsupported inspect operation {op!r}")
+    operations_line = f"operations = {_toml_array(tuple(ops))}"
+    if operations_commented:
+        operations_line = (
+            f"# {operations_line}  # "
+            'omit "nodes" from an explicit list to opt out of node inspection'
+        )
     lines = [
         f"[{_toml_key_path(('targets', target, 'slurm', 'inspect'))}]",
-        f"operations = {_toml_array(tuple(ops))}",
+        operations_line,
     ]
     inspect_active = {"operations"}
     if fields is not None:
@@ -3035,7 +3055,8 @@ def _commented_v2_policy_snippet(
         '# default-queue = "short"',
         '# shared-queue = "short"',
         f"# [{_toml_key_path(('targets', target, 'slurm', 'inspect'))}]",
-        '# operations = ["partitions", "jobs", "accounting", "diagnose"]',
+        f"# operations = {_toml_array(DEFAULT_INSPECT_OPERATIONS)}  "
+        '# omit "nodes" from an explicit list to opt out of node inspection',
         '# fields = ["partition-limits", "node-shapes", "gpu-types", "own-associations"]',
         "# timeout-seconds = 10",
         "# max-output-bytes = 262144",
@@ -3451,6 +3472,7 @@ def render_minimal_target_block(answers: TargetAnswers) -> str:
             max_output_bytes=answers.inspect_max_output_bytes,
             cache_seconds=answers.inspect_cache_seconds,
             fields=answers.discovery_fields or None,
+            operations_commented=answers.inspect_operations_commented,
         )
         .rstrip("\n")
         .splitlines()
@@ -3857,7 +3879,9 @@ def render_target_block(
             lines += _commented_defaults(
                 slurm_comments, skip=tuple(slurm_active)
             )
-            if not answers.inspect_operations:
+            if not answers.inspect_operations and any(
+                not profile.stub for profile in answers.queue_profiles
+            ):
                 lines.append("")
                 lines.append(
                     "# Optional config v2 Slurm inspection policy (comments only):"
@@ -3866,6 +3890,10 @@ def render_target_block(
                     "# ["
                     + _toml_key_path(('targets', answers.name, 'slurm', 'inspect'))
                     + "]"
+                )
+                lines.append(
+                    "# An absent operations key enables all five operations; "
+                    "omit \"nodes\" to opt out of node inspection."
                 )
                 lines += _commented_defaults(TARGET_INSPECT_V2_OPTIONALS)
 
@@ -3952,6 +3980,7 @@ def render_target_block(
                     max_output_bytes=answers.inspect_max_output_bytes,
                     cache_seconds=answers.inspect_cache_seconds,
                     fields=answers.discovery_fields or None,
+                    operations_commented=answers.inspect_operations_commented,
                 )
                 .rstrip("\n")
                 .splitlines()
@@ -5154,12 +5183,8 @@ def collect_target(
         )
         # Safe active inspection defaults matching the shipped capability
         # surface; client grants still decide which principal may inspect.
-        answers.inspect_operations = (
-            "partitions",
-            "jobs",
-            "accounting",
-            "diagnose",
-        )
+        answers.inspect_operations = DEFAULT_INSPECT_OPERATIONS
+        answers.inspect_operations_commented = True
         answers.discovery_fields = (
             "partition-limits",
             "node-shapes",
@@ -5325,12 +5350,8 @@ def collect_minimal_target(
             default=pools[0],
             validator=validate_pool,
         )
-    answers.inspect_operations = (
-        "partitions",
-        "jobs",
-        "accounting",
-        "diagnose",
-    )
+    answers.inspect_operations = DEFAULT_INSPECT_OPERATIONS
+    answers.inspect_operations_commented = True
     answers.discovery_fields = (
         "partition-limits",
         "node-shapes",
@@ -5944,7 +5965,10 @@ def run_add_target(
             )
         wizard.say("    # add associations = true per queue for own_associations")
         wizard.say("  allowed without an image/container: route open, helper deployment,")
-        wizard.say("  slurm.inspect partitions/jobs/accounting/diagnose, discovery and")
+        wizard.say(
+            "  slurm.inspect partitions/jobs/accounting/diagnose/nodes "
+            "(operations line commented to use the opt-out default), discovery and"
+        )
         wizard.say("  offline target-draft. No jobs, exec, PTY, SFTP or host shell.")
         wizard.say("  Next:")
         wizard.say("    1. reload a running gateway: computeMCP-gatewayctl reload")
@@ -5954,7 +5978,8 @@ def run_add_target(
         )
         wizard.say(
             "    3. inspect: computeMCP_slurm(target=..., operation="
-            "\"partitions\"|\"discover_partitions\"|\"own_associations\")"
+            "\"partitions\"|\"discover_partitions\"|\"own_associations\""
+            "|\"nodes\") (nodes requires an explicit queue alias)"
         )
         wizard.say(
             "    4. generate a full reviewed TOML with target-draft / "

@@ -74,7 +74,17 @@ SESSION_CWD_MAX_BYTES = 4096
 MAX_INSPECTION_TIMEOUT_SECONDS = 120
 MAX_INSPECTION_OUTPUT_BYTES = 1048576
 MAX_PAGINATION_PAGE_SIZE = 500
-INSPECT_OPERATIONS = frozenset({"partitions", "jobs", "accounting", "diagnose"})
+# Canonical default inspect operations when an existing slurm.inspect table
+# omits `operations`.  An explicit list omitting "nodes" opts out of the
+# per-node inspection kind.
+DEFAULT_INSPECT_OPERATIONS = (
+    "partitions",
+    "jobs",
+    "accounting",
+    "diagnose",
+    "nodes",
+)
+INSPECT_OPERATIONS = frozenset(DEFAULT_INSPECT_OPERATIONS)
 DISCOVERY_FIELDS = frozenset(
     {"partition-limits", "node-shapes", "gpu-types", "own-associations"}
 )
@@ -3971,21 +3981,27 @@ def _load_inspect_policy_v2(name: str, raw: object) -> "InspectionPolicy":
         },
     )
     if "operations" not in raw:
-        raise ConfigError(f"[{where}] requires 'operations'")
-    ops_raw = raw["operations"]
-    if not isinstance(ops_raw, (list, tuple)) or isinstance(ops_raw, str):
-        raise ConfigError(f"{where}.operations must be an array of operation names")
-    if not ops_raw:
-        raise ConfigError(f"{where}.operations must not be empty")
-    operations: list[str] = []
-    for entry in ops_raw:
-        if not isinstance(entry, str) or entry not in INSPECT_OPERATIONS:
+        operations = list(DEFAULT_INSPECT_OPERATIONS)
+    else:
+        ops_raw = raw["operations"]
+        if not isinstance(ops_raw, (list, tuple)) or isinstance(ops_raw, str):
             raise ConfigError(
-                f"{where}.operations contains an unsupported operation {entry!r}"
+                f"{where}.operations must be an array of operation names"
             )
-        if entry in operations:
-            raise ConfigError(f"{where}.operations contains duplicate {entry!r}")
-        operations.append(entry)
+        if not ops_raw:
+            raise ConfigError(f"{where}.operations must not be empty")
+        operations = []
+        for entry in ops_raw:
+            if not isinstance(entry, str) or entry not in INSPECT_OPERATIONS:
+                raise ConfigError(
+                    f"{where}.operations contains an unsupported operation "
+                    f"{entry!r}"
+                )
+            if entry in operations:
+                raise ConfigError(
+                    f"{where}.operations contains duplicate {entry!r}"
+                )
+            operations.append(entry)
     fields_raw = raw.get("fields", [])
     if not isinstance(fields_raw, (list, tuple)) or isinstance(fields_raw, str):
         raise ConfigError(f"{where}.fields must be an array of field names")

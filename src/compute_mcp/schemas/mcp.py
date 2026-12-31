@@ -44,6 +44,7 @@ from ..config import (
     validate_target_name,
 )
 from .base import ClosedRequest
+from .. import placement as placement_module
 
 JOB_WAIT_MAX_TIMEOUT: Final[float] = 86400.0
 _PATH_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}$")
@@ -651,6 +652,27 @@ class TestOverrides(_AliasedClosedRequest):
         default=None,
         description="Allocation mode.",
     )
+    constraint: str | None = Field(
+        default=None,
+        description=(
+            "Native Slurm feature-expression placement filter (subject to the "
+            "selected queue placement policy)."
+        ),
+    )
+    exclude: str | None = Field(
+        default=None,
+        description=(
+            "Native Slurm hostlist placement filter excluding nodes (subject "
+            "to the selected queue placement policy)."
+        ),
+    )
+    nodelist: str | None = Field(
+        default=None,
+        description=(
+            "Native Slurm hostlist placement filter requesting nodes (subject "
+            "to the selected queue placement policy)."
+        ),
+    )
 
     @model_validator(mode="after")
     def _validate_test_overrides(self) -> Self:
@@ -662,6 +684,9 @@ class TestOverrides(_AliasedClosedRequest):
                 ("cpus_per_node", "cpus-per-node", self.cpus_per_node),
                 ("mem_per_node", "mem-per-node", self.mem_per_node),
                 ("mode", "mode", self.mode),
+                ("constraint", "constraint", self.constraint),
+                ("exclude", "exclude", self.exclude),
+                ("nodelist", "nodelist", self.nodelist),
             ),
         )
         if self.mem_per_node is not None:
@@ -672,6 +697,29 @@ class TestOverrides(_AliasedClosedRequest):
             except ConfigError:
                 raise ValueError(
                     "override 'mem-per-node' must resolve to a whole-MiB quantity"
+                ) from None
+        if self.constraint is not None:
+            try:
+                placement_module.validate_constraint_expression(
+                    self.constraint, None, field="override constraint"
+                )
+            except placement_module.PlacementError:
+                raise ValueError(
+                    "override 'constraint' must be a valid placement filter"
+                ) from None
+        for key, value in (
+            ("exclude", self.exclude),
+            ("nodelist", self.nodelist),
+        ):
+            if value is None:
+                continue
+            try:
+                placement_module.canonical_hostlist(
+                    value, field=f"override {key}"
+                )
+            except placement_module.PlacementError:
+                raise ValueError(
+                    f"override {key!r} must be a valid placement filter"
                 ) from None
         return self
 
@@ -1453,7 +1501,7 @@ class _SlurmPartitionScopedRequest(_SlurmBaseRequest):
 
 _SLURM_OPERATION_DESCRIPTION = (
     "Closed read-only Slurm inspection operation: partitions, jobs, "
-    "accounting, diagnose, discover_partitions or own_associations."
+    "accounting, diagnose, discover_partitions, own_associations or nodes."
 )
 
 
@@ -1493,13 +1541,23 @@ class SlurmOwnAssociationsRequest(_SlurmPartitionScopedRequest):
     )
 
 
+class SlurmNodesRequest(_SlurmBaseRequest):
+    queue: NonEmptyStr = Field(
+        description="Configured queue alias selector (required for nodes)."
+    )
+    operation: Literal["nodes"] = Field(
+        description=_SLURM_OPERATION_DESCRIPTION
+    )
+
+
 SlurmPayload: TypeAlias = Annotated[
     SlurmPartitionsRequest
     | SlurmJobsRequest
     | SlurmAccountingRequest
     | SlurmDiagnoseRequest
     | SlurmDiscoverPartitionsRequest
-    | SlurmOwnAssociationsRequest,
+    | SlurmOwnAssociationsRequest
+    | SlurmNodesRequest,
     Field(discriminator="operation"),
 ]
 
@@ -1537,6 +1595,7 @@ class SlurmRequest(RootModel[SlurmPayload]):
                 SlurmDiagnoseRequest,
                 SlurmDiscoverPartitionsRequest,
                 SlurmOwnAssociationsRequest,
+                SlurmNodesRequest,
             ),
             by_alias=by_alias,
         )
@@ -1553,6 +1612,7 @@ class SlurmRequest(RootModel[SlurmPayload]):
         "diagnose",
         "discover_partitions",
         "own_associations",
+        "nodes",
     ]:
         return self.root.operation
 
@@ -1567,7 +1627,8 @@ class SlurmRequest(RootModel[SlurmPayload]):
     @property
     def queue(self) -> str | None:
         if isinstance(
-            self.root, (SlurmPartitionsRequest, SlurmJobsRequest)
+            self.root,
+            (SlurmPartitionsRequest, SlurmJobsRequest, SlurmNodesRequest),
         ):
             return self.root.queue
         return None
@@ -2289,6 +2350,7 @@ __all__ = [
     "SlurmDiagnoseRequest",
     "SlurmDiscoverPartitionsRequest",
     "SlurmJobsRequest",
+    "SlurmNodesRequest",
     "SlurmOwnAssociationsRequest",
     "SlurmPartitionsRequest",
     "SlurmRequest",

@@ -389,8 +389,34 @@ class StubTransport:
             outcome = self.handler(target, request)
             if asyncio.iscoroutine(outcome):
                 outcome = await outcome
-            return outcome
-        return result([])
+        else:
+            outcome = result([])
+        kind = getattr(request, "kind", None)
+        if (
+            isinstance(outcome, SimpleNamespace)
+            and getattr(outcome, "parser_version", None) == "stub-v2"
+        ):
+            parser = {
+                "partitions": "sinfo-delimited-v2",
+                "discover_partitions": "sinfo-delimited-v2",
+                "nodes": "nodes-delimited-v1",
+                "jobs": "squeue-delimited-v4",
+                "diagnose": "squeue-delimited-v4",
+                "accounting": "sacct-delimited-v4",
+                "own_associations": "sacctmgr-delimited-v1",
+            }.get(kind)
+            if parser is not None:
+                outcome.parser_version = parser
+        if kind == "accounting" and isinstance(outcome, SimpleNamespace):
+            outcome.sacct_field_variant = (
+                "timed_out"
+                if any(
+                    isinstance(row, dict) and "timed_out" in row
+                    for row in (getattr(outcome, "records", None) or ())
+                )
+                else "base"
+            )
+        return outcome
 
     def capabilities(self, target):
         if self.capabilities_override is not None:
@@ -406,6 +432,7 @@ class StubTransport:
                     "diagnose",
                     "discover_partitions",
                     "own_associations",
+                    "nodes",
                 }
             ),
             available=True,
@@ -413,6 +440,19 @@ class StubTransport:
             stdout_stderr_separated=True,
             test_only_estimate=True,
             build_manifest_v2=True,
+            placement_overrides_v1=True,
+            test_only_placement_verify_v1=True,
+            renderer_revision="computemcp-slurm-renderer-v3",
+            parser_versions={
+                "sinfo": "sinfo-delimited-v2",
+                "nodes": "nodes-delimited-v1",
+                "squeue": "squeue-delimited-v4",
+                "sacct": "sacct-delimited-v4",
+                "sacctmgr": "sacctmgr-delimited-v1",
+                "squeue_binding": "squeue-binding-v4",
+                "sacct_binding": "sacct-binding-v4",
+                "sbatch": "sbatch-delimited-v1",
+            },
         )
 
     async def test_only(self, target, request):
@@ -448,6 +488,11 @@ class StubTransport:
             "sbatch_argv": list(request.sbatch_argv),
             "sbatch_script": "",
             "constraints": constraint_payload,
+            "settings": dict(
+                request.settings
+                if request.settings is not None
+                else {"COMPUTEMCP_SRUN_ARGS": ""}
+            ),
         }
         response = self.helper.handle_json(payload)
         return SimpleNamespace(
@@ -1973,6 +2018,19 @@ class RealHelperVerifyingTestOnlyTransport:
             stdout_stderr_separated=True,
             test_only_estimate=True,
             build_manifest_v2=True,
+            placement_overrides_v1=True,
+            test_only_placement_verify_v1=True,
+            renderer_revision="computemcp-slurm-renderer-v3",
+            parser_versions={
+                "sinfo": "sinfo-delimited-v2",
+                "nodes": "nodes-delimited-v1",
+                "squeue": "squeue-delimited-v4",
+                "sacct": "sacct-delimited-v4",
+                "sacctmgr": "sacctmgr-delimited-v1",
+                "squeue_binding": "squeue-binding-v4",
+                "sacct_binding": "sacct-binding-v4",
+                "sbatch": "sbatch-delimited-v1",
+            },
         )
 
     async def test_only(self, target, request):
@@ -2000,14 +2058,22 @@ class RealHelperVerifyingTestOnlyTransport:
             if placement_value is not None:
                 raw_constraints[placement_key] = placement_value
         try:
+            constraints = self.helper._validate_test_constraints(raw_constraints)
+            srun_settings = self.helper._validate_test_only_settings(
+                dict(
+                    request.settings
+                    if request.settings is not None
+                    else {"COMPUTEMCP_SRUN_ARGS": ""}
+                )
+            )
             options = self.helper.parse_sbatch_options(
                 list(request.sbatch_argv),
                 self.helper.TEST_ONLY_SBATCH_OPTIONS,
                 mode="test_only",
             )
-            self.helper._verify_test_only_argv(
-                options,
-                self.helper._validate_test_constraints(raw_constraints),
+            self.helper._verify_test_only_argv(options, constraints)
+            self.helper._verify_srun_placement_against_constraints(
+                srun_settings["COMPUTEMCP_SRUN_ARGS"], constraints
             )
         except self.helper.RequestRejected as exc:
             return SimpleNamespace(
@@ -2015,7 +2081,7 @@ class RealHelperVerifyingTestOnlyTransport:
                 code=exc.code,
                 records=(),
                 observed_at=OBSERVED,
-                parser_version="stub-v2",
+                parser_version="sbatch-delimited-v1",
                 remote_cost=0,
             )
         return SimpleNamespace(
@@ -2030,7 +2096,7 @@ class RealHelperVerifyingTestOnlyTransport:
                 },
             ),
             observed_at=OBSERVED,
-            parser_version="stub-v2",
+            parser_version="sbatch-delimited-v1",
             remote_cost=1,
         )
 
@@ -3220,7 +3286,7 @@ class BlockingTestTransport(StubTransport):
                 },
             ),
             observed_at=OBSERVED,
-            parser_version="stub-v2",
+            parser_version="sbatch-delimited-v1",
             remote_cost=1,
         )
 
@@ -3379,7 +3445,21 @@ async def test_parser_advertising_capabilities_keep_transport_failures_inconclus
         stdout_stderr_separated=True,
         test_only_estimate=True,
         build_manifest_v2=True,
-        parser_versions=MappingProxyType({"sbatch": "sbatch-delimited-v1"}),
+        placement_overrides_v1=True,
+        test_only_placement_verify_v1=True,
+        renderer_revision="computemcp-slurm-renderer-v3",
+        parser_versions=MappingProxyType(
+            {
+                "sinfo": "sinfo-delimited-v2",
+                "nodes": "nodes-delimited-v1",
+                "squeue": "squeue-delimited-v4",
+                "sacct": "sacct-delimited-v4",
+                "sacctmgr": "sacctmgr-delimited-v1",
+                "squeue_binding": "squeue-binding-v4",
+                "sacct_binding": "sacct-binding-v4",
+                "sbatch": "sbatch-delimited-v1",
+            }
+        ),
     )
     draft = await env.service.create(
         env.snapshot,
@@ -4369,7 +4449,7 @@ async def test_backward_clock_step_rate_limit_uses_clamped_last(tmp_path):
     assert queue_retried.status == "passed"
 
 
-async def test_queue_test_operator_placement_inherits_and_rejects_agent_override(
+async def test_queue_test_operator_placement_inherits_and_admits_agent_override(
     tmp_path,
 ):
     raw = base_v2_raw()
@@ -4404,18 +4484,247 @@ async def test_queue_test_operator_placement_inherits_and_rejects_agent_override
     assert request.constraints.nodelist is None
     assert env.helper.test_only_requests == 0
 
-    with pytest.raises(PolicyError) as excinfo:
-        await service.test_queue(
-            env.snapshot,
-            "alpaka",
-            "rosi",
-            "q-v100",
-            environment="development",
-            overrides={"constraint": "gpu"},
-            now=env.clock.now(),
+    # Absent placement table (default allow) admits agent placement on the
+    # queue test path and composes with the operator constraint.
+    placed = await service.test_queue(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        environment="development",
+        overrides={"constraint": "v100"},
+        now=env.clock.now() + 1,
+    )
+    assert placed.status == "passed", placed
+    assert len(transport.requests) == 2
+    _target, placed_request = transport.requests[1]
+    assert "--constraint=" in " ".join(placed_request.sbatch_argv)
+    assert placed_request.constraints.constraint is not None
+    assert "v100" in placed_request.constraints.constraint
+    assert "--exclude=gv[003-004]" in placed_request.sbatch_argv
+    assert placed_request.constraints.exclude == "gv[003-004]"
+    assert set(placed_request.settings) == {"COMPUTEMCP_SRUN_ARGS"}
+    assert all(
+        not arg.startswith(("--constraint=", "--exclude=", "--nodelist="))
+        for arg in placed_request.settings["COMPUTEMCP_SRUN_ARGS"].split("\n")
+        if arg
+    )
+    assert env.helper.test_only_requests == 0
+
+
+async def test_queue_test_placement_policy_deny_and_allowlist(tmp_path):
+    from compute_mcp import placement as placement_module
+    from compute_mcp.slurm_draft import (
+        SlurmDraftService,
+        _normalize_overrides,
+        validate_sbatch_test_request,
+    )
+
+    helper = _load_real_ops_helper()
+
+    def _service(raw, name):
+        env = make_v2_env(tmp_path / name, raw=raw)
+        transport = RealHelperVerifyingTestOnlyTransport(helper)
+        service = SlurmDraftService(
+            transport=transport,
+            job_store=env.store,
+            rate_limiter=env.limiter,
+            request_factory=request_factory,
+            state_root=tmp_path / f"state-{name}",
+            clock=env.clock.now,
         )
-    assert excinfo.value.code == "invalid_request"
+        return env, service, transport
+
+    deny_raw = base_v2_raw()
+    deny_raw["targets"]["rosi"]["queues"]["q-v100"]["placement"] = {
+        "mode": "deny"
+    }
+    env, service, transport = _service(deny_raw, "deny")
+    for overrides in (
+        {"constraint": "gpu"},
+        {"exclude": "gv001"},
+        {"nodelist": "gv001"},
+    ):
+        with pytest.raises(PolicyError) as denied:
+            await service.test_queue(
+                env.snapshot,
+                "alpaka",
+                "rosi",
+                "q-v100",
+                environment="development",
+                overrides=overrides,
+                now=env.clock.now(),
+            )
+        assert denied.value.code == "plan_invalid"
+    assert transport.requests == []
+
+    allowlist_raw = base_v2_raw()
+    allowlist_raw["targets"]["rosi"]["queues"]["q-v100"]["placement"] = {
+        "mode": "allowlist",
+        "allowed-constraints": ["gpu"],
+        "nodelist-nodes": ["gv001"],
+        "excludable-nodes": ["gv003"],
+    }
+    env, service, transport = _service(allowlist_raw, "allowlist")
+    for overrides in (
+        {"constraint": "v100"},
+        {"exclude": "gv001"},
+        {"nodelist": "gv002"},
+    ):
+        with pytest.raises(PolicyError) as denied:
+            await service.test_queue(
+                env.snapshot,
+                "alpaka",
+                "rosi",
+                "q-v100",
+                environment="development",
+                overrides=overrides,
+                now=env.clock.now(),
+            )
+        assert denied.value.code in ("plan_invalid", "invalid_request")
+    assert transport.requests == []
+    accepted = await service.test_queue(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        environment="development",
+        overrides={"constraint": "gpu", "exclude": "gv003"},
+        now=env.clock.now() + 1,
+    )
+    assert accepted.status == "passed", accepted
     assert len(transport.requests) == 1
+    _target, request = transport.requests[0]
+    assert "--constraint=gpu" in request.sbatch_argv
+    assert "--exclude=gv003" in request.sbatch_argv
+    pinned = await service.test_queue(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        environment="development",
+        overrides={"nodelist": "gv001"},
+        now=env.clock.now() + 2,
+    )
+    assert pinned.status == "passed", pinned
+    assert len(transport.requests) == 2
+    _target, pinned_request = transport.requests[1]
+    assert "--nodelist=gv001" in pinned_request.sbatch_argv
+
+    # Explicit nulls, non-strings and invalid grammar are rejected at the
+    # queue-test body boundary.
+    for bad in (
+        {"constraint": None},
+        {"exclude": None},
+        {"nodelist": None},
+        {"constraint": 1},
+        {"constraint": "gpu;evil"},
+        {"exclude": "none"},
+        {"nodelist": "gv*"},
+    ):
+        with pytest.raises(PolicyError) as bad_body:
+            validate_sbatch_test_request(
+                {"queue": "q-v100", "overrides": bad}
+            )
+        assert bad_body.value.code == "invalid_request"
+    # Default normalizer context keeps rejecting placement for every other
+    # caller (drafts, persisted revisions, shared, preset, stub).
+    for key, value in (
+        ("constraint", "gpu"),
+        ("exclude", "gv001"),
+        ("nodelist", "gv001"),
+    ):
+        with pytest.raises(PolicyError) as rejected:
+            _normalize_overrides({key: value})
+        assert rejected.value.code == "invalid_request"
+        assert _normalize_overrides(
+            {key: value}, allow_placement=True
+        ) == {key: value}
+    assert placement_module.PLACEMENT_OVERRIDE_KEYS == (
+        "constraint",
+        "exclude",
+        "nodelist",
+    )
+    # Persisted draft revision revalidation keeps the closed default context.
+    with pytest.raises(PolicyError) as persisted:
+        env.service._validate_render_request_spec(
+            {
+                "spec": {
+                    "overrides": {"constraint": "gpu"},
+                    "walltime": None,
+                    "walltime_minutes": None,
+                }
+            }
+        )
+    assert persisted.value.code == "invalid_request"
+
+
+async def test_stub_queue_test_queue_rejects_placement_overrides(tmp_path):
+    env = make_v2_env(tmp_path, raw=raw_without_hooks())
+    # Queue "next" is a discovery-only StubQueue with a test grant.
+    for overrides in (
+        {"constraint": "gpu"},
+        {"exclude": "gv001"},
+        {"nodelist": "gv001"},
+    ):
+        with pytest.raises(PolicyError) as rejected:
+            await env.service.test_queue(
+                env.snapshot,
+                "alpaka",
+                "rosi",
+                "next",
+                overrides=overrides,
+                now=env.clock.now(),
+            )
+        assert rejected.value.code == "invalid_request"
+    assert env.helper.test_only_requests == 0
+    assert_no_job_records(env.store)
+    # Stub test without placement still reaches the helper with settings.
+    passed = await env.service.test_queue(
+        env.snapshot, "alpaka", "rosi", "next", now=env.clock.now() + 1
+    )
+    assert passed.status == "passed"
+    assert env.helper.test_only_requests == 1
+    request = env.helper.requests[0]
+    assert set(request["settings"]) == {"COMPUTEMCP_SRUN_ARGS"}
+    assert all(
+        not arg.startswith(("--constraint=", "--exclude=", "--nodelist="))
+        for arg in request["settings"]["COMPUTEMCP_SRUN_ARGS"].split("\n")
+        if arg
+    )
+
+
+async def test_draft_create_rejects_placement_overrides(tmp_path):
+    from compute_mcp.schemas.gateway import DraftCreateRequest
+
+    env = make_v2_env(tmp_path, raw=raw_without_hooks())
+    for key, value in (
+        ("constraint", "gpu"),
+        ("exclude", "gv001"),
+        ("nodelist", "gv001"),
+    ):
+        with pytest.raises(PolicyError) as rejected:
+            await env.service.create(
+                env.snapshot,
+                "alpaka",
+                "rosi",
+                "q-v100",
+                "rosi-placement-draft",
+                overrides={key: value},
+                now=env.clock.now(),
+            )
+        assert rejected.value.code == "invalid_request"
+        assert env.helper.test_only_requests == 0
+        from pydantic import ValidationError
+
+        with pytest.raises(ValidationError):
+            DraftCreateRequest.model_validate(
+                {
+                    "partition": "gpu-v100-int",
+                    "name": "rosi-placement-draft",
+                    "overrides": {key: value},
+                }
+            )
 
 
 async def test_draft_source_revision_and_fragment_include_queue_placement(
@@ -4620,3 +4929,70 @@ async def test_draft_source_revision_and_fragment_include_queue_placement(
         allow_draft_revisions["allow-optout"]
         != allow_draft_revisions["deny"]
     )
+
+
+async def test_draft_emits_default_five_operations_when_operations_omitted(
+    tmp_path,
+):
+    association = {"account": "project123", "qos": "normal"}
+    raw = raw_without_hooks()
+    del raw["targets"]["rosi"]["slurm"]["inspect"]["operations"]
+    env = make_v2_env(tmp_path / "default-ops", raw=raw)
+    draft = await env.service.create(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-default-ops",
+        association=association,
+        association_confirmed=True,
+        now=env.clock.now(),
+    )
+    parsed = tomllib.loads(draft.artifacts.toml_fragment)
+    ops = parsed["targets"]["rosi-default-ops"]["slurm"]["inspect"][
+        "operations"
+    ]
+    assert ops == ["accounting", "diagnose", "jobs", "nodes", "partitions"]
+
+
+async def test_draft_inherits_nodes_inspect_operation_only_when_source_enabled(
+    tmp_path,
+):
+    association = {"account": "project123", "qos": "normal"}
+    base_env = make_v2_env(tmp_path / "base", raw=raw_without_hooks())
+    base_draft = await base_env.service.create(
+        base_env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-nodes-base",
+        association=association,
+        association_confirmed=True,
+        now=base_env.clock.now(),
+    )
+    base_parsed = tomllib.loads(base_draft.artifacts.toml_fragment)
+    base_ops = base_parsed["targets"]["rosi-nodes-base"]["slurm"]["inspect"][
+        "operations"
+    ]
+    assert base_ops == ["accounting", "diagnose", "jobs", "partitions"]
+    assert "nodes" not in base_ops
+
+    raw = raw_without_hooks()
+    raw["targets"]["rosi"]["slurm"]["inspect"]["operations"].append("nodes")
+    env = make_v2_env(tmp_path / "nodes", raw=raw)
+    draft = await env.service.create(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-nodes-enabled",
+        association=association,
+        association_confirmed=True,
+        now=env.clock.now(),
+    )
+    parsed = tomllib.loads(draft.artifacts.toml_fragment)
+    ops = parsed["targets"]["rosi-nodes-enabled"]["slurm"]["inspect"][
+        "operations"
+    ]
+    assert ops == ["accounting", "diagnose", "jobs", "nodes", "partitions"]
+    assert draft.source_revision != base_draft.source_revision

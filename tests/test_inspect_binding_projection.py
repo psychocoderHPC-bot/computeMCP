@@ -75,6 +75,9 @@ def request_factory(
     )
 
 
+_INFER_SACCT_VARIANT = object()
+
+
 def result(
     records=(),
     *,
@@ -83,7 +86,20 @@ def result(
     observed_at=OBSERVED,
     parser_version="stub-parser-v1",
     remote_cost=1,
+    sacct_field_variant=_INFER_SACCT_VARIANT,
 ):
+    if sacct_field_variant is _INFER_SACCT_VARIANT:
+        rows = tuple(records)
+        if any(isinstance(row, dict) and "timed_out" in row for row in rows):
+            sacct_field_variant = "timed_out"
+        elif not rows or any(
+            isinstance(row, dict)
+            and {"account", "elapsed", "exit_code"} <= set(row)
+            for row in rows
+        ):
+            sacct_field_variant = "base"
+        else:
+            sacct_field_variant = None
     return SimpleNamespace(
         status=status,
         code=code,
@@ -91,6 +107,7 @@ def result(
         observed_at=observed_at,
         parser_version=parser_version,
         remote_cost=remote_cost,
+        sacct_field_variant=sacct_field_variant,
     )
 
 
@@ -203,6 +220,7 @@ def accounting_row(
         "job_name": job_name,
         "comment": comment,
         "cluster": cluster,
+        "timed_out": False,
     }
 
 
@@ -330,6 +348,10 @@ def _sacct_line(
     job_name=None,
     comment=None,
     cluster=None,
+    node_list="gpu[01-02]",
+    timed_out="0",
+    derived_exit_code="0:0",
+    reason="None",
 ):
     if cluster is None:
         cluster = record.cluster or "testcluster"
@@ -338,7 +360,7 @@ def _sacct_line(
         f"{elapsed}|{exit_code}|{start}|{end}|{submit}|"
         f"{job_name if job_name is not None else managed_job_name(record.job_id)}|"
         f"{comment if comment is not None else 'ignored-comment'}|"
-        f"{cluster}\n"
+        f"{cluster}|{node_list}|{timed_out}|{derived_exit_code}|{reason}\n"
     )
 
 
@@ -1070,6 +1092,9 @@ async def test_projection_real_helper_rows_nodelist_states_and_arrays(
         "gpu[1-2],,gpu3",
         "gpu[1-99999999999999999999]",
         "gpu[[1-2]]",
+        "gpu[1-257]",
+        "rack[1-2]node[1-200]",
+        ",".join(["n"] * 300),
     ):
         with pytest.raises(Exception):
             helper.validate_slurm_nodelist(bad)

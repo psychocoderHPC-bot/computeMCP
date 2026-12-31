@@ -81,6 +81,10 @@ import time
 
 LOG = __LOG__
 BEHAVIOR = __BEHAVIOR__
+SACCT_HELPFORMAT = (
+    "JobID State Partition Account User Elapsed ExitCode Start End Submit "
+    "JobName Comment Cluster NodeList TimedOut DerivedExitCode Reason\n"
+)
 
 
 def main():
@@ -107,6 +111,21 @@ def main():
     except FileNotFoundError:
         data = {}
     cfg = data.get(tool, {})
+    if tool == "sacct" and args == ["--helpformat"]:
+        if "helpformat_delay" in cfg:
+            time.sleep(float(cfg["helpformat_delay"]))
+        if "helpformat_stdout" in cfg:
+            sys.stdout.write(cfg["helpformat_stdout"])
+            sys.stdout.flush()
+        elif not (
+            "helpformat_exit_code" in cfg or "helpformat_stderr" in cfg
+        ):
+            sys.stdout.write(SACCT_HELPFORMAT)
+            sys.stdout.flush()
+        if cfg.get("helpformat_stderr"):
+            sys.stderr.write(cfg["helpformat_stderr"])
+            sys.stderr.flush()
+        return int(cfg.get("helpformat_exit_code", 0))
     if cfg.get("ignore_term"):
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
     child_cmd = cfg.get("spawn_child")
@@ -558,6 +577,7 @@ def make_test_only_request(
     argv=None,
     script=TRUSTED_SCRIPT,
     constraints=None,
+    settings=None,
     renderer_revision=RENDERER_REVISION,
     plan_digest=PLAN_DIGEST,
     request_id="test-1",
@@ -572,6 +592,11 @@ def make_test_only_request(
         "sbatch_script": base64.b64encode(script).decode("ascii"),
         "constraints": dict(
             TEST_CONSTRAINTS if constraints is None else constraints
+        ),
+        "settings": dict(
+            {"COMPUTEMCP_SRUN_ARGS": ""}
+            if settings is None
+            else settings
         ),
     }
 
@@ -699,8 +724,13 @@ def test_helper_version_capabilities_and_help():
     assert payload["test_only_estimate"] is True
     assert payload["job_artifacts_v1"] is True
     assert payload["data_source_create_v1"] is True
-    assert payload["parser_version"] == "computemcp-slurm-ops-parser-v5"
+    assert payload["placement_overrides_v1"] is True
+    assert payload["test_only_placement_verify_v1"] is True
+    assert payload["parser_version"] == "computemcp-slurm-ops-parser-v8"
+    assert "nodes" in payload["inspect_kinds"]
+    assert payload["parser_versions"]["nodes"] == "nodes-delimited-v1"
     assert payload["parser_versions"]["squeue"] == "squeue-delimited-v4"
+    assert payload["parser_versions"]["sacct"] == "sacct-delimited-v4"
     assert payload["parser_versions"]["sacct_binding"] == "sacct-binding-v4"
     assert payload["parser_versions"]["squeue_binding"] == "squeue-binding-v4"
     assert "EXEC" not in payload["operations"]
@@ -953,23 +983,35 @@ def test_inspect_partitions_uses_fixed_sinfo_template_and_clean_env(
     assert scheduler.invocations("sbatch") == []
 
 
-def test_inspect_discover_partitions_reserves_cost_two_and_dedups_exact_rows(
+def test_inspect_discover_partitions_reserves_cost_two_and_keeps_overlaps(
     scheduler,
 ):
-    scheduler.set_behavior(
-        "sinfo", stdout=SINFO_OUTPUT + "gpu-node1|gpu-long*|up|01:00:00|2|idle|96|256000|gpu:a100:4|gpu,volta\n"
-    )
+    scheduler.set_behavior("sinfo", stdout=SINFO_OUTPUT)
     _proc, result = scheduler.call(
         inspect_request("discover_partitions", {"partition": "gpu-long"})
     )
     assert result["status"] == "ok", result
     assert result["remote_cost"] == 2
-    # Identical duplicate (partition, node) rows collapse; overlapping
-    # partitions remain distinct rows.
+    # Overlapping partitions remain distinct rows.
     assert len(result["records"]) == 3
     assert scheduler.invocations("scontrol") == []
     assert scheduler.invocations("sbatch") == []
     assert scheduler.invocations("scancel") == []
+
+
+def test_inspect_discover_partitions_rejects_identical_duplicate_rows(
+    scheduler,
+):
+    duplicate = "gpu-node1|gpu-long*|up|01:00:00|2|idle|96|256000|gpu:a100:4|gpu,volta\n"
+    scheduler.set_behavior(
+        "sinfo", stdout=SINFO_OUTPUT + duplicate
+    )
+    _proc, result = scheduler.call(
+        inspect_request("discover_partitions", {"partition": "gpu-long"})
+    )
+    assert result["status"] == "inconclusive", result
+    assert result["code"] == "parser_error"
+    assert result["records"] == []
 
 
 def test_inspect_filtered_partition_excludes_decoy_rows_client_side(
@@ -1202,10 +1244,12 @@ SQUEUE_OUTPUT = (
 SACCT_OUTPUT = (
     "12345|COMPLETED|gpu-long|proj|{user}|00:10:00|0:0|"
     "2026-12-17T12:00:00|2026-12-17T12:10:00|2026-12-17T11:59:00|"
-    "computemcp-3f780462ba7cf120cccb|tok-abc123|testcluster\n"
+    "computemcp-3f780462ba7cf120cccb|tok-abc123|testcluster|"
+    "gpu[01-02]|0|0:0|None\n"
     "12345|CANCELLED by 1000|gpu-long|proj|other-user|00:01:00|0:15|"
     "2026-12-17T12:00:00|2026-12-17T12:01:00|2026-12-17T11:59:00|"
-    "computemcp-3f780462ba7cf120cccb|tok-abc123|testcluster\n"
+    "computemcp-3f780462ba7cf120cccb|tok-abc123|testcluster|"
+    "gpu03|1|0:15|(Cancelled by admin)\n"
 )
 
 SACCTMGR_OUTPUT = (
@@ -1324,7 +1368,7 @@ def test_inspect_accounting_requires_binding_and_filters_own_user(
     )
     assert result["status"] == "ok", result
     assert result["remote_cost"] == 1
-    assert result["parser_version"] == "sacct-delimited-v3"
+    assert result["parser_version"] == "sacct-delimited-v4"
     rows = result["records"]
     assert len(rows) == 1
     assert rows[0]["scheduler_id"] == "12345"
@@ -1338,7 +1382,29 @@ def test_inspect_accounting_requires_binding_and_filters_own_user(
     assert rows[0]["end"] == "2026-12-17T12:10:00Z"
     assert rows[0]["job_name"] == "computemcp-3f780462ba7cf120cccb"
     assert rows[0]["cluster"] == "testcluster"
-    invocation = scheduler.invocations("sacct")[0]
+    assert rows[0]["node_list"] == "gpu[01-02]"
+    assert rows[0]["timed_out"] is False
+    assert rows[0]["derived_exit_code"] == "0:0"
+    assert rows[0]["reason"] is None
+    assert result["sacct_field_variant"] == "timed_out"
+    sacct_calls = scheduler.invocations("sacct")
+    assert [call["argv"] for call in sacct_calls] == [
+        ["--helpformat"],
+        [
+            "-X",
+            "-n",
+            "-P",
+            "-j",
+            "12345",
+            "-u",
+            USER,
+            "--format=JobID,State,Partition,Account,User,Elapsed,ExitCode,"
+            "Start,End,Submit,JobName,Comment,Cluster,NodeList,TimedOut,"
+            "DerivedExitCode,Reason",
+            "--local",
+        ],
+    ]
+    invocation = sacct_calls[-1]
     assert invocation["argv"] == [
         "-X",
         "-n",
@@ -1348,7 +1414,8 @@ def test_inspect_accounting_requires_binding_and_filters_own_user(
         "-u",
         USER,
         "--format=JobID,State,Partition,Account,User,Elapsed,ExitCode,"
-        "Start,End,Submit,JobName,Comment,Cluster",
+        "Start,End,Submit,JobName,Comment,Cluster,NodeList,TimedOut,"
+        "DerivedExitCode,Reason",
         "--local",
     ]
     assert invocation["env"] == _clean_env_expected(scheduler.bin_dir)
@@ -1361,7 +1428,8 @@ def test_inspect_accounting_cluster_filter_scopes_sacct_and_filters_rows(
     row = (
         "12345|COMPLETED|gpu-long|proj|{user}|00:10:00|0:0|"
         "2026-12-17T12:00:00|2026-12-17T12:10:00|2026-12-17T11:59:00|"
-        "computemcp-3f780462ba7cf120cccb|tok-abc123|{cluster}\n"
+        "computemcp-3f780462ba7cf120cccb|tok-abc123|{cluster}|"
+        "node1|0||\n"
     )
     scheduler.set_behavior(
         "sacct",
@@ -1382,7 +1450,7 @@ def test_inspect_accounting_cluster_filter_scopes_sacct_and_filters_rows(
     assert result["status"] == "ok", result
     assert len(result["records"]) == 1
     assert result["records"][0]["cluster"] == "testcluster"
-    invocation = scheduler.invocations("sacct")[0]
+    invocation = scheduler.invocations("sacct")[-1]
     assert invocation["argv"][-1] == "--clusters=testcluster"
     assert "--local" not in invocation["argv"]
     assert "Cluster" in " ".join(invocation["argv"])
@@ -1394,12 +1462,13 @@ def test_accounting_helper_ignores_unrelated_and_fails_on_managed_array_rows(
     plain = (
         "12345|COMPLETED|gpu-long|proj|{user}|00:10:00|0:0|"
         "2026-12-17T12:00:00|2026-12-17T12:10:00|2026-12-17T11:59:00|"
-        "computemcp-3f780462ba7cf120cccb|tok-abc123|testcluster"
+        "computemcp-3f780462ba7cf120cccb|tok-abc123|testcluster|"
+        "node1|0|0:0|None"
     ).format(user=USER)
     unrelated_array = (
         "99999_[1-9]|COMPLETED|gpu-long|proj|{user}|00:10:00|0:0|"
         "2026-12-17T12:00:00|2026-12-17T12:10:00|2026-12-17T11:59:00|"
-        "unrelated-step|cmcp-other|testcluster"
+        "unrelated-step|cmcp-other|testcluster|node9|0||"
     ).format(user=USER)
     scheduler.set_behavior(
         "sacct",
@@ -1417,12 +1486,14 @@ def test_accounting_helper_ignores_unrelated_and_fails_on_managed_array_rows(
         (
             "12345_[1-9]|COMPLETED|gpu-long|proj|{user}|00:10:00|0:0|"
             "2026-12-17T12:00:00|2026-12-17T12:10:00|"
-            "2026-12-17T11:59:00|other-name|cmcp-other|testcluster"
+            "2026-12-17T11:59:00|other-name|cmcp-other|testcluster|"
+            "node1|0||"
         ).format(user=USER),
         (
             "99999_[1-9]|COMPLETED|gpu-long|proj|{user}|00:10:00|0:0|"
             "2026-12-17T12:00:00|2026-12-17T12:10:00|"
-            "2026-12-17T11:59:00|computemcp-3f780462ba7cf120cccb|cmcp-other|testcluster"
+            "2026-12-17T11:59:00|computemcp-3f780462ba7cf120cccb|cmcp-other|testcluster|"
+            "node1|0||"
         ).format(user=USER),
     ):
         scheduler.reset_log()
@@ -1444,7 +1515,8 @@ def test_accounting_helper_ignores_unrelated_and_fails_on_managed_array_rows(
         (
             "99999_1|COMPLETED|gpu-long|proj|{user}|00:10:00|0:0|"
             "2026-12-17T12:00:00|2026-12-17T12:10:00|"
-            "2026-12-17T11:59:00|unrelated-step|tok-abc123|testcluster"
+            "2026-12-17T11:59:00|unrelated-step|tok-abc123|testcluster|"
+            "node1|0||"
         ).format(user=USER),
         managed_job_id="job-1",
         protected_scheduler_id="12345",
@@ -1455,7 +1527,7 @@ def test_accounting_helper_ignores_unrelated_and_fails_on_managed_array_rows(
                 "99999_1|COMPLETED|gpu-long|proj|{user}|00:10:00|0:0|"
                 "2026-12-17T12:00:00|2026-12-17T12:10:00|"
                 "2026-12-17T11:59:00|computemcp-3f780462ba7cf120cccb|"
-                "tok-abc123|testcluster"
+                "tok-abc123|testcluster|node1|0||"
             ).format(user=USER),
             managed_job_id="job-1",
             protected_scheduler_id="12345",
@@ -1467,12 +1539,12 @@ def test_accounting_and_binding_skip_pipe_in_unrelated_job_rows(scheduler):
     canonical = (
         "12345|COMPLETED|gpu-long|proj|{user}|00:10:00|0:0|"
         "2026-12-17T12:00:00|2026-12-17T12:10:00|2026-12-17T11:59:00|"
-        "{name}|tok-abc123|testcluster"
+        "{name}|tok-abc123|testcluster|node1|0|0:0|None"
     ).format(user=USER, name=BINDING_JOB_NAME)
     unrelated_pipe = (
         "99999|COMPLETED|gpu-long|proj|{user}|00:10:00|0:0|"
         "2026-12-17T12:00:00|2026-12-17T12:10:00|2026-12-17T11:59:00|"
-        "manual|job|manual-comment|testcluster"
+        "manual|job|manual-comment|testcluster|node2|0||"
     ).format(user=USER)
     rows = module.parse_sacct_rows(
         unrelated_pipe + "\n" + canonical,
@@ -1537,6 +1609,464 @@ def test_accounting_and_binding_skip_pipe_in_unrelated_job_rows(scheduler):
     assert result["status"] == "inconclusive", result
     assert result["code"] == "parser_error"
     assert result["records"] == []
+
+
+def _sacct_row_text(
+    *,
+    variant="timed_out",
+    job_id="12345",
+    state="COMPLETED",
+    partition="gpu-long",
+    account="proj",
+    user=None,
+    elapsed="00:10:00",
+    exit_code="0:0",
+    start="2026-12-17T12:00:00",
+    end="2026-12-17T12:10:00",
+    submit="2026-12-17T11:59:00",
+    job_name="computemcp-3f780462ba7cf120cccb",
+    comment="tok-abc123",
+    cluster="testcluster",
+    node_list="gpu[01-02]",
+    timed_out="0",
+    derived_exit_code="0:0",
+    reason="None",
+):
+    values = [
+        job_id,
+        state,
+        partition,
+        account,
+        user or USER,
+        elapsed,
+        exit_code,
+        start,
+        end,
+        submit,
+        job_name,
+        comment,
+        cluster,
+        node_list,
+        derived_exit_code,
+        reason,
+    ]
+    if variant == "timed_out":
+        values.insert(14, timed_out)
+    elif variant != "base":
+        raise AssertionError("unknown variant")
+    return "|".join(values)
+
+
+def _sacct_helpformat(timed_out=True):
+    fields = [
+        "JobID",
+        "State",
+        "Partition",
+        "Account",
+        "User",
+        "Elapsed",
+        "ExitCode",
+        "Start",
+        "End",
+        "Submit",
+        "JobName",
+        "Comment",
+        "Cluster",
+        "NodeList",
+        "DerivedExitCode",
+        "Reason",
+    ]
+    if timed_out:
+        fields.insert(14, "TimedOut")
+    return " ".join(fields) + "\n"
+
+
+def _nodelist_of_bytes(total, groups=32):
+    base = total - (groups - 1)
+    length, extra = divmod(base, groups)
+    names = []
+    for index in range(groups):
+        prefix = "n%02d" % index
+        name_length = length + (1 if index < extra else 0)
+        assert name_length >= len(prefix)
+        names.append(prefix + "0" * (name_length - len(prefix)))
+    value = ",".join(names)
+    assert len(value.encode("utf-8")) == total
+    return value
+
+
+def test_sacct_row_requires_selected_variant_field_count_and_projects_fields():
+    module = _load_helper_module()
+    assert module.SACCT_PARSER == "sacct-delimited-v4"
+    assert module.PARSER_VERSIONS["sacct"] == "sacct-delimited-v4"
+    assert module.SACCT_FORMAT_TIMED_OUT.endswith(
+        "NodeList,TimedOut,DerivedExitCode,Reason"
+    )
+    assert module.SACCT_FORMAT_BASE.endswith(
+        "NodeList,DerivedExitCode,Reason"
+    )
+    assert "TimedOut" not in module.SACCT_FORMAT_BASE
+
+    line = _sacct_row_text(
+        variant="timed_out",
+        state="NODE_FAIL",
+        exit_code="1:15",
+        node_list="gpu[01-02,06]",
+        timed_out="1",
+        derived_exit_code="1:15",
+        reason="NodeFailure",
+    )
+    assert len(line.split("|")) == 17
+    row = module._parse_sacct_row(
+        line,
+        variant="timed_out",
+        managed_job_id="job-1",
+        protected_scheduler_id="12345",
+    )
+    assert row["node_list"] == "gpu[01-02,06]"
+    assert row["timed_out"] is True
+    assert row["derived_exit_code"] == "1:15"
+    assert row["reason"] == "NodeFailure"
+    assert row["comment"] == "tok-abc123"
+
+    empty = module._parse_sacct_row(
+        _sacct_row_text(
+            variant="timed_out",
+            node_list="",
+            timed_out="",
+            derived_exit_code="",
+            reason="",
+        ),
+        variant="timed_out",
+    )
+    assert empty["node_list"] is None
+    assert empty["timed_out"] is None
+    assert empty["derived_exit_code"] is None
+    assert empty["reason"] is None
+
+    base_line = _sacct_row_text(
+        variant="base",
+        state="NODE_FAIL",
+        node_list="gpu[01-02,06]",
+        derived_exit_code="1:15",
+        reason="NodeFailure",
+    )
+    assert len(base_line.split("|")) == 16
+    base_row = module._parse_sacct_row(
+        base_line,
+        variant="base",
+        managed_job_id="job-1",
+        protected_scheduler_id="12345",
+    )
+    assert base_row["node_list"] == "gpu[01-02,06]"
+    assert "timed_out" not in base_row
+    assert base_row["derived_exit_code"] == "1:15"
+    assert base_row["reason"] == "NodeFailure"
+
+    # The old 13-field row and an extra-delimiter 18-field row both fail;
+    # managed rows fail closed instead of being skipped.  Each selected variant
+    # accepts only its own field count for the process.
+    old_row = "|".join(_sacct_row_text().split("|")[:13])
+    with pytest.raises(module.ParserError, match="13 fields"):
+        module._parse_sacct_row(old_row, variant="timed_out")
+    extra_row = _sacct_row_text(reason="bad|reason")
+    with pytest.raises(module.ParserError, match="18 fields"):
+        module._parse_sacct_row(extra_row, variant="timed_out")
+    with pytest.raises(module.ParserError, match="16 fields"):
+        module._parse_sacct_row(base_line, variant="timed_out")
+    with pytest.raises(module.ParserError, match="17 fields"):
+        module._parse_sacct_row(line, variant="base")
+    with pytest.raises(module.ParserError, match="managed sacct row malformed"):
+        module.parse_sacct_rows(
+            old_row,
+            variant="timed_out",
+            managed_job_id="job-1",
+            protected_scheduler_id="12345",
+        )
+    with pytest.raises(module.ParserError, match="no valid sacct rows"):
+        module.parse_sacct_rows(
+            "99999|COMPLETED|gpu-long|proj|%s|00:10:00|0:0|Unknown|Unknown|"
+            "Unknown|other|tok|testcluster" % USER,
+            variant="timed_out",
+        )
+    assert "NodeList,TimedOut,DerivedExitCode,Reason" in module.SACCT_FORMAT
+
+
+def test_sacct_field_variant_probe_caches_and_fails_closed_on_bad_output():
+    module = _load_helper_module()
+    module._SACCT_PROBE_CACHE = None
+    module._SACCT_ACTIVE_VARIANT = module.SACCT_VARIANT_TIMED_OUT
+    calls = []
+
+    def fake_run(executable, args, **kwargs):
+        calls.append((executable, list(args), kwargs))
+        return module.CommandOutcome(
+            "ok",
+            "",
+            0,
+            _sacct_helpformat(timed_out=False).encode("utf-8"),
+            stderr=b"",
+        )
+
+    module.run_fixed_command = fake_run
+    assert module._resolve_sacct_field_variant(5) == module.SACCT_VARIANT_BASE
+    assert module._resolve_sacct_field_variant(5) == module.SACCT_VARIANT_BASE
+    assert len(calls) == 1
+    assert calls[0][0] == "sacct"
+    assert calls[0][1] == ["--helpformat"]
+    assert module._SACCT_ACTIVE_VARIANT == module.SACCT_VARIANT_BASE
+    base_row = module.parse_sacct_rows(
+        _sacct_row_text(variant="base"),
+        managed_job_id="job-1",
+        protected_scheduler_id="12345",
+    )
+    assert len(base_row) == 1
+    assert "timed_out" not in base_row[0]
+    with pytest.raises(
+        module.ParserError, match="managed sacct row malformed"
+    ):
+        module.parse_sacct_rows(
+            _sacct_row_text(variant="timed_out"),
+            managed_job_id="job-1",
+            protected_scheduler_id="12345",
+        )
+
+    module = _load_helper_module()
+    module._SACCT_PROBE_CACHE = None
+    failure_calls = []
+
+    def failing_run(executable, args, **kwargs):
+        failure_calls.append(list(args))
+        return module.CommandOutcome(
+            "ok", "", 1, b"", stderr=b"sacct: error: Invalid field\n"
+        )
+
+    module.run_fixed_command = failing_run
+    for _ in range(2):
+        with pytest.raises(module._SacctFieldProbeError) as excinfo:
+            module._resolve_sacct_field_variant(5)
+        assert excinfo.value.code == "accounting_unavailable"
+    assert failure_calls == [["--helpformat"]]
+
+    module = _load_helper_module()
+    module._SACCT_PROBE_CACHE = None
+
+    def malformed_run(executable, args, **kwargs):
+        return module.CommandOutcome(
+            "ok", "", 0, b"JobID State\n", stderr=b""
+        )
+
+    module.run_fixed_command = malformed_run
+    with pytest.raises(module._SacctFieldProbeError) as excinfo:
+        module._resolve_sacct_field_variant(5)
+    assert excinfo.value.code == "accounting_unavailable"
+
+
+def test_accounting_selects_base_variant_when_sacct_lacks_timedout(scheduler):
+    base_row = _sacct_row_text(
+        variant="base",
+        state="NODE_FAIL",
+        exit_code="1:15",
+        node_list="gpu[01-02,06]",
+        derived_exit_code="1:15",
+        reason="NodeFailure",
+    )
+    scheduler.set_behavior(
+        "sacct",
+        helpformat_stdout=_sacct_helpformat(timed_out=False),
+        helpformat_exit_code=0,
+        stdout=base_row + "\n",
+        exit_code=0,
+    )
+    request = inspect_request(
+        "accounting",
+        {"managed_job_id": "job-1", "scheduler_id": "12345"},
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "ok", result
+    assert result["parser_version"] == "sacct-delimited-v4"
+    assert result["sacct_field_variant"] == "base"
+    row = result["records"][0]
+    assert row["node_list"] == "gpu[01-02,06]"
+    assert "timed_out" not in row
+    assert row["derived_exit_code"] == "1:15"
+    assert row["reason"] == "NodeFailure"
+    calls = scheduler.invocations("sacct")
+    assert calls[0]["argv"] == ["--helpformat"]
+    assert calls[1]["argv"][-2] == (
+        "--format=JobID,State,Partition,Account,User,Elapsed,ExitCode,"
+        "Start,End,Submit,JobName,Comment,Cluster,NodeList,"
+        "DerivedExitCode,Reason"
+    )
+    assert "TimedOut" not in calls[1]["argv"][-2]
+    assert calls[1]["argv"][-1] == "--local"
+
+    # A 17-field row under the selected 16-field variant fails closed.
+    scheduler.set_behavior(
+        "sacct",
+        helpformat_stdout=_sacct_helpformat(timed_out=False),
+        helpformat_exit_code=0,
+        stdout=_sacct_row_text(variant="timed_out") + "\n",
+        exit_code=0,
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "inconclusive", result
+    assert result["code"] == "parser_error"
+    assert result["records"] == []
+
+    # Base variant still enforces the bounded NodeList and strict fields.
+    scheduler.set_behavior(
+        "sacct",
+        helpformat_stdout=_sacct_helpformat(timed_out=False),
+        helpformat_exit_code=0,
+        stdout=(
+            _sacct_row_text(variant="base", node_list="gpu[1-257]") + "\n"
+        ),
+        exit_code=0,
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "inconclusive", result
+    assert result["code"] == "parser_error"
+    scheduler.set_behavior(
+        "sacct",
+        helpformat_stdout=_sacct_helpformat(timed_out=False),
+        helpformat_exit_code=0,
+        stdout=(
+            _sacct_row_text(variant="base", derived_exit_code="bad") + "\n"
+        ),
+        exit_code=0,
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "inconclusive", result
+    assert result["code"] == "parser_error"
+
+
+def test_accounting_timedout_variant_rejects_16_field_rows_and_strict_values(
+    scheduler,
+):
+    request = inspect_request(
+        "accounting",
+        {"managed_job_id": "job-1", "scheduler_id": "12345"},
+    )
+    scheduler.set_behavior(
+        "sacct",
+        helpformat_stdout=_sacct_helpformat(timed_out=True),
+        helpformat_exit_code=0,
+        stdout=_sacct_row_text(variant="base") + "\n",
+        exit_code=0,
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "inconclusive", result
+    assert result["code"] == "parser_error"
+    assert result["records"] == []
+
+    scheduler.set_behavior(
+        "sacct",
+        helpformat_stdout=_sacct_helpformat(timed_out=True),
+        helpformat_exit_code=0,
+        stdout=_sacct_row_text(timed_out="2") + "\n",
+        exit_code=0,
+    )
+    _proc, result = scheduler.call(request)
+    assert result["status"] == "inconclusive", result
+    assert result["code"] == "parser_error"
+
+
+@pytest.mark.parametrize(
+    "behavior",
+    [
+        {"helpformat_exit_code": 1, "helpformat_stderr": "sacct: error\n"},
+        {"helpformat_exit_code": 0, "helpformat_stdout": ""},
+        {"helpformat_exit_code": 0, "helpformat_stdout": "JobID State\n"},
+    ],
+)
+def test_accounting_probe_failure_fails_closed_without_query(
+    scheduler, behavior
+):
+    scheduler.set_behavior("sacct", stdout="", exit_code=0, **behavior)
+    _proc, result = scheduler.call(
+        inspect_request(
+            "accounting",
+            {"managed_job_id": "job-1", "scheduler_id": "12345"},
+        )
+    )
+    assert result["status"] == "unavailable", result
+    assert result["code"] == "accounting_unavailable"
+    assert result["records"] == []
+    calls = scheduler.invocations("sacct")
+    assert len(calls) == 1
+    assert calls[0]["argv"] == ["--helpformat"]
+
+
+def test_sacct_field_rules_reject_invalid_and_overlong_values_without_truncation():
+    module = _load_helper_module()
+    for token in ("", "(null)", "none", "n/a", "None"):
+        row = module._parse_sacct_row(
+            _sacct_row_text(node_list=token, reason="None")
+        )
+        assert row["node_list"] is None
+        assert row["reason"] is None
+    exact_512 = _nodelist_of_bytes(512)
+    exact_513 = _nodelist_of_bytes(513)
+    assert (
+        module._parse_sacct_row(
+            _sacct_row_text(node_list=exact_512)
+        )["node_list"]
+        == exact_512
+    )
+    with pytest.raises(module.ParserError, match="too long"):
+        module._parse_sacct_row(_sacct_row_text(node_list=exact_513))
+    with pytest.raises(module.ParserError, match="too long"):
+        module._parse_sacct_row(_sacct_row_text(node_list=",".join(["n"] * 300)))
+    with pytest.raises(module.ParserError, match="expands to too many nodes"):
+        module._parse_sacct_row(_sacct_row_text(node_list="gpu[1-257]"))
+    assert (
+        module._parse_sacct_row(
+            _sacct_row_text(node_list="gpu[1-256]")
+        )["node_list"]
+        == "gpu[1-256]"
+    )
+    with pytest.raises(module.ParserError, match="expands to too many nodes"):
+        module._parse_sacct_row(
+            _sacct_row_text(node_list="rack[1-2]node[1-200]")
+        )
+    assert (
+        module._parse_sacct_row(
+            _sacct_row_text(node_list="rack[1-2]node[1-128]")
+        )["node_list"]
+        == "rack[1-2]node[1-128]"
+    )
+
+    for bad in ("2", "true", "yes", "(null)", "none", "0.0"):
+        with pytest.raises(module.ParserError, match="timed out"):
+            module._parse_sacct_row(_sacct_row_text(timed_out=bad))
+    for bad in ("1", "1:", "12345:0", "a:b", "1:2:3", "(null)"):
+        with pytest.raises(module.ParserError, match="derived exit code"):
+            module._parse_sacct_row(
+                _sacct_row_text(derived_exit_code=bad)
+            )
+    for good in ("0:0", "127:137", "1234:5678"):
+        assert (
+            module._parse_sacct_row(
+                _sacct_row_text(derived_exit_code=good)
+            )["derived_exit_code"]
+            == good
+        )
+
+    with pytest.raises(module.ParserError, match="reason too long"):
+        module._parse_sacct_row(_sacct_row_text(reason="r" * 129))
+    for bad_reason in (
+        "\x1b[31mred",
+        "\u202erev",
+        "line\tbreak",
+        "bad\x7fcontrol",
+        "bad reason!",
+    ):
+        with pytest.raises(module.ParserError):
+            module._parse_sacct_row(_sacct_row_text(reason=bad_reason))
+    assert module._parse_sacct_row(
+        _sacct_row_text(reason="(NodeFailure)")
+    )["reason"] == "NodeFailure"
 
 
 def test_inspect_jobs_diagnose_partitions_and_associations_thread_cluster_filter(
@@ -3785,7 +4315,8 @@ def test_accounting_emits_explicit_utc_iso_submit_identity_and_unknown_modes(
     canonical_row = (
         "12345|COMPLETED|gpu-long|proj|{user}|00:10:00|0:0|"
         "2026-12-17T12:00:00-05:00|2026-12-17T12:10:00.123456Z|"
-        "2026-12-17T11:59:00|computemcp-3f780462ba7cf120cccb|tok-abc123|testcluster\n"
+        "2026-12-17T11:59:00|computemcp-3f780462ba7cf120cccb|tok-abc123|testcluster|"
+        "gpu[01-02]|0|0:0|None\n"
     ).format(user=USER)
     scheduler.set_behavior("sacct", stdout=canonical_row, exit_code=0)
     _proc, result = scheduler.call(
@@ -3795,13 +4326,13 @@ def test_accounting_emits_explicit_utc_iso_submit_identity_and_unknown_modes(
         )
     )
     assert result["status"] == "ok", result
-    assert result["parser_version"] == "sacct-delimited-v3"
+    assert result["parser_version"] == "sacct-delimited-v4"
     row = result["records"][0]
     assert row["start"] == "2026-12-17T17:00:00Z"
     assert row["end"] == "2026-12-17T12:10:00.123456Z"
     assert row["submit"] == "2026-12-17T11:59:00Z"
     assert row["job_name"] == "computemcp-3f780462ba7cf120cccb"
-    invocation = scheduler.invocations("sacct")[0]
+    invocation = scheduler.invocations("sacct")[-1]
     assert invocation["env"] == _clean_env_expected(scheduler.bin_dir)
     assert invocation["env"]["TZ"] == "UTC"
 
@@ -3810,7 +4341,7 @@ def test_accounting_emits_explicit_utc_iso_submit_identity_and_unknown_modes(
     cancelled = (
         "12346|CANCELLED by 1000|gpu-debug|proj|{user}|00:01:00|0:15|"
         "Unknown|not-a-time|2026-12-17T11:59:00.5|computemcp-eba17a01097a2a7b6840|"
-        "tok-def456|testcluster\n"
+        "tok-def456|testcluster|node7|1||(Cancelled before start)\n"
     ).format(user=USER)
     scheduler.set_behavior("sacct", stdout=cancelled, exit_code=0)
     _proc, result = scheduler.call(
@@ -3834,10 +4365,12 @@ def test_accounting_emits_explicit_utc_iso_submit_identity_and_unknown_modes(
     reused = (
         "12347|COMPLETED|gpu-long|proj|{user}|00:10:00|0:0|"
         "2026-12-17T12:00:00|2026-12-17T12:10:00|2026-12-17T11:59:00|"
-        "computemcp-9db1918cd367818e74d0|tok-aaa|testcluster\n"
+        "computemcp-9db1918cd367818e74d0|tok-aaa|testcluster|"
+        "node1|0|0:0|None\n"
         "12347|COMPLETED|gpu-long|proj|{user}|00:10:00|0:0|"
         "2026-12-17T13:00:00|2026-12-17T13:10:00|2026-12-17T12:59:00|"
-        "computemcp-e64b0f3416a83f09fc38|tok-bbb|testcluster\n"
+        "computemcp-e64b0f3416a83f09fc38|tok-bbb|testcluster|"
+        "node2|0|0:1|\n"
     ).format(user=USER)
     scheduler.set_behavior("sacct", stdout=reused, exit_code=0)
     _proc, result = scheduler.call(
@@ -3904,7 +4437,7 @@ def test_inspect_accounting_active_row_null_end_binding(scheduler):
     running_row = (
         "12348|RUNNING|gpu-long|proj|{user}|00:05:00|0:0|"
         "2026-12-17T12:00:00|Unknown|2026-12-17T11:59:00|"
-        "computemcp-3f780462ba7cf120cccb||testcluster\n"
+        "computemcp-3f780462ba7cf120cccb||testcluster|node1|0||\n"
     ).format(user=USER)
     scheduler.set_behavior("sacct", stdout=running_row, exit_code=0)
     _proc, result = scheduler.call(
@@ -3914,7 +4447,7 @@ def test_inspect_accounting_active_row_null_end_binding(scheduler):
         )
     )
     assert result["status"] == "ok", result
-    assert result["parser_version"] == "sacct-delimited-v3"
+    assert result["parser_version"] == "sacct-delimited-v4"
     row = result["records"][0]
     assert row["scheduler_id"] == "12348"
     assert row["state"] == "RUNNING"
@@ -3925,7 +4458,7 @@ def test_inspect_accounting_active_row_null_end_binding(scheduler):
     assert row["submit"] == "2026-12-17T11:59:00Z"
     assert row["job_name"] == "computemcp-3f780462ba7cf120cccb"
     assert row["comment"] == ""
-    invocation = scheduler.invocations("sacct")[0]
+    invocation = scheduler.invocations("sacct")[-1]
     assert invocation["argv"] == [
         "-X",
         "-n",
@@ -3935,7 +4468,8 @@ def test_inspect_accounting_active_row_null_end_binding(scheduler):
         "-u",
         USER,
         "--format=JobID,State,Partition,Account,User,Elapsed,ExitCode,"
-        "Start,End,Submit,JobName,Comment,Cluster",
+        "Start,End,Submit,JobName,Comment,Cluster,NodeList,TimedOut,"
+        "DerivedExitCode,Reason",
         "--local",
     ]
     assert invocation["env"] == _clean_env_expected(scheduler.bin_dir)
@@ -3944,7 +4478,7 @@ def test_inspect_accounting_active_row_null_end_binding(scheduler):
     pending_row = (
         "12349|PENDING|gpu-long|proj|{user}|00:00:00|0:0|"
         "Unknown|Unknown|2026-12-17T11:59:00|"
-        "computemcp-eba17a01097a2a7b6840||cluster-rosi\n"
+        "computemcp-eba17a01097a2a7b6840||cluster-rosi|(null)|0||n/a\n"
     ).format(user=USER)
     scheduler.reset_log()
     scheduler.set_behavior("sacct", stdout=pending_row, exit_code=0)
@@ -4600,16 +5134,19 @@ def test_bundle_manifest_matches_helper_capabilities_and_files():
     assert payload["inspect_kinds"] == manifest["inspect_kinds"]
     assert payload["parser_version"] == manifest["parser_version"]
     assert payload["parser_versions"] == manifest["parser_versions"]
-    assert manifest["bundle_revision"] == 5
+    assert manifest["bundle_revision"] == 8
     assert manifest["job_artifacts_v1"] is True
     assert manifest["data_source_create_v1"] is True
+    assert manifest["test_only_placement_verify_v1"] is True
     assert manifest["remote_costs"]["OBSERVE"] == 1
+    assert manifest["remote_costs"]["nodes"] == 1
     assert manifest["remote_costs"]["DATA_CREATE_SOURCE"] == 0
     assert payload["job_name_binding_v1"] == manifest["job_name_binding_v1"]
     assert payload["stdout_stderr_separated"] == manifest["stdout_stderr_separated"]
     assert payload["test_only_estimate"] == manifest["test_only_estimate"]
     assert payload["job_artifacts_v1"] == manifest["job_artifacts_v1"]
     assert payload["data_source_create_v1"] == manifest["data_source_create_v1"]
+    assert payload["test_only_placement_verify_v1"] == manifest["test_only_placement_verify_v1"]
 
 
 def test_bundle_loader_includes_helper_and_manifest_with_required_files():
@@ -4788,7 +5325,8 @@ def test_heterogeneous_plus_job_id_rows_fail_closed_for_protected_id(
     sacct_row = (
         "12345+0|COMPLETED|gpu-long|proj|{user}|00:10:00|0:0|"
         "2026-12-17T12:00:00|2026-12-17T12:10:00|"
-        "2026-12-17T11:59:00|unrelated-name|tok-abc123|testcluster"
+        "2026-12-17T11:59:00|unrelated-name|tok-abc123|testcluster|"
+        "node1|0||"
     ).format(user=USER)
     scheduler.set_behavior("sacct", stdout=sacct_row + "\n", exit_code=0)
     _proc, result = scheduler.call(
@@ -4997,6 +5535,143 @@ def test_sinfo_allocated_plus_row_isolation_and_partition_node_counts(
         module.parse_sinfo_rows(
             valid + "n1|gpu|up|01:00:00|1|mixed|96|256000||\n"
         )
+
+
+NODES_OUTPUT = (
+    "gpu-node1|gpu-long*|up|idle|None|96|256000|gpu:a100:4|gpu,volta\n"
+    "gpu-node2|gpu-long|up|mixed+drain|(Incorrect node config)|96|256000|(null)|\n"
+    "gpu-node3|gpu-long|up|down*|n/a|96|256000||\n"
+)
+
+
+def test_inspect_nodes_uses_scoped_fixed_sinfo_and_projects_reason(scheduler):
+    scheduler.set_behavior("sinfo", stdout=NODES_OUTPUT)
+    _proc, result = scheduler.call(
+        inspect_request("nodes", {"partition": "gpu-long", "queue": "short"})
+    )
+    assert result["status"] == "ok", result
+    assert result["code"] == "ok"
+    assert result["remote_cost"] == 1
+    assert result["parser_version"] == "nodes-delimited-v1"
+    assert result.get("warnings", []) == []
+    rows = result["records"]
+    assert [row["node"] for row in rows] == [
+        "gpu-node1",
+        "gpu-node2",
+        "gpu-node3",
+    ]
+    assert set(rows[0]) == {
+        "partition",
+        "node",
+        "state",
+        "state_flags",
+        "unavailable",
+        "reason",
+        "cpus",
+        "memory_mib",
+        "gres",
+        "gpus",
+        "gpu_count",
+        "features",
+        "partition_state",
+        "partition_unavailable",
+    }
+    assert rows[0]["partition"] == "gpu-long"
+    assert rows[0]["state"] == "idle"
+    assert rows[0]["reason"] is None
+    assert rows[0]["cpus"] == 96
+    assert rows[0]["memory_mib"] == 256000
+    assert rows[0]["gpu_count"] == 4
+    assert rows[0]["gpus"] == [{"type": "a100", "count": 4}]
+    assert rows[0]["features"] == ["gpu", "volta"]
+    assert rows[1]["state"] == "mixed"
+    assert "drain" in rows[1]["state_flags"]
+    assert rows[1]["unavailable"] is True
+    assert rows[1]["reason"] == "Incorrect node config"
+    assert rows[1]["gres"] == ""
+    assert rows[2]["state"] == "down"
+    assert "not_responding" in rows[2]["state_flags"]
+    assert rows[2]["reason"] is None
+    invocation = scheduler.invocations("sinfo")[-1]
+    assert invocation["argv"] == [
+        "-h",
+        "-N",
+        "-p",
+        "gpu-long",
+        "-o",
+        "%N|%P|%a|%T|%E|%c|%m|%G|%f",
+    ]
+    assert "-a" not in invocation["argv"]
+
+    # Helper-side queue scope requires the resolved physical partition.
+    _proc, result = scheduler.call(inspect_request("nodes", {}))
+    assert result["status"] == "rejected", result
+    assert result["code"] == "missing_required_filter"
+
+
+def test_inspect_nodes_fails_closed_on_malformed_and_wrong_field_count(
+    scheduler,
+):
+    valid = "n1|gpu-long|up|idle|None|96|256000||gpu\n"
+    cases = (
+        valid + "broken-row\n",
+        valid + "n2|gpu-long|up|idle|Bad|pipe|reason|96|256000||gpu\n",
+        valid + "n2|gpu-long|up|idle|too|few|fields\n",
+        valid + "n2|gpu-long|up|idle|control\x07reason|96|256000||gpu\n",
+        valid + "n1|gpu-long|up|mixed|None|96|256000||gpu\n",
+        valid + valid,
+        valid + "n2|gpu-long|up|idle|tab\treason|96|256000||gpu\n",
+        valid + "n2|gpu-long|up|idle|bidi\u202ereason|96|256000||gpu\n",
+    )
+    for stdout in cases:
+        scheduler.set_behavior("sinfo", stdout=stdout)
+        _proc, result = scheduler.call(
+            inspect_request("nodes", {"partition": "gpu-long"})
+        )
+        assert result["status"] == "inconclusive", (stdout, result)
+        assert result["code"] == "parser_error"
+        assert result["records"] == []
+        assert not result.get("warnings")
+
+
+def test_inspect_nodes_reason_rule_null_normalization_and_bounds():
+    module = _load_helper_module()
+    for token in ("", "  ", "none", "None", "(null)", "n/a", " N/A "):
+        assert module._normalize_reason(token) is None
+        row = module.parse_nodes_rows(
+            "n1|gpu|up|idle|%s|8|1000||\n" % token
+        )[0]
+        assert row["reason"] is None
+    for token in ("Resources", "(Incorrect node config)"):
+        row = module.parse_nodes_rows(
+            "n1|gpu|up|idle|%s|8|1000||\n" % token
+        )[0]
+        assert row["reason"] == token.strip("()")
+    accepted = module.parse_nodes_rows(
+        "n1|gpu|up|idle|%s|8|1000||\n" % ("R" * 128)
+    )[0]
+    assert accepted["reason"] == "R" * 128
+    bad_reasons = [
+        "R" * 129,
+        "bad;reason",
+        "bad|reason",
+        "bad\treason",
+        "bad\nreason",
+        "bad\x00reason",
+        "bad\x85reason",
+        "bad\u009breason",
+        "bad\u202ereason",
+        "bad\u200breason",
+        "bad\u2028reason",
+        "bad\u2029reason",
+    ]
+    for reason in bad_reasons:
+        with pytest.raises(module.ParserError):
+            module.parse_nodes_rows(
+                "n1|gpu|up|idle|%s|8|1000||\n" % reason
+            )
+        with pytest.raises(module.ParserError):
+            module._normalize_reason(reason)
 
 
 def test_inspect_own_associations_normalizes_blank_unlimited_max_nodes(
@@ -5909,7 +6584,7 @@ def test_job_name_token_format_length_and_gateway_helper_parity():
     module = _load_helper_module()
     assert module.SQUEUE_BINDING_PARSER == "squeue-binding-v4"
     assert module.SACCT_BINDING_PARSER == "sacct-binding-v4"
-    assert module.PARSER_VERSION == "computemcp-slurm-ops-parser-v5"
+    assert module.PARSER_VERSION == "computemcp-slurm-ops-parser-v8"
     assert module.RENDERER_REVISION == "computemcp-slurm-renderer-v3"
     assert module.SQUEUE_BINDING_FORMAT == "%i\x1f%T\x1f%P\x1f%j\x1f%u"
     assert module.SACCT_BINDING_FORMAT == (
@@ -6796,11 +7471,12 @@ def test_job_artifacts_manifest_and_capabilities_contract():
         "DATA_ACTIVATE",
         "DATA_CREATE_SOURCE",
     ]
-    assert caps["parser_version"] == "computemcp-slurm-ops-parser-v5"
+    assert caps["parser_version"] == "computemcp-slurm-ops-parser-v8"
     manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
-    assert manifest["bundle_revision"] == 5
+    assert manifest["bundle_revision"] == 8
     assert manifest["job_artifacts_v1"] is True
     assert manifest["data_source_create_v1"] is True
+    assert manifest["test_only_placement_verify_v1"] is True
     assert manifest["operations"] == caps["operations"]
     assert manifest["remote_costs"]["OBSERVE"] == 1
     assert manifest["parser_versions"] == caps["parser_versions"]
@@ -9410,9 +10086,85 @@ def test_placement_helper_full_dispatch_and_srun_rejection(scheduler):
             ),
             "constraint_mismatch",
         ),
+        # TEST_ONLY rejects the same srun placement leak as submit.
+        (
+            make_test_only_request(
+                argv=test_argv,
+                constraints=constraints,
+                settings={
+                    "COMPUTEMCP_SRUN_ARGS": (
+                        "--ntasks-per-node=1\n--exclude=gv003"
+                    )
+                },
+            ),
+            "forbidden_option",
+        ),
+        (
+            make_test_only_request(
+                argv=test_argv,
+                constraints=constraints,
+                settings={
+                    "COMPUTEMCP_SRUN_ARGS": (
+                        "--ntasks-per-node=1\n--nodelist=gv001"
+                    )
+                },
+            ),
+            "forbidden_option",
+        ),
+        (
+            make_test_only_request(
+                argv=test_argv,
+                constraints=constraints,
+                settings={
+                    "COMPUTEMCP_SRUN_ARGS": (
+                        "--ntasks-per-node=1\n--constraint=gpu&v100"
+                    )
+                },
+            ),
+            "constraint_mismatch",
+        ),
+        (
+            make_test_only_request(
+                argv=test_argv,
+                constraints=constraints,
+                settings={
+                    "COMPUTEMCP_SRUN_ARGS": "--ntasks-per-node=1",
+                    "COMPUTEMCP_SBATCH_ARGS": "--nodes=1",
+                },
+            ),
+            "invalid_settings",
+        ),
+        (
+            make_test_only_request(
+                argv=test_argv,
+                constraints=constraints,
+                settings={
+                    "COMPUTEMCP_SRUN_ARGS": (
+                        "--ntasks-per-node=1\n" + "a" * 32768
+                    )
+                },
+            ),
+            "request_too_large",
+        ),
     ]
     for request, expected_code in bad_cases:
         scheduler.reset_log()
+        _proc, result = scheduler.call(request)
+        assert result["status"] == "rejected", (request, result)
+        assert result["code"] == expected_code, (request, result)
+        assert scheduler.invocations("sbatch") == []
+
+    # Old-gateway TEST_ONLY shape (missing, empty or null settings carrier) is
+    # rejected before any sbatch argv runs.
+    for mutate, expected_code in (
+        (lambda r: r.pop("settings"), "missing_field"),
+        (lambda r: r.__setitem__("settings", {}), "invalid_settings"),
+        (lambda r: r.__setitem__("settings", ""), "invalid_settings"),
+        (lambda r: r.__setitem__("settings", None), "invalid_settings"),
+    ):
+        scheduler.reset_log()
+        request = make_test_only_request(argv=test_argv, constraints=constraints)
+        mutate(request)
         _proc, result = scheduler.call(request)
         assert result["status"] == "rejected", (request, result)
         assert result["code"] == expected_code, (request, result)
@@ -9557,4 +10309,65 @@ def test_operator_srun_constraint_helper_full_dispatch_and_leak_rejection(schedu
         _proc, result = scheduler.call(request)
         assert result["status"] == "rejected", (request, result)
         assert result["code"] == expected_code, (request, result)
+        assert scheduler.invocations("sbatch") == []
+
+
+    # TEST_ONLY verifies the operator srun constraint and rejects the same
+    # leaked srun constraint as submit.
+    test_argv = TEST_ONLY_ARGV[:-1] + [
+        "--constraint=gpu",
+        "--test-only",
+    ]
+    test_constraints = {
+        **TEST_CONSTRAINTS,
+        "constraint": "gpu",
+        "srun_constraint": "gpu",
+    }
+    scheduler.reset_log()
+    scheduler.set_behavior("sbatch", stdout="12347;testcluster\n", exit_code=0)
+    _proc, result = scheduler.call(
+        make_test_only_request(
+            argv=test_argv,
+            constraints=test_constraints,
+            settings={
+                "COMPUTEMCP_SRUN_ARGS": (
+                    "--ntasks-per-node=1\n--constraint=gpu"
+                )
+            },
+        )
+    )
+    assert result["status"] == "ok", result
+    assert len(scheduler.invocations("sbatch")) == 1
+    for settings, expected_code in (
+        (
+            {
+                "COMPUTEMCP_SRUN_ARGS": (
+                    "--ntasks-per-node=1\n--constraint=v100"
+                )
+            },
+            "constraint_mismatch",
+        ),
+        (
+            {"COMPUTEMCP_SRUN_ARGS": "--ntasks-per-node=1"},
+            "constraint_mismatch",
+        ),
+        (
+            {
+                "COMPUTEMCP_SRUN_ARGS": (
+                    "--ntasks-per-node=1\n--constraint=gpu\n--constraint=gpu"
+                )
+            },
+            "constraint_mismatch",
+        ),
+    ):
+        scheduler.reset_log()
+        _proc, result = scheduler.call(
+            make_test_only_request(
+                argv=test_argv,
+                constraints=test_constraints,
+                settings=settings,
+            )
+        )
+        assert result["status"] == "rejected", (settings, result)
+        assert result["code"] == expected_code, (settings, result)
         assert scheduler.invocations("sbatch") == []

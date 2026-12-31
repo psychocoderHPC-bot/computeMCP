@@ -819,6 +819,7 @@ def _node_row(partition_name, partition_cfg, node):
             else node.get("threads_per_core")
         ),
         "%r": node.get("reason") or "",
+        "%E": node.get("reason") or "",
         "%e": (
             ""
             if node.get("alloc_memory_mib") is None
@@ -912,6 +913,8 @@ def _configured_sinfo_rows(state_dir):
             "G": "%G",
             "FEATURES": "%f",
             "F": "%f",
+            "REASON": "%E",
+            "%E": "%E",
         }
         for item in explicit:
             if not isinstance(item, dict):
@@ -1003,6 +1006,8 @@ def _default_accounting_row(job):
         "Elapsed": "00:00:00",
         "NodeList": job.get("node_list", "fake-node"),
         "ExitCode": "0:0",
+        "TimedOut": job.get("timed_out", "0"),
+        "DerivedExitCode": job.get("derived_exit_code", "0:0"),
         "Reason": job.get("reason", ""),
         "AllocCPUS": (job.get("params") or {}).get("cpus-per-task", "1"),
         "AllocGPUS": (job.get("params") or {}).get("gpus", "0"),
@@ -1867,6 +1872,36 @@ def _cmd_sinfo(state_dir, argv):
 # sacct (accounting history)
 # ---------------------------------------------------------------------------
 
+_SACCT_HELPFORMAT_BASE = (
+    "JobID",
+    "State",
+    "Partition",
+    "Account",
+    "User",
+    "Elapsed",
+    "ExitCode",
+    "Start",
+    "End",
+    "Submit",
+    "JobName",
+    "Comment",
+    "Cluster",
+    "NodeList",
+    "DerivedExitCode",
+    "Reason",
+    "AllocCPUS",
+    "AllocGPUS",
+    "ReqCPUS",
+    "ReqMem",
+    "WorkDir",
+    "EstimatedStart",
+)
+_SACCT_HELPFORMAT_TIMED_OUT = (
+    _SACCT_HELPFORMAT_BASE[:14]
+    + ("TimedOut",)
+    + _SACCT_HELPFORMAT_BASE[14:]
+)
+
 _SACCT_VALUE_OPTS = frozenset(
     {
         "format",
@@ -1939,6 +1974,8 @@ def _sacct_field(row, name):
         "elapsed": "Elapsed",
         "nodelist": "NodeList",
         "exitcode": "ExitCode",
+        "timedout": "TimedOut",
+        "derivedexitcode": "DerivedExitCode",
         "reason": "Reason",
         "alloccpus": "AllocCPUS",
         "allocgpus": "AllocGPUS",
@@ -2017,6 +2054,8 @@ def _sacct_json(rows, timestamp_mode="utc"):
             "nodes": _sacct_field(row, "NodeList"),
             "node_list": _sacct_field(row, "NodeList"),
             "exit_code": _sacct_field(row, "ExitCode"),
+            "timed_out": _sacct_field(row, "TimedOut"),
+            "derived_exit_code": _sacct_field(row, "DerivedExitCode"),
             "submit": _sacct_time_value(
                 _sacct_field(row, "Submit"), timestamp_mode
             ),
@@ -2145,6 +2184,26 @@ def _cmd_sacct(state_dir, argv):
         args, _SACCT_VALUE_OPTS, _SACCT_SHORT_VALUE
     )
     config = _config_for(state_dir)
+    timed_out_supported = bool(
+        config.get("sacct_timed_out_supported", True)
+    )
+    if _as_bool(_last(options, "helpformat", False)):
+        fields = (
+            _SACCT_HELPFORMAT_TIMED_OUT
+            if timed_out_supported
+            else _SACCT_HELPFORMAT_BASE
+        )
+        sys.stdout.write(" ".join(fields) + "\n")
+        _append_log(
+            state_dir,
+            "sacct",
+            argv,
+            result="ok",
+            exit_code=0,
+            helpformat=True,
+            timed_out_supported=timed_out_supported,
+        )
+        return 0
     accounting_mode = str(config.get("accounting_mode", "ok") or "ok")
     mode = accounting_mode
     if mode == "unavailable":
@@ -2191,6 +2250,24 @@ def _cmd_sacct(state_dir, argv):
     if timestamp_mode not in ("utc", "zoneless"):
         timestamp_mode = "utc"
     fmt = _last(options, "format") or _last(options, "output")
+    if fmt and not timed_out_supported:
+        requested_fields = [
+            part.strip() for part in str(fmt).split(",") if part.strip()
+        ]
+        if any(field.lower() == "timedout" for field in requested_fields):
+            sys.stderr.write(
+                'sacct: error: Invalid field requested: "TimedOut"\n'
+            )
+            _append_log(
+                state_dir,
+                "sacct",
+                argv,
+                result="rejected",
+                exit_code=1,
+                accounting_mode=mode,
+                field_error="TimedOut",
+            )
+            return 1
     delimiter = _last(options, "delimiter")
     if delimiter is None:
         delimiter = "|" if (parsable or parsable2) else " "
