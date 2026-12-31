@@ -29,8 +29,10 @@ computeMCP_status(target="hal")
    `connected` and `remaining_jobs` (null means unknown). Default full
    discovery can supply details for all targets.
 2. Check state, route, rights and runtime before acting. Stop on suspended
-   targets. Report missing targets, errors and safe correlation IDs rather
-   than guessing names or bypassing the gateway.
+   targets: status stays readable while exec and jobs are refused; an
+   operator resumes one with `computeMCP-gatewayctl target-enable TARGET`.
+   Report missing targets, errors and safe correlation IDs rather than
+   guessing names or bypassing the gateway.
 3. Choose the execution context:
    - **Direct target:** omit `job_id`. Paths and commands normally refer to
      the remote container. With `native_access = true` they run **unsandboxed**
@@ -105,8 +107,9 @@ computeMCP_session_read(session_id="s1", wait=30, clean=True)
 ```
 
 - End commands with a newline. Reads drain the buffer; save output.
-  `max_bytes=0` drains complete UTF-8. `clean=True` adds per-chunk `text` to
-  raw `data`; prompts and echo can remain.
+  `max_bytes=0` drains complete UTF-8; a non-zero `max_bytes` never splits a
+  multibyte UTF-8 character (incomplete trailing bytes stay buffered).
+  `clean=True` adds per-chunk `text` to raw `data`; prompts and echo can remain.
 - Repeat reads until completion. Output, close, command completion
   **or timeout** can wake a read. `wait` limits the read, not the command.
   With shell integration, wait for `running=false` and check the foreground
@@ -135,8 +138,14 @@ computeMCP_file_upload(target="hal", local_path="/tmp/run.sh", remote_path="/wor
 computeMCP_file_download(target="myTargetHost", remote_path="/work/results.dat", local_path="/tmp/results.dat")
 ```
 
-- Stable tree: `file_upload_tar` streams one archive; extraction is not atomic,
-  so inspect partial results.
+- Downloaded destinations: never delete, unlink or overwrite an existing local
+  destination without the user's consent; ask for a different path instead.
+- Stable tree: `file_upload_tar` takes a local directory (not a prebuilt
+  `.tar.gz`), rejects symlinks, special files (devices/FIFOs/sockets) and
+  setuid/setgid/sticky modes before transfer, and streams one archive;
+  extraction is not atomic, so inspect partial results. Hand-extracting an
+  arbitrary tarball through exec can recreate symlinks and special modes, so
+  it is not a substitute.
 - Incremental tree: `file_upload_tree` creates directories, overwrites by
   default, and is already recursive (**no `recursive` argument**).
   `include`/`exclude` are **lists** of fnmatch glob strings on the path
@@ -168,8 +177,10 @@ computeMCP_file_download(target="myTargetHost", remote_path="/work/results.dat",
 
 Read `slurm_capabilities` in status. Use granted queue aliases and
 `queue_environments` only. Check `environment_support`, `runnable`,
-`can_submit` and `can_test`. Discovery stubs are
-not runnable; a test grant is not a submission grant. Hidden/absent names
+`can_submit` and `can_test`. Discovery stubs are not runnable: preview and
+start are refused, a stub has no environment (passing one is rejected), and
+a stub test is the TEST_ONLY check on that non-runnable discovery queue; a
+test grant is not a submission grant. Hidden/absent names
 can both return `not_found`. Omit queue or environment only for a permitted
 default; there is no fallback to another partition or environment. Aliases
 are rejected for raw inspection; `accounting` and `diagnose` take the managed
@@ -179,23 +190,34 @@ computeMCP `job_id`, not `slurm_job_id`.
   `HH:MM:SS` or `D-H[:M[:S]]`), not a number; it must resolve to whole minutes.
   Typed `overrides`: `nodes`/`cpus-per-node` positive ints and
   `gpus-per-node` a non-negative int; `mem-per-node` a positive whole-MiB int
-  or memory string; `mode` in {gpu-proportional, cpu-proportional, full,
-  exclusive}. Never pass raw scheduler options, batch scripts, account, QoS,
+  or memory string `<number><unit>` with K/M/G/T and optional `i`/`B` (e.g.
+  `378000M`), which must resolve exactly to whole MiB without rounding; `mode`
+  in {gpu-proportional, cpu-proportional, full, exclusive}. Never pass raw scheduler options, batch scripts, account, QoS,
   partition or arbitrary parameters as overrides.
 - Placement keys `constraint`, `exclude`, `nodelist` go **inside the same
   `overrides` object** as resource keys, for private preview/start and
   `job_test` only (not shared jobs, preset aliases, drafts or stub tests).
-  `constraint` is a Slurm feature expression; `exclude`/`nodelist` are bounded
-  hostlists; values are <=512 bytes and constraint depth <=16. Require
-  `placement_overrides_v1`; TEST_ONLY also needs
+  `constraint` is a boolean feature expression over literal atoms with `&`,
+  `|` and parentheses (no `!`/`~`, wildcards, counts, brackets, commas or
+  whitespace; depth <=16). `exclude`/`nodelist` accept comma-separated
+  hostnames and bracketed numeric ranges with optional `:stride` (e.g.
+  `gv[006-007]`, `gv[00-08:2]`); special tokens, wildcards and duplicates are
+  rejected, and `exclude` cannot combine with `nodelist`. Values are <=512
+  bytes (also <=64 hostlist groups, 64 range items, 256 expanded nodes) and
+  an explicit `mode` on a named queue must match that queue's configured mode.
+  Require `placement_overrides_v1`; TEST_ONLY also needs
   `test_only_placement_verify_v1`. Example:
   `overrides={"nodes":2,"gpus-per-node":4,"constraint":"nvlink","exclude":"bad01"}`.
 - Use a granted **locked preset** alias as `target` for private preview/start,
-  not as a `preset` argument. Omit locked fields. Data requests, listings and
-  resolution also use authorized aliases. Use explicit matching job IDs.
-  No shared jobs, inspection, tests, drafts or route control via aliases.
-  Report `preset_locked` with its path or `preset_quota_exceeded`; never
-  switch to the physical target to bypass a rejection.
+  not as a `preset` argument. Omit locked fields: an omitted locked field is
+  silently filled with the preset's pinned value; only a supplied conflicting
+  value raises `preset_locked`. Report the locked path and pinned value, never
+  retry a different value on another target, and do not start unless the user
+  accepts the pinned settings. Data requests, listings and resolution also use
+  authorized aliases. Use explicit matching job IDs. No shared jobs,
+  inspection, tests, drafts or route control via aliases. Report
+  `preset_quota_exceeded`; never switch to the physical target to bypass a
+  rejection.
 - Check preview charges, nested `queue_limits`, pool and client budgets.
   `environment-limits` span queues. Presets cannot override caps
   (`plan_invalid`). `quota_available: false` or `state_corrupt` means unavailable,
@@ -217,7 +239,10 @@ use that path. Otherwise, before preparing a job:
    native directory with the user and check `computeMCP_data_requests` for
    pending duplicates. Listing, resolving and requesting do not probe storage.
    Request only the needed directory with a specific reason; use `ro` for
-   inputs, `rw` only for writes.
+   inputs, `rw` only for writes. A request for a protected path is still
+   created as pending; rejection happens at operator approval
+   (`data_source_protected` for protected source roots, `mount_path_conflict`
+   for a conflicting mount such as `/tmp`).
 
 ```python
 computeMCP_data_list(target="rosi")
@@ -309,7 +334,9 @@ than preventing external writers.
   a managed creation differing from the pinned plan returns
   `shared_profile_conflict`, and the gateway never replaces the shared job.
   If any eligible non-admin shared-use client lacks a compatible grant,
-  activation fails closed. computeMCP has no tool to request
+  preview or start fails closed with 409 `shared_data_access_conflict` (or
+  `shared_profile_conflict` against an active shared job). computeMCP has no
+  tool to request
   `shared-use`/`shared-create` grants, so report needed grants to the
   operator. exec and connect never create a shared job.
 
@@ -520,7 +547,7 @@ outputs use the job artifact tools instead.
 | `computeMCP_file_upload(target, local_path, remote_path, append?, parents?, recursive?, job_id?)` | Stream one file, replacing by default; `append=True` appends, `parents=True` creates parents. For directories use `recursive=True` without append; existing files found by precheck appear in `failed`. |
 | `computeMCP_file_upload_tar(target, local_path, remote_path, parents?, job_id?)` | Stream a stable directory in one request. `parents` defaults true. Symlinks, special files and unsafe modes are rejected before upload; failed extraction can leave partial contents. |
 | `computeMCP_file_upload_tree(target, local_path, remote_path, overwrite?, skip_existing?, parents?, max_files?, include?, exclude?, job_id?)` | Recursive upload (no `recursive` flag). `overwrite` default true, `skip_existing` default false, `parents` accepted but unused, `max_files` default 0 (no limit); `include`/`exclude` are **lists** of fnmatch glob strings relative to `local_path`, e.g. `include=["*.py"], exclude=["build/*"]` (`*` crosses `/`); directory symlinks are skipped, symlinked files upload their target. Check `failed`. |
-| `computeMCP_file_download(target, remote_path, local_path, recursive?, job_id?)` | Stream a file to disk, replacing on success. A symlink or existing directory destination is refused; a failed download leaves the destination untouched. For a tree use `recursive=True` (needs a live endpoint) and check `downloaded` and `failed`; a foreign or unknown job ID returns the same HTTP 404 (surfaced as `http_404`). |
+| `computeMCP_file_download(target, remote_path, local_path, recursive?, job_id?)` | Stream a file to disk, replacing on success. A symlink or existing directory destination is refused; a failed download leaves the destination untouched; never delete, unlink or overwrite an existing local destination without user consent (ask for another path). For a tree use `recursive=True` (needs a live endpoint) and check `downloaded` and `failed`; a foreign or unknown job ID returns the same HTTP 404 (surfaced as `http_404`). |
 | `computeMCP_file_mkdir(target, path, job_id?)` | Create the directory and missing parents. An existing destination is an error. |
 | `computeMCP_file_rename(target, source, destination, job_id?)` | Move or rename a remote path on the same endpoint. Supply both remote paths. |
 | `computeMCP_file_chmod(target, path, mode, job_id?)` | Set permissions with an octal string such as `"755"`, not a decimal number. |

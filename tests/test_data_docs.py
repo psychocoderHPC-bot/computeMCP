@@ -867,7 +867,11 @@ def test_skill_inlines_closed_schema_literals_bounds_and_safe_handle_rules() -> 
     import typing
 
     from compute_mcp.config import SESSION_CWD_MAX_BYTES
-    from compute_mcp.placement import PLACEMENT_OVERRIDE_KEYS
+    from compute_mcp.placement import (
+        MAX_PLACEMENT_HOSTLIST_GROUPS,
+        MAX_PLACEMENT_HOSTLIST_NODES,
+        PLACEMENT_OVERRIDE_KEYS,
+    )
 
     def literal_values(model: type[Any], field: str) -> list[str]:
         node: object = model.model_fields[field].annotation
@@ -1022,3 +1026,10 @@ def test_skill_inlines_closed_schema_literals_bounds_and_safe_handle_rules() -> 
     assert "1–1000" in tool_row("computeMCP_session_resize")
     assert "default 160×50" in tool_row("computeMCP_session_create")
     assert "`encoding` is `utf-8` (default)" in tool_row("computeMCP_file_write")
+
+    placement_section = lower[
+        lower.index("placement keys") : lower.index("use a granted **locked preset**")
+    ]
+    assert f"<={MAX_PLACEMENT_HOSTLIST_GROUPS} hostlist groups" in placement_section
+    assert f"{MAX_PLACEMENT_HOSTLIST_NODES} expanded nodes" in placement_section
+    assert "`exclude` cannot combine with `nodelist`" in placement_section
