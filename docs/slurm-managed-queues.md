@@ -393,8 +393,10 @@ cache-seconds = 30
 accounting-lookback-seconds = 86400
 ```
 
-`fields` is a non-empty subset of `partition-limits`, `node-shapes`,
-`gpu-types` and `own-associations`; `own-associations` gates the
+`fields` is a subset of `partition-limits`, `node-shapes`, `gpu-types` and
+`own-associations`; an empty or omitted list loads and disables discovery,
+while `computeMCP-gateway --bootstrap`/`--add-target --minimal` require a
+non-empty list. `own-associations` gates the
 `own_associations` operation and also requires a client `associations = true`
 queue grant. Inspect operations are bounded by timeout/output/cache settings;
 `cache-seconds = 0` disables caching. `timeout-seconds` (default 10) must be an
@@ -1463,7 +1465,8 @@ Managed submission uses one frozen per-job binding for the whole lifecycle:
   settings, never runs `prepare`, and never allocates.
 - `ATTACH` and `DETACH` are additive fixed operations in helper protocol 1 and
   in the mux v3 capability set (`INSPECT`, `TEST_ONLY`, `SUBMIT`, `OBSERVE`,
-  `CANCEL`, `ATTACH`, `DETACH`), available over direct and `MaxSessions=1` mux
+  `CANCEL`, `ATTACH`, `DETACH`, `DATA_PROBE`, `DATA_ACTIVATE`,
+  `DATA_CREATE_SOURCE`), available over direct and `MaxSessions=1` mux
   without a second session or login. The mux honors a validated integer
   `timeout_s` for every typed operation that carries it, not only INSPECT:
   managed lifecycle requests, including `OBSERVE` and `CANCEL` whose
@@ -1571,11 +1574,14 @@ Managed submission uses one frozen per-job binding for the whole lifecycle:
   before scheduler I/O, then apply only if the revision/identity still match;
   a stale `PENDING`/`RUNNING` reply never reverts `STOPPING`, terminal state is
   absorbing (with the two constrained late-acknowledgement reopenings below),
-  and only definitive terminal evidence leaves `STOPPING`. `stop`
-  re-reads durable state through the CAS/guard immediately before `scancel` and
-  again after the cancel await; if the record became terminal or its scheduler
-  id, identity internal state or generation changed, it sends no `scancel`, returns
-  the latest durable terminal state and releases quota idempotently. Durable
+  and only definitive terminal evidence leaves `STOPPING`. `stop` re-reads
+  durable state through the CAS/guard immediately before `scancel` and again
+  after the cancel await. Only a terminal transition or a changed
+  `(job_id, correlation_token, generation)` identity suppresses `scancel`: the
+  terminal branch returns the latest terminal state and releases quota
+  idempotently, while an identity change returns the current durable state and
+  marks quota. A newly tracked or changed scheduler id is tracked as an
+  unresolved id and cancelled. Durable
   store locks are published atomically (temporary file, fsync, guarded atomic
   link; hard-link-less filesystems use a guard-held absence check plus atomic
   rename so no torn or empty lock is published). A persistent exclusive flock
@@ -1823,6 +1829,19 @@ The additive request fields are available on private managed
   The path is identical across CPU and GPU queues of the same target, so one
   queue can write a simulation output and another queue can analyse it without
   copying. Existing TOML schema keys and grants are unchanged.
+
+In a managed headless job, a wrapper script uploaded into the mounted workspace
+(for example `computeMCP_file_upload(target, local_path="/tmp/run.sh",
+remote_path="/computemcp/workspace/run.sh")`) can set `PATH`, export variables
+and `cd`; invoke it with
+`command=["/bin/bash", "/computemcp/workspace/run.sh"]`. The script is user
+content: the gateway validates the request fields (`command`, `env`, `cwd`),
+not the script body; the script cannot select mounts or provide central
+validation, and `workspace` and `data_handles` stay explicit per job because
+mount selection is gateway authorization. No server-side client profile is
+needed: a reusable local profile or request fragment kept in your home
+directory stays client-side, and validated central defaults in the target
+configuration remain optional.
 
 Slurm writes a headless job's stdout and stderr to protected per-job files
 `<storage-root>/<target>/state/jobs/<job_id>/slurm-<slurm_job_id>.out` and
@@ -2442,7 +2461,10 @@ probes no filesystem and returns projected mounts with availability
 `unchecked`; shared preview projects caller-specific grant IDs and never
 another client's grant identity. Helper capability is checked at
 submission/startup, not preview. `/shared` never ignores `data_handles`; a
-mismatching reuse or unsafe selection is a conflict. `POST /v1/targets/{target}/slurm` (inspection)
+mismatching reuse or unsafe selection is a conflict. A workspace wrapper
+script cannot select mounts; `workspace` and `data_handles` stay explicit per
+job because mount selection is gateway authorization (see §5.3.2).
+`POST /v1/targets/{target}/slurm` (inspection)
 and `/sbatch-test` (scheduler TEST_ONLY) do not accept data handles; their
 success says nothing about data mounts. Request body examples:
 
@@ -3069,7 +3091,7 @@ per-client explicit attach ledger; jobless operations need prior successful
 selection/attach for the exact deployment. Job views add bounded
 `data_handles` and `data_mounts` metadata (`JobDataMountView`: handle,
 grant_id, native_path, mount_path, access, resource_revision, grant_revision,
-availability, label) and capability discovery advertises `data_mounts_v1`
+availability) and capability discovery advertises `data_mounts_v1`
 where supported. No data route/field is added to `computeMCP-slurm`.
 
 Error mapping for new interfaces:
@@ -3206,9 +3228,10 @@ Pool charging and recovery:
   expose internal correlation state.
   Poll/reconcile apply observations through record revision CAS so a late reply
   cannot revert `STOPPING`, publish a stale endpoint or release after terminal;
-  `stop` rechecks durable state before `scancel` and after the cancel await,
-  skipping the cancel and returning the latest terminal state if the record
-  became terminal or its identity changed. Durable store locks publish
+  `stop` rechecks durable state before `scancel` and after the cancel await; a
+  terminal transition skips the cancel and returns the latest terminal state,
+  and a changed `(job_id, correlation_token, generation)` identity skips the
+  cancel and returns the current durable state. Durable store locks publish
   atomically under a persistent flock guard (guarded atomic link, or guarded
   absence check plus atomic rename when hard links are unavailable); renew and
   release verify token and inode, stale cleanup compares the observed token and
@@ -3421,7 +3444,8 @@ a denied managed request.
   `O_NOFOLLOW|O_DIRECTORY` and recheck with fstat.
 - Mux mode speaks protocol 3 with minimum protocol version 3. VERSION carries
   the typed capability set `INSPECT`, `TEST_ONLY`, `SUBMIT`, `OBSERVE`,
-  `CANCEL`, `ATTACH` and `DETACH`; negotiated capabilities are the
+  `CANCEL`, `ATTACH`, `DETACH`, `DATA_PROBE`, `DATA_ACTIVATE`,
+  `DATA_CREATE_SOURCE`; negotiated capabilities are the
   local/peer intersection. The mux honors a validated integer `timeout_s` for
   every typed operation that carries it (900 s configured default for managed
   lifecycle operations including `OBSERVE` and `CANCEL`; 15 s bounded default
@@ -3444,8 +3468,9 @@ a denied managed request.
   `sacct-binding-v4` and `sbatch-delimited-v1`, declared file list, and additive capability booleans
   `environment_support`, `job_name_binding_v1`, `stdout_stderr_separated`,
   `test_only_estimate`, `build_manifest_v2`, `headless_jobs_v1`,
-  `target_workspace_v1`, `data_mounts_v1`, `job_artifacts_v1` and
-  `data_source_create_v1`). The manifest operation list includes
+  `target_workspace_v1`, `data_mounts_v1`, `job_artifacts_v1`,
+  `data_source_create_v1`, `placement_overrides_v1` and
+  `test_only_placement_verify_v1`). The manifest operation list includes
   `DATA_CREATE_SOURCE` at remote cost 0 for pending-request approval of a
   missing single-level source. Helper
   artifact list/read records use parser versions

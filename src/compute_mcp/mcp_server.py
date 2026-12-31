@@ -2311,7 +2311,8 @@ def build_server(client: GatewayClient) -> MCPServer:
         Returns projected `state`, raw sanitized `reason` code,
         `estimated_start` (may be null), `observed_at`, `unavailable`/`stale`
         flags and a safe `suggestion`. Optional `environment` filters a
-        schema-3/4 job by its queue-local environment; a different or hidden
+        readable managed job record (schema 3/4/5/6/7) by its queue-local
+        environment; a different or hidden
         environment returns the same not-found answer as an absent job. A
         foreign job id and an unknown job id return the identical not-found
         error; this tool never exposes another principal's job or account data
@@ -2589,7 +2590,8 @@ def build_server(client: GatewayClient) -> MCPServer:
     ) -> dict:
         """Read and clear buffered output from a PTY session.
 
-        `max_bytes=0` drains everything currently buffered. `exit_status` is
+        `max_bytes=0` drains all complete UTF-8 currently buffered; an
+        incomplete trailing UTF-8 sequence stays buffered. `exit_status` is
         the PTY shell process exit status and is set only when the whole
         session closes; it is not the exit status of a foreground command.
 

@@ -806,7 +806,7 @@ class StatusRequest(ClosedRequest):
     """Get one target's state, route, clients, sharing, node_info and agent."""
 
     target: TargetName = Field(
-        description="Physical target name or granted preset alias."
+        description="Physical target name only; preset aliases are denied for status inspection (403 operation_denied when granted, 404 otherwise)."
     )
 
 
@@ -1824,7 +1824,7 @@ class JobDiagnoseRequest(ClosedRequest):
     )
     environment: EnvironmentName | None = Field(
         default=None,
-        description="Optional queue-local environment filter for a schema-3/4 job.",
+        description="Optional queue-local environment filter for a readable managed job record (schema 3/4/5/6/7).",
     )
 
 
@@ -1991,7 +1991,7 @@ class SessionReadRequest(ClosedRequest):
     )
     max_bytes: NonNegativeInt = Field(
         default=0,
-        description="Maximum bytes to read; 0 drains all currently buffered output.",
+        description="Maximum bytes to read; 0 drains all complete UTF-8 buffered output (an incomplete trailing UTF-8 sequence stays buffered for the next read).",
     )
     wait: BoundedWait = Field(
         default=0.0,
