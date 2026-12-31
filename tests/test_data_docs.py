@@ -616,6 +616,9 @@ def test_docs_and_skill_include_required_data_safety_warnings() -> None:
             "mutable live directories",
             "ro` prevents writes through that mount rather than preventing external writers",
             "neither deletes the underlying directory",
+            "duplicate handles are **rejected**",
+            "never add a data mount to a running job",
+            "running shared processes may keep mount access until the shared container stops",
             "data_handles",
             "data_source_create_v1",
             "data_create_source",
@@ -856,3 +859,94 @@ def test_docs_do_not_claim_raw_native_slurm_submission_for_shim() -> None:
                     "unsupported",
                 )
             ), f"{path.relative_to(REPO)} claims shim submission support: {line}"
+
+
+def test_skill_inlines_closed_schema_literals_bounds_and_safe_handle_rules() -> None:
+    """SKILL.md states the enums/bounds its examples need instead of deferring."""
+    import types
+    import typing
+
+    from compute_mcp.config import SESSION_CWD_MAX_BYTES
+    from compute_mcp.placement import PLACEMENT_OVERRIDE_KEYS
+
+    def literal_values(model: type[Any], field: str) -> list[str]:
+        node: object = model.model_fields[field].annotation
+        while True:
+            origin = typing.get_origin(node)
+            if origin in (typing.Union, types.UnionType):
+                node = next(
+                    arg for arg in typing.get_args(node) if arg is not type(None)
+                )
+                continue
+            if origin is typing.Annotated:
+                node = typing.get_args(node)[0]
+                continue
+            break
+        assert typing.get_origin(node) is typing.Literal, (model, field)
+        return [str(value) for value in typing.get_args(node)]
+
+    def bounds(model: type[Any], field: str) -> tuple[int, int]:
+        schema = model.model_json_schema()["properties"][field]
+
+        def walk(node: object) -> tuple[int | None, int | None]:
+            if not isinstance(node, dict):
+                return None, None
+            low = node.get("minimum", node.get("ge"))
+            high = node.get("maximum", node.get("le"))
+            if isinstance(low, (int, float)) and isinstance(high, (int, float)):
+                return int(low), int(high)
+            for child in node.values():
+                if isinstance(child, dict):
+                    found = walk(child)
+                    if found != (None, None):
+                        return found
+                elif isinstance(child, list):
+                    for item in child:
+                        found = walk(item)
+                        if found != (None, None):
+                            return found
+            return None, None
+
+        minimum, maximum = walk(schema)
+        assert minimum is not None and maximum is not None, (model, field, schema)
+        return minimum, maximum
+
+    text = SKILL.read_text(encoding="utf-8")
+    lower = re.sub(r"\s+", " ", text.lower())
+
+    for literal in literal_values(mcp_schemas.DataRequestsListRequest, "status"):
+        assert literal in lower, f"skill omits data request status {literal!r}"
+    for model in (mcp_schemas.TestOverrides, mcp_schemas.DraftOverrides):
+        for literal in literal_values(model, "mode"):
+            assert literal in lower, f"skill omits override mode {literal!r}"
+    for literal in literal_values(mcp_schemas.FileWriteRequest, "encoding"):
+        assert literal in lower, f"skill omits file_write encoding {literal!r}"
+    for literal in literal_values(mcp_schemas.PrivateJobStartRequest, "run_mode"):
+        assert literal in lower, f"skill omits run_mode {literal!r}"
+
+    for model, field in (
+        (mcp_schemas.DataRequestsListRequest, "limit"),
+        (mcp_schemas.DataListRequest, "limit"),
+    ):
+        minimum, maximum = bounds(model, field)
+        assert f"{minimum}..{maximum}" in lower, (model, field)
+    artifact_min, artifact_max = bounds(mcp_schemas.JobArtifactsRequest, "limit")
+    assert f"{artifact_min}..{artifact_max}" in lower
+    for model, field in (
+        (mcp_schemas.JobWaitRequest, "timeout"),
+        (mcp_schemas.SessionReadRequest, "wait"),
+    ):
+        _minimum, maximum = bounds(model, field)
+        assert str(maximum) in lower, (model, field)
+    assert str(SESSION_CWD_MAX_BYTES) in lower
+
+    assert "clean_home" in mcp_schemas.PrivateJobStartRequest.model_fields
+    assert "clean_home" in lower and "relative subdirectory" in lower
+    assert re.search(
+        r"duplicate handles.*?rejected.*?not deduplicated", lower
+    ), "skill must state that duplicate data handles are rejected"
+    assert "inside the same `overrides` object" in lower
+    for key in PLACEMENT_OVERRIDE_KEYS:
+        assert key in lower, f"skill omits placement key {key!r}"
+        assert key in mcp_schemas.PreservedOverrides.model_fields, key
+    assert "check the tool schema for types" not in lower
