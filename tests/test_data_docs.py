@@ -393,6 +393,22 @@ def test_data_mcp_registration_matches_closed_models_and_server() -> None:
         assert "\"data_handles\"" in server_source, tool
 
 
+def test_skill_examples_match_registered_request_models() -> None:
+    """Validate literal tool calls in the skill without executing them."""
+    _, models, _ = _server_registration()
+    blocks = _fenced_blocks(SKILL.read_text(encoding="utf-8"), "python")
+    assert blocks
+    for _, body in blocks:
+        for statement in ast.parse(body).body:
+            assert isinstance(statement, ast.Expr)
+            call = statement.value
+            assert isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+            assert not call.args
+            model = getattr(mcp_schemas, models[call.func.id])
+            payload = {kw.arg: ast.literal_eval(kw.value) for kw in call.keywords}
+            model.model_validate(payload)
+
+
 def _skill_tool_table() -> str:
     skill = SKILL.read_text(encoding="utf-8")
     start = skill.index("## 5. Tool reference")
@@ -430,6 +446,8 @@ def test_skill_tool_table_matches_server_registration_and_parameters() -> None:
         f"missing={sorted(tool_names - set(rows))} "
         f"extra={sorted(set(rows) - tool_names)}"
     )
+    for tool, params in rows.items():
+        assert params == function_args[tool], tool
     for tool in DATA_MCP_TOOLS:
         model_fields = _model_fields(request_models[tool])
         assert rows[tool] == model_fields, (
