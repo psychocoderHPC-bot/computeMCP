@@ -148,9 +148,9 @@ queue `cpu` with partition `cpu`, site-default account/QoS, `CPUs=2`,
 `RealMemory=2048`, `cluster_id = "cmcp-live"`, and `default-cpus = 1` so
 one-CPU and two-CPU requests are both valid while three CPUs are rejected by
 the node/queue ceiling. Queue-local `root_mode` is emitted only for Apptainer
-because config v2 rejects that environment field for Docker; Docker inherits
-the target-level `root_mode`. The live config also defines a second managed
-Slurm target `live_direct` on the same route/partition with
+because config v2 rejects that environment field for Docker and Podman; both
+inherit the target-level `root_mode`. The live config also defines a second
+managed Slurm target `live_direct` on the same route/partition with
 `job_transport = "direct"` so the scoped data-mount test proves both direct
 and mux helper transports carry mount metadata and `DATA_PROBE`/`DATA_ACTIVATE`;
 a `late` client that the shared-job test grants `shared-use` by config edit + reload (to test late audience changes), a `live-private`
@@ -368,8 +368,8 @@ ancestors) and first-node container launch scope remain documented limitations.
 
 The live stack is intended for GitHub Actions because it installs system
 packages and starts root daemons with `sudo`. Locally, run the same scripts
-from a disposable Ubuntu 24.04 VM or container with passwordless `sudo`, Docker
-or Apptainer support, and the project installed in editable mode:
+from a disposable Ubuntu 24.04 VM or container with passwordless `sudo`, Docker,
+Podman or Apptainer support, and the project installed in editable mode:
 
 ```bash
 python3 -m pip install -e ".[test]"
@@ -382,7 +382,7 @@ Use `secured` instead of `off` for the pinned host-key mode. For Apptainer,
 substitute `apptainer` and expect the pinned packages to be downloaded and
 SHA-256 verified. `cleanup.sh` stops the gateway, cancels Slurm jobs, stops
 `slurmctld`/`slurmd`/`slurmdbd`/MariaDB/munge/route `sshd`, removes matching
-Docker containers/derived images or Apptainer instances, and deletes
+Docker/Podman containers/derived images or Apptainer instances, and deletes
 `/tmp/cmcp-live-*` state.
 
 Failure modes are fail-visible: provisioning exits non-zero with daemon logs

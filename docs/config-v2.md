@@ -2919,8 +2919,8 @@ Operator-only site validation, separate from repository tests:
   and `ro` accepting readable non-writable directories); files, missing paths,
   nested mountpoints, protected/control paths, noncanonical/symlinked plan
   roots and non-writable `rw` sources rejected; destination protected paths/managed homes/workspace
-  collisions rejected; real Docker/Apptainer read-only enforcement and output
-  persistence with spaces in paths; activation gate denial/expiry/revocation
+  collisions rejected; real Docker/Podman/Apptainer read-only enforcement and
+  output persistence with spaces in paths; activation gate denial/expiry/revocation
   before startup and one-use decision consumption; no automatic runtime source
   creation or remount/restart (only pending-request approval creates a missing
   single-level source via `DATA_CREATE_SOURCE` when the parent exists and is
