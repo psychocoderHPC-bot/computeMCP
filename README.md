@@ -137,9 +137,9 @@ preceding answer excludes them:
    `Environment name`, `Environment image`, `Maximum
    time`, `Default time`, and `Resource pool`. Generated Slurm targets contain
    active sbatch/srun mappings (`gpus-per-node = "gres"` emits `--gres=gpu:N`)
-   and an active safe `slurm.inspect` policy (`partitions`, `jobs`,
-   `accounting`, `diagnose` and the discovery fields including
-   `own-associations`). Queue `provision-env` login/compute hooks override the
+   and active `[slurm.inspect]` fields/timeouts with the default operations
+   emitted commented out (loader default: `partitions`, `jobs`, `accounting`,
+   `diagnose`, `nodes`). Queue `provision-env` login/compute hooks override the
    target bundle `provision-env` lines per stage; an empty stage list falls back
    to the target bundle hooks, so wizard pre-provision lines apply on both login
    and compute nodes.
@@ -170,8 +170,10 @@ same ordered `COMPUTEMCP_SETUP_ANSWERS` file support as the full wizard.
 
 The generated include contains only the tunnel route fields, `[bundle]` with
 `source = "computemcp-container"` and an explicit `deploy-dir`, `[slurm]`
-`resource-pool`, active `[slurm.inspect]` fields/timeouts with the default operations emitted commented out (loader default: `partitions`, `jobs`, `accounting`, `diagnose`, `nodes`), and
-discovery-only stub queues. It emits no container, image, runnable queue,
+`resource-pool`, active `[slurm.inspect]` fields/timeouts with the default
+operations emitted commented out (loader default: `partitions`, `jobs`,
+`accounting`, `diagnose`, `nodes`), and discovery-only stub queues. It emits no
+container, image, runnable queue,
 environment, node, allocation, stage/mapping, default-queue, shared-queue or
 provision-env. A canonical target may omit `[container]` only when every queue
 is a discovery-only stub and `[bundle]` has an explicit `deploy-dir`; runnable
@@ -956,10 +958,10 @@ computeMCP-slurm --target rosi sacct --job-id job-example
   completed non-zero test-only exit as rejected (a signaled/absent return code
   is inconclusive `submit_outcome_uncertain`); CLI test-only text renders
   `estimate_status`. Helper manifest
-  capabilities add `job_name_binding_v1`, `stdout_stderr_separated`,
-  `test_only_estimate`, `build_manifest_v2`, `headless_jobs_v1`,
-  `target_workspace_v1`, `data_mounts_v1`, `job_artifacts_v1`,
-  `data_source_create_v1`, `placement_overrides_v1` and
+  capabilities add `environment_support`, `job_name_binding_v1`,
+  `stdout_stderr_separated`, `test_only_estimate`, `build_manifest_v2`,
+  `headless_jobs_v1`, `target_workspace_v1`, `data_mounts_v1`,
+  `job_artifacts_v1`, `data_source_create_v1`, `placement_overrides_v1` and
   `test_only_placement_verify_v1`; the bundle manifest
   `bundle_revision` is 8 (revision 5 added `placement_overrides_v1` and
   renderer `computemcp-slurm-renderer-v3`; revision 6 added the closed `nodes`
@@ -1327,7 +1329,8 @@ Validation and runtime enforcement:
   processes may retain access until the shared container stops; full removal
   needs explicit operator cancellation. Grants and activation evidence persist
   beneath `<state-root>/data/` with strict schemas, locking, atomic writes,
-  recoverable approval transactions, fail-closed corruption handling for direct loads with corrupt per-record files excluded from scans, bounded
+  recoverable approval transactions, fail-closed corruption handling for
+  direct loads with corrupt per-record files excluded from scans, bounded
   pagination/regex filters and audit records; they survive restart and config
   reload re-evaluates client/target existence. Historical approved
   requests remain separate from active grants.

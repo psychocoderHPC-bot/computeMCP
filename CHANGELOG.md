@@ -214,7 +214,7 @@ semantic versioning.
   `data_access_denied`, `data_not_found`, `data_source_changed` and
   `shared_data_access_conflict`. Retrieval requires a live target route
   (`target-open`), a live helper and deployed capability `job_artifacts_v1`
-  (bundle `bundle_revision` 3, helper protocol 1, mux protocol 3, operations
+  (bundle `bundle_revision` 8, helper protocol 1, mux protocol 3, operations
   unchanged); `job_artifacts_v1` is advertised in helper `--capabilities` and
   the manifest. Upgrade the gateway before the bundle: an old gateway rejects
   the unknown manifest key fail-closed, a new gateway on an old deployed
@@ -338,9 +338,9 @@ semantic versioning.
   `tests/test_data_paths.py`).
 - Staged Pyright static checking with `pyrightconfig.json` enforcing `strict`
   mode over the boundary schema package (`base.py`, `mcp.py`, `gateway.py`,
-  `settings.py`, `responses.py`, `records.py`), `contracts.py`,
-  `validation.py` and their strict boundary tests at Python 3.11/Linux
-  settings. Pyright 1.1.414 is available through the new `typecheck` optional
+  `settings.py`, `responses.py`, `records.py`, `data.py`), `contracts.py`,
+  `validation.py`, `data_paths.py` and their strict boundary tests at Python
+  3.11/Linux settings. Pyright 1.1.414 is available through the new `typecheck` optional
   dependency group for development and CI only. A new `typecheck` CI job on
   Python 3.12 runs `python -m pyright`, and a `boundary-tests` job runs the
   eight boundary test modules on Python 3.11, 3.12 and 3.14. Legacy modules,
@@ -356,8 +356,8 @@ semantic versioning.
   and host-key `off`/`secured` modes provisions a localhost SSH route, real
   single-node CPU-only Slurm (`CPUs=2`, no GRES/GPU), Munge, real MariaDB +
   `slurmdbd` accounting (cluster `cmcp-live`, account `live`, verified with a
-  probe job in `sacct`), real Docker/Apptainer runtimes, a non-Slurm direct
-  target sharing the localhost route with isolated storage/shared home/bundle,
+  probe job in `sacct`), real Docker/Podman/Apptainer runtimes, a non-Slurm
+  direct target sharing the localhost route with isolated storage/shared home/bundle,
   and a real gateway using config v2 with the shipped bundle, mux and relay.
   Protected per-generation container host identities are prebuilt and pinned
   in secured mode for both runtimes (Apptainer Dropbear key; Docker ed25519
@@ -583,7 +583,8 @@ semantic versioning.
   `bundle-manifest.json` (helper protocol 1, renderer revision
   `computemcp-slurm-renderer-v3`, parser contract
   `computemcp-slurm-ops-parser-v8`), typed `INSPECT`, `TEST_ONLY`, `SUBMIT`,
-  `OBSERVE`, `CANCEL`, `ATTACH`, `DETACH` operations over direct helper
+  `OBSERVE`, `CANCEL`, `ATTACH`, `DETACH`, `DATA_PROBE`, `DATA_ACTIVATE`,
+  `DATA_CREATE_SOURCE` operations over direct helper
   invocation or mux protocol version 3. Mux protocol 3 with minimum 3 carries
   the typed operations; older peers fail closed as `unsupported_protocol` with
   no fallback relay. Typed JSON, fixed scheduler templates, clean environment,

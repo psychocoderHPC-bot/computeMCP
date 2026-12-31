@@ -354,7 +354,11 @@ Headless private jobs and workspaces:
 - A wrapper script uploaded into the mounted workspace (for example
   `computeMCP_file_upload(target, local_path="/tmp/run.sh", remote_path="/computemcp/workspace/run.sh")`)
   can set `PATH`, export variables and `cd`; invoke it with
-  `command=["/bin/bash", "/computemcp/workspace/run.sh"]`. The script is user
+  `command=["/bin/bash", "/computemcp/workspace/run.sh"]`. The example requires
+  the job to use `workspace={"scope": "shared", ...}` plus the shared-use
+  grant: the upload targets the shared workspace, while a private-scope
+  headless job mounts `workspaces/agents/<client>` at
+  `/computemcp/workspace` and cannot see the script. The script is user
   content: the gateway validates the request fields (`command`, `env`, `cwd`),
   not the script body; the script cannot select mounts or provide central
   validation, and `workspace` and `data_handles` stay explicit per job because
@@ -1020,8 +1024,8 @@ otherwise `unchecked`). `path` is an optional exact native resource-root
 filter; `limit` is 1..200. A handle is a selection token, not authorization,
 and does not select a queue, environment or extra compute resources. For data
 mounts, gate on `slurm_capabilities.data.mounts` /
-`helper_protocol_capabilities.data_mounts_v1`, not top-level status
-`data.mounts`, which reflects target eligibility only.
+`slurm_capabilities.helper_protocol_capabilities.data_mounts_v1`, not
+top-level status `data.mounts`, which reflects target eligibility only.
 
 Use `computeMCP_data_resolve(target=..., path=..., access="ro"|"rw")` to map a
 user-provided native path under an approved root to a handle and prospective
@@ -1337,7 +1341,9 @@ computeMCP_data_release(grant_id="dgrant_aaaaaaaaaaaaaaaa")
 
 Request IDs match `dreq_[A-Za-z0-9_-]{16,64}` and grant IDs match
 `dgrant_[A-Za-z0-9_-]{16,64}`; the MCP tools reject malformed IDs locally, and
-the CLI forwards them to the gateway (404 `data_not_found`).
+CLI IDs containing characters outside `[A-Za-z0-9_-]` fail locally (exit 2),
+while IDs of only those characters that fail the prefix or length grammar are
+forwarded and return 404 `data_not_found`.
 
 ## 2. Run a command
 
@@ -1477,9 +1483,7 @@ Rules of thumb:
   bootstrap past the 8192-byte command cap (the session falls back to the short
   cwd-preserving login shell).
   Use redirected output plus a marker file or `computeMCP_exec` in that case.
-  `cwd` accepts at most 4096 UTF-8 bytes; a very long or quote-heavy path that
-  would exceed the bounded SSH launch command starts a cwd-preserving login
-  shell without shell integration.
+  `cwd` accepts at most 4096 UTF-8 bytes.
 - Always `computeMCP_session_close` sessions you no longer need.
 - `computeMCP_sessions(target=None)` lists your sessions (optionally per target);
   list/get entries carry the same `running`, `command_exit_status`, and
@@ -1499,8 +1503,8 @@ computeMCP_file_write(target="myTargetHost", path="/work/x.bin", content="<base6
 ```
 
 Inline `file_read`/`file_read_base64` content is capped at 8 MiB
-(`MAX_INLINE_READ`); larger files fail locally and must use `file_download` (or
-HTTP `?encoding=stream`).
+(`MAX_INLINE_READ`); larger files fail with a file-too-large error and must use
+`file_download` (or HTTP `?encoding=stream`).
 
 **Large / binary / artifacts - streamed, nothing in context:**
 
@@ -1527,10 +1531,10 @@ uploads can leave earlier validated safe members in the destination, so clean
 or re-run after a failure. `computeMCP_file_upload_tree`
 mirrors a directory tree incrementally: re-run with `skip_existing=True` to
 send only files still missing remotely, and use `include=["*.cpp", "*.h"]` /
-`exclude=["build/*", "*.o"]` to filter. `computeMCP_file_download(..., recursive=True)`
-mirrors a remote tree to disk. Defaults are overwrite=True, skip_existing=False,
-parents=True and max_files=0 (no limit); overwrite=False refuses existing files
-after a best-effort non-atomic stat pre-check.
+`exclude=["build/*", "*.o"]` to filter. Defaults are overwrite=True,
+skip_existing=False, parents=True and max_files=0 (no limit); overwrite=False
+refuses existing files after a best-effort non-atomic stat pre-check.
+`computeMCP_file_download(..., recursive=True)` mirrors a remote tree to disk.
 
 - For `computeMCP_file_upload`/`computeMCP_file_download`, `local_path` is **in this
   container**, `remote_path` is **in the remote container**. Prefer these for
@@ -1880,8 +1884,8 @@ computeMCP_exec(
   inspection operations and typed overrides. Never send raw scheduler options,
   scripts, account/QoS/partition authority or free-form parameters. For data
   mounts, gate on `slurm_capabilities.data.mounts` /
-  `helper_protocol_capabilities.data_mounts_v1`, not top-level status
-  `data.mounts`, which reflects target eligibility only.
+  `slurm_capabilities.helper_protocol_capabilities.data_mounts_v1`, not
+  top-level status `data.mounts`, which reflects target eligibility only.
 - On config v2 targets, read `queue_environments` and `environment_support`;
   use only permitted `environment` names and fail closed on missing capability
   or `unsupported`. Respect `shared-use`/`shared-create`, stub/test-only scope,
