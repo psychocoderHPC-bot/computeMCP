@@ -403,8 +403,8 @@ versioned schemas, exclusive file locking, atomic replacement and a
 recoverable approval transaction journal. Corrupt identities, transaction journal, activation files, cursor key and
 directly-addressed request/resource/grant records fail closed with
 `state_corrupt` (503); corrupt individual request/resource/grant files are
-excluded from list/scan results and never grant access, and targeted selection
-returns `data_not_found`; client identity generations revoke
+excluded from list/scan results and never grant access, and scan-based
+job/handle selection returns `data_not_found`; client identity generations revoke
 grants on client removal so recreating a client name does not resurrect old
 grants, while token rotation keeps them.
 
@@ -481,7 +481,7 @@ computeMCP-gatewayctl data-requests --status approved \
 computeMCP-gatewayctl data-grants --target jupiter --for-client picongpu-agent
 ```
 
-Request IDs match `dreq_[A-Za-z0-9_-]{16,64}` and grant IDs match `dgrant_[A-Za-z0-9_-]{16,64}`; the MCP tools reject malformed IDs locally, and the CLI forwards them to the gateway (404 `data_not_found`).
+Request IDs match `dreq_[A-Za-z0-9_-]{16,64}` and grant IDs match `dgrant_[A-Za-z0-9_-]{16,64}`; the MCP tools reject malformed IDs locally, and the CLI rejects IDs containing characters outside `[A-Za-z0-9_-]` locally with `invalid_request` (exit 2) and forwards length-malformed format-valid IDs to the gateway (404 `data_not_found`).
 
 Command rules:
 
@@ -534,7 +534,7 @@ Command rules:
 - `data-grant TARGET` requires `--for-client`, `--path` and exactly one of
   `--read-only`/`--read-write` (no request exists to inherit), plus optional
   `--mount-at`, `--label`, `--reason`. `TARGET` is normally a physical target; an
-  administrator may pass a granted preset alias, which resolves to its physical
+  administrator may pass a configured preset alias, which resolves to its physical
   target, and the gateway enforces admin policy. Identical active grants return the same
   record; changing mode within the same destination is an audited grant
   revision that does not change mounts frozen into running jobs.
@@ -582,6 +582,12 @@ Revocation and release behavior:
   missing source closed with
   `data_capability_missing`/unsupported capability, and keeps legacy logs and
   existing-source approvals working.
+
+Top-level target status `data.{supported,request,mounts,job_kinds,max_handles}`
+reports target eligibility (multijob and policy-enabled) offline and is not
+helper-negotiated; `slurm_capabilities.data.mounts` and
+`helper_protocol_capabilities.data_mounts_v1` are the helper-gated values and
+are what callers must gate data mounts on.
 
 Approval validates source and destination against protected roots and managed
 homes: `/`, credential/control/state/bundle/image/writable/identity storage,
@@ -1044,9 +1050,12 @@ persists `stopping` under a record revision compare-and-swap, then verifies one
 unique managed binding row immediately before fixed `scancel <scheduler_id>`;
 mismatch, ambiguity or error invokes zero cancels and keeps the charge.
 Immediately before `scancel` and again after the cancel await, `stop` re-reads
-durable state through the CAS/guard: if the record became terminal or its
-scheduler id, identity internal state or generation changed it skips `scancel`,
-returns the latest durable terminal state and releases quota idempotently. A
+durable state through the CAS/guard. Only a terminal transition or a changed
+`(job_id, correlation_token, generation)` identity suppresses `scancel`: the
+terminal branch returns the latest terminal state and releases quota
+idempotently, while an identity change returns the current durable state and
+marks quota. A newly tracked or changed scheduler id is cancelled as an
+unresolved id. A
 late poll reply cannot revert `stopping`; terminal is absorbing except for
 constrained late-acknowledgement reopening of a previously id-less terminal
 record as `submission_unknown` with `accepted_after_terminal`, and reopening a
@@ -1647,7 +1656,7 @@ jobs, preset aliases and discovery stubs still reject placement. Full v2 steps a
 The hermetic repository test suite uses fake Slurm fixtures and temporary
 state. In that suite **site-dependent checks are fake-tested only**. The
 GitHub-hosted live-stack workflow adds real single-host localhost Slurm,
-MariaDB/`slurmdbd`, Munge, Docker/Apptainer and SSH route coverage
+MariaDB/`slurmdbd`, Munge, Docker/Podman/Apptainer and SSH route coverage
 ([live-stack-testing.md](live-stack-testing.md)), but does not replace
 site-specific verification. The operator checklist in
 [slurm-managed-queues.md](slurm-managed-queues.md#13-site-checklist-and-unsupported-cases)
@@ -1704,7 +1713,7 @@ plaintext token in the tokens file).
 | `job-wait <job_id>` | Wait until ready or terminal, or the timeout; timeout is finite in 0..86400 seconds (default 30; subcommand `--timeout` overrides global), and the job stays intact |
 | `job-stop <job_id>` | Cancel one job; repeated requests are safe |
 | `job-release <job_id>` | Admin/operator-only audited release of a proven-unsent or confirmed-absent job; `--reason` required, `--confirm-absent` and `--scheduler-evidence` required for non-unsent `submission_unknown`; refuses scheduler ids, refuses a live in-flight submission with 409 conflict, uses the admin identity's full target/queue/environment access (all configured targets; no access-tree entry required) and runs a fresh binding check |
-| `job-diagnose <job_id>` | Diagnose an owned managed job without cancelling or resubmitting; v2 `--environment` must match a readable record (schema-3 or schema-4 records remain supported, and schema-3 and schema-4 records plus schema 5/6/7 are readable); an operator/admin with `admin = true` (full target/queue/environment access to configured targets) may diagnose a revoked owner's job while the revoked owner still receives 404 |
+| `job-diagnose <job_id>` | Diagnose an owned managed job without cancelling or resubmitting; v2 `--environment` must match a readable record (schema 3/4/5/6/7 readable); an operator/admin with `admin = true` (full target/queue/environment access to configured targets) may diagnose a revoked owner's job while the revoked owner still receives 404 |
 | `draft-export <draft_id>` | Local operator-only full artifact export from the draft store; `--revision`, `--owner`, `--state-dir`, `--output-dir`; uses `--state-dir`/`COMPUTEMCP_STATE_DIR` or the configured gateway state root with no temporary fallback, and rechecks the current source revision (`stale_policy`) |
 | `installer-preview` / `installer-apply` | Local offline preview/apply of a reviewed draft target fragment; apply needs non-empty `--expected-revision` (`expected_revision_required` when absent) and `--confirm-digest`, shares `<config>.lock`, validates/preserves config owner UID/GID, uses TOML-aware include insertion, and retains referenced fragments/backups on failed rollback |
 | `reload` | Re-read the full config + token graph (admin) |
@@ -1718,7 +1727,7 @@ plaintext token in the tokens file).
 | `data-request-cancel <request-id>` | Cancel one pending request with optional `--reason` (caller or admin); approved requests conflict and require revocation |
 | `data-deny <request-id>` | Deny a pending request with optional `--reason` (admin) |
 | `data-revoke <grant-id>` | Revoke a grant with optional `--reason` (admin or grant owner relinquishing); reports affected queued, in-flight and running job IDs, running-job notice and closed shared-session count; idempotent |
-| `data-grant <target>` | Proactively grant a directory to `--for-client` with required `--path` and exactly one of `--read-only`/`--read-write`; optional `--mount-at`, `--label`, `--reason` (admin, physical target) |
+| `data-grant <target>` | Proactively grant a directory to `--for-client` with required `--path` and exactly one of `--read-only`/`--read-write`; optional `--mount-at`, `--label`, `--reason` (admin, physical target or configured preset alias) |
 | `data-grants` | List grants (admin sees all; default `active`) with the same filters; path matches effective native path |
 
 On multi-job targets a detached ready job reports `detached: true` while its
@@ -2582,11 +2591,9 @@ simple command; non-bash shells, missing bash or a missing `/dev/fd` fall back
 to a plain login shell without integration, and a missing `/bin/sh` launches
 the account login shell. `cwd` accepts at most 4096 UTF-8 bytes; very long or
 quote-heavy paths whose integrated bootstrap would exceed the bounded SSH exec
-command size use a shorter cwd-preserving login shell launch without
-integration. Integration is also disabled when `PROMPT_COMMAND` is readonly or
-an array, when `PS0` is readonly, and when a quote-heavy cwd would push the
-integrated bootstrap past the 8192-byte command cap (the session falls back to
-the short cwd-preserving login shell). `POST /v1/sessions/{session}/read` accepts an optional strict boolean
+command size (the 8192-byte command cap) use a shorter cwd-preserving login
+shell launch without integration. Integration is also disabled when
+`PROMPT_COMMAND` is readonly or an array and when `PS0` is readonly. `POST /v1/sessions/{session}/read` accepts an optional strict boolean
 `clean` (default `false`). With `clean: true`, the response keeps the raw
 `data` field and `utf-8-replace` encoding unchanged and adds `text` with
 cleaned plain text: complete OSC, DCS/string, CSI and short ESC sequences,

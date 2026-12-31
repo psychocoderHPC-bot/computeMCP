@@ -1590,10 +1590,12 @@ change the allocation charge.
   I/O; stale observations are discarded instead of overwriting newer state.
   `STOPPING` is never reverted by a late `PENDING`/`RUNNING` reply and `stop`
   re-reads durable state through the CAS/guard immediately before `scancel`,
-  then re-reads again after the cancel await: if the record became terminal or
-  its scheduler id, identity internal state or generation changed it sends no
-  `scancel`, returns the latest durable terminal state and releases quota
-  idempotently. Stale `ready` generations are not published, and
+  then re-reads again after the cancel await. Only a terminal transition or a
+  changed `(job_id, correlation_token, generation)` identity suppresses
+  `scancel`: the terminal branch returns the latest terminal state and releases
+  quota idempotently, while an identity change returns the current durable
+  state and marks quota. A newly tracked or changed scheduler id is cancelled as
+  an unresolved id. Stale `ready` generations are not published, and
   `mark_ready`/`reattach_ready` reject `STOPPING`, terminal or stale-generation
   publication. The gateway reloads the durable record before attach and never
   holds pool/admission locks across scheduler RPCs. Durable dispatch rechecks
@@ -2558,7 +2560,7 @@ protocol 2 and legacy mux aliases/actions are rejected or removed.
 - CLI/approval breaking flags: `approve` takes `--access-json`/`--access-target`/`--access-*` plus optional `--resource-limit`; `--job-limit` and legacy grant flags are removed; there is no `--preset` flag; new subcommands are listed in §7.1.
 - HTTP: new routes and structured JSON errors with correlation IDs; an unknown remote path returns 404 `not_found` (not 502 `transport_error`); malformed bodies return 400 `invalid_request`; `/shared` rejects `queue`/`walltime` (§7.3).
 - Bundle: redeploy revision 8 (renderer v3, parser v8, helper protocol 1, manifest capabilities incl. `placement_overrides_v1`, `test_only_placement_verify_v1`); deploy the gateway before the bundle; with `auto-deploy = false` the new gateway rejects the pinned old helper fail-closed until the operator copies the new bundle manually.
-- Job records: no migration; schema 1/2 records and `remote_state = "gateway"` are rejected; schema 3-7 are readable. Drain schema 4-7 jobs before downgrading (§12).
+- Job records: no migration; record envelope `version = 2` is required (other envelope versions are rejected); schema 1/2 records and `remote_state = "gateway"` are rejected; schema 3-7 are readable. Drain schema 4-7 jobs before downgrading (§12).
 - Host-key pins: queue-local `host_key_sha256`/accept-new rules in §6; a pinless job admitted under `accept-new` needs operator-only `Gateway.adopt_pending_job_host_key`; `pending_trust` jobs fail closed until pinned (see also operations.md operator pins).
 - MCP surface: added `computeMCP_job_preview`, `computeMCP_slurm`, `computeMCP_target_draft`, `computeMCP_job_test`, `computeMCP_job_diagnose`; optional `environment` on the routes in §7.3; closed schemas (`additionalProperties: false`), readOnly/destructive annotations, `job_wait` timeout 0..86400, no `preset` parameter (§7.2).
 
@@ -3088,7 +3090,7 @@ version or plugin, prove accounting visibility, verify site-default syntax,
 check real host-key pins or prove production filesystem durability. The
 separate GitHub-hosted live-stack workflow (`tests_live/`, documented in
 [live-stack-testing.md](live-stack-testing.md)) adds real single-host
-Slurm/MariaDB/`slurmdbd`/Munge/Docker/Apptainer coverage on localhost, but
+Slurm/MariaDB/`slurmdbd`/Munge/Docker/Podman/Apptainer coverage on localhost, but
 site-specific policy, storage and scheduler checks remain the operator's
 responsibility.
 
