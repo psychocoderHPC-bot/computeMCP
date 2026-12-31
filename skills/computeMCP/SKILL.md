@@ -108,7 +108,8 @@ computeMCP_session_read(session_id="s1", wait=30, clean=True)
 
 - End commands with a newline. Reads drain the buffer; save output.
   `max_bytes=0` drains complete UTF-8; a non-zero `max_bytes` never splits a
-  multibyte UTF-8 character (incomplete trailing bytes stay buffered).
+  multibyte UTF-8 character (incomplete trailing bytes stay buffered while
+  open; on a closed session they decode with replacement).
   `clean=True` adds per-chunk `text` to raw `data`; prompts and echo can remain.
 - Repeat reads until completion. Output, close, command completion
   **or timeout** can wake a read. `wait` limits the read, not the command.
@@ -142,8 +143,9 @@ computeMCP_file_download(target="myTargetHost", remote_path="/work/results.dat",
   destination without the user's consent; ask for a different path instead.
 - Stable tree: `file_upload_tar` takes a local directory (not a prebuilt
   `.tar.gz`), rejects symlinks, special files (devices/FIFOs/sockets) and
-  setuid/setgid/sticky modes before transfer, and streams one archive;
-  extraction is not atomic, so inspect partial results. Hand-extracting an
+  setuid/setgid/sticky file modes before transfer (directories reject setuid
+  and strip setgid/sticky), and streams one archive; extraction is not
+  atomic, so inspect partial results. Hand-extracting an
   arbitrary tarball through exec can recreate symlinks and special modes, so
   it is not a substitute.
 - Incremental tree: `file_upload_tree` creates directories, overwrites by
@@ -212,10 +214,11 @@ the managed computeMCP `job_id`, not `slurm_job_id`.
   `overrides={"nodes":2,"gpus-per-node":4,"constraint":"nvlink","exclude":"bad01"}`.
 - Use a granted **locked preset** alias as `target` for private preview/start,
   not as a `preset` argument. Omit locked fields: an omitted locked field is
-  silently filled with the preset's pinned value; only a supplied conflicting
-  value raises `preset_locked`. Report the locked path and pinned value, never
-  retry a different value on another target, and do not start unless the user
-  accepts the pinned settings. Data requests, listings and resolution also use
+  silently filled with the preset's pinned value; a supplied conflicting,
+  invalid or unsupported-precision value raises `preset_locked`. Report the
+  locked path and the pinned value from authorized preset locks/capabilities,
+  never retry a different value on another target, and do not start unless the
+  user accepts the pinned settings. Data requests, listings and resolution also use
   authorized aliases. Use explicit matching job IDs. No shared jobs,
   inspection, tests, drafts or route control via aliases. Report
   `preset_quota_exceeded`; never switch to the physical target to bypass a
