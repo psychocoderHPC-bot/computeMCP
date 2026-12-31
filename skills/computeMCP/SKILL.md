@@ -121,6 +121,10 @@ computeMCP_session_read(session_id="s1", wait=30, clean=True)
   closed ID is unknown), `rm -f` a stale marker via exec, run the command followed by
   `; echo $? > <fresh marker>`, drain with session_read, and require 0 from
   file_read before closing.
+- Session output lives in a RAM buffer (`output_buffer_bytes`, default 4 MiB)
+  that drops the oldest output when full; idle sessions close after
+  `idle_timeout` (default 3600 s). Route loss or refresh closes sessions; a
+  lost session cannot be reattached and its scrollback is gone.
 - Close every session you create with `computeMCP_session_close` when done;
   closing terminates the remote process.
 
@@ -139,6 +143,12 @@ computeMCP_file_upload(target="hal", local_path="/tmp/run.sh", remote_path="/wor
 computeMCP_file_download(target="myTargetHost", remote_path="/work/results.dat", local_path="/tmp/results.dat")
 ```
 
+- A request body is capped at `server.max_body_bytes` (default 256 MiB;
+  `request_too_large`). A regular upload writes a temporary file and replaces
+  the destination only after a complete write, so an interrupted upload leaves
+  no partial destination file; interrupted uploads cannot be resumed (tree
+  uploads use per-file `skip_existing`; `append=True` appends after the
+  temporary file completes).
 - Downloaded destinations: never delete, unlink or overwrite an existing local
   destination without the user's consent; ask for a different path instead.
 - Stable tree: `file_upload_tar` takes a local directory (not a prebuilt
@@ -323,8 +333,11 @@ than preventing external writers.
 - `kind` is `"private"` or `"shared"`. Either private mode can mount
   `/computemcp/workspace` with `workspace={"scope":"private","mode":"rw"}`;
   `scope` is `"private"` or `"shared"`, `mode` `"ro"` or `"rw"` (both
-  required); `shared` scope requires `shared-use`. Stage files from an
-  interactive job with the **same target and scope**; queues can differ. Check helper support
+  required); `shared` scope requires `shared-use`. The private workspace is
+  one directory per client and target, created on demand, persistent across
+  jobs, and shared by concurrent private jobs for that client and target, so
+  they can overwrite each other's files. Stage files from an interactive job
+  with the **same target and scope**; queues can differ. Check helper support
   (`headless_jobs_v1`, `target_workspace_v1`). Mounting does not select a
   working directory. To retrieve a file as `mount="workspace", path="out.csv"`,
   write to `/computemcp/workspace/out.csv` or set `cwd="/computemcp/workspace"`.
