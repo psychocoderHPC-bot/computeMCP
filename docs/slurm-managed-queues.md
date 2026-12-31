@@ -3997,7 +3997,7 @@ Operator-only site checklist, separate from automated tests:
   directories, nested mountpoints, protected/control paths, noncanonical or
   symlinked plan roots and non-writable `rw` sources rejected; destinations protected/managed-home/workspace
   overlaps rejected with `mount_path_conflict`; read-only writes fail under
-  both Docker and Apptainer (including fakeroot), output persistence is
+  Docker, Podman and Apptainer (including fakeroot), output persistence is
   visible, spaces in paths work, and data-enabled starts do not invent default
   home/cwd/hostfs/bind environment mounts. Confirm the compute-node gate
   blocks startup after revocation/pre-activation, times out within

@@ -4,9 +4,9 @@
 """Live-stack coverage for operator-approved directory grants and data mounts.
 
 Every scenario runs against the provisioned real gateway, real Slurm, real
-Docker/Apptainer runtime and real SSH route.  Requests, approvals, grants and
-job selections go through the production HTTP/CLI/MCP paths; no state files
-are written directly by the tests.
+Docker/Podman/Apptainer runtime and real SSH route.  Requests, approvals,
+grants and job selections go through the production HTTP/CLI/MCP paths; no
+state files are written directly by the tests.
 """
 
 from __future__ import annotations
