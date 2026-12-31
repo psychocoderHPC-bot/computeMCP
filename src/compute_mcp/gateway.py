@@ -8863,11 +8863,11 @@ class Gateway:
     ) -> dict:
         """Connect a target, preserving the legacy non-Slurm behaviour.
 
-        Compatibility change for durable Slurm targets: ``target-connect`` now
-        means "open the route + get-or-create the shared job".  It can return
-        ``pending`` and makes no promise that container SSH is immediately
-        available.  Automatic route opening likewise no longer provisions a
-        shared container; that is what ``target-shared``/``target-connect`` do.
+        For a managed multi-job Slurm target ``target-connect`` is route-only
+        like ``target-open``: it opens or recovers the route and reconciles
+        jobs, never creates or starts the shared job, and never returns the
+        shared-job ``pending`` state.  Use ``target-shared`` to create or reuse
+        the shared job.  Legacy non-Slurm targets keep the full connect path.
         """
         self._deny_alias_operation(name, client, "connect")
         target = self._target(name)

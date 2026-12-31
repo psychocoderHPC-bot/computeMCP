@@ -682,7 +682,7 @@ file and no identity settings in an SSH alias:
 
 ```toml
 [targets.builder]
-ssh_targets = ["worker@builder.example.org"]
+ssh_targets = ["builder"]  # SSH config alias; declare User/Port in its Host block
 agent_path = "/run/user/1000/ssh-agent.sock"
 # client_key_sha256 = "SHA256:..."  # optional: use exactly this agent key
 

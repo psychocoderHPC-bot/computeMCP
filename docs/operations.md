@@ -236,7 +236,7 @@ target. Do not mount these sockets into a container.
 
    ```toml
    [targets.builder]
-   ssh_targets = ["worker@builder.example.org"]
+   ssh_targets = ["builder"]  # SSH config alias; declare User/Port in its Host block
    agent_path = "/run/user/1000/computeMCP-vault/builder.sock"
    ```
 
