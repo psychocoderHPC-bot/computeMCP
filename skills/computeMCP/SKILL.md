@@ -198,15 +198,18 @@ computeMCP_file_download(target="myTargetHost", remote_path="/work/results.dat",
 
 Read `slurm_capabilities` in status. A saved capabilities/status snapshot is
 not authorization: re-read live status before acting, and do not issue shared
-preview or start until live flags and positive target/queue allowances are
-confirmed. Use granted queue aliases and `queue_environments` only. Check `environment_support`, `runnable`,
+preview or start until live `shared-use`, environment, and (for creation)
+`shared-create` and positive target/queue allowances are confirmed. Use granted queue aliases and `queue_environments` only. Check `environment_support`, `runnable`,
 `can_submit` and `can_test`. Discovery stubs are not runnable: preview and
 start are refused, a stub has no environment (passing one is rejected), and
 a stub test is the TEST_ONLY check on that non-runnable discovery queue; a
 test grant is not a submission grant. Refusals: named-queue mode mismatch 400
-`invalid_request`; over-cap queue/pool 422 `plan_invalid` without clamping;
-stub preview/start 403, stub environment 422 `plan_invalid`; admission refusal
-409 `client_quota_exceeded`. Hidden/absent names can both return `not_found`. Omit queue or environment only for a permitted
+`invalid_request`; over-cap queue bounds 422 `plan_invalid` without clamping;
+pool/partition/client admission caps 409 `pool_quota_exceeded`/
+`partition_quota_exceeded`/`client_quota_exceeded`; stub preview/start 403
+`operation_denied` even with an environment, while a stub test/validation with
+an environment is 422 `plan_invalid`. Hidden/absent names can both return
+`not_found`. Omit queue or environment only for a permitted
 default; there is no fallback to another partition or environment. Target
 aliases are rejected for raw inspection (queue aliases are accepted only when
 configured and authorized for the caller); `accounting` and `diagnose` take
@@ -361,9 +364,12 @@ than preventing external writers.
   write to `/computemcp/workspace/out.csv` or set `cwd="/computemcp/workspace"`.
 - **Shared**: `kind="shared"` gets or creates the single pinned shared job
   with its default environment and shared read-write workspace. Use requires
-  `shared-use` and the environment grant; creation also needs `shared-create`
-  and positive target/queue allowances. If `shared-create` is not granted, do
-  not call `job_start(kind="shared")`; report the missing grant and stop.
+  `shared-use` and the environment grant; creating a new shared job also needs
+  `shared-create` and positive target/queue allowances. Preview, attach and
+  reuse of an existing shared job need only `shared-use` and the environment
+  grant; without `shared-create` do not attempt creation (403
+  `operation_denied`, admission `shared_create_denied`), report the missing
+  grant and stop.
   Shared accepts only `target`, `kind`,
   a granted `environment`, explicit `data_handles` and null `clean_home` (plus
   null `request_id` on `job_start`); queue, walltime, overrides, root_mode,
@@ -640,7 +646,7 @@ own active resources; no MCP tool approves, denies or grants data
 
 | Tool | When to use it and what to check |
 | --- | --- |
-| `computeMCP_job_logs(job_id, stream?, offset?, limit?)` | Read sanitized `stdout`, `stderr` or `both` (default; legacy 32 KiB tail per stream). Legacy tail reports `stdout_truncated`/`stderr_truncated` and `stdout_present`/`stderr_present`; paged reads report per-stream `next_offset` and eof/complete instead. Set byte `offset` for paging (`limit` requires it, default 32768; a page may exceed `limit` by up to 1024 raw bytes to finish an ANSI sequence; `both` applies one offset to both streams); follow each `next_offset` to eof, not text length. `result` fields are `version`, `job_id`, `slurm_job_id`, `exit_code`, `state` (completed/failed), `finished_at`, or null when malformed/id-mismatched. |
+| `computeMCP_job_logs(job_id, stream?, offset?, limit?)` | Read sanitized `stdout`, `stderr` or `both` (default; legacy 32 KiB tail per stream). Legacy tail reports `stdout_truncated`/`stderr_truncated` and `stdout_present`/`stderr_present`; paged reads report per-stream `stdout_offset`/`stderr_offset`, `stdout_next_offset`/`stderr_next_offset`, `stdout_present`/`stderr_present`, `stdout_size`/`stderr_size`, `stdout_eof`/`stderr_eof`, `stdout_complete`/`stderr_complete` and `stdout_truncated`/`stderr_truncated`. Set byte `offset` for paging (`limit` requires it, default 32768; a page may exceed `limit` by up to 1024 raw bytes to finish an ANSI sequence; `both` applies one offset to both streams); follow each `next_offset` to eof, not text length. `result` fields are `version`, `job_id`, `slurm_job_id`, `exit_code`, `state` (completed/failed), `finished_at`; paged log and artifact results are null when malformed or id-mismatched, while the legacy tail copies result fields without the id check. |
 | `computeMCP_job_artifacts(job_id, mount, path?, recursive?, cursor?, limit?)` | List terminal job outputs; `mount` is the literal `"workspace"` or a recorded data handle ID (not a path). Omit `path` for the root; relative path <=1024 UTF-8 bytes, component <=255. `limit` 1..100 (default 50), cursor <=4096 chars. Check `next_cursor` and `truncated`. |
 | `computeMCP_job_artifact_download(job_id, mount, path, local_path)` | Fetch one relative file from a recorded mount to a local file atomically. Verify `complete`, `bytes_written` and `sha256`. Returns current bytes, not a snapshot. |
 

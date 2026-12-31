@@ -1051,21 +1051,55 @@ def test_skill_inlines_closed_schema_literals_bounds_and_safe_handle_rules() -> 
     logs_row = tool_row("computeMCP_job_logs")
     assert "`stdout_truncated`/`stderr_truncated`" in logs_row
     assert "`stdout_present`/`stderr_present`" in logs_row
+    assert "`stdout_offset`/`stderr_offset`" in logs_row
+    assert "`stdout_next_offset`/`stderr_next_offset`" in logs_row
+    assert "`stdout_size`/`stderr_size`" in logs_row
+    assert "`stdout_eof`/`stderr_eof`" in logs_row
+    assert "`stdout_complete`/`stderr_complete`" in logs_row
     assert "default 32768" in logs_row
     assert "up to 1024 raw bytes" in logs_row
     assert "`version`, `job_id`, `slurm_job_id`, `exit_code`, `state`" in logs_row
+    assert (
+        "paged log and artifact results are null when malformed or id-mismatched, "
+        "while the legacy tail copies result fields without the id check" in logs_row
+    )
     assert "`scheduler_<state>`" in tool_row("computeMCP_job_status")
     section_one = lower[lower.index("## 1.") : lower.index("## 2.")]
     assert "`usage.target.remaining`" in section_one
     assert "`target_suspended`" in section_one
+    assert "full rows omit compact `remaining_jobs`/`connected`" in section_one
     section_two = lower[lower.index("## 2.") : lower.index("## 3.")]
     assert "u+fffd" in section_two
+    assert "a codepoint larger than `max_bytes` returns whole on the next read" in section_two
+    assert "tcsh/csh use `$status`" in section_two
     section_three = lower[lower.index("## 3.") : lower.index("## 4.")]
+    assert "a saved capabilities/status snapshot is not authorization" in section_three
+    assert (
+        "shared jobless access with selected data needs a prior selection/attach"
+        in section_three
+    )
+    assert (
+        "preview, attach and reuse of an existing shared job need only `shared-use` "
+        "and the environment grant" in section_three
+    )
+    assert "without `shared-create` do not attempt creation" in section_three
+    assert (
+        "reload rotating provisioning, hooks, renderer or deployment identity"
+        in section_three
+    )
     assert "shared jobs consume no private client slot" in section_three
-    assert "`shared_data_access_conflict`" in section_three
+    refusals = section_three[
+        section_three.index("refusals:") : section_three.index("hidden/absent names")
+    ]
+    assert "over-cap queue bounds 422 `plan_invalid` without clamping" in refusals
+    for code in ("pool_quota_exceeded", "partition_quota_exceeded", "client_quota_exceeded"):
+        assert code in refusals, code
+    assert "stub preview/start 403 `operation_denied` even with an environment" in refusals
+    assert "stub test/validation with an environment is 422 `plan_invalid`" in refusals
     section_six = lower[lower.index("## 6.") :]
     for component in (".ssh", ".netrc", "known_hosts", "id_rsa", "tokens.toml", ".terok", ".computemcp"):
         assert f"`{component}`" in section_six, component
     assert "single-use" in section_six
     assert "never an mcp argument" in section_six
+    assert "one host fingerprint out of band" in section_six
     assert "400 `invalid_request` with message `invalid cursor`" in lower
