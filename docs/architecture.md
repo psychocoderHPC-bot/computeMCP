@@ -51,7 +51,9 @@ name a configured target, and an arbitrary SSH hostname is never accepted.
   SSH destination; it can request operations on already configured targets.
 - **Tokens are the whole credential surface.** Hash-only on the gateway
   (`sha256:`), compared in constant time, and minted only by
-  `--generate-tokens` or an approved enrollment. Gateway administration is a
+  `--generate-tokens`, an approved enrollment, or `--bootstrap` (which writes
+  the hashed operator token to `tokens.toml` and the plaintext `operator.token`).
+  Gateway administration is a
   separate explicit `admin = true` strict boolean; it authorizes admin routes
   and synthesizes full target, queue, environment and private-job access across
   every configured target without access-tree entries, bypassing client-level
@@ -309,7 +311,14 @@ name a configured target, and an arbitrary SSH hostname is never accepted.
 | `src/compute_mcp/mcp_server.py` | `computeMCP-mcp`: MCP server (stdio) exposing `computeMCP_*` tools |
 | `src/compute_mcp/control.py` | `computeMCP-gatewayctl` operator CLI |
 | `src/compute_mcp/bundle.py` | Bundle manifest/digest, SFTP/stdin-stream bundle deployment, typed helper transport client and managed lifecycle transport |
+| `src/compute_mcp/validation.py` | Shared closed-schema validation helpers |
+| `src/compute_mcp/contracts.py` | Boundary contract helpers used by schemas and wired routes |
+| `src/compute_mcp/placement.py` | Placement override grammar, bounds and canonical rendering |
+| `src/compute_mcp/tar_stream.py` | Streaming POSIX ustar+PAX tar upload/download codec |
+| `src/compute_mcp/schemas/` | Strict boundary Pydantic models (base, mcp, gateway, records, responses, settings, data) |
 | `tests/` | Unit and integration tests (`pytest -q`) |
+| `tests/e2e/` | End-to-end tests (directory-selected in CI) |
+| `tests_live/` | Live localhost-stack tests (`pytest -m live`, run by the live-stack workflow) |
 | `scripts/ensure-container.sh` | Reference `connect_command` script (starts a stopped container) |
 | `src/compute_mcp/bundles/computemcp-slurm/` | Canonical packaged bundle (`computemcp-container`), including the typed operations helper and manifest |
 | `config.example.toml` | Annotated example configuration |
@@ -508,9 +517,9 @@ aliases/actions and legacy relay OPEN compatibility are removed/rejected:
 
 | Capability / field | Behavior |
 |---|---|
-| `VERSION` | Sends `version` 3, `min_version` 3 and optional `capabilities` (`INSPECT`, `TEST_ONLY`, `SUBMIT`, `OBSERVE`, `CANCEL`, `ATTACH`, `DETACH`). Negotiated version is the minimum of both sides and must be 3. Negotiated capabilities are the local/peer intersection. Older or mismatched peers fail closed. |
+| `VERSION` | Sends `version` 3, `min_version` 3 and optional `capabilities` (`INSPECT`, `TEST_ONLY`, `SUBMIT`, `OBSERVE`, `CANCEL`, `ATTACH`, `DETACH`, `DATA_PROBE`, `DATA_ACTIVATE`, `DATA_CREATE_SOURCE`). Negotiated version is the minimum of both sides and must be 3. Negotiated capabilities are the local/peer intersection. Older or mismatched peers fail closed. |
 | Relay `OPEN` | Explicit `{"type":"OPEN","stream_id":N,"kind":"relay","job_id":"...","endpoint":"127.0.0.1:PORT"}`; the gateway always sends the job id and loopback endpoint, and the helper requires explicit `kind: "relay"`, rejects missing/unknown kinds (`unsupported_operation`), rejects a missing or non-string endpoint (`invalid_request`), and refuses non-loopback endpoints. Implicit/legacy relay OPEN forms are rejected. |
-| Typed `OPEN` | Accepted after both sides negotiate protocol 3 and the operation is in the negotiated capability set: `{"type":"OPEN","stream_id":N,"kind":"INSPECT|TEST_ONLY|SUBMIT|OBSERVE|CANCEL|ATTACH|DETACH","request_id":"..."}` with no relay endpoint. Unknown kinds or missing capabilities fail per stream (`unsupported_operation` / `unsupported_capability`) without killing unrelated job traffic. Managed known-ID observe/cancel additionally require the deployed manifest capability `job_name_binding_v1`; build manifest v2 uses `build_manifest_v2`. |
+| Typed `OPEN` | Accepted after both sides negotiate protocol 3 and the operation is in the negotiated capability set: `{"type":"OPEN","stream_id":N,"kind":"INSPECT|TEST_ONLY|SUBMIT|OBSERVE|CANCEL|ATTACH|DETACH|DATA_PROBE|DATA_ACTIVATE|DATA_CREATE_SOURCE","request_id":"..."}` with no relay endpoint. Unknown kinds or missing capabilities fail per stream (`unsupported_operation` / `unsupported_capability`) without killing unrelated job traffic. Managed known-ID observe/cancel additionally require the deployed manifest capability `job_name_binding_v1`; build manifest v2 uses `build_manifest_v2`. |
 | Typed stream | One bounded JSON helper request is written on the stream, followed by a write-half EOF; the responder writes one bounded JSON result and half-closes. Existing credit, EOF, RESET, cancellation and fair scheduling apply. A per-stream timeout or oversize response resets only that stream. The mux honors a validated `timeout_s` for every typed operation and uses the 900 s provision default when a managed lifecycle request (including `OBSERVE` and `CANCEL`) omits it. |
 | Remote handler | The bundled version-3 mux helper validates the typed `OPEN`, executes only the fixed sibling `computemcp-slurm-ops.py` with a clean environment and bounded I/O, and never uses a shell or generic exec. The payload `op` must match the stream `kind`, so a `TEST_ONLY` stream can never turn into `SUBMIT`. |
 
@@ -1170,7 +1179,7 @@ and read-only semantics, CLI/MCP/HTTP parities and documentation contracts. The
 hermetic offline suite uses fake executables, synthetic keys and temporary
 state; in that suite site-dependent checks are fake-tested only. The
 GitHub-hosted live-stack workflow adds real single-host Slurm,
-MariaDB/`slurmdbd`, Munge, Docker/Apptainer and localhost SSH route coverage
+MariaDB/`slurmdbd`, Munge, Docker/Podman/Apptainer and localhost SSH route coverage
 (see [live-stack-testing.md](live-stack-testing.md)). See
 [slurm-managed-queues.md](slurm-managed-queues.md) and
 [config-v2.md](config-v2.md).

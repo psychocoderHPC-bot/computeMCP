@@ -6,9 +6,11 @@ description: Use the Terok `compute` MCP to work on remote development/compute c
 # computeMCP
 
 A single MCP named **`compute`** gives access to one or more remote
-development containers. All operations run **inside the remote development
-container**, never on the gateway or compute host, and never on this container
-unless a tool says so. You hold no SSH credentials; the gateway does the SSH.
+development containers. Remote payload operations (exec, PTY sessions, file
+paths, job commands) run **inside the remote development container**, never on
+the gateway or compute host. Discovery, status, inspection, preview, data-grant
+and job management run gateway-side, and preview/data-list paths are offline as
+each section states. You hold no SSH credentials; the gateway does the SSH.
 
 The connection model is:
 
@@ -159,8 +161,9 @@ destination - the project `shield.allow`/`override` must permit the gateway host
 direct `ssh`, no host access).
 
 If the `compute` MCP is not configured at all (no tools available, or
-`COMPUTEMCP_GATEWAY`/`COMPUTEMCP_TOKEN` unset), you can request access
-with the `computeMCP-handshake` tool **inside this container**:
+`COMPUTEMCP_GATEWAY`/`COMPUTEMCP_TOKEN` unset), run the `computeMCP-handshake`
+**CLI command** inside this container (installed with `pipx install .` or
+`pip install`; it is not an MCP tool):
 
 ```
 computeMCP-handshake <project-id> --port <gateway-port> [--system myTargetHost]
@@ -348,6 +351,17 @@ Headless private jobs and workspaces:
   can be analysed by another queue without copying. A shared workspace
   requires the existing `shared-use` grant. Reject and never bypass a `cwd`
   with `..` or a path outside home/workspace.
+- A wrapper script uploaded into the mounted workspace (for example
+  `computeMCP_file_upload(target, local_path="/tmp/run.sh", remote_path="/computemcp/workspace/run.sh")`)
+  can set `PATH`, export variables and `cd`; invoke it with
+  `command=["/bin/bash", "/computemcp/workspace/run.sh"]`. The script is user
+  content: the gateway validates the request fields (`command`, `env`, `cwd`),
+  not the script body; the script cannot select mounts or provide central
+  validation, and `workspace` and `data_handles` stay explicit per job because
+  mount selection is gateway authorization. No server-side client profile is
+  needed: a reusable local profile or request fragment kept in your home
+  directory stays client-side, and validated central defaults in the target
+  configuration remain optional.
 - Interactive private jobs with `workspace` mount it at the fixed container
   path; shared jobs always mount the shared target workspace read-write. A
   helper without `headless_jobs_v1` and `target_workspace_v1` fails closed
@@ -489,7 +503,7 @@ computeMCP_target_draft(source_target="rosi", partition="gpu-long", name="rosi-l
 Scheduler TEST_ONLY validation:
 
 ```
-computeMCP_job_test(target="rosi", draft_id="draft-...", revision=1)
+computeMCP_job_test(target="rosi", draft_id="draft-aaaaaaaaaaaaaaaaaaaaaaaa", revision=1)
 computeMCP_job_test(target="rosi", queue="short", walltime="00:10:00",
                     overrides={"gpus-per-node": 1})
 ```
@@ -1004,7 +1018,10 @@ that target; each item has `handle` (`data_...`), `grant_id`, `native_path`,
 (`verified_on_route` after a successful approval/proactive-grant probe,
 otherwise `unchecked`). `path` is an optional exact native resource-root
 filter; `limit` is 1..200. A handle is a selection token, not authorization,
-and does not select a queue, environment or extra compute resources.
+and does not select a queue, environment or extra compute resources. For data
+mounts, gate on `slurm_capabilities.data.mounts` /
+`helper_protocol_capabilities.data_mounts_v1`, not top-level status
+`data.mounts`, which reflects target eligibility only.
 
 Use `computeMCP_data_resolve(target=..., path=..., access="ro"|"rw")` to map a
 user-provided native path under an approved root to a handle and prospective
@@ -1269,7 +1286,7 @@ computeMCP_data_request(
 # Returns pending dreq ID promptly; tell the user to ask the operator:
 #   computeMCP-gatewayctl data-approve <pending request ID>
 # Continue independent work, then poll:
-computeMCP_data_request_status(request_id="dreq_example")
+computeMCP_data_request_status(request_id="dreq_aaaaaaaaaaaaaaaa")
 
 # 2. After approval inspect the effective grant and resolve a native path.
 computeMCP_data_list(target="jupiter")
@@ -1314,9 +1331,13 @@ computeMCP_job_start(
 )
 
 # 6. Cancel pending request or relinquish a grant (never deletes data).
-computeMCP_data_request_cancel(request_id="dreq_example")
-computeMCP_data_release(grant_id="dgrant_example")
+computeMCP_data_request_cancel(request_id="dreq_aaaaaaaaaaaaaaaa")
+computeMCP_data_release(grant_id="dgrant_aaaaaaaaaaaaaaaa")
 ```
+
+Request IDs match `dreq_[A-Za-z0-9_-]{16,64}` and grant IDs match
+`dgrant_[A-Za-z0-9_-]{16,64}`; the MCP tools reject malformed IDs locally, and
+the CLI forwards them to the gateway (404 `data_not_found`).
 
 ## 2. Run a command
 
@@ -1404,7 +1425,7 @@ computeMCP_session_write(sid, "cmake --build build -j32\n")   # include the newl
 sid2 = computeMCP_session_create(target="myTargetHost")["session_id"]
 computeMCP_session_write(sid2, "nvidia-smi\n")
 
-computeMCP_session_read(sid2)              # drain buffered output (max_bytes=0 = all)
+computeMCP_session_read(sid2)              # drain buffered output (max_bytes=0 = all complete UTF-8)
 computeMCP_session_read(sid, wait=300)     # wait for output, close, or command completion
 # when a foreground command ends: running=false and command_exit_status is set
 
@@ -1451,6 +1472,10 @@ Rules of thumb:
   fall back to a plain login shell; non-bash shells, a missing bash or a
   missing `/dev/fd` report `shell_integration=false`, `running=null`,
   `command_exit_status=null` (a missing `/bin/sh` launches the login shell).
+  Integration is also disabled when `PROMPT_COMMAND` is readonly or an array,
+  when `PS0` is readonly, and when a quote-heavy cwd would push the integrated
+  bootstrap past the 8192-byte command cap (the session falls back to the short
+  cwd-preserving login shell).
   Use redirected output plus a marker file or `computeMCP_exec` in that case.
   `cwd` accepts at most 4096 UTF-8 bytes; a very long or quote-heavy path that
   would exceed the bounded SSH launch command starts a cwd-preserving login
@@ -1472,6 +1497,10 @@ computeMCP_file_read(target="myTargetHost", path="/work/notes.txt")
 computeMCP_file_read_base64(target="myTargetHost", path="/work/blob.bin")   # binary read
 computeMCP_file_write(target="myTargetHost", path="/work/x.bin", content="<base64>", encoding="base64")
 ```
+
+Inline `file_read`/`file_read_base64` content is capped at 8 MiB
+(`MAX_INLINE_READ`); larger files fail locally and must use `file_download` (or
+HTTP `?encoding=stream`).
 
 **Large / binary / artifacts - streamed, nothing in context:**
 
@@ -1499,7 +1528,9 @@ or re-run after a failure. `computeMCP_file_upload_tree`
 mirrors a directory tree incrementally: re-run with `skip_existing=True` to
 send only files still missing remotely, and use `include=["*.cpp", "*.h"]` /
 `exclude=["build/*", "*.o"]` to filter. `computeMCP_file_download(..., recursive=True)`
-mirrors a remote tree to disk.
+mirrors a remote tree to disk. Defaults are overwrite=True, skip_existing=False,
+parents=True and max_files=0 (no limit); overwrite=False refuses existing files
+after a best-effort non-atomic stat pre-check.
 
 - For `computeMCP_file_upload`/`computeMCP_file_download`, `local_path` is **in this
   container**, `remote_path` is **in the remote container**. Prefer these for
@@ -1682,7 +1713,7 @@ writable sandboxes are upgraded in place by `configure`.
 | `computeMCP_file_write(target, path, content, encoding?, job_id?)` | Write text/base64 |
 | `computeMCP_file_upload(target, local_path, remote_path, append?, parents?, recursive?, job_id?)` | Stream upload (file or dir) |
 | `computeMCP_file_upload_tar(target, local_path, remote_path, parents?, job_id?)` | One-request streaming tar folder upload/extract |
-| `computeMCP_file_upload_tree(target, local_path, remote_path, skip_existing?, include?, exclude?, job_id?)` | Recursive incremental upload |
+| `computeMCP_file_upload_tree(target, local_path, remote_path, overwrite?, skip_existing?, parents?, max_files?, include?, exclude?, job_id?)` | Recursive incremental upload |
 | `computeMCP_file_download(target, remote_path, local_path, recursive?, job_id?)` | Stream download (file or dir) |
 | `computeMCP_file_chmod(target, path, mode, job_id?)` | Change permissions |
 | `computeMCP_file_list(target, path, job_id?)` | List directory |
@@ -1805,8 +1836,11 @@ computeMCP_exec(
 - Read this skill before the first `computeMCP_*` call; loading is mandatory
   for all compute MCP actions.
 - Call `computeMCP_targets()` first; use only returned target names.
-- All `computeMCP_*` operations run inside the **remote development container**,
-  not on the host and not on the gateway.
+- Remote payload operations (exec, PTY sessions, file paths, job commands) run
+  **inside the remote development container**, not on the host or the gateway.
+  Discovery, status, inspection, preview, data-grant and job management run
+  gateway-side, and preview/data-list paths are offline as each section states.
+  You hold no SSH credentials; the gateway does the SSH.
 - Use `computeMCP_exec` for short commands; sessions or Slurm jobs for anything multi-minute/long-running.
 - Use multiple sessions on the same target for parallelism.
 - On a job-enabled Slurm target, keep every `job_id`. Omit `job_id` only for
@@ -1844,7 +1878,10 @@ computeMCP_exec(
 - For managed Slurm targets, read `slurm_capabilities` from
   `computeMCP_status`; use only granted queue aliases/environments, closed
   inspection operations and typed overrides. Never send raw scheduler options,
-  scripts, account/QoS/partition authority or free-form parameters.
+  scripts, account/QoS/partition authority or free-form parameters. For data
+  mounts, gate on `slurm_capabilities.data.mounts` /
+  `helper_protocol_capabilities.data_mounts_v1`, not top-level status
+  `data.mounts`, which reflects target eligibility only.
 - On config v2 targets, read `queue_environments` and `environment_support`;
   use only permitted `environment` names and fail closed on missing capability
   or `unsupported`. Respect `shared-use`/`shared-create`, stub/test-only scope,

@@ -24,8 +24,9 @@ be an executable name resolved through the remote account's `PATH`.
 | [`dev-container-amd.sh`](./dev-container-amd.sh) | Same, but with AMD/ROCm device flags | Docker, `amdgpu` kernel driver on host, gateway-host keypair, shared `HOST_HOME` bind | same as above | Remote host |
 | [`ensure-container.sh`](./ensure-container.sh) | `connect_command` recovery for a container on the route host: start the dev-container if it is stopped, no-op if it is running; probes installed Docker and Podman runtimes and selects the first that knows the container (fallback when Docker is unreachable); errors naming the tried runtimes when none can inspect it | Docker or Podman on the route host, container created on that host | `COMPUTEMCP_CONTAINER_NAME` (optional) | Route host (not a Slurm compute node) |
 
-The scripts mirror the NVIDIA / AMD recipes shipped in
-[`README.md "Create the remote development container"`](../README.md#create-the-remote-development-container).
+These scripts are the authoritative NVIDIA / AMD dev-container recipes;
+[`README.md`](../README.md#create-the-remote-development-container) links here
+instead of duplicating them.
 They use the exact same idempotent entrypoint (the `bash -euc` Cmd that
 re-runs on every container start), the same loopback-only port binding, and
 the same key-only sshd hardening.
@@ -176,7 +177,7 @@ over the route connection and runs it.
 
 | File type | Where | Ownership |
 | --- | --- | --- |
-| Gateway-generated (deployed over the route) | `<bundle.deploy-dir>/{computemcp-provision.sh, computemcp-container.sh, computemcp-job.sh, computemcp-relay.py, computemcp-mux.py, computemcp-slurm-ops.py, bundle-manifest.json, README.md}` on the remote | Gateway process (both flows re-use the same payload; re-deployed when content marker changes) |
+| Gateway-generated (deployed over the route) | `<bundle.deploy-dir>/{computemcp-provision.sh, computemcp-container.sh, computemcp-job.sh, computemcp-relay.py, computemcp-mux.py, computemcp-sudo.sh, computemcp-slurm-ops.py, bundle-manifest.json, README.md}` on the remote | Gateway process (both flows re-use the same payload; re-deployed when content marker changes) |
 | User-maintained gateway config | `~/.config/computeMCP-gateway/config.toml` (and `include`d per-system files) | Human operator |
 | Shipped provisioning scripts (in this repo) | `examples/` (this directory), `scripts/ensure-container.sh` | Human operator (may be modified to match the site) |
 | Optional custom recipes | anywhere on the remote; conventional `~/.config/computeMCP-gateway/*.sh` | Human operator |

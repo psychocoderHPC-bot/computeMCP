@@ -25,7 +25,7 @@ a `fail-fast: false` matrix over `runtime: [docker, podman, apptainer]` and
 permissions, no repository secrets, and a concurrency group per pull request/ref,
 runtime and host-key mode. Each live-stack job:
 
-1. installs the project with `pip install -e ".[test]"`;
+1. installs the editable test extra with `python -m pip install --disable-pip-version-check "setuptools>=68" wheel -e ".[test]"` on Python 3.12;
 2. runs `scripts/ci/live_stack/provision.sh <runtime> <off|secured>`;
 3. runs `scripts/ci/live_stack/run.sh <runtime> <off|secured>` (pytest
    `tests_live -m live`);
@@ -153,7 +153,7 @@ the target-level `root_mode`. The live config also defines a second managed
 Slurm target `live_direct` on the same route/partition with
 `job_transport = "direct"` so the scoped data-mount test proves both direct
 and mux helper transports carry mount metadata and `DATA_PROBE`/`DATA_ACTIVATE`;
-a shared-use client `late` (used to test audience changes), a `live-private`
+a `late` client that the shared-job test grants `shared-use` by config edit + reload (to test late audience changes), a `live-private`
 preset alias granted to `live2` for alias private-start data coverage, and on
 Apptainer an `ubuntu-clean` queue-local environment backed by a prepared clean
 SIF built during provisioning (Docker and Podman have no clean-root environment).
