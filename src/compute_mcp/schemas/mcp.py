@@ -1991,7 +1991,7 @@ class SessionReadRequest(ClosedRequest):
     )
     max_bytes: NonNegativeInt = Field(
         default=0,
-        description="Maximum bytes to read; 0 drains all complete UTF-8 buffered output (an incomplete trailing UTF-8 sequence stays buffered for the next read while the session is open; closing the session flushes the tail with replacement characters).",
+        description="Maximum bytes to read; 0 drains all complete UTF-8 buffered output (an incomplete trailing UTF-8 sequence stays buffered for the next read while the session is open; after the PTY exits and the session is closed, a read drains the remaining tail decoded with replacement characters).",
     )
     wait: BoundedWait = Field(
         default=0.0,
@@ -2216,7 +2216,10 @@ class FileUploadTreeRequest(ClosedRequest):
     )
     parents: bool = Field(
         default=True,
-        description="Create intermediate remote directories.",
+        description=(
+            "Accepted for signature parity and ignored: tree uploads always "
+            "create intermediate remote directories."
+        ),
     )
     max_files: NonNegativeInt = Field(
         default=0,
