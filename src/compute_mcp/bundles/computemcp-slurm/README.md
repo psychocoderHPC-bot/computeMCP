@@ -21,6 +21,7 @@ and starts the container directly on the route node.
 | `computemcp-relay.py` | Loopback relay that carries SSH over `srun` steps |
 | `computemcp-mux.py` | Login-node multiplexer for the single-channel proxy (protocol 3, minimum 3; typed operations including `ATTACH`/`DETACH`); dials the relay registered for a `job_id` |
 | `computemcp-slurm-ops.py` | Fixed typed operations helper (protocol 1): `INSPECT`, `TEST_ONLY`, `SUBMIT`, `OBSERVE`, `CANCEL`, `ATTACH`, `DETACH`, `DATA_PROBE`, `DATA_ACTIVATE`, `DATA_CREATE_SOURCE` over bounded JSON stdin/stdout |
+| `computemcp-sudo.sh` | Required deploy file: fixed fakeroot sudo shim template used by `computemcp-container.sh` for Apptainer `configure`; deployment fails closed if missing |
 | `bundle-manifest.json` | Declared bundle revision, helper protocol/capabilities, renderer revision and packaged file list |
 
 ## Fixed typed operations helper (protocol 1)
