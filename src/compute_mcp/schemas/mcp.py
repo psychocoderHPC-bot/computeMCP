@@ -1991,7 +1991,7 @@ class SessionReadRequest(ClosedRequest):
     )
     max_bytes: NonNegativeInt = Field(
         default=0,
-        description="Maximum bytes to read; 0 drains all complete UTF-8 buffered output (an incomplete trailing UTF-8 sequence stays buffered for the next read).",
+        description="Maximum bytes to read; 0 drains all complete UTF-8 buffered output (an incomplete trailing UTF-8 sequence stays buffered for the next read while the session is open; closing the session flushes the tail with replacement characters).",
     )
     wait: BoundedWait = Field(
         default=0.0,

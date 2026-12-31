@@ -312,7 +312,7 @@ name a configured target, and an arbitrary SSH hostname is never accepted.
 | `src/compute_mcp/control.py` | `computeMCP-gatewayctl` operator CLI |
 | `src/compute_mcp/bundle.py` | Bundle manifest/digest, SFTP/stdin-stream bundle deployment, typed helper transport client and managed lifecycle transport |
 | `src/compute_mcp/validation.py` | Shared closed-schema validation helpers |
-| `src/compute_mcp/contracts.py` | Boundary contract helpers used by schemas and wired routes |
+| `src/compute_mcp/contracts.py` | Static backend Protocol/TypedDict contracts imported only by `tests/test_contracts.py` |
 | `src/compute_mcp/placement.py` | Placement override grammar, bounds and canonical rendering |
 | `src/compute_mcp/tar_stream.py` | Streaming POSIX ustar+PAX tar upload/download codec |
 | `src/compute_mcp/schemas/` | Strict boundary Pydantic models (base, mcp, gateway, records, responses, settings, data) |

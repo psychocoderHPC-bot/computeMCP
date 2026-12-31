@@ -73,6 +73,7 @@ HELPERS = (
     "computemcp-job.sh",
     "computemcp-relay.py",
     "computemcp-mux.py",
+    "computemcp-sudo.sh",
     "computemcp-slurm-ops.py",
 )
 
