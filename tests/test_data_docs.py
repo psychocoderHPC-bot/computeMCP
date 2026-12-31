@@ -1020,3 +1020,5 @@ def test_skill_inlines_closed_schema_literals_bounds_and_safe_handle_rules() -> 
     assert "default 30" in tool_row("computeMCP_job_wait")
     assert "1..1000" in tool_row("computeMCP_session_create")
     assert "1–1000" in tool_row("computeMCP_session_resize")
+    assert "default 160×50" in tool_row("computeMCP_session_create")
+    assert "`encoding` is `utf-8` (default)" in tool_row("computeMCP_file_write")
