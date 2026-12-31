@@ -1,26 +1,34 @@
 # Managed Slurm queues, inspection and validation
 
-This page documents the policy-controlled native Slurm extension: queues,
-queue-local environments, aggregate resource pools, scoped inspection, offline
-target drafts, scheduler `sbatch --test-only` validation, locked preset aliases,
-operator CLI and MCP parity, and the read-only `computeMCP-slurm` shim.
+A **queue** is a name the operator gives to a Slurm partition and its rules.
+Choose a queue to decide **where** a job runs. Choose an **environment** on
+that queue to decide **what software and default resources** the job uses.
+For example, two queues can share a partition but give clients different
+environments or limits.
 
-Config v2 (`config-version = 2` in the entry file) is required for every
-gateway configuration. There is no v1 or versionless schema and there is no migration tool: write a config v2 file fresh. The full v2 schema is in
-[config-v2.md](config-v2.md), the synthetic fixture is
-[examples/config-v2.example.toml](../examples/config-v2.example.toml), and the
-key-by-key reference is in [configuration.md](configuration.md). Operator
-procedures are in [operations.md](operations.md).
+## Where to start
 
-All examples are synthetic. Do not copy placeholder paths, tokens or
-fingerprints into production. The hermetic offline suite contacts no real
-scheduler: **site-dependent checks are fake-tested only** in that suite. The
-GitHub-hosted live-stack workflow exercises a real single-host Slurm,
-MariaDB/`slurmdbd`, Munge, Docker/Podman/Apptainer and localhost SSH stack
-([live-stack-testing.md](live-stack-testing.md)), but site-dependent behavior
-must still be verified by the site operator before any grant or queue is
-enabled. See
-[Site checklist and unsupported cases](#site-checklist-and-unsupported-cases).
+| I want to… | Read |
+| --- | --- |
+| Run a job on an existing queue | [Check permissions](#2-permissions-matrix), then [preview and submit](#53-preview-and-managed-submission) |
+| Use a research directory | [Request access and select mounts](#56-operator-approved-data-directories-and-job-mounts) **before** preview |
+| Run without an interactive shell | [Headless jobs and workspaces](#532-headless-private-jobs-and-target-scoped-workspace), then [retrieve output](#artifact-and-full-log-retrieval-for-completed-headless-jobs) |
+| Find out why a job is waiting | [Diagnose an owned job](#54-diagnose-an-owned-job) |
+| Set up a new queue | [Inspect available partitions](#4-inspection-operations), [draft a target](#51-discover-and-draft) or review the [worked GPU example](#6-worked-gpu-example-c05) |
+| Look up a command or API | [CLI, MCP, HTTP and read-only shim reference](#7-cli-mcp-http-and-shim-reference) |
+
+**Operators:** Every gateway requires `config-version = 2` in the entry file.
+There is no migration tool for v1 or versionless files. Start with the
+[config v2 guide](config-v2.md) and [example](../examples/config-v2.example.toml).
+See the [key reference](configuration.md) and [operator procedures](operations.md)
+for individual settings and commands.
+
+**Before enabling a queue or grant**, complete the
+[site checklist](#13-site-checklist-and-unsupported-cases). Replace synthetic
+paths, tokens and fingerprints. In the offline suite,
+**site-dependent checks are fake-tested only**. The
+[live stack](live-stack-testing.md) runs real services on one host, not on
+your cluster.
 
 ## 1. Modes and clean-start schema
 
@@ -1088,8 +1096,19 @@ Cache and pagination:
 
 ## 5. Discovery, drafting, testing and installation workflow
 
-Discovery, testing, submission and configuration installation are four
-separate steps. None of them implies the next.
+Choose the action that answers your question. These operations are independent;
+a successful check does not grant permission to take the next step.
+
+| Question | Action | Effect |
+| --- | --- | --- |
+| What can I see? | Inspect the open route | Reads authorized scheduler inventory. |
+| What would a new target look like? | Create a draft | Saves a proposed configuration, not a live target. |
+| Would Slurm accept this request now? | Run TEST_ONLY | Checks the scheduler without submitting a job. |
+| Which resources would this job use? | Preview | Shows the plan and quota without reserving resources. |
+| How do I start the job? | Submit | Revalidates the plan and reserves resources on admission. |
+
+Installing a draft is a separate [operator procedure](#55-operator-export-and-installer).
+If the queue already exists, you do not need a draft to use it.
 
 ### 5.1 Discover and draft
 
@@ -1293,7 +1312,11 @@ failures count. New drafts never reset the limits.
 
 ### 5.3 Preview and managed submission
 
-Preview reserves nothing. Submission revalidates and atomically reserves.
+The examples below show two different jobs: a ten-minute CLI job and a
+one-hour GPU job through MCP. Choose one interface. **Run the preview first**,
+check the queue, resources, walltime and quota, then submit only if the plan
+matches your intent. Preview reserves nothing. Submission revalidates the
+plan and atomically reserves resources.
 
 ```sh
 # Strictly offline preview through /preview only.
@@ -1312,12 +1335,17 @@ computeMCP_job_start(target="rosi", kind="private", queue="long",
                      request_id="bench-42")
 ```
 
-Preview returns sanitized effective queue, partition, association, node shape,
-effective `container_user`, charged resources, walltime, rendered
-`sbatch`/`srun` arguments, quota remaining and plan digest. It does not open a route, allocate capacity, create
-a job, or change configuration. Omitting `queue` and `walltime` resolves only
-to the granted default queue. If the default is not granted, the request
-fails; there is no fallback to the base partition.
+**What to check in the preview:**
+
+- **Placement:** effective queue, partition and association. If you omit
+  `queue` and lack access to the default queue, the request fails. There is
+  no fallback to the base partition.
+- **Resources:** node shape, charged resources, walltime and remaining quota.
+- **Execution:** effective `container_user`, rendered `sbatch` and `srun`
+  arguments, and plan digest.
+
+The preview shows sanitized values. It does not open a route, allocate
+capacity, create a job or change the configuration.
 
 Preview and status derive availability and usage from one validated
 `JobStore.snapshot()`. If any record is missing/malformed/unreadable or the
@@ -2262,6 +2290,15 @@ container/relay on the first allocated node only (per-node mounts are
 deferred). A data grant never grants queue, environment, target or compute
 resource access, and a resource handle is a selection token, not bearer
 authorization.
+
+**Which ID do I need?** Track approval with the request ID (`dreq_…`).
+After approval, put the resource handle (`data_…`) in `data_handles` on
+both preview and start. Keep the grant ID (`dgrant_…`) for releasing access.
+Inside the job, use the approved container path, which can differ from the
+path on the host.
+
+Jump to the [operator CLI](#operator-cli), [MCP calls](#mcp-tools-and-job-fields)
+or [HTTP routes](#http-routes-and-schemas).
 
 #### Entities, identifiers and durable state
 
@@ -3870,7 +3907,7 @@ Rejected and unsupported forms:
   `ntasks-per-node` must be `1` when `cpus-per-node` maps to `cpus-per-task`.
 - `proxy_jump` is accepted for tunnel transport and rejected for direct
   transport. `native_access` is strict, defaults to `false`, and follows
-  [5.2](#52-native-host-access-for-non-slurm-targets).
+  [native host access](config-v2.md#52-native-host-access-for-non-slurm-targets).
 - Deployment directories are never auto-deleted.
 
 Data-mount compatibility: existing jobs without `data_handles` retain empty

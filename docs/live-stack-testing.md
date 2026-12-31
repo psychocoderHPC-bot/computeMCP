@@ -4,26 +4,37 @@
 
 # Live stack testing
 
-`tests_live/` exercises computeMCP against a real, single-host stack created on
-a GitHub-hosted `ubuntu-24.04` runner. Unlike the repository unit, integration
-and fake-Slurm suites (which remain offline and fake-tested only), these tests
-start the real gateway process, a localhost OpenSSH route, munge, `slurmctld`,
-`slurmd`, `slurmdbd` with a local MariaDB accounting database, a single-node
-CPU-only Slurm partition (`CPUs=2`, no GRES/GPU), and a real Docker, Podman or
-Apptainer runtime.
+The live tests answer a question the offline tests cannot: can computeMCP
+connect over SSH, submit a job to Slurm and run it in a real container?
+Each GitHub Actions runner hosts the gateway, SSH server, scheduler,
+accounting database and container runtime on **one machine**. The partition
+has two CPUs and no GPUs. A pass does not verify multi-node execution,
+GPU access or a site's scheduler policies.
+
+- **Investigating a failure?** Find the runtime and [host-key mode](#host-key-modes)
+  in the failed job's name. Download the matching
+  `live-stack-logs-<runtime>-<mode>` artifact (retained for seven days).
+  Check `pytest.log` for test failures or the service logs if provisioning
+  failed before pytest started.
+- **Checking scope?** See [test coverage](#test-coverage) and
+  [data-directory tests](#data-directory-grant-and-mount-coverage).
+- **Reproducing locally?** Read [local use](#local-use) first. The scripts
+  install system packages and start daemons with root privileges.
 
 ## Workflow
 
-Both CI workflows are active in the final state: `.github/workflows/ci.yml`
-runs the full hermetic test matrix on pushes to `main`, pull requests and
-`workflow_dispatch` (including the Docker host-identity and live-stack helper
-tests listed in its `slurm-shell` job), while
-[`.github/workflows/live-stack.yml`](../.github/workflows/live-stack.yml) runs
-the real localhost-stack matrix on `pull_request` and `workflow_dispatch` with
-a `fail-fast: false` matrix over `runtime: [docker, podman, apptainer]` and
-`host_key: [off, secured]` (75-minute timeout). It has `contents: read`
-permissions, no repository secrets, and a concurrency group per pull request/ref,
-runtime and host-key mode. Each live-stack job:
+[Regular CI](../.github/workflows/ci.yml) runs offline on pushes to `main`,
+pull requests and manual dispatch. The live-stack helper tests in that
+workflow do not start a cluster.
+
+[Live stack CI](../.github/workflows/live-stack.yml) runs on pull requests
+and manual dispatch. It tests six combinations: Docker, Podman and Apptainer,
+each with `off` and `secured` host-key modes. Each job has a 75-minute timeout.
+A failure does not cancel other combinations (`fail-fast: false`). A newer run
+for the same pull request or ref cancels the previous job for that combination.
+The workflow has `contents: read` permissions and uses no repository secrets.
+
+Each job uses a GitHub-hosted `ubuntu-24.04` runner and:
 
 1. installs the editable test extra with `python -m pip install --disable-pip-version-check "setuptools>=68" wheel -e ".[test]"` on Python 3.12;
 2. runs `scripts/ci/live_stack/provision.sh <runtime> <off|secured>`;
@@ -34,23 +45,30 @@ runtime and host-key mode. Each live-stack job:
    JUnit/log artifacts);
 5. always runs `scripts/ci/live_stack/cleanup.sh`.
 
-Only the runner-local synthetic state under `/tmp/cmcp-live-*` is used. Tokens
-are generated per run as SHA-256 hashes in a runtime `tokens.toml`; the
-plaintext bearer values are written atomically with mode 0600 to an environment
-file and are never logged or committed. The `LiveStack` fixture excludes tokens
-from its dataclass repr. `run.sh` runs pytest with stdout/stderr, `--junitxml`
-and `--basetemp`/artifact output all under a private unuploaded temp directory
-under `LIVE_ROOT`; it redacts that entire tree before moving redacted
-`pytest.log`, `pytest.xml` and `pytest-artifacts` into `LIVE_LOGS` and printing
-the redacted log. On interrupt, early exit, publication failure or redaction
-failure, its EXIT/signal traps delete the raw directory and any pytest outputs
-in `LIVE_LOGS`, suppress raw output, and return nonzero (preserving pytest's
-exit code when redaction succeeds). Later diagnostics are recursively redacted
-before upload, and `provision.sh` removes token variables from the gateway
-process environment. The configured
-clients include read-only `viewer`, quota/concurrency clients, shared-use
-clients, and an explicit `admin = true` `operator` client used only for
-authorized operator job cleanup and shared-job cancellation in live tests.
+Provisioning starts OpenSSH, Munge, `slurmctld`, `slurmd`, and `slurmdbd`
+with a local MariaDB database. The CPU-only partition has `CPUs=2` and no GRES.
+
+### Credentials and logs
+
+Each run creates synthetic clients and tokens under `/tmp/cmcp-live-*`.
+The clients include a read-only `viewer`, clients for quota, concurrency and
+shared-use tests, and an `operator` with `admin = true`. The tests use the
+operator only for authorized cleanup and shared-job cancellation.
+
+- **Token storage:** `tokens.toml` contains SHA-256 hashes. Setup writes the
+  plaintext tokens atomically to a mode-0600 environment file. The `LiveStack`
+  fixture omits tokens from its representation, and `provision.sh` removes
+  token variables from the gateway process environment.
+- **Test output:** `run.sh` captures stdout, stderr, JUnit XML and pytest
+  artifacts in a private directory under `LIVE_ROOT`. The capture helper
+  redacts the entire directory before printing the log or publishing
+  `pytest.log`, `pytest.xml` and `pytest-artifacts` to `LIVE_LOGS`.
+  It never uploads the raw directory.
+- **Missing logs:** If capture is interrupted or redaction or publication
+  fails, cleanup removes the raw directory and any published pytest outputs.
+  The job exits with a nonzero status rather than printing raw output.
+  On successful capture, `run.sh` preserves pytest failures and redacts
+  diagnostics again before upload.
 
 ## Host-key modes
 
