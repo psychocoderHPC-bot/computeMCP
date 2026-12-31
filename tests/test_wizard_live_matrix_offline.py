@@ -215,12 +215,12 @@ async def test_wizard_rosi_slurm_config_previews_and_submits_via_fake_slurm(
         "nodes": "nodes",
         "cpus-per-node": "cpus-per-task",
     }
-    assert raw_target["slurm"]["inspect"]["operations"] == [
-        "partitions",
-        "jobs",
-        "accounting",
-        "diagnose",
-    ]
+    assert "operations" not in raw_target["slurm"]["inspect"]
+    assert (
+        '# operations = ["partitions", "jobs", "accounting", "diagnose", "nodes"]'
+        in target_text
+    )
+    assert 'omit "nodes" from an explicit list to opt out of node inspection' in target_text
     assert raw_target["slurm"]["inspect"]["fields"] == [
         "partition-limits",
         "node-shapes",
@@ -236,6 +236,9 @@ async def test_wizard_rosi_slurm_config_previews_and_submits_via_fake_slurm(
     target = cfg.targets["rosi_wiz"]
     policy_target = cfg.policy_snapshot.targets["rosi_wiz"]
     assert policy_target.inspect is not None
+    assert policy_target.inspect.operations == frozenset(
+        {"partitions", "jobs", "accounting", "diagnose", "nodes"}
+    )
     assert policy_target.inspect.fields == frozenset(
         {"partition-limits", "node-shapes", "gpu-types", "own-associations"}
     )

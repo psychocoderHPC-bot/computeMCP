@@ -242,7 +242,7 @@ name a configured target, and an arbitrary SSH hostname is never accepted.
   rather than a rejection. Scheduler output is parsed from
   unit-separated (`0x1F`) projections with bounded per-row isolation (ordinary
   malformed rows skipped with bounded warnings; all-malformed/over-limit pages
-  and conflicting duplicates fail closed; managed rows fail closed), bounded
+  and repeated `(partition, node)` rows fail closed; managed rows fail closed), bounded
   comma-separated partition lists, `ALLOCATED+`/`ALLOC+`, documented node-state
   suffixes (planned and degraded remain available capacity), depth-aware GRES
   splitting, distinct-row `sinfo -N` partition counts, and comma-QoS
@@ -535,9 +535,10 @@ Helper artifact list/read records use
 treats helper `--capabilities` as an operator diagnostic; all bundle files,
 including `computemcp-slurm-ops.py` and `bundle-manifest.json`, participate in
 the bundle content digest. Deploy the gateway before the bundle revision 8:
-an old gateway rejects the unknown manifest key or `DATA_CREATE_SOURCE`
-operation fail-closed, while a new gateway reading an old deployed manifest
-treats `job_artifacts_v1`, `data_source_create_v1` and
+an old gateway rejects the unknown `test_only_placement_verify_v1` manifest
+key fail-closed, while a new gateway reading an old deployed manifest rejects
+typed operations through the parser v8 and `inspect_kinds` contract mismatch
+and treats `job_artifacts_v1`, `data_source_create_v1` and
 `placement_overrides_v1` as false (and an old renderer mismatch fails closed),
 rejects artifacts and paged logs or placement operations with
 `unsupported_capability`, and fails approval of a missing source closed with

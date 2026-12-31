@@ -983,23 +983,35 @@ def test_inspect_partitions_uses_fixed_sinfo_template_and_clean_env(
     assert scheduler.invocations("sbatch") == []
 
 
-def test_inspect_discover_partitions_reserves_cost_two_and_dedups_exact_rows(
+def test_inspect_discover_partitions_reserves_cost_two_and_keeps_overlaps(
     scheduler,
 ):
-    scheduler.set_behavior(
-        "sinfo", stdout=SINFO_OUTPUT + "gpu-node1|gpu-long*|up|01:00:00|2|idle|96|256000|gpu:a100:4|gpu,volta\n"
-    )
+    scheduler.set_behavior("sinfo", stdout=SINFO_OUTPUT)
     _proc, result = scheduler.call(
         inspect_request("discover_partitions", {"partition": "gpu-long"})
     )
     assert result["status"] == "ok", result
     assert result["remote_cost"] == 2
-    # Identical duplicate (partition, node) rows collapse; overlapping
-    # partitions remain distinct rows.
+    # Overlapping partitions remain distinct rows.
     assert len(result["records"]) == 3
     assert scheduler.invocations("scontrol") == []
     assert scheduler.invocations("sbatch") == []
     assert scheduler.invocations("scancel") == []
+
+
+def test_inspect_discover_partitions_rejects_identical_duplicate_rows(
+    scheduler,
+):
+    duplicate = "gpu-node1|gpu-long*|up|01:00:00|2|idle|96|256000|gpu:a100:4|gpu,volta\n"
+    scheduler.set_behavior(
+        "sinfo", stdout=SINFO_OUTPUT + duplicate
+    )
+    _proc, result = scheduler.call(
+        inspect_request("discover_partitions", {"partition": "gpu-long"})
+    )
+    assert result["status"] == "inconclusive", result
+    assert result["code"] == "parser_error"
+    assert result["records"] == []
 
 
 def test_inspect_filtered_partition_excludes_decoy_rows_client_side(
@@ -5607,6 +5619,7 @@ def test_inspect_nodes_fails_closed_on_malformed_and_wrong_field_count(
         valid + "n2|gpu-long|up|idle|too|few|fields\n",
         valid + "n2|gpu-long|up|idle|control\x07reason|96|256000||gpu\n",
         valid + "n1|gpu-long|up|mixed|None|96|256000||gpu\n",
+        valid + valid,
         valid + "n2|gpu-long|up|idle|tab\treason|96|256000||gpu\n",
         valid + "n2|gpu-long|up|idle|bidi\u202ereason|96|256000||gpu\n",
     )

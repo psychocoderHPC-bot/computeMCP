@@ -2446,9 +2446,17 @@ def test_apptainer_headless_prelude_merges_vendor_path_and_base(tmp_path):
         base_env={"PATH": "/base/bin:/module/bin2"},
     )
     parsed = _env_output(result)
+    existing_cuda_bins = "".join(
+        f":{path}"
+        for path in sorted(
+            str(candidate)
+            for candidate in Path("/usr/local").glob("cuda-*/bin")
+            if candidate.is_dir()
+        )
+    )
     expected_prefix = (
         f"/module/bin:/module/bin2:{vendor_bin}:{second_vendor_bin}"
-        ":/base/bin"
+        f"{existing_cuda_bins}:/base/bin"
     )
     assert parsed["PATH"].startswith(expected_prefix), parsed["PATH"]
     parts = parsed["PATH"].split(":")

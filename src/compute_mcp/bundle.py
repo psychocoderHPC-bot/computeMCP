@@ -2729,7 +2729,7 @@ RESPONSE_STATUSES = frozenset(
     }
 )
 #: Additive keys the shared F1 fake helper echoes; the shipped helper returns
-#: exactly the six RemoteResult fields.
+#: only the RemoteResult fields plus ``sacct_field_variant`` on accounting ok.
 _TOLERATED_RESPONSE_EXTRAS = frozenset({"protocol", "request_id", "op"})
 
 
@@ -2888,6 +2888,7 @@ class RemoteResult:
     parser_version: str = ""
     remote_cost: int = 0
     warnings: tuple[str, ...] = ()
+    sacct_field_variant: str | None = None
 
     def to_dict(self) -> dict[str, object]:
         payload: dict[str, object] = {
@@ -2900,6 +2901,8 @@ class RemoteResult:
         }
         if self.warnings:
             payload["warnings"] = list(self.warnings)
+        if self.sacct_field_variant is not None:
+            payload["sacct_field_variant"] = self.sacct_field_variant
         return payload
 
 
@@ -4362,7 +4365,7 @@ def _parse_remote_mapping(
         "parser_version",
         "remote_cost",
     }
-    optional = {"warnings"}
+    optional = {"warnings", "sacct_field_variant"}
     keys = set(body)
     unknown = keys - allowed - optional - _TOLERATED_RESPONSE_EXTRAS
     if unknown or not allowed.issubset(keys):
@@ -4392,6 +4395,15 @@ def _parse_remote_mapping(
                     parser_version="transport",
                 )
             warnings.append(item)
+    sacct_field_variant = body.get("sacct_field_variant")
+    if sacct_field_variant is not None and not isinstance(
+        sacct_field_variant, str
+    ):
+        return RemoteResult(
+            status="inconclusive",
+            code="malformed_response",
+            parser_version="transport",
+        )
     if "request_id" in body and expected_request_id is not None:
         echoed = body.get("request_id")
         if echoed != expected_request_id:
@@ -4476,6 +4488,7 @@ def _parse_remote_mapping(
         parser_version=parser_version,
         remote_cost=remote_cost,
         warnings=tuple(warnings),
+        sacct_field_variant=sacct_field_variant,
     )
 
 

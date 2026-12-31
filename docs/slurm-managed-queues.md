@@ -897,12 +897,13 @@ use a closed operation enum:
 | `partitions` | optional `queue` alias | `inspect.operations` includes `partitions` | One row per observed partition: `partition`, `queues`, `partition_state`, `partition_unavailable`, `time_limit_minutes`, `time_limit_unlimited`, `configured_node_count`, `total_nodes`, `idle_nodes`, `mixed_nodes`, `allocated_nodes`, `unavailable_nodes`, `unknown_nodes`, `total_cpus`, `total_gpus`, `total_memory_mib`, `memory_complete`, `heterogeneous`, `features`, `node_shapes`. |
 | `nodes` | required authorized `queue` alias | `inspect.operations` includes `nodes` | One row per node of the selected queue's partition in deterministic `(partition, node)` order: `node`, `partition`, `queues`, `state`, `state_flags`, `unavailable`, `reason` (sanitized `%E`, 128-char cap, null-normalized), `cpus`, `memory_mib`, `gres`, `gpus`, `gpu_count`, `features`, `partition_state`, `partition_unavailable`. Helper runs fixed `sinfo -h -N -p <partition> -o ...`; gateway omits rows outside the authorized partition server-side (node-level visibility remains site-controlled by Slurm filtering/`PrivateData`) and fails closed on malformed/wrong-field-count rows or invalid reasons. |
 | `jobs` | optional `queue` alias | `inspect.operations` includes `jobs` | Caller-visible registry jobs enriched only from verified scheduler matches: `managed_job_id`, `scheduler_id`, `state` (canonical), `partition`, `queue`, `job_name`, `cpus`, `nodes`, `time`, `nodelist`, `reason`, `estimated_start`. |
-| `accounting` | owned `job_id` | `inspect.operations` includes `accounting` | Selected fields for one owned job after binding and accounting-evidence checks: `managed_job_id`, `scheduler_id`, canonical `state`, `partition`, `account`, `elapsed`, `exit_code`, `start`, `end` (canonical UTC ISO with `Z` or null), plus optional `node_list` (validated native hostlist, <=512 bytes and <=256 expanded nodes, explicit error never truncation), `derived_exit_code` (empty -> null or `n:m`), and `reason` (128-char sanitized/null-normalized; delimiter/control/bidi reject; `Comment` remains non-identity). `timed_out` (`0`/`1`/empty -> bool/null; other values reject) is requested only when the site's `sacct --helpformat` lists `TimedOut` (Slurm 24.05+; Slurm 23.11 uses the 16-field variant without it). The helper probes `--helpformat` once per process, fails closed on probe failure, and advertises `sacct_field_variant` (`timed_out`/`base`); the gateway rejects unknown or mismatched variants. The four fields are optional in stored/old records. Active nonterminal rows are verified read-only observations with nullable `start`/`end` and are never terminal or authoritative evidence; terminal rows retain strict end/ordering/interval bounds. |
+| `accounting` | owned `job_id` | `inspect.operations` includes `accounting` | Selected fields for one owned job after binding and accounting-evidence checks: `managed_job_id`, `scheduler_id`, canonical `state`, `partition`, `account`, `elapsed`, `exit_code`, `start`, `end` (canonical UTC ISO with `Z` or null), plus optional `node_list` (validated native hostlist, <=512 bytes and <=256 expanded nodes, explicit error never truncation), `derived_exit_code` (empty -> null or `n:m`), and `reason` (128-char sanitized/null-normalized; delimiter/control/bidi reject; `Comment` remains non-identity). `timed_out` (`0`/`1`/empty -> bool/null; other values reject) is requested only when the site's `sacct --helpformat` lists `TimedOut` (Slurm 23.11 uses the 16-field variant without it; newer versions are expected to expose it, with 24.05 remaining a site check). The helper probes `--helpformat` once per process, fails closed on probe failure, and advertises `sacct_field_variant` (`timed_out`/`base`); the gateway requires that variant on accounting `ok` results and rejects unknown or mismatched variants. The four fields are optional in stored/old records. Active nonterminal rows are verified read-only observations with nullable `start`/`end` and are never terminal or authoritative evidence; terminal rows retain strict end/ordering/interval bounds. |
 | `diagnose` | owned `job_id` | `inspect.operations` includes `diagnose` | `job_id`, `state`, `reason`, `estimated_start`, `observed_at`, `suggestion`, `unavailable`, `stale`. |
 | `discover_partitions` | optional physical `partition` | discovery scope intersection | Same partition and node-shape projection as `partitions`, restricted to authorized discovery partitions. Remote cost is 2. |
 | `own_associations` | optional physical `partition` | discovery scope plus `own-associations` field | `account`, `partition`, `qos`, `default_qos`, `max_nodes`, `max_nodes_unlimited`. `qos` may be a comma-separated set from `sacctmgr`; blank/unlimited `MaxNodes` normalize to null plus `max_nodes_unlimited = true`. Multiple rows are retained; no billing default is guessed. |
 
-Rows are deduplicated by node identity within a partition. Planned and degraded
+Repeated `(partition, node)` rows (identical or conflicting) fail closed.
+Planned and degraded
 nodes count as idle available capacity; unavailable state precedes idle; unknown
 state is its own bucket. `configured_node_count` is the distinct accepted node
 count observed for the partition from `sinfo -N` rows; the per-row `%D` field is
@@ -965,8 +966,8 @@ Binding and row rules for inspection:
   comments are ignored.
 - `sinfo -N` ordinary rows use the same bounded isolation: at most 64 skipped
   malformed rows and 10 warnings; an all-malformed page, more than 64 malformed
-  rows or conflicting duplicate node rows fail closed, while identical duplicate
-  rows deduplicate. `ALLOCATED+`/`ALLOC+` is accepted as the completing flag
+  rows or repeated `(partition, node)` rows (identical or conflicting) fail
+  closed. `ALLOCATED+`/`ALLOC+` is accepted as the completing flag
   (one trailing empty `+` segment); other empty or interior `+` segments are
   malformed. `partition_node_count` (surfaced as `configured_node_count`) is
   computed from distinct accepted node rows per partition; the per-row `%D`
@@ -1507,8 +1508,9 @@ Managed submission uses one frozen per-job binding for the whole lifecycle:
   no state transition or quota release; a deployed manifest reporting
   `job_name_binding_v1 = false`/missing is `unsupported_capability`. Federated
   accounting rows include `Cluster,NodeList,DerivedExitCode,Reason` and include
-  `TimedOut` only when the site's `sacct --helpformat` lists it (Slurm 24.05+;
-  Slurm 23.11 omits it), and `sacct` runs with `--clusters=<cluster>`
+  `TimedOut` only when the site's `sacct --helpformat` lists it (Slurm 23.11
+  omits it; newer versions are expected to expose it, with 24.05 remaining a
+  site check), and `sacct` runs with `--clusters=<cluster>`
   when a cluster is known and `--local` otherwise, filtering rows by cluster;
   configured route `cluster_id` scopes accounting and `own_associations`,
   while no-ID recovery uses the configured or observed record cluster. Shell
@@ -2073,8 +2075,9 @@ Capability compatibility and deploy order:
   `computemcp-slurm-logs-v1`. These response parser checks are separate from
   the manifest `parser_versions` mapping.
 - Upgrade the gateway first, then deploy the bundle. An old gateway rejects
-  the unknown `job_artifacts_v1` manifest key fail-closed and reports the
-  helper unavailable; never rely on it ignoring the key. Revision 4 added
+  the unknown `test_only_placement_verify_v1` manifest key fail-closed and
+  reports the helper unavailable; never rely on it ignoring the key. Revision
+  4 added
   capability `data_source_create_v1` and typed operation `DATA_CREATE_SOURCE`
   (remote cost 0) for pending-request approval of a missing source; revision 5
   added `placement_overrides_v1` and renderer `computemcp-slurm-renderer-v3`,
@@ -2083,7 +2086,10 @@ Capability compatibility and deploy order:
   accounting fields and `sacct-delimited-v4`, and revision 8 adds
   `test_only_placement_verify_v1` with helper TEST_ONLY srun-placement
   verification;
-  an old gateway rejects unknown manifest keys or operations fail-closed, while a new gateway reading an old deployed manifest treats
+  an old gateway rejects the unknown `test_only_placement_verify_v1` manifest
+  key fail-closed, while a new gateway reading an old deployed manifest rejects
+  typed operations through the parser v8 and `inspect_kinds` contract mismatch,
+  treats
   `data_source_create_v1` as false and fails approval of a missing path closed
   with `data_capability_missing` or an unsupported capability error without
   affecting existing probe, grant or runtime behavior. A new gateway reading
@@ -2491,7 +2497,9 @@ operation `DATA_CREATE_SOURCE`; old deployed helpers, manifests and mux peers
 remain parseable but approval of a missing path fails closed with
 `data_capability_missing` or an unsupported capability error and requires
 redeploy. Deploy the gateway before bundle revision 8 because an old gateway
-rejects the unknown manifest key or operation fail-closed. The final source
+rejects the unknown `test_only_placement_verify_v1` manifest key fail-closed,
+and a new gateway rejects an old manifest through the parser v8 and
+`inspect_kinds` contract mismatch for typed operations. The final source
 directory may be owned by another user and accessed through group/other
 permissions or ACLs (workspace owner-only restrictions do not apply). Intermediate ancestors may
 be owned by other users, have any permissions (including non-setgid
@@ -3448,7 +3456,8 @@ a denied managed request.
   `Cluster,NodeList,DerivedExitCode,Reason` are appended to the selected
   accounting fields, and `TimedOut` is appended between `NodeList` and
   `DerivedExitCode` only when the site's `sacct --helpformat` lists it (Slurm
-  24.05+; Slurm 23.11 uses 16 fields). The helper probes `--helpformat` once
+  23.11 uses 16 fields without it and newer versions are expected to expose
+  it, with 24.05 remaining a site check). The helper probes `--helpformat` once
   per process, fails closed on probe failure, and advertises
   `sacct_field_variant` (`timed_out`/`base`); the gateway rejects unknown or
   row-mismatched variants. `NodeList` is bounded to 512 bytes and 256 expanded
@@ -3699,7 +3708,8 @@ sanitization transforms raw bytes; paging completeness comes from raw
 | Draft store | `<state-root>/drafts/`, directory 0700, files 0600 |
 | Data directory grants | `<state-root>/data/` (`requests/`, `resources/`, `grants/`, `identities.json`, `activation/`, `tx/`, `.lock`, `.cursor_key`); record schema `schema_version = 1`; 32 pending requests cap per client/target (`rate_limited` 422); list limit 1..200 default 50; regex pattern <= 256 chars and <= 50000 scanned records; cursor <= 4096 chars bound to principal/filter/sort (`invalid_cursor` 400); 32 unique handles per job, sorted normalized; plan digest `sha256:<64hex>` (private includes full mount spec; shared uses client-independent mount facts and audience, excluding per-client grant IDs/revisions); helper-validated plan digest with missing/malformed/mismatch fail-closed for nonempty selections; `ACTIVATION_WINDOW_SECONDS = 60`; `COMPUTEMCP_DATA_ACTIVATION_TIMEOUT` default 600 s range 1..3600 s; paths <= 1024 UTF-8 bytes and bind-safe (no `,`/`:`); no expiry in v1 (`expires_at: null`); no bulk approve/revoke or hard delete; no TOML keys |
 | Managed job binding | Readable `jobs/<job_id>/job.json` records are schema 3 (frozen rendered argv/script digest, `settings`, `settings_path`, legacy internal correlation_token/scheduler_binding identity derived from the non-secret job-name token for new records, plus additive `revision`, readiness/auth, `dispatch_lease` with unique `dispatch_owner` and binding fields), schema 4 (locked-preset selector/alias/binding lock digests/parent chain), schema 5 (headless/workspace fields), schema 6 (data-mount selection/shared attach ledger) and schema 7 (canonical placement overrides); schema 1/2 records are rejected. All readable schemas require non-empty legacy internal `correlation_token` and matching `scheduler_binding`; schema-4+ preset records also require consistent `requested_selectors.target` and deployment identity target/deployment_id/queue/environment/partition metadata; older readers reject newer schema 5/6 records fail closed; schema 7 likewise fails closed on older readers and nonempty placement overrides require schema 7. Job directory 0700, files 0600. Cluster-side settings are `<storage-root>/<target>/state/jobs/<job_id>/srun-<target>.settings`, mode 0600, bound into the trusted batch script. Records without a `dispatch_lease` key retain a 300 s crash-recovery grace after numeric `authorized_at` (or stay in flight until resolved when no timestamp exists). Durable locks use a persistent flock guard with token/inode fencing and lease auto-renew while held; `detached` is an additive public substate (`detached: true` while state stays ready); a same-host live pid stays authoritative after lease expiry; stale `.tmp-*` publication dirs older than 1 h are pruned; corrupt-state errors carry surviving target/pool scope |
-| Scheduler row/parser bounds | Parser version `computemcp-slurm-ops-parser-v8`; squeue and squeue-binding projections use the `0x1F` delimiter; `parser_versions` are `sinfo-delimited-v2`, `nodes-delimited-v1`, `squeue-delimited-v4`, `sacct-delimited-v4`, `sacctmgr-delimited-v1`, `squeue-binding-v4`, `sacct-binding-v4`, `sbatch-delimited-v1`; `nodes` is enabled by default when target `slurm.inspect.operations` is omitted (or includes `nodes`), disabled when an explicit list omits it, requires an explicit authorized queue alias, uses fixed `sinfo -h -N -p <partition> -o '%N|%P|%a|%T|%E|%c|%m|%G|%f'`, omits hidden/unauthorized partition rows server-side, and fails closed on any malformed/wrong-field-count row or invalid `%E` reason (128-char cap shared with gateway; delimiter/control/C1/Cf/Cs/Zl/Zp/bidi rejected before splitting; empty/`none`/`(null)`/`n/a` normalize to null); `INSPECT` uses `sinfo -a` and `squeue --all` so hidden partitions/states remain visible; configured `cluster_id` scopes accounting/`own_associations` only, while `jobs`/diagnose use only an unambiguous observed record cluster and discovery/partitions stay unscoped; accounting rows use the fixed 16- or 17-field `sacct` projection selected by a once-per-process `sacct --helpformat` probe (`TimedOut` is included only when listed, as on Slurm 24.05+; Slurm 23.11 uses 16 fields without it; `NodeList`, `DerivedExitCode` and `Reason` are always requested; probe failure fails closed; the response advertises `sacct_field_variant` `timed_out`/`base` and the gateway rejects unknown/mismatched variants; `NodeList` bounded to 512 bytes/256 expanded nodes with explicit rejection and no truncation, `TimedOut` `0`/`1`/empty as bool/null, `DerivedExitCode` empty or `n:m`, 128-character sanitized/null-normalized `Reason`; the four fields are optional in gateway records for old rows); nodelists bounded at 512 bytes, 64 comma groups, 64 range items, 18-digit endpoints, and 256 expanded nodes without returning the expanded form; partition lists bounded at 16 entries; squeue comments bounded at 256 characters without control characters; malformed ordinary rows isolated with at most 64 skips and 10 warnings while managed rows fail closed; all-malformed/over-limit pages and conflicting duplicates fail closed; `sinfo -N` partition node counts derive from distinct accepted rows; `ALLOCATED+`/`ALLOC+` and node-state suffix flags (`-` planned and `?` degraded remain available) normalized; blank `MaxNodes` becomes unlimited; `TZ=UTC` fixed for scheduler children; known-ID accounting uses exact `-j` user/cluster with no lookback, while no-ID binding recovery uses `accounting-lookback-seconds` default 86400 (range 1..2592000) || Mux typed timeouts | Validated `timeout_s` honored for every typed operation; managed lifecycle default (including OBSERVE/CANCEL) 900 s helper budget plus 905 s gateway client deadline, one-query operations 15 s; transport fallback uses `timeout_s + 5` capped at 7205 s or 905 s when absent; explicit bound 7200 s plus 5 s grace (max 7205 s) |
+| Scheduler row/parser bounds | Parser version `computemcp-slurm-ops-parser-v8`; squeue and squeue-binding projections use the `0x1F` delimiter; `parser_versions` are `sinfo-delimited-v2`, `nodes-delimited-v1`, `squeue-delimited-v4`, `sacct-delimited-v4`, `sacctmgr-delimited-v1`, `squeue-binding-v4`, `sacct-binding-v4`, `sbatch-delimited-v1`; `nodes` is enabled by default when target `slurm.inspect.operations` is omitted (or includes `nodes`), disabled when an explicit list omits it, requires an explicit authorized queue alias, uses fixed `sinfo -h -N -p <partition> -o '%N|%P|%a|%T|%E|%c|%m|%G|%f'`, omits hidden/unauthorized partition rows server-side, and fails closed on any malformed/wrong-field-count row or invalid `%E` reason (128-char cap shared with gateway; delimiter/control/C1/Cf/Cs/Zl/Zp/bidi rejected before splitting; empty/`none`/`(null)`/`n/a` normalize to null); `INSPECT` uses `sinfo -a` and `squeue --all` so hidden partitions/states remain visible; configured `cluster_id` scopes accounting/`own_associations` only, while `jobs`/diagnose use only an unambiguous observed record cluster and discovery/partitions stay unscoped; accounting rows use the fixed 16- or 17-field `sacct` projection selected by a once-per-process `sacct --helpformat` probe (`TimedOut` is included only when listed; Slurm 23.11 uses 16 fields without it and newer versions are expected to expose it, with 24.05 remaining a site check; `NodeList`, `DerivedExitCode` and `Reason` are always requested; probe failure fails closed; the response advertises `sacct_field_variant` `timed_out`/`base` and the gateway requires it on accounting `ok` results and rejects unknown/mismatched variants; `NodeList` bounded to 512 bytes/256 expanded nodes with explicit rejection and no truncation, `TimedOut` `0`/`1`/empty as bool/null, `DerivedExitCode` empty or `n:m`, 128-character sanitized/null-normalized `Reason`; the four fields are optional in gateway records for old rows); nodelists bounded at 512 bytes, 64 comma groups, 64 range items, 18-digit endpoints, and 256 expanded nodes without returning the expanded form; partition lists bounded at 16 entries; squeue comments bounded at 256 characters without control characters; malformed ordinary rows isolated with at most 64 skips and 10 warnings while managed rows fail closed; all-malformed/over-limit pages and repeated `(partition, node)` rows fail closed; `sinfo -N` partition node counts derive from distinct accepted rows; `ALLOCATED+`/`ALLOC+` and node-state suffix flags (`-` planned and `?` degraded remain available) normalized; blank `MaxNodes` becomes unlimited; `TZ=UTC` fixed for scheduler children; known-ID accounting uses exact `-j` user/cluster with no lookback, while no-ID binding recovery uses `accounting-lookback-seconds` default 86400 (range 1..2592000) |
+| Mux typed timeouts | Validated `timeout_s` honored for every typed operation; managed lifecycle default (including OBSERVE/CANCEL) 900 s helper budget plus 905 s gateway client deadline, one-query operations 15 s; transport fallback uses `timeout_s + 5` capped at 7205 s or 905 s when absent; explicit bound 7200 s plus 5 s grace (max 7205 s) |
 | Node memory and manual options | `node.memory` at target and queue scope is a non-empty memory string (bare TOML integer rejected); manual option scalars are string, integer or bool and arrays contain only strings/integers; floats, tables, dates, `null` and bool/float arrays fail at load and render |
 | Accounting prerequisites | No site accounting-store flag required; the canonical `JobName` is durable in Slurm; operator canary must confirm fixed `TZ=UTC` matches zone-less local `sacct` timestamps; lookback setting `targets.<name>.slurm.inspect.accounting-lookback-seconds` |
 | Shared job in config v2 | Consumes no private slot; counts once in pool; requires pinned shared queue default environment, shared-use with named environment grant, and explicit shared-create plus positive allowances for creation |
@@ -3752,9 +3762,11 @@ Rollout sequence:
    a missing source, or queue-gated placement overrides, upgrade the gateway
    first and then deploy bundle revision 8 with `job_artifacts_v1`,
    `data_source_create_v1` and `placement_overrides_v1` (renderer v3); an old
-   gateway rejects unknown manifest keys or the `DATA_CREATE_SOURCE` operation
+   gateway rejects the unknown `test_only_placement_verify_v1` manifest key
    fail-closed and reports the helper unavailable, while a new gateway against
-   an old deployed manifest returns 409 `unsupported_capability` for artifacts
+   an old deployed manifest rejects typed operations through the parser v8 and
+   `inspect_kinds` contract mismatch and returns 409 `unsupported_capability`
+   for artifacts
    and paged logs, fails missing-source approval closed with
    `data_capability_missing`/unsupported capability, and keeps legacy logs,
    `OBSERVE`, `SUBMIT` and existing-source approvals working. The changed
@@ -3809,7 +3821,9 @@ Rejected and unsupported forms:
   without `data_source_create_v1` fail closed with 409 `unsupported_capability`
   or `data_capability_missing`; legacy logs, `OBSERVE`, `SUBMIT` and
   existing-source approvals remain functional. A new bundle on an old gateway
-  fails closed on the unknown manifest key or operation; deploy gateway-first.
+  fails closed on the unknown `test_only_placement_verify_v1` manifest key; a
+  new gateway rejects an old manifest through the parser v8 and `inspect_kinds`
+  contract mismatch for typed operations; deploy gateway-first.
 - Target-level `idle_stop` is inherited by environment targets only. The
   declaring target keeps its default container out of the idle watcher.
 - Managed-stage validation applies to all queue stages: prohibited options,
@@ -3983,7 +3997,8 @@ Operator-only site checklist, separate from automated tests:
   Federated sites must exercise `sacct` with `--clusters=<cluster>` and
   `--local`, the selected 16- or 17-field accounting projection
   (`Cluster,NodeList,DerivedExitCode,Reason`, plus `TimedOut` only when
-  `sacct --helpformat` lists it: Slurm 23.11 omits it, 24.05+ lists it) and row
+  `sacct --helpformat` lists it: Slurm 23.11 lacks it and newer versions are
+  expected to expose it, with 24.05 remaining a site check) and row
   filtering, shell
   recovery of the cluster after a lost id, and refusal when a recovered
   cluster conflicts with the tracked cluster; time-spec fixtures must cover
@@ -4002,7 +4017,7 @@ Operator-only site checklist, separate from automated tests:
   down, `%` powering down, `$` maintenance, `@` pending reboot, `^` reboot
   issued, `-` planned, `?` degraded; planned and degraded remain available;
   compact base aliases), `sinfo -N` row isolation (64 skips/10 warnings;
-  all-malformed/over-limit/conflicting duplicates fail closed) and
+  all-malformed/over-limit pages and repeated `(partition, node)` rows fail closed) and
   distinct-row `configured_node_count`, comma-separated `own_associations` QoS
   policy intersection and blank/`unlimited` `MaxNodes`, GRES entries with commas
   inside parentheses such as `gpu:a100:4(S:0,2)`, pipes in job
@@ -4144,7 +4159,7 @@ Failure modes and unsupported cases:
 - `sacct -P` accounting and binding-recovery rows remain pipe-delimited:
   `parse_sacct_rows` requires exactly the selected variant's 17 fields (with
   `TimedOut`, when `sacct --helpformat` lists it) or 16 fields (without
-  `TimedOut`, Slurm 23.11) and `parse_sacct_binding_rows` exactly 10. A literal
+  `TimedOut`, as on Slurm 23.11) and `parse_sacct_binding_rows` exactly 10. A literal
   `|` in a managed accounting
   row (for example in its job name, comment or reason) fails closed as
   `parser_error` (inconclusive, no rows) for the whole page; unrelated malformed

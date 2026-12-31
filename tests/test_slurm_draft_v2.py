@@ -407,6 +407,15 @@ class StubTransport:
             }.get(kind)
             if parser is not None:
                 outcome.parser_version = parser
+        if kind == "accounting" and isinstance(outcome, SimpleNamespace):
+            outcome.sacct_field_variant = (
+                "timed_out"
+                if any(
+                    isinstance(row, dict) and "timed_out" in row
+                    for row in (getattr(outcome, "records", None) or ())
+                )
+                else "base"
+            )
         return outcome
 
     def capabilities(self, target):

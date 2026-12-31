@@ -1411,8 +1411,9 @@ capability error and require redeploy. Pending listings print a suggested
 and requests live in the gateway state root under `<state-root>/data/`, and
 helper capabilities `data_mounts_v1` and `data_source_create_v1` gate
 application. Deploy the gateway before bundle revision 8 because an old
-gateway rejects the unknown `data_source_create_v1` manifest key or
-`DATA_CREATE_SOURCE` operation fail-closed.
+gateway rejects the unknown `test_only_placement_verify_v1` manifest key
+fail-closed, while a new gateway rejects an old manifest through the parser v8
+and `inspect_kinds` contract mismatch for typed operations.
 
 `target-connect` and `target-open` accept:
 
@@ -2026,11 +2027,14 @@ capabilities `job_name_binding_v1`, `stdout_stderr_separated`,
 `target_workspace_v1`, `data_mounts_v1`, `job_artifacts_v1`,
 `data_source_create_v1`, `placement_overrides_v1` and
 `test_only_placement_verify_v1` (alongside `environment_support`); bundle
-revision is 8. Deploy the gateway before bundle revision 8 because an old gateway rejects
-the unknown manifest key or `DATA_CREATE_SOURCE` operation fail-closed. The
+revision is 8. Deploy the gateway before bundle revision 8 because an old
+gateway rejects the unknown `test_only_placement_verify_v1` manifest key
+fail-closed, while a new gateway rejects an old manifest through the parser v8
+and `inspect_kinds` contract mismatch for typed operations. The
 accounting projection adds optional `NodeList,DerivedExitCode,Reason` fields
 and `TimedOut` only when the installed `sacct --helpformat` lists it (Slurm
-24.05+; Slurm 23.11 uses the 16-field variant without `TimedOut`). The helper
+23.11 uses the 16-field variant without it; newer versions are expected to
+expose `TimedOut`, with 24.05 remaining a site check). The helper
 probes `sacct --helpformat` once per process, fails closed on probe failure,
 and advertises `sacct_field_variant` (`timed_out`/`base`); the gateway rejects
 unknown or mismatched variants. `NodeList` has a 512-byte/256-expanded-node

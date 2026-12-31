@@ -565,11 +565,13 @@ Revocation and release behavior:
   log-paging retrieval rechecks current grants before and after the helper
   result and requires the recorded `data_plan_digest`; shared workspace
   retrieval also rechecks current shared-use before and after. Upgrade the
-  gateway before deploying bundle revision 8 with `job_artifacts_v1` and
-  `data_source_create_v1`; an old gateway rejects the unknown manifest key or
-  `DATA_CREATE_SOURCE` operation fail-closed, while a new gateway reading an
-  old deployed manifest returns 409 `unsupported_capability` for artifacts and
-  paged logs, fails approval of a missing source closed with
+  gateway before deploying bundle revision 8 with `job_artifacts_v1`,
+  `data_source_create_v1` and `test_only_placement_verify_v1`; an old gateway
+  rejects the unknown `test_only_placement_verify_v1` manifest key fail-closed,
+  while a new gateway reading an old deployed manifest rejects typed operations
+  through the parser v8 and `inspect_kinds` contract mismatch and returns 409
+  `unsupported_capability` for artifacts and paged logs, fails approval of a
+  missing source closed with
   `data_capability_missing`/unsupported capability, and keeps legacy logs and
   existing-source approvals working.
 
@@ -1084,8 +1086,9 @@ v2 is required for every gateway configuration; there is no base legacy mode.
 
 Federated accounting projections include the fixed 16- or 17-field row
 (`Cluster`, `NodeList`, `DerivedExitCode`, `Reason`, plus `TimedOut` when the
-site's `sacct --helpformat` exposes it; Slurm 23.11 omits `TimedOut`, Slurm
-24.05+ lists it). The helper probes `sacct --helpformat` once per process,
+site's `sacct --helpformat` exposes it; Slurm 23.11 omits `TimedOut`, and
+newer versions are expected to expose it, with 24.05 remaining a site check).
+The helper probes `sacct --helpformat` once per process,
 fails closed as `accounting_unavailable` on probe failure, and advertises the
 selected `sacct_field_variant` (`timed_out` or `base`) in the accounting
 response; the gateway rejects unknown or mismatched variants. The four fields
@@ -2276,7 +2279,7 @@ shield:
 - Scheduler row parsing uses unit-separated projection rows with bounded
   per-row isolation: malformed ordinary rows are skipped with bounded warnings
   while managed identities fail closed; all-malformed/over-limit pages and
-  conflicting duplicates fail closed; partition lists, node-state suffixes,
+  repeated `(partition, node)` rows fail closed; partition lists, node-state suffixes,
   `ALLOCATED+`/`ALLOC+`, depth-aware GRES parsing and distinct-row `sinfo -N`
   partition counts are bounded. Planned and degraded node-state suffixes remain
   available capacity; the remaining suffix flags mark nodes unavailable. Mux

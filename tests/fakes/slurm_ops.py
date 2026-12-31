@@ -1107,6 +1107,7 @@ class RecordingSlurmHelper:
         observed_at: str | None = None,
         parser_version: str | None = None,
         remote_cost: int | None = None,
+        sacct_field_variant: object = None,
     ) -> None:
         """Configure the response for ``op``.
 
@@ -1137,6 +1138,8 @@ class RecordingSlurmHelper:
             entry["parser_version"] = str(parser_version)
         if remote_cost is not None:
             entry["remote_cost"] = int(remote_cost)
+        if sacct_field_variant is not None:
+            entry["sacct_field_variant"] = sacct_field_variant
         with self._lock:
             self._results[str(op)] = entry
             self._write_results()

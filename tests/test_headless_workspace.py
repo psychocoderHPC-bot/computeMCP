@@ -46,6 +46,68 @@ BUNDLE_DIR = (
 )
 HELPER = BUNDLE_DIR / "computemcp-slurm-ops.py"
 
+# Documented fixed GPU/oneAPI vendor directories synthesized by the headless
+# wrapper when they exist on the host.  Tests filter these host candidates so
+# they stay hermetic on machines with a site CUDA/ROCm/oneAPI installation.
+_WRAPPER_FIXED_GPU_LIB_DIRS = (
+    "/.singularity.d/libs",
+    "/usr/local/nvidia/lib",
+    "/usr/local/nvidia/lib64",
+    "/usr/local/cuda/lib64",
+    "/opt/rocm/lib",
+    "/opt/rocm/lib64",
+    "/opt/intel/oneapi/compiler/latest/lib",
+    "/opt/intel/oneapi/compiler/latest/lib/intel64",
+    "/opt/intel/oneapi/mpi/latest/lib",
+    "/opt/intel/oneapi/mpi/latest/lib/release",
+    "/opt/intel/oneapi/tbb/latest/lib",
+    "/opt/intel/oneapi/mkl/latest/lib",
+)
+_WRAPPER_FIXED_GPU_BIN_DIRS = (
+    "/usr/local/cuda/bin",
+    "/usr/local/nvidia/bin",
+    "/opt/rocm/bin",
+    "/opt/intel/oneapi/compiler/latest/bin",
+    "/opt/intel/oneapi/compiler/latest/linux/bin",
+    "/opt/intel/oneapi/mpi/latest/bin",
+    "/opt/intel/oneapi/tbb/latest/bin",
+    "/opt/intel/oneapi/mkl/latest/bin",
+)
+_WRAPPER_STANDARD_PATH_DIRS = frozenset(
+    {
+        "/usr/local/sbin",
+        "/usr/local/bin",
+        "/usr/sbin",
+        "/usr/bin",
+        "/sbin",
+        "/bin",
+    }
+)
+
+
+def _existing_wrapper_gpu_lib_dirs() -> tuple[str, ...]:
+    return tuple(d for d in _WRAPPER_FIXED_GPU_LIB_DIRS if Path(d).is_dir())
+
+
+def _existing_wrapper_gpu_bin_dirs() -> tuple[str, ...]:
+    candidates = [d for d in _WRAPPER_FIXED_GPU_BIN_DIRS if Path(d).is_dir()]
+    candidates.extend(
+        sorted(
+            str(path)
+            for path in Path("/usr/local").glob("cuda-*/bin")
+            if path.is_dir()
+        )
+    )
+    return tuple(candidates)
+
+
+def _assert_absolute_path_list(value: str) -> list[str]:
+    entries = value.split(":")
+    assert entries
+    assert all(entry.startswith("/") and entry != "/" for entry in entries), value
+    assert "" not in entries
+    return entries
+
 
 def _wrapper_source(container_text: str) -> str:
     def segment(tag: str) -> str:
@@ -2381,7 +2443,19 @@ def test_headless_exec_wrapper_applies_staged_env_as_user(tmp_path):
     lines = result.stdout.splitlines()
     assert "FOO=bar" in lines
     assert not any(line.startswith("PARENT_SHOULD_NOT_LEAK=") for line in lines)
-    assert not any(line.startswith("LD_LIBRARY_PATH=") for line in lines)
+    env_values = dict(line.split("=", 1) for line in lines if "=" in line)
+    expected_ld_dirs = _existing_wrapper_gpu_lib_dirs()
+    if expected_ld_dirs:
+        assert _assert_absolute_path_list(
+            env_values["LD_LIBRARY_PATH"]
+        ) == list(expected_ld_dirs)
+    else:
+        assert "LD_LIBRARY_PATH" not in env_values
+    path_parts = _assert_absolute_path_list(env_values["PATH"])
+    allowed_path_dirs = set(_WRAPPER_STANDARD_PATH_DIRS) | set(
+        _existing_wrapper_gpu_bin_dirs()
+    )
+    assert set(path_parts) <= allowed_path_dirs
 
     sentinel = subprocess.run(
         [
@@ -2598,10 +2672,19 @@ def test_headless_exec_wrapper_validates_and_preserves_oneapi_root(tmp_path):
             if "=" in line
         )
 
+    fixed_ld_allowed = set(_existing_wrapper_gpu_lib_dirs()) | {"/base/lib"}
+    fixed_path_allowed = set(_WRAPPER_STANDARD_PATH_DIRS) | set(
+        _existing_wrapper_gpu_bin_dirs()
+    )
+
     preserved = run_case(b"FOO=bar\0")
     assert preserved["ONEAPI_ROOT"] == str(base_root)
-    assert str(base_lib) in preserved["LD_LIBRARY_PATH"].split(":")
-    assert str(base_bin) in preserved["PATH"].split(":")
+    preserved_ld = _assert_absolute_path_list(preserved["LD_LIBRARY_PATH"])
+    assert str(base_lib) in preserved_ld
+    assert set(preserved_ld) <= fixed_ld_allowed | {str(base_lib)}
+    preserved_path = _assert_absolute_path_list(preserved["PATH"])
+    assert str(base_bin) in preserved_path
+    assert set(preserved_path) <= fixed_path_allowed | {str(base_bin)}
 
     invalid_roots = [
         "relative/oneapi",
@@ -2616,13 +2699,19 @@ def test_headless_exec_wrapper_validates_and_preserves_oneapi_root(tmp_path):
             f"ONEAPI_ROOT={invalid_root}\0FOO=bar\0".encode("utf-8")
         )
         assert values["ONEAPI_ROOT"] == invalid_root, (index, invalid_root)
-        assert str(base_lib) not in values.get("LD_LIBRARY_PATH", "").split(
-            ":"
-        ), (index, invalid_root, values)
-        assert (
-            str(base_bin) not in values["PATH"].split(":")
-        ), (index, invalid_root, values["PATH"])
-        assert "compiler/latest/bin" not in values["PATH"], (
+        ld_parts = _assert_absolute_path_list(
+            values.get("LD_LIBRARY_PATH", "/base/lib")
+        )
+        assert str(base_lib) not in ld_parts, (index, invalid_root, values)
+        assert set(ld_parts) <= fixed_ld_allowed, (index, invalid_root, values)
+        path_parts = _assert_absolute_path_list(values["PATH"])
+        assert str(base_bin) not in path_parts, (index, invalid_root, values["PATH"])
+        assert set(path_parts) <= fixed_path_allowed, (
+            index,
+            invalid_root,
+            values["PATH"],
+        )
+        assert all(str(base_root) not in entry for entry in path_parts), (
             index,
             invalid_root,
             values["PATH"],

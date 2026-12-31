@@ -4029,6 +4029,103 @@ def _inspect_request_by_kind(request_id: str, kind: str, scheduler_id: str):
     )
 
 
+@pytest.mark.parametrize(
+    "client_cls", (TransportClient, SlurmOpsTransport)
+)
+@pytest.mark.parametrize(
+    "variant,expected_status,expected_variant",
+    (
+        ("base", "ok", "base"),
+        ("timed_out", "ok", "timed_out"),
+        ("unknown_variant", "ok", "unknown_variant"),
+        (None, "ok", None),
+    ),
+)
+async def test_transport_preserves_accounting_field_variant(
+    tmp_path, client_cls, variant, expected_status, expected_variant
+):
+    body = {
+        "status": "ok",
+        "code": "ok",
+        "records": [],
+        "observed_at": "2023-11-14T22:13:20Z",
+        "parser_version": "sacct-delimited-v4",
+        "remote_cost": 1,
+    }
+    if variant is not None:
+        body["sacct_field_variant"] = variant
+
+    async def fake_runner(
+        connection, helper_argv, *, stdin, timeout, env, max_output_bytes
+    ):
+        return SimpleNamespace(
+            exit_status=0,
+            stdout=json.dumps(body, sort_keys=True).encode("utf-8"),
+            stderr=b"",
+        )
+
+    target = _target(tmp_path, deploy_dir="/scratch/agent/bundle")
+    client = client_cls(
+        target,
+        helper_runner=fake_runner,
+        deploy_dir="/scratch/agent/bundle",
+    )
+    result = await client.inspect(
+        target,
+        _inspect_request_by_kind(
+            "variant-" + str(variant), "accounting", "12345"
+        ),
+    )
+    assert result.status == expected_status, result
+    assert result.sacct_field_variant == expected_variant
+    payload = result.to_dict()
+    if expected_variant is None:
+        assert "sacct_field_variant" not in payload
+    else:
+        assert payload["sacct_field_variant"] == expected_variant
+
+
+@pytest.mark.parametrize(
+    "client_cls", (TransportClient, SlurmOpsTransport)
+)
+async def test_transport_rejects_non_string_accounting_field_variant(
+    tmp_path, client_cls
+):
+    body = {
+        "status": "ok",
+        "code": "ok",
+        "records": [],
+        "observed_at": "2023-11-14T22:13:20Z",
+        "parser_version": "sacct-delimited-v4",
+        "remote_cost": 1,
+        "sacct_field_variant": 12,
+    }
+
+    async def fake_runner(
+        connection, helper_argv, *, stdin, timeout, env, max_output_bytes
+    ):
+        return SimpleNamespace(
+            exit_status=0,
+            stdout=json.dumps(body, sort_keys=True).encode("utf-8"),
+            stderr=b"",
+        )
+
+    target = _target(tmp_path, deploy_dir="/scratch/agent/bundle")
+    client = client_cls(
+        target,
+        helper_runner=fake_runner,
+        deploy_dir="/scratch/agent/bundle",
+    )
+    result = await client.inspect(
+        target,
+        _inspect_request_by_kind("variant-bad", "accounting", "12345"),
+    )
+    assert result.status == "inconclusive"
+    assert result.code == "malformed_response"
+    assert result.sacct_field_variant is None
+    assert "sacct_field_variant" not in result.to_dict()
+
+
 async def test_transport_estimate_diagnostics_and_stdout_only_ack(
     tmp_path,
 ):

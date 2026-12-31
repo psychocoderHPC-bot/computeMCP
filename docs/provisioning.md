@@ -205,8 +205,9 @@ the single outer channel.
 Federated accounting projections include `Cluster`, optional `NodeList`,
 `DerivedExitCode` and `Reason` (hostlist <=512 bytes/<=256 expanded nodes,
 128-char sanitized reason, `Comment` non-identity), plus optional `TimedOut`
-only when the installed `sacct --helpformat` lists it (Slurm 24.05+; Slurm
-23.11 omits it). The helper probes `--helpformat` once per process, fails
+only when the installed `sacct --helpformat` lists it (Slurm 23.11 omits it;
+newer versions are expected to expose it, with 24.05 remaining a site check).
+The helper probes `--helpformat` once per process, fails
 closed on probe failure, and advertises `sacct_field_variant`
 (`timed_out`/`base`); the gateway rejects unknown or mismatched variants.
 Operators confirm the installed `sacct --helpformat` field list. A configured route/config
@@ -279,13 +280,15 @@ protocol 1, renderer revision `computemcp-slurm-renderer-v3`, parser version
 remote cost 0 for pending-request approval of a missing single-level source. It
 participates in the bundle content digest so an upgraded bundle is redeployed
 on the next connect. Deploy the gateway before deploying this bundle revision:
-an old gateway rejects the unknown manifest key or `DATA_CREATE_SOURCE`
-operation fail-closed, while a new gateway treats missing capabilities as false
-on an old deployed manifest, returns 409 `unsupported_capability` for
-artifact/log-paging retrieval, and fails approval of a missing source closed
+an old gateway rejects the unknown `test_only_placement_verify_v1` manifest key
+fail-closed, while a new gateway rejects an old manifest through the parser v8
+and `inspect_kinds` contract mismatch for typed operations, treats missing
+capabilities as false on an old deployed manifest, returns 409
+`unsupported_capability` for artifact/log-paging retrieval, and fails approval
+of a missing source closed
 with `data_capability_missing`/unsupported capability while legacy logs,
 `OBSERVE`, `SUBMIT` and existing-source approvals remain functional. Parser
-v5 uses unit-separated (`0x1F`) squeue/squeue-binding projections so pipes in
+v8 uses unit-separated (`0x1F`) squeue/squeue-binding projections so pipes in
 job names/comments cannot shift fields, isolates malformed ordinary rows with
 bounded skip warnings while managed identities fail closed, accepts bounded
 comma-separated partition lists and documented node-state suffixes, and splits

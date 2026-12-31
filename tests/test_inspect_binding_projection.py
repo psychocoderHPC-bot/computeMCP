@@ -75,6 +75,9 @@ def request_factory(
     )
 
 
+_INFER_SACCT_VARIANT = object()
+
+
 def result(
     records=(),
     *,
@@ -83,7 +86,20 @@ def result(
     observed_at=OBSERVED,
     parser_version="stub-parser-v1",
     remote_cost=1,
+    sacct_field_variant=_INFER_SACCT_VARIANT,
 ):
+    if sacct_field_variant is _INFER_SACCT_VARIANT:
+        rows = tuple(records)
+        if any(isinstance(row, dict) and "timed_out" in row for row in rows):
+            sacct_field_variant = "timed_out"
+        elif not rows or any(
+            isinstance(row, dict)
+            and {"account", "elapsed", "exit_code"} <= set(row)
+            for row in rows
+        ):
+            sacct_field_variant = "base"
+        else:
+            sacct_field_variant = None
     return SimpleNamespace(
         status=status,
         code=code,
@@ -91,6 +107,7 @@ def result(
         observed_at=observed_at,
         parser_version=parser_version,
         remote_cost=remote_cost,
+        sacct_field_variant=sacct_field_variant,
     )
 
 
@@ -203,6 +220,7 @@ def accounting_row(
         "job_name": job_name,
         "comment": comment,
         "cluster": cluster,
+        "timed_out": False,
     }
 
 

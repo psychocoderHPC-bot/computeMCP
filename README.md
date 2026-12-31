@@ -701,8 +701,10 @@ deployed `job_artifacts_v1` capability (introduced in bundle revision 3), alloca
 second job, changes no scheduler id, opens no endpoint/container and mutates no
 job state or files. Legacy log tails keep their existing output and codes and
 do not require `job_artifacts_v1`. Upgrade the gateway before deploying the
-bundle; an old gateway rejects the unknown manifest key fail-closed and an old
-deployed manifest returns `unsupported_capability` for artifacts and paged
+bundle; an old gateway rejects the unknown `test_only_placement_verify_v1`
+manifest key fail-closed, a new gateway rejects an old manifest through the
+parser v8 and `inspect_kinds` contract mismatch for typed operations, and an
+old deployed manifest returns `unsupported_capability` for artifacts and paged
 logs. Missing cluster state for an owned terminal record returns `job_expired`;
 unavailable/closed route/helper failures return `job_unavailable`. See
 [docs/slurm-managed-queues.md](docs/slurm-managed-queues.md) for the
@@ -897,7 +899,7 @@ computeMCP-slurm --target rosi sacct --job-id job-example
   Parser v8 uses unit-separated (`0x1F`) squeue/squeue-binding
   projections so pipes in job names/comments cannot shift fields, isolates
   malformed ordinary rows with bounded skip warnings (64 skips/10 warnings;
-  all-malformed/over-limit pages and conflicting duplicates fail closed) while
+  all-malformed/over-limit pages and repeated `(partition, node)` rows fail closed) while
   managed rows fail closed, accepts bounded comma-separated partition lists
   and documented node-state suffixes, and splits GRES/features only outside
   parentheses. `sinfo -N` accepts `ALLOCATED+`/`ALLOC+`, derives partition node
@@ -918,8 +920,8 @@ computeMCP-slurm --target rosi sacct --job-id job-example
   16- or 17-field projection (`JobID,State,Partition,Account,User,Elapsed,
   ExitCode,Start,End,Submit,JobName,Comment,Cluster,NodeList,DerivedExitCode,
   Reason`, plus `TimedOut` between `NodeList` and `DerivedExitCode` only when
-  the site's `sacct --helpformat` lists it: Slurm 24.05+ lists it, Slurm 23.11
-  omits it). The helper probes `--helpformat` once per process, fails closed
+  the site's `sacct --helpformat` lists it: Slurm 23.11 omits it, and newer
+  versions are expected to expose it, with 24.05 remaining a site check). The helper probes `--helpformat` once per process, fails closed
   on probe failure, and advertises `sacct_field_variant` (`timed_out`/`base`);
   the gateway rejects unknown or mismatched variants. `NodeList` is a validated
   native hostlist bounded to 512 bytes and 256 expanded nodes, `TimedOut`
@@ -965,9 +967,11 @@ computeMCP-slurm --target rosi sacct --job-id job-example
   revision 8 adds `test_only_placement_verify_v1` and helper TEST_ONLY
   srun-placement verification).
   Deploy the gateway before
-  bundle revision 8: an old gateway rejects unknown manifest keys or operations
-  fail-closed, while a new gateway treats missing capabilities as false on an
-  old deployed manifest and fails
+  bundle revision 8: an old gateway rejects the unknown
+  `test_only_placement_verify_v1` manifest key fail-closed, while a new gateway
+  rejects an old manifest through the parser v8 and `inspect_kinds` contract
+  mismatch for typed operations, treats missing capabilities as false on an old
+  deployed manifest and fails
   approval of a missing source closed with `data_capability_missing` or an
   unsupported capability error. The manifest also pins
   `renderer_revision` and `inspect_kinds`, whose mismatch fails closed. Nonempty

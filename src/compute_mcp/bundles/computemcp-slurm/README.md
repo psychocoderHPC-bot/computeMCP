@@ -158,10 +158,11 @@ without running any scheduler command. `--version`, `--capabilities` and
   `REVOKED`; requeue, signal, stage, reservation-hold, suspend, canceling,
   power-up, `SPECIAL_EXIT` and unknown states stay non-terminal.  Accounting
   rows include `Submit,JobName,Comment,Cluster,NodeList,DerivedExitCode,Reason`
-  and, on sites whose `sacct --helpformat` lists `TimedOut` (Slurm 24.05+),
-  `TimedOut` between `NodeList` and `DerivedExitCode` (17 accounting fields);
-  Slurm 23.11 lacks `TimedOut`, so the helper selects the 16-field projection
-  without it (binding rows include `Cluster` and stay 10 fields). The helper
+  and, when the site's `sacct --helpformat` lists `TimedOut` (Slurm 23.11 lacks
+  it; newer versions are expected to expose it, with 24.05 remaining a site
+  check), `TimedOut` between `NodeList` and `DerivedExitCode` (17 accounting
+  fields); otherwise the helper selects the 16-field projection without it
+  (binding rows include `Cluster` and stay 10 fields). The helper
   probes `sacct --helpformat` once per process and caches the result; probe
   failure fails closed as `accounting_unavailable` without a silent fallback.
   The accounting response advertises the selected variant in
@@ -184,8 +185,7 @@ without running any scheduler command. `--version`, `--capabilities` and
     completing flag); other empty or interior `+` segments are malformed;
   - isolates malformed ordinary rows with bounded warnings (at most 64 skipped
     rows and 10 warnings); an all-malformed page, more than 64 malformed rows or
-    conflicting duplicate node rows fail closed (identical duplicates
-    deduplicate);
+    repeated `(partition, node)` rows (identical or conflicting) fail closed;
   - computes `partition_node_count` per partition from distinct accepted node
     rows and validates but ignores the per-row `%D` field; a skipped row can
     temporarily undercount a partition;
@@ -327,8 +327,10 @@ without running any scheduler command. `--version`, `--capabilities` and
   the explicit `sacct` node-failure accounting fields and `sacct-delimited-v4`,
   and revision 8 adds `test_only_placement_verify_v1` with TEST_ONLY
   srun-placement verification;
-  deploy the gateway before bundle revision 8 because an old gateway rejects unknown manifest keys or
-  operations fail-closed. A new gateway reading an old deployed manifest treats
+  deploy the gateway before bundle revision 8 because an old gateway rejects
+  the unknown `test_only_placement_verify_v1` manifest key fail-closed, and a
+  new gateway rejects an old manifest through the parser v8 and `inspect_kinds`
+  contract mismatch for typed operations. A new gateway reading an old deployed manifest treats
   `data_source_create_v1`/`placement_overrides_v1` as false (and an old
   renderer mismatch fails closed) and fails missing-source approval or
   placement operations closed with `data_capability_missing` /

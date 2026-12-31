@@ -1722,11 +1722,8 @@ def _validate_node_records(
             partition_unavailable=partition_unavailable,
         )
         key = (partition, node)
-        previous = seen.get(key)
-        if previous is not None:
-            if previous != row:
-                raise _ProjectionError("conflicting duplicate node row")
-            continue
+        if key in seen:
+            raise _ProjectionError("duplicate node row")
         seen[key] = row
         normalized.append(row)
     return tuple(normalized)
@@ -1856,11 +1853,8 @@ def _validate_partition_records(
             partition_node_count=node_count,
         )
         key = (partition, node)
-        previous = seen.get(key)
-        if previous is not None:
-            if previous != row:
-                raise _ProjectionError("conflicting duplicate node row")
-            continue
+        if key in seen:
+            raise _ProjectionError("duplicate node row")
         seen[key] = row
         normalized.append(row)
     return tuple(normalized)
@@ -3504,13 +3498,9 @@ class SlurmInspectionService:
         if expected_parser_version is not None and parser_version != expected_parser_version:
             return None, None
         sacct_variant = _rget(result, "sacct_field_variant", None)
-        if (
-            prepared.helper_kind == "accounting"
-            and sacct_variant is not None
-            and (
-                not isinstance(sacct_variant, str)
-                or sacct_variant not in _SACCT_FIELD_VARIANTS
-            )
+        if prepared.helper_kind == "accounting" and (
+            not isinstance(sacct_variant, str)
+            or sacct_variant not in _SACCT_FIELD_VARIANTS
         ):
             return None, "accounting_unavailable"
         try:
@@ -3521,15 +3511,17 @@ class SlurmInspectionService:
             # records expand (key names, booleans, integers, nested GPU lists)
             # and need an independent structural bound.
             records = _records_within_bounds(_rget(result, "records", None))
-            if (
-                prepared.helper_kind == "accounting"
-                and sacct_variant == _SACCT_FIELD_VARIANT_BASE
-                and any(
+            if prepared.helper_kind == "accounting":
+                if sacct_variant == _SACCT_FIELD_VARIANT_BASE and any(
                     isinstance(raw, Mapping) and "timed_out" in raw
                     for raw in records
-                )
-            ):
-                return None, "accounting_unavailable"
+                ):
+                    return None, "accounting_unavailable"
+                if sacct_variant == _SACCT_FIELD_VARIANT_TIMED_OUT and any(
+                    isinstance(raw, Mapping) and "timed_out" not in raw
+                    for raw in records
+                ):
+                    return None, "accounting_unavailable"
             projected = prepared.project(records, observed_at)
             rows = _copy_rows(projected.rows)
             node_shapes = _copy_rows(projected.node_shapes)

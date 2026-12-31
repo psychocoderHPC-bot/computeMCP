@@ -910,6 +910,16 @@ class QETransport:
             "accounting": "sacct-delimited-v4",
             "own_associations": "sacctmgr-delimited-v1",
         }.get(kind, "computemcp-slurm-ops-parser-v8")
+        variant = None
+        if kind == "accounting":
+            variant = (
+                "timed_out"
+                if any(
+                    isinstance(row, dict) and "timed_out" in row
+                    for row in records
+                )
+                else "base"
+            )
         return SimpleNamespace(
             status="ok",
             code="ok",
@@ -917,6 +927,7 @@ class QETransport:
             observed_at=OBSERVED_AT,
             parser_version=parser,
             remote_cost=1,
+            sacct_field_variant=variant,
         )
 
     async def test_only(self, target, request, *, timeout=None):

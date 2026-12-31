@@ -306,6 +306,16 @@ class FakeTransport:
             parser_version = "nodes-delimited-v1"
         elif kind == "accounting":
             parser_version = "sacct-delimited-v4"
+        variant = None
+        if kind == "accounting":
+            variant = (
+                "timed_out"
+                if any(
+                    isinstance(row, dict) and "timed_out" in row
+                    for row in records
+                )
+                else "base"
+            )
         return SimpleNamespace(
             status="ok",
             code="ok",
@@ -313,6 +323,7 @@ class FakeTransport:
             observed_at=OBSERVED,
             parser_version=parser_version,
             remote_cost=1,
+            sacct_field_variant=variant,
         )
 
     async def test_only(self, target, request, *, timeout=None):

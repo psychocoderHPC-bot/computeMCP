@@ -436,7 +436,9 @@ Headless private jobs and workspaces:
   `test_only_placement_verify_v1` and helper TEST_ONLY srun-placement
   verification);
   deploy the gateway before the bundle (an old gateway rejects the unknown
-  manifest key or `DATA_CREATE_SOURCE` operation fail-closed). Old deployed
+  `test_only_placement_verify_v1` manifest key fail-closed, while a new gateway
+  rejects an old manifest through the parser v8 and `inspect_kinds` contract
+  mismatch for typed operations). Old deployed
   manifests report `job_artifacts_v1=false` and `data_source_create_v1=false`;
   old helpers reject new fields with `unknown_field`, mapped to
   `unsupported_capability` (HTTP 200 envelope for paged logs post-dispatch),
@@ -603,7 +605,7 @@ Safety rules for managed Slurm:
   rejects leaked placement like submit.
   Parser v8 uses unit-separated (`0x1F`) squeue rows, isolates malformed
   ordinary rows with bounded warnings (64 skips/10 warnings; all-malformed,
-  over-limit and conflicting duplicate pages fail closed) while managed rows
+  over-limit and repeated `(partition, node)` pages fail closed) while managed rows
   fail closed, accepts bounded partition lists, `ALLOCATED+`/`ALLOC+` and
   documented node-state suffixes (`*` not responding, `~` powered off, `#`
   powering up, `!` pending power down, `%` powering down, `$` maintenance, `@`
@@ -615,7 +617,8 @@ Safety rules for managed Slurm:
   `MaxNodes` unlimited). Accounting rows use the fixed 16- or 17-field `sacct`
   projection selected by a once-per-process `sacct --helpformat` probe:
   `TimedOut` (`0`/`1`/empty as bool/null) is included only when the site's
-  `sacct` lists it (Slurm 24.05+; Slurm 23.11 uses 16 fields without it), while
+  `sacct` lists it (Slurm 23.11 uses 16 fields without it; newer versions are
+  expected to expose it, with 24.05 remaining a site check), while
   optional `NodeList` (hostlist <=512 bytes/<=256 expanded nodes, no
   truncation), `DerivedExitCode` (empty or `n:m`), and 128-character
   sanitized/null-normalized `Reason` (`Comment` remains non-identity) are

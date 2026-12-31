@@ -366,6 +366,9 @@ def request_factory(
     )
 
 
+_INFER_SACCT_VARIANT = object()
+
+
 def result(
     records=(),
     *,
@@ -374,8 +377,20 @@ def result(
     observed_at=OBSERVED,
     parser_version="stub-parser-v1",
     remote_cost=1,
-    sacct_field_variant=None,
+    sacct_field_variant=_INFER_SACCT_VARIANT,
 ):
+    if sacct_field_variant is _INFER_SACCT_VARIANT:
+        rows = tuple(records)
+        if any(isinstance(row, dict) and "timed_out" in row for row in rows):
+            sacct_field_variant = "timed_out"
+        elif not rows or any(
+            isinstance(row, dict)
+            and {"account", "elapsed", "exit_code"} <= set(row)
+            for row in rows
+        ):
+            sacct_field_variant = "base"
+        else:
+            sacct_field_variant = None
     return SimpleNamespace(
         status=status,
         code=code,
@@ -1194,7 +1209,10 @@ async def test_jobs_accounting_diagnose_environment_scope_and_hidden_no_disclosu
             return result(rows)
         if request.kind == "accounting":
             sid = request.filters.scheduler_id
-            return result([managed_accounting(by_sid[sid], scheduler_id=sid)])
+            return result(
+                [managed_accounting(by_sid[sid], scheduler_id=sid)],
+                sacct_field_variant="timed_out",
+            )
         sid = request.filters.scheduler_id or "500"
         return result([managed_job(by_sid.get(sid, rec_dev), scheduler_id=sid)])
 
@@ -1387,7 +1405,8 @@ async def test_missing_environment_record_rejected_by_explicit_job_scoped_filter
             return result([managed_job(rec_missing, scheduler_id="510")])
         if request.kind == "accounting":
             return result(
-                [managed_accounting(rec_missing, scheduler_id="510")]
+                [managed_accounting(rec_missing, scheduler_id="510")],
+                sacct_field_variant="timed_out",
             )
         return result([managed_job(rec_missing, scheduler_id="510")])
 
@@ -1633,7 +1652,8 @@ async def test_job_scoped_accounting_diagnose_allow_shared_visibility(
                         state="RUNNING",
                         end="Unknown",
                     )
-                ]
+                ],
+                sacct_field_variant="timed_out",
             )
         return result(
             [managed_job(by_sid[sid], scheduler_id=sid, state="RUNNING")]
@@ -1952,7 +1972,8 @@ async def test_job_scoped_env_allows_preset_owner_and_admin_filters(
                         end="Unknown",
                         submit="2023-11-14T22:13:18Z",
                     )
-                ]
+                ],
+                sacct_field_variant="timed_out",
             )
         return result([managed_job(record, scheduler_id=sid, state="RUNNING")])
 
@@ -2078,7 +2099,11 @@ async def test_diagnose_accepts_helper_known_other_and_unknown_states(tmp_path):
             reason=None,
             estimated_start=None,
         )
-        transport = StubTransport(lambda target, request, row=row: result([row]))
+        transport = StubTransport(
+            lambda target, request, row=row: result(
+                [row], sacct_field_variant="timed_out"
+            )
+        )
         env = make_service(
             tmp_path / f"state-{raw_state}",
             snapshot=snap,
@@ -2826,7 +2851,10 @@ async def test_operator_preset_job_environment_filter_mismatch_is_not_found(
 
     def handler(target, request):
         assert request.kind == "accounting"
-        return result([managed_accounting(rec, scheduler_id="610")])
+        return result(
+            [managed_accounting(rec, scheduler_id="610")],
+            sacct_field_variant="timed_out",
+        )
 
     transport = StubTransport(handler)
     env = make_service(
@@ -2889,7 +2917,10 @@ async def test_queue_record_missing_environment_does_not_match_explicit_filter(
         lambda target, request: (
             result([managed_job(rec_none, scheduler_id="611")])
             if request.kind == "jobs"
-            else result([managed_accounting(rec_none, scheduler_id="611")])
+            else result(
+                [managed_accounting(rec_none, scheduler_id="611")],
+                sacct_field_variant="timed_out",
+            )
         )
     )
     env = make_service(
@@ -2990,7 +3021,10 @@ async def test_reserved_operator_inspection_shortcut_requires_explicit_admin(
         if request.kind == "jobs":
             return result(rows)
         sid = request.filters.scheduler_id
-        return result([managed_accounting(by_sid[sid], scheduler_id=sid)])
+        return result(
+            [managed_accounting(by_sid[sid], scheduler_id=sid)],
+            sacct_field_variant="timed_out",
+        )
 
     transport = StubTransport(handler)
     admin_env = make_service(
@@ -3077,7 +3111,7 @@ async def test_configured_admin_client_inspects_foreign_private_job(tmp_path):
         if request.kind == "jobs" and request.filters.scheduler_id is None:
             return result([row])
         if request.kind == "accounting":
-            return result([acct_row])
+            return result([acct_row], sacct_field_variant="timed_out")
         return result([row])
 
     transport = StubTransport(handler)
@@ -3230,7 +3264,8 @@ async def test_accounting_inspect_threads_federated_cluster_filter(tmp_path):
                 managed_accounting(
                     rec, scheduler_id="500", cluster="testcluster"
                 )
-            ]
+            ],
+            sacct_field_variant="timed_out",
         )
 
     transport = StubTransport(handler)
@@ -3268,7 +3303,10 @@ async def test_accounting_inspect_threads_federated_cluster_filter(tmp_path):
 
     def local_handler(target, request):
         assert request.kind == "accounting"
-        return result([managed_accounting(local_rec, scheduler_id="501")])
+        return result(
+            [managed_accounting(local_rec, scheduler_id="501")],
+            sacct_field_variant="timed_out",
+        )
 
     local_transport = StubTransport(local_handler)
     local_env = make_service(
@@ -3603,7 +3641,8 @@ async def test_accounting_cluster_uses_config_fallback_and_expectation(
                 managed_accounting(
                     rec, scheduler_id="530", cluster="testcluster"
                 )
-            ]
+            ],
+            sacct_field_variant="timed_out",
         )
 
     transport = StubTransport(handler)
@@ -4576,6 +4615,7 @@ async def test_nodes_rejects_filter_combination_and_fails_closed_on_rows(
         [valid, nodes_row("gpu-v100-int", "n2", reason="bad\u009breason")],
         [valid, nodes_row("gpu-v100-int", "n2", reason="bad;reason")],
         [valid, nodes_row("gpu-v100-int", "n1", state="mixed")],
+        [valid, dict(valid)],
         [valid, nodes_row("gpu-v100-int", "n2", gpu_count=1)],
     )
     for index, records in enumerate(invalid_records):
@@ -4806,7 +4846,11 @@ async def test_accounting_optional_node_failure_fields_project_and_old_rows_vali
         derived_exit_code="1:15",
         reason="NodeFailure",
     )
-    transport = StubTransport(lambda target, request: result([new_row]))
+    transport = StubTransport(
+        lambda target, request: result(
+            [new_row], sacct_field_variant="timed_out"
+        )
+    )
     env = make_service(
         tmp_path / "new-fields",
         snapshot=snap,
@@ -4835,7 +4879,9 @@ async def test_accounting_optional_node_failure_fields_project_and_old_rows_vali
     for key in ("node_list", "timed_out", "derived_exit_code", "reason"):
         legacy_row.pop(key)
     legacy_transport = StubTransport(
-        lambda target, request: result([legacy_row])
+        lambda target, request: result(
+            [legacy_row], sacct_field_variant="base"
+        )
     )
     legacy_env = make_service(
         tmp_path / "legacy-fields",
@@ -4867,7 +4913,9 @@ async def test_accounting_optional_node_failure_fields_project_and_old_rows_vali
         derived_exit_code="",
         reason="n/a",
     )
-    null_transport = StubTransport(lambda target, request: result([null_row]))
+    null_transport = StubTransport(
+        lambda target, request: result([null_row], sacct_field_variant="timed_out")
+    )
     null_env = make_service(
         tmp_path / "null-fields",
         snapshot=snap,
@@ -4952,11 +5000,13 @@ async def test_accounting_advertised_field_variants_validate_and_reject_mismatch
     assert timed_page.unavailable is False
     assert timed_page.rows[0]["timed_out"] is True
 
-    # A row missing only the already-optional timed_out key still validates.
+    # A timed_out advertisement with a row missing timed_out fails closed.
     missing_timed_row = managed_accounting(rec, scheduler_id="644")
     missing_timed_row.pop("timed_out")
     missing_transport = StubTransport(
-        lambda target, request: result([missing_timed_row])
+        lambda target, request: result(
+            [missing_timed_row], sacct_field_variant="timed_out"
+        )
     )
     missing_env = make_service(
         tmp_path / "missing-timed-out",
@@ -4972,12 +5022,15 @@ async def test_accounting_advertised_field_variants_validate_and_reject_mismatch
         job_id=rec.job_id,
         now=clock.now(),
     )
-    assert missing_page.unavailable is False
-    assert "timed_out" not in missing_page.rows[0]
+    assert missing_page.unavailable is True
+    assert missing_page.code == "accounting_unavailable"
+    assert missing_page.rows == ()
 
-    # Unknown variants and a base advert carrying timed_out fail closed.
+    # Missing variant, unknown variants and a base advert carrying timed_out
+    # fail closed.
     for index, (variant, row) in enumerate(
         (
+            (None, base_row),
             ("bogus", timed_row),
             (12, timed_row),
             ("base", timed_row),
@@ -5039,7 +5092,11 @@ async def test_accounting_new_field_validation_fails_closed(tmp_path, overrides)
         sid="641",
     )
     row = managed_accounting(rec, scheduler_id="641", **overrides)
-    transport = StubTransport(lambda target, request: result([row]))
+    transport = StubTransport(
+        lambda target, request: result(
+            [row], sacct_field_variant="timed_out"
+        )
+    )
     env = make_service(
         tmp_path / ("invalid-" + next(iter(overrides))),
         snapshot=snap,
@@ -5079,7 +5136,11 @@ async def test_accounting_rejects_cross_user_rows(tmp_path):
         derived_exit_code="1:15",
         reason="NodeFailure",
     )
-    transport = StubTransport(lambda target, request: result([foreign]))
+    transport = StubTransport(
+        lambda target, request: result(
+            [foreign], sacct_field_variant="timed_out"
+        )
+    )
     env = make_service(
         tmp_path / "cross-user",
         snapshot=snap,
@@ -5134,7 +5195,11 @@ async def test_accounting_nodelist_byte_and_expansion_boundaries(tmp_path):
             scheduler_id="643",
             node_list=node_list,
         )
-        transport = StubTransport(lambda target, request, row=row: result([row]))
+        transport = StubTransport(
+            lambda target, request, row=row: result(
+                [row], sacct_field_variant="timed_out"
+            )
+        )
         env = make_service(
             tmp_path / f"valid-boundary-{index}",
             snapshot=snap,
@@ -5161,7 +5226,11 @@ async def test_accounting_nodelist_byte_and_expansion_boundaries(tmp_path):
             scheduler_id="643",
             node_list=node_list,
         )
-        transport = StubTransport(lambda target, request, row=row: result([row]))
+        transport = StubTransport(
+            lambda target, request, row=row: result(
+                [row], sacct_field_variant="timed_out"
+            )
+        )
         env = make_service(
             tmp_path / f"invalid-boundary-{index}",
             snapshot=snap,

@@ -29,6 +29,7 @@ def result(
     records=(),
     *,
     parser_version: str = "squeue-binding-v4",
+    sacct_field_variant: str | None = None,
 ):
     return SimpleNamespace(
         status=status,
@@ -37,6 +38,7 @@ def result(
         observed_at=OBSERVED_AT,
         parser_version=parser_version,
         remote_cost=0,
+        sacct_field_variant=sacct_field_variant,
     )
 
 
@@ -172,7 +174,20 @@ class ScriptedManagedTransport:
             "accounting": "sacct-delimited-v4",
             "own_associations": "sacctmgr-delimited-v1",
         }.get(kind, "computemcp-slurm-ops-parser-v8")
-        return result("ok", "ok", records, parser_version=parser)
+        variant = None
+        if kind == "accounting":
+            variant = (
+                "timed_out"
+                if any("timed_out" in row for row in records)
+                else "base"
+            )
+        return result(
+            "ok",
+            "ok",
+            records,
+            parser_version=parser,
+            sacct_field_variant=variant,
+        )
 
     async def test_only(self, target, request, *, timeout=None):
         return result(

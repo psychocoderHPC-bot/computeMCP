@@ -146,9 +146,10 @@ SQUEUE_FORMAT = SQUEUE_DELIMITER.join(
     ("%i", "%T", "%P", "%j", "%u", "%C", "%D", "%M", "%r", "%N", "%S", "%k")
 )
 #: Fixed owned-job accounting projections.  Slurm 23.11 ``sacct`` does not
-#: expose the ``TimedOut`` field (it was added in 24.05), so the helper probes
-#: the site's ``sacct --helpformat`` once per process and selects exactly one
-#: of these variants.  The parser accepts only the selected variant's field
+#: expose the ``TimedOut`` field; newer versions are expected to expose it
+#: (24.05 remains a site check), so the helper probes the site's
+#: ``sacct --helpformat`` once per process and selects exactly one of these
+#: variants.  The parser accepts only the selected variant's field
 #: count for that process; ``NodeList``, ``DerivedExitCode`` and ``Reason``
 #: are required in both variants.
 SACCT_BASE_FIELDS = (
@@ -2044,7 +2045,8 @@ def parse_sinfo_rows(text, *, warnings=None):
     """Parse fixed ``sinfo -N`` rows with bounded per-row isolation.
 
     Malformed rows are skipped with a warning, but an all-malformed page,
-    too many malformed rows, or conflicting duplicates still fail closed.
+    too many malformed rows, or repeated ``(partition, node)`` rows still fail
+    closed.
     """
     rows = []
     seen = {}
@@ -2060,11 +2062,8 @@ def parse_sinfo_rows(text, *, warnings=None):
                 warnings.append("skipped_malformed_sinfo_row_%d" % index)
             continue
         key = (row["partition"], row["node"])
-        previous = seen.get(key)
-        if previous is not None:
-            if previous != row:
-                raise ParserError("conflicting duplicate node row")
-            continue
+        if key in seen:
+            raise ParserError("duplicate node row")
         seen[key] = row
         rows.append(row)
     if skipped and not rows:
@@ -2156,19 +2155,16 @@ def parse_nodes_rows(text):
     """Parse fixed per-node ``sinfo -N -p`` rows fail-closed.
 
     Every row must be well-formed; malformed rows and wrong field counts
-    raise instead of producing a partial page.  Conflicting duplicate
-    ``(partition, node)`` rows also fail closed.
+    raise instead of producing a partial page.  Repeated ``(partition, node)``
+    rows (identical or conflicting) also fail closed.
     """
     rows = []
     seen = {}
     for line in _split_records_isolated(text):
         row = _parse_nodes_row(line)
         key = (row["partition"], row["node"])
-        previous = seen.get(key)
-        if previous is not None:
-            if previous != row:
-                raise ParserError("conflicting duplicate node row")
-            continue
+        if key in seen:
+            raise ParserError("duplicate node row")
         seen[key] = row
         rows.append(row)
     rows.sort(key=lambda row: (row["partition"], row["node"]))
