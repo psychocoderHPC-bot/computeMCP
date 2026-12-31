@@ -27,10 +27,15 @@ computeMCP_status(target="hal")
    discovery grants it; status takes a physical target name. `detail` is
    `"minimal"` or `"full"`; minimal rows give `name`, `state`, `sharing`,
    `connected` and `remaining_jobs` (null means unknown). Default full
-   discovery can supply details for all targets.
+   discovery can supply details for all targets, but full rows omit compact
+   `remaining_jobs`/`connected`; read `usage.target.remaining` (`usage`
+   unreadable is `{unavailable:true, code:...}`, never zero; do not preview to
+   discover it).
 2. Check state, route, rights and runtime before acting. Stop on suspended
-   targets: status stays readable while exec and jobs are refused; an
-   operator resumes one with `computeMCP-gatewayctl target-enable TARGET`.
+   targets: the compact row shows `suspended`, the full row `enabled:false`
+   and state `disconnected`; `job_list` and `job_status` stay readable, other
+   operations return 409 `target_suspended`; an operator resumes one with
+   `computeMCP-gatewayctl target-enable TARGET`.
    Report missing targets, errors and safe correlation IDs rather than
    guessing names or bypassing the gateway.
 3. Choose the execution context:
@@ -108,8 +113,9 @@ computeMCP_session_read(session_id="s1", wait=30, clean=True)
 
 - End commands with a newline. Reads drain the buffer; save output.
   `max_bytes=0` drains complete UTF-8; a non-zero `max_bytes` never splits a
-  multibyte UTF-8 character (incomplete trailing bytes stay buffered while
-  open; on a closed session they decode with replacement).
+  multibyte UTF-8 character (a codepoint larger than `max_bytes` returns whole
+  on the next read; incomplete trailing bytes stay buffered while open and
+  decode with U+FFFD replacement on a closed session).
   `clean=True` adds per-chunk `text` to raw `data`; prompts and echo can remain.
 - Repeat reads until completion. Output, close, command completion
   **or timeout** can wake a read. `wait` limits the read, not the command.
@@ -119,12 +125,15 @@ computeMCP_session_read(session_id="s1", wait=30, clean=True)
   neither `running` nor `command_exit_status` is reliable: use an open or new
   session (closed sessions fail: naturally closed reports closed, explicitly
   closed ID is unknown), `rm -f` a stale marker via exec, run the command followed by
-  `; echo $? > <fresh marker>`, drain with session_read, and require 0 from
-  file_read before closing.
+  `; echo $? > <fresh marker>` (POSIX `$?`; tcsh/csh use `$status`), drain
+  with session_read, and require 0 from file_read before closing.
 - Session output lives in a RAM buffer (`output_buffer_bytes`, default 4 MiB)
   that drops the oldest output when full; idle sessions close after
   `idle_timeout` (default 3600 s). Route loss or refresh closes sessions; a
   lost session cannot be reattached and its scrollback is gone.
+- A blocked waiting read keeps a session alive against idle reaping; a failed
+  close detaches it locally, so its id may be unknown while the remote process
+  still runs and absence from the listing is not proof.
 - Close every session you create with `computeMCP_session_close` when done;
   closing terminates the remote process.
 
@@ -187,13 +196,17 @@ computeMCP_file_download(target="myTargetHost", remote_path="/work/results.dat",
 
 ### Check rights and select resources
 
-Read `slurm_capabilities` in status. Use granted queue aliases and
-`queue_environments` only. Check `environment_support`, `runnable`,
+Read `slurm_capabilities` in status. A saved capabilities/status snapshot is
+not authorization: re-read live status before acting, and do not issue shared
+preview or start until live flags and positive target/queue allowances are
+confirmed. Use granted queue aliases and `queue_environments` only. Check `environment_support`, `runnable`,
 `can_submit` and `can_test`. Discovery stubs are not runnable: preview and
 start are refused, a stub has no environment (passing one is rejected), and
 a stub test is the TEST_ONLY check on that non-runnable discovery queue; a
-test grant is not a submission grant. Hidden/absent names
-can both return `not_found`. Omit queue or environment only for a permitted
+test grant is not a submission grant. Refusals: named-queue mode mismatch 400
+`invalid_request`; over-cap queue/pool 422 `plan_invalid` without clamping;
+stub preview/start 403, stub environment 422 `plan_invalid`; admission refusal
+409 `client_quota_exceeded`. Hidden/absent names can both return `not_found`. Omit queue or environment only for a permitted
 default; there is no fallback to another partition or environment. Target
 aliases are rejected for raw inspection (queue aliases are accepted only when
 configured and authorized for the caller); `accounting` and `diagnose` take
@@ -224,8 +237,9 @@ the managed computeMCP `job_id`, not `slurm_job_id`.
   `overrides={"nodes":2,"gpus-per-node":4,"constraint":"nvlink","exclude":"bad01"}`.
 - Use a granted **locked preset** alias as `target` for private preview/start,
   not as a `preset` argument. Omit locked fields: an omitted locked field is
-  silently filled with the preset's pinned value; a supplied conflicting,
-  invalid or unsupported-precision value raises `preset_locked`. Report the
+  silently filled with the preset's pinned value; a supplied conflicting
+  (including a smaller value; locks are equality, not ceilings), invalid or
+  unsupported-precision value raises `preset_locked`. Report the
   locked path and the pinned value from authorized preset locks/capabilities,
   never retry a different value on another target, and do not start unless the
   user accepts the pinned settings. Data requests, listings and resolution also use
@@ -290,8 +304,11 @@ computeMCP_data_resolve(target="rosi", path="/data/run42/raw/spectrum.csv", acce
 5. For shared jobs every eligible non-admin shared-use client needs a
    compatible grant; effective mode is read-only unless all have write access.
    Reuse requires exactly matching normalized mounts and plan. Shared previews
-   and job metadata expose your own grant IDs. On conflict, report it or use
-   an authorized private job; never drop handles to force reuse.
+   and job metadata expose your own grant IDs. Shared jobless access with
+   selected data needs a prior selection/attach: preview alone does not
+   attach; start or an explicit job id records the attach, otherwise 409
+   `shared_data_access_conflict` with no inherited mounts. On conflict, report
+   it or use an authorized private job; never drop handles to force reuse.
 
 Never add a data mount to a running job or stop a running simulation to add
 one. Cancel obsolete pending requests or release your own grant by `grant_id`.
@@ -336,7 +353,8 @@ than preventing external writers.
   required); `shared` scope requires `shared-use`. The private workspace is
   one directory per client and target, created on demand, persistent across
   jobs, and shared by concurrent private jobs for that client and target, so
-  they can overwrite each other's files. Stage files from an interactive job
+  they can overwrite each other's files (list/download with literal mount
+  `"workspace"`). Stage files from an interactive job
   with the **same target and scope**; queues can differ. Check helper support
   (`headless_jobs_v1`, `target_workspace_v1`). Mounting does not select a
   working directory. To retrieve a file as `mount="workspace", path="out.csv"`,
@@ -344,13 +362,19 @@ than preventing external writers.
 - **Shared**: `kind="shared"` gets or creates the single pinned shared job
   with its default environment and shared read-write workspace. Use requires
   `shared-use` and the environment grant; creation also needs `shared-create`
-  and positive target/queue allowances. Shared accepts only `target`, `kind`,
+  and positive target/queue allowances. If `shared-create` is not granted, do
+  not call `job_start(kind="shared")`; report the missing grant and stop.
+  Shared accepts only `target`, `kind`,
   a granted `environment`, explicit `data_handles` and null `clean_home` (plus
   null `request_id` on `job_start`); queue, walltime, overrides, root_mode,
   workspace, run_mode, command, env and cwd are rejected. Response exposes `route`,
   `route_state`, `job` and `job_state`. Preview reports `settings_conflict`;
   a managed creation differing from the pinned plan returns
-  `shared_profile_conflict`, and the gateway never replaces the shared job.
+  `shared_profile_conflict`, and the gateway never replaces the shared job. A
+  reload rotating provisioning, hooks, renderer or deployment identity makes
+  reusing an existing shared job return `shared_profile_conflict` even when
+  argv looks unchanged. Shared jobs consume no private client slot, so a full
+  private quota never blocks shared creation.
   If any eligible non-admin shared-use client lacks a compatible grant,
   preview or start fails closed with 409 `shared_data_access_conflict` (or
   `shared_profile_conflict` against an active shared job). computeMCP has no
@@ -446,7 +470,8 @@ computeMCP_job_start(target="rosi", kind="shared", data_handles=["data_aaaaaaaaa
   without a cursor (5000 entries, depth 8). Download one file atomically with
   `job_artifact_download`; check `complete`, `bytes_written` and `sha256`.
   Reads return current live bytes, not a completion snapshot. Report changes
-  or expired state; storage retention is site-managed.
+  or expired state; storage retention is site-managed. The gateway never
+  deletes job state, logs, workspaces or data; sites own cleanup and TTLs.
 
 ## 4. Inspect or validate without submitting
 
@@ -463,7 +488,9 @@ Use only advertised `computeMCP_slurm` operations, narrowed by an authorized
 | `discover_partitions` | Physical partition inventory | Optional physical `partition` |
 | `own_associations` | Own billing associations | Optional physical `partition`; needs `own-associations` grant |
 
-Every slurm operation pages with `next_cursor` (unchanged filters).
+Every slurm operation pages with `next_cursor` (unchanged filters). An invalid
+cursor returns 400 `invalid_request` with message `invalid cursor`; discard it
+and restart from page 1 with unchanged filters.
 
 ```python
 computeMCP_slurm(target="rosi", operation="nodes", queue="gpu-v100")
@@ -604,16 +631,16 @@ own active resources; no MCP tool approves, denies or grants data
 | `computeMCP_job_preview(target, kind?, queue?, environment?, walltime?, overrides?, root_mode?, clean_home?, run_mode?, command?, env?, cwd?, workspace?, data_handles?)` | Offline private (default) or shared plan; reports `quota_available` (`state_corrupt` means unavailable, not zero usage), reserves nothing. `run_mode` is `interactive` or `headless`. Check resources, quota and mounts; reuse settings and explicit `data_handles` at start. |
 | `computeMCP_job_start(target, kind?, overrides?, root_mode?, clean_home?, request_id?, queue?, environment?, walltime?, run_mode?, command?, env?, cwd?, workspace?, data_handles?)` | On an open route, submit private work (default) with a stable `request_id`, or get/create the pinned `kind="shared"` job. Private `run_mode="headless"` requires `command`; interactive jobs reject it. Save `job_id` even if pending. |
 | `computeMCP_job_list(target?)` | Find your private jobs and visible shared jobs, optionally by target. Check here after a lost submission response before retrying. |
-| `computeMCP_job_status(job_id)` | Inspect `state`, `scheduler_state`, `terminal_reason`, `slurm_job_id` and readiness. Scheduler execution alone does not mean an interactive endpoint is ready. |
+| `computeMCP_job_status(job_id)` | Inspect `state`, `scheduler_state`, `terminal_reason`, `slurm_job_id` and readiness; scheduler-observed terminal states use `terminal_reason` `scheduler_<state>` (e.g. `scheduler_failed`, `scheduler_completed`, `scheduler_cancelled`). Scheduler execution alone does not mean an interactive endpoint is ready. |
 | `computeMCP_job_wait(job_id, timeout?)` | Wait for ready or terminal (headless: terminal only). Timeout 0..86400 s (default 30) leaves the job intact. Check state and wait again if needed. |
 | `computeMCP_job_diagnose(job_id, environment?)` | Get an owned job's reason, optional start estimate and suggestion without changing it. Check `stale` and `unavailable`. A supplied environment must match. |
-| `computeMCP_job_stop(job_id)` | Request cancellation of your private job; normally `stopping`, but an already-terminal job, aborted unsent submission or fast terminal CAS may return `terminal`, and an unsent submission with no scheduler id returns a conflict. `stopping` is not completion: always confirm terminal state via `job_status` or terminal `job_wait`. Safe to repeat; shared cancellation is operator-only. |
+| `computeMCP_job_stop(job_id)` | Request cancellation of your private job; normally `stopping`, but an already-terminal job, aborted unsent submission or fast terminal CAS may return `terminal`, and an unsent submission with no scheduler id returns a conflict. `stopping` is not completion: always confirm terminal state via `job_status` or terminal `job_wait`. Safe to repeat; only an operator may replace or stop an active shared job, and clients stop only their own private jobs. |
 
 ### Headless results (owner only)
 
 | Tool | When to use it and what to check |
 | --- | --- |
-| `computeMCP_job_logs(job_id, stream?, offset?, limit?)` | Read sanitized `stdout`, `stderr` or `both` (default; 32 KiB tail per stream) and `result` if available. For paging set byte `offset=0`; paged fields are `stdout_next_offset`/`stderr_next_offset` plus `*_eof`/`*_complete`/`*_truncated`; follow each `next_offset` to eof, not text length. Limit requires offset. |
+| `computeMCP_job_logs(job_id, stream?, offset?, limit?)` | Read sanitized `stdout`, `stderr` or `both` (default; legacy 32 KiB tail per stream). Legacy tail reports `stdout_truncated`/`stderr_truncated` and `stdout_present`/`stderr_present`; paged reads report per-stream `next_offset` and eof/complete instead. Set byte `offset` for paging (`limit` requires it, default 32768; a page may exceed `limit` by up to 1024 raw bytes to finish an ANSI sequence; `both` applies one offset to both streams); follow each `next_offset` to eof, not text length. `result` fields are `version`, `job_id`, `slurm_job_id`, `exit_code`, `state` (completed/failed), `finished_at`, or null when malformed/id-mismatched. |
 | `computeMCP_job_artifacts(job_id, mount, path?, recursive?, cursor?, limit?)` | List terminal job outputs; `mount` is the literal `"workspace"` or a recorded data handle ID (not a path). Omit `path` for the root; relative path <=1024 UTF-8 bytes, component <=255. `limit` 1..100 (default 50), cursor <=4096 chars. Check `next_cursor` and `truncated`. |
 | `computeMCP_job_artifact_download(job_id, mount, path, local_path)` | Fetch one relative file from a recorded mount to a local file atomically. Verify `complete`, `bytes_written` and `sha256`. Returns current bytes, not a snapshot. |
 
@@ -632,7 +659,9 @@ own active resources; no MCP tool approves, denies or grants data
 - For `route_not_connected` or `route_required`, ask the operator to run
   `computeMCP-gatewayctl target-open TARGET` on the physical target, with
   `--2fa` if needed; it applies only to operator SSH route login via
-  `/dev/tty` and must never be sent to a job tool. With
+  `/dev/tty` and must never be sent to a job tool. A factor is read hidden
+  from the controlling terminal only (rejected from stdin/pipes), single-use,
+  and never repeated in a reply. With
   `route_control="operator"` a non-admin keeps access on an already-live
   route, but absent-route control and lazy dials return 403
   `operation_denied` - ask an administrator; do not retry a client dial.
@@ -641,16 +670,21 @@ own active resources; no MCP tool approves, denies or grants data
   `cluster_mismatch`. Jobs retain frozen identity; the configured route
   `cluster_id` must not conflict. Only the operator can resolve pending trust
   on an existing job via `Gateway.adopt_pending_job_host_key` (no HTTP/CLI/MCP
-  tool). Never access the protected `dropbear_ed25519_host_key`.
-- Only explicit `admin = true` grants administrative access. Admin bypasses
-  client limits, not site/pool caps. Operator `job-release` requires proof
-  of scheduler absence and a reason; never request it for a scheduler-ID record.
+  tool), after verifying one host fingerprint out of band; two conflicting
+  fingerprints cannot both be accepted. Never access the protected
+  `dropbear_ed25519_host_key`.
+- Only explicit `admin = true` grants administrative access; it is a property
+  of the client token, never an MCP argument. Admin bypasses client limits, not
+  site/pool caps. Operator `client-revoke` uses the client token fingerprint.
+  Operator `job-release` requires proof of scheduler absence and a reason;
+  never request it for a scheduler-ID record.
 
 ### Data failures
 
 - Approval probes over an open route. A research subdirectory under a home
   can qualify; whole homes, credentials, control paths and conflicting binds
-  cannot. Protected destinations include managed homes, `/computemcp`,
+  cannot. Forbidden credential components include `.ssh`, `.netrc`,
+  `known_hosts`, `id_rsa`, `tokens.toml`, `.terok` and `.computemcp`. Protected destinations include managed homes, `/computemcp`,
   `/computemcp/workspace`, `/computemcp-identity`, `/computemcp-runtime`,
   `/proc`, `/sys`, `/dev`, `/etc`, `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`,
   `/lib32`, `/libx32`, `/run`, `/tmp`, `/boot`, `/var`, `/opt` and `/root`.
