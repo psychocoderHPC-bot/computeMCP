@@ -214,14 +214,16 @@ semantic versioning.
   `data_access_denied`, `data_not_found`, `data_source_changed` and
   `shared_data_access_conflict`. Retrieval requires a live target route
   (`target-open`), a live helper and deployed capability `job_artifacts_v1`
-  (bundle `bundle_revision` 8, helper protocol 1, mux protocol 3, operations
-  unchanged); `job_artifacts_v1` is advertised in helper `--capabilities` and
-  the manifest. Upgrade the gateway before the bundle: an old gateway rejects
-  the unknown manifest key fail-closed, a new gateway on an old deployed
-  manifest treats the capability as false and rejects artifacts/paged logs
-  with `unsupported_capability` while legacy logs/`OBSERVE`/`SUBMIT` remain
-  functional, and an old helper rejects new fields as `unknown_field` without
-  silent fallback; the bundle content digest triggers redeploy. Audit gains
+  (current bundle `bundle_revision` 8, helper protocol 1, mux protocol 3,
+  operations unchanged; the gate is the manifest `job_artifacts_v1` boolean,
+  added in bundle revision 3); `job_artifacts_v1` is advertised in helper
+  `--capabilities` and the manifest. Upgrade the gateway before the bundle: an
+  old gateway rejects the unknown manifest key fail-closed, a new gateway on an
+  old deployed manifest treats the capability as false and rejects
+  artifacts/paged logs with `unsupported_capability` while legacy
+  logs/`OBSERVE`/`SUBMIT` remain functional, and an old helper rejects new
+  fields as `unknown_field` without silent fallback; the bundle content digest
+  triggers redeploy. Audit gains
   `job_artifacts` and `job_artifact_read` operations without relative paths,
   file bytes or host paths. Unit/HTTP/live tests cover exact small/large
   workspace and data-handle bytes, mutations after completion, logs over

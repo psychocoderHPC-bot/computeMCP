@@ -398,9 +398,11 @@ Host-key verification is controlled per hop:
   `/bin/sh -c` invocation so non-POSIX login shells (fish/csh/tcsh) parse only
   simple commands; non-bash shells or missing `/dev/fd` fall back to a plain
   login shell with integration unavailable, and missing `/bin/sh` launches the
-  account login shell. The launch command is capped below Dropbear's 9000-byte
-  limit: `cwd` is limited to 4096 UTF-8 bytes, and an over-budget integrated
-  bootstrap uses a short cwd-preserving login-shell fallback without integration.
+  account login shell. Bash >= 4.4 with a readonly or array `PROMPT_COMMAND` or
+  a readonly `PS0` also leaves hooks disabled. The launch command is capped
+  below Dropbear's 9000-byte limit: `cwd` is limited to 4096 UTF-8 bytes, and
+  an over-budget integrated bootstrap uses a short cwd-preserving login-shell
+  fallback without integration.
 
 `user` is the login/route account for the gateway's SSH hop (it may be empty,
 in which case the SSH config decides). `container_user` (default `ubuntu`) is
@@ -1174,12 +1176,12 @@ Data access suites cover strict path/selection validation, durable request/resou
 grant state and transactions, identity generations/tombstones, activation
 gate/helper capabilities `data_mounts_v1` and `data_source_create_v1`
 (pending-request missing-source creation) plus `placement_overrides_v1`
-(queue-gated sbatch placement filters), actual Docker/Apptainer argv arrays
-and read-only semantics, CLI/MCP/HTTP parities and documentation contracts. The
-hermetic offline suite uses fake executables, synthetic keys and temporary
-state; in that suite site-dependent checks are fake-tested only. The
-GitHub-hosted live-stack workflow adds real single-host Slurm,
-MariaDB/`slurmdbd`, Munge, Docker/Podman/Apptainer and localhost SSH route coverage
-(see [live-stack-testing.md](live-stack-testing.md)). See
+(queue-gated sbatch placement filters), actual Docker/Podman/Apptainer argv
+arrays and read-only semantics, CLI/MCP/HTTP parities and documentation
+contracts. The hermetic offline suite uses fake executables, synthetic keys
+and temporary state; in that suite site-dependent checks are fake-tested only.
+The GitHub-hosted live-stack workflow adds real single-host Slurm,
+MariaDB/`slurmdbd`, Munge, Docker/Podman/Apptainer and localhost SSH route
+coverage (see [live-stack-testing.md](live-stack-testing.md)). See
 [slurm-managed-queues.md](slurm-managed-queues.md) and
 [config-v2.md](config-v2.md).
