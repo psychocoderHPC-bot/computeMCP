@@ -1055,15 +1055,15 @@ durable state through the CAS/guard. Only a terminal transition or a changed
 terminal branch returns the latest terminal state and releases quota
 idempotently, while an identity change returns the current durable state and
 marks quota. A newly tracked or changed scheduler id is cancelled as an
-unresolved id. A
-late poll reply cannot revert `stopping`; terminal is absorbing except for
-constrained late-acknowledgement reopening of a previously id-less terminal
-record as `submission_unknown` with `accepted_after_terminal`, and reopening a
-terminal record when a conflicting scheduler id arrives as charged
-`submission_unknown` with `scheduler_id_conflict` and preserved superseded
-terminal evidence. Stale endpoints are not published. Residual race: Slurm has
-no atomic verify-and-cancel binding, so the numeric id could be recycled
-between verification and `scancel`; the window is narrowed but remains.
+unresolved id. A late poll reply cannot revert `stopping`; terminal is
+absorbing except for constrained late-acknowledgement reopening of a
+previously id-less terminal record as `submission_unknown` with
+`accepted_after_terminal`, and reopening a terminal record when a
+conflicting scheduler id arrives as charged `submission_unknown` with
+`scheduler_id_conflict` and preserved superseded terminal evidence. Stale
+endpoints are not published. Residual race: Slurm has no atomic
+verify-and-cancel binding, so the numeric id could be recycled between
+verification and `scancel`; the window is narrowed but remains.
 `target-refresh` does not detach a matching live route: it reuses the live
 route and reattaches ready jobs. After a reload route/config change or a stale
 tunnel it may redial a target that needs no interactive factor; otherwise a
@@ -1713,7 +1713,7 @@ plaintext token in the tokens file).
 | `job-wait <job_id>` | Wait until ready or terminal, or the timeout; timeout is finite in 0..86400 seconds (default 30; subcommand `--timeout` overrides global), and the job stays intact |
 | `job-stop <job_id>` | Cancel one job; repeated requests are safe |
 | `job-release <job_id>` | Admin/operator-only audited release of a proven-unsent or confirmed-absent job; `--reason` required, `--confirm-absent` and `--scheduler-evidence` required for non-unsent `submission_unknown`; refuses scheduler ids, refuses a live in-flight submission with 409 conflict, uses the admin identity's full target/queue/environment access (all configured targets; no access-tree entry required) and runs a fresh binding check |
-| `job-diagnose <job_id>` | Diagnose an owned managed job without cancelling or resubmitting; v2 `--environment` must match a readable record (schema 3/4/5/6/7 readable); an operator/admin with `admin = true` (full target/queue/environment access to configured targets) may diagnose a revoked owner's job while the revoked owner still receives 404 |
+| `job-diagnose <job_id>` | Diagnose an owned managed job without cancelling or resubmitting; v2 `--environment` must match a readable record (schema-3 or schema-4 records remain supported, and schema-3 and schema-4 records plus schema 5/6/7 are readable); an operator/admin with `admin = true` (full target/queue/environment access to configured targets) may diagnose a revoked owner's job while the revoked owner still receives 404 |
 | `draft-export <draft_id>` | Local operator-only full artifact export from the draft store; `--revision`, `--owner`, `--state-dir`, `--output-dir`; uses `--state-dir`/`COMPUTEMCP_STATE_DIR` or the configured gateway state root with no temporary fallback, and rechecks the current source revision (`stale_policy`) |
 | `installer-preview` / `installer-apply` | Local offline preview/apply of a reviewed draft target fragment; apply needs non-empty `--expected-revision` (`expected_revision_required` when absent) and `--confirm-digest`, shares `<config>.lock`, validates/preserves config owner UID/GID, uses TOML-aware include insertion, and retains referenced fragments/backups on failed rollback |
 | `reload` | Re-read the full config + token graph (admin) |
