@@ -219,9 +219,11 @@ without clamping; pool, partition and client admission caps return 409
 stub preview/start returns 403 `operation_denied` even with an environment,
 while stub test/validation with an environment returns 422 `plan_invalid`.
 When `environment` is omitted and the default environment exists but is not
-granted, the source returns 403 `operation_denied` (`default environment is
-not permitted`), lists `default_environment_not_granted` in queue `reasons`,
-and never falls back to another environment or queue. Hidden/absent names can both return `not_found`. Omit queue or environment only for a permitted
+granted, the source returns 403 `operation_denied` with message `default
+environment is not permitted`; capabilities/status queue `reasons` lists
+`default_environment_not_granted` separately (the refusal envelope carries
+only `code`, `message` and optional `retry_after`), and there is no fallback
+to another environment or queue. Hidden/absent names can both return `not_found`. Omit queue or environment only for a permitted
 default; there is no fallback to another partition or environment. Target
 aliases are rejected for raw inspection (queue aliases are accepted only when
 configured and authorized for the caller); `accounting` and `diagnose` take
@@ -332,12 +334,14 @@ computeMCP_data_resolve(target="rosi", path="/data/run42/raw/spectrum.csv", acce
 5. For shared jobs every eligible non-admin shared-use client needs a
    compatible grant; effective mode is read-only unless all have write access.
    Reuse requires exactly matching normalized mounts and plan. Job metadata
-   `data_mounts[]` carries effective `access` (`ro`/`rw`) and your own
-   `grant_id` per entry. Shared previews and job metadata expose your own
-   grant IDs; for shared previews, `data_mounts[]` reports each mount's
-   effective mode (`rw` only if every audience participant has `rw`, otherwise
-   `ro`) together with the caller's own `grant_id`; another client's grant
-   identity is never shown. Shared jobless access with
+   `data_mounts[]` carries effective `access` (`ro`/`rw`) and a `grant_id` per
+   entry. For non-admin callers, shared previews and job metadata expose your
+   own grant IDs only. For shared previews, `data_mounts[]` reports each
+   mount's effective mode (`rw` only if every audience participant has `rw`,
+   otherwise `ro`); a non-admin caller sees only its own `grant_id` per entry
+   and never another client's grant identity, while an admin projection
+   bypasses that substitution and may include the plan's anchor grant ID and
+   operator audience-grant evidence. Shared jobless access with
    selected data needs a prior selection/attach: preview alone does not
    attach; start or an explicit job id records the attach, otherwise 409
    `shared_data_access_conflict` with no inherited mounts. On conflict, report
@@ -586,8 +590,10 @@ computeMCP_job_test(target="rosi", draft_id="draft-aaaaaaaaaaaaaaaaaaaaaaaa", re
   typed overrides **or** a confirmed/authorized draft by `draft_id` and
   `revision` alone with the target. It requires source access, a discovery
   queue entry with `test = true`, a configured `Q.test` policy and an open
-  route; a closed route yields an inconclusive result with a route/transport
-  diagnostic, not a passing test. Check `status` (passed, rejected,
+  route. With a closed or never-opened route the deployed-capability check
+  fails and returns status `unsupported` with `unsupported_capability`; if
+  transport fails at dispatch time the result is `inconclusive` with a
+  `route_not_connected` diagnostic. Check `status` (passed, rejected,
   inconclusive, unsupported), not HTTP success. No allocation, submission or
   job ID.
   A pass grants no authority. Respect attempt budgets and `Retry-After`;

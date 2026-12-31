@@ -1123,7 +1123,7 @@ def test_skill_inlines_closed_schema_literals_bounds_and_safe_handle_rules() -> 
         in section_three
     )
     assert (
-        "job metadata `data_mounts[]` carries effective `access` (`ro`/`rw`) and your own "
+        "job metadata `data_mounts[]` carries effective `access` (`ro`/`rw`) and a "
         "`grant_id` per entry" in section_three
     )
     assert "describe the shared preview and start calls instead of emitting them" in section_three
@@ -1141,10 +1141,29 @@ def test_skill_inlines_closed_schema_literals_bounds_and_safe_handle_rules() -> 
         "cpu-share mode" in section_three
     )
     assert "default_environment_not_granted" in section_three
-    assert "(`default environment is not permitted`)" in section_three
+    assert "with message `default environment is not permitted`" in section_three
     assert "stub: true" in section_three and "discovery_only: true" in section_three
     assert "reasons" in section_three and "stub_not_runnable" in section_three
-    assert "requires an open route" in section_three
+    section_four = lower[lower.index("## 4.") : lower.index("## 5.")]
+    job_test_section = section_four[
+        section_four.index("`job_test` is scheduler test_only") :
+    ]
+    assert (
+        "with a closed or never-opened route the deployed-capability check fails "
+        "and returns status `unsupported` with `unsupported_capability`"
+        in job_test_section
+    )
+    assert (
+        "if transport fails at dispatch time the result is `inconclusive` with a "
+        "`route_not_connected` diagnostic" in job_test_section
+    )
+    assert (
+        "returns 403 `operation_denied` with message `default environment is not "
+        "permitted`" in section_three
+    )
+    assert "the refusal envelope carries only `code`, `message` and optional `retry_after`" in section_three
+    assert "`default_environment_not_granted` separately" in section_three
+    assert "no fallback to another environment or queue" in section_three
     preset_section = section_three[
         section_three.index("use a granted **locked preset**") : section_three.index(
             "check preview charges"
@@ -1162,3 +1181,8 @@ def test_skill_inlines_closed_schema_literals_bounds_and_safe_handle_rules() -> 
     ]
     assert "for shared previews, `data_mounts[]` reports each mount's effective mode" in step5
     assert "`rw` only if every audience participant has `rw`, otherwise `ro`" in step5
+    assert (
+        "a non-admin caller sees only its own `grant_id` per entry and never "
+        "another client's grant identity" in step5
+    )
+    assert "an admin projection bypasses that substitution" in step5
