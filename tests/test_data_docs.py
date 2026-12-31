@@ -1033,3 +1033,17 @@ def test_skill_inlines_closed_schema_literals_bounds_and_safe_handle_rules() -> 
     assert f"<={MAX_PLACEMENT_HOSTLIST_GROUPS} hostlist groups" in placement_section
     assert f"{MAX_PLACEMENT_HOSTLIST_NODES} expanded nodes" in placement_section
     assert "`exclude` cannot combine with `nodelist`" in placement_section
+
+    assert "`parents` default false" in tool_row("computeMCP_file_upload")
+    upload_tree_row = tool_row("computeMCP_file_upload_tree")
+    assert "`exclude` wins when both match" in upload_tree_row
+    assert "`uploaded`, `skipped` and `failed`" in upload_tree_row
+    assert "missing local parent directories are created automatically" in tool_row(
+        "computeMCP_file_download"
+    )
+    section_three = lower[
+        lower.index("## 3.") : lower.index("## 4.")
+    ]
+    assert "omitted `nodes` defaults to 1 node" in section_three
+    assert "`bash_env`/shell-init" in section_three
+    assert "bare draft id string (which resolves to the current latest revision)" in lower

@@ -182,14 +182,16 @@ start are refused, a stub has no environment (passing one is rejected), and
 a stub test is the TEST_ONLY check on that non-runnable discovery queue; a
 test grant is not a submission grant. Hidden/absent names
 can both return `not_found`. Omit queue or environment only for a permitted
-default; there is no fallback to another partition or environment. Aliases
-are rejected for raw inspection; `accounting` and `diagnose` take the managed
-computeMCP `job_id`, not `slurm_job_id`.
+default; there is no fallback to another partition or environment. Target
+aliases are rejected for raw inspection (queue aliases are accepted only when
+configured and authorized for the caller); `accounting` and `diagnose` take
+the managed computeMCP `job_id`, not `slurm_job_id`.
 
 - Pass `walltime` as a Slurm duration **string** (minutes, `MM:SS`,
   `HH:MM:SS` or `D-H[:M[:S]]`), not a number; it must resolve to whole minutes.
   Typed `overrides`: `nodes`/`cpus-per-node` positive ints and
-  `gpus-per-node` a non-negative int; `mem-per-node` a positive whole-MiB int
+  `gpus-per-node` a non-negative int; omitted `nodes` defaults to 1 node when
+  no environment default sets it; `mem-per-node` a positive whole-MiB int
   or memory string `<number><unit>` with K/M/G/T and optional `i`/`B` (e.g.
   `378000M`), which must resolve exactly to whole MiB without rounding; `mode`
   in {gpu-proportional, cpu-proportional, full, exclusive}. Never pass raw scheduler options, batch scripts, account, QoS,
@@ -312,8 +314,8 @@ than preventing external writers.
   (`--cleanenv`/`env -i`); host and provision-hook environments are not
   inherited. Supply needed module/MPI variables in `env` (64 keys, 2048
   chars/value, 8192 total counting keys+values); `PATH` must be absolute
-  entries; `LD_PRELOAD`, `LD_AUDIT`, shell-init and `COMPUTEMCP_*` keys
-  are rejected. Host module trees are not auto-mounted; ensure tools and
+  entries; `LD_PRELOAD`, `LD_AUDIT`, `BASH_ENV`/shell-init and `COMPUTEMCP_*`
+  keys are rejected. Host module trees are not auto-mounted; ensure tools and
   libraries exist inside the job.
 - `kind` is `"private"` or `"shared"`. Either private mode can mount
   `/computemcp/workspace` with `workspace={"scope":"private","mode":"rw"}`;
@@ -474,8 +476,9 @@ of the **same** draft (same source target, partition, destination name and
 source queue; current latest, else `stale_draft`).
 For example, a new `name="rosi-fast"` or `partition` based on an older
 revision is a new draft: omit `previous`. `previous` accepts
-`{draft_id, revision}` or a bare draft id string; revisions reuse the same
-`draft_id` and increment `revision`.
+`{draft_id, revision}` or a bare draft id string (which resolves to the
+current latest revision); revisions reuse the same `draft_id` and increment
+`revision`.
 If proposing an `association`, supply exactly one of `account` or
 `use-site-account=True` and one of `qos` or `use-site-qos=True`.
 These are draft fields, **not** job overrides.
@@ -544,10 +547,10 @@ outputs use the job artifact tools instead.
 | `computeMCP_file_read(target, path, job_id?)` | Return inline UTF-8 `content` and `stat` (8 MiB cap). Invalid bytes become replacement characters. |
 | `computeMCP_file_read_base64(target, path, job_id?)` | Return lossless base64 `content` and `stat` for small binary files. Use download above the 8 MiB read cap. |
 | `computeMCP_file_write(target, path, content, encoding?, job_id?)` | Create or overwrite a file and return metadata. `encoding` is `utf-8` (default), `utf8` or `base64`. |
-| `computeMCP_file_upload(target, local_path, remote_path, append?, parents?, recursive?, job_id?)` | Stream one file, replacing by default; `append=True` appends, `parents=True` creates parents. For directories use `recursive=True` without append; existing files found by precheck appear in `failed`. |
+| `computeMCP_file_upload(target, local_path, remote_path, append?, parents?, recursive?, job_id?)` | Stream one file, replacing by default; `append=True` appends, `parents` default false (`parents=True` creates intermediate remote directories). For directories use `recursive=True` without append; existing files found by precheck appear in `failed`. |
 | `computeMCP_file_upload_tar(target, local_path, remote_path, parents?, job_id?)` | Stream a stable directory in one request. `parents` defaults true. Symlinks, special files and unsafe modes are rejected before upload; failed extraction can leave partial contents. |
-| `computeMCP_file_upload_tree(target, local_path, remote_path, overwrite?, skip_existing?, parents?, max_files?, include?, exclude?, job_id?)` | Recursive upload (no `recursive` flag). `overwrite` default true, `skip_existing` default false, `parents` accepted but unused, `max_files` default 0 (no limit); `include`/`exclude` are **lists** of fnmatch glob strings relative to `local_path`, e.g. `include=["*.py"], exclude=["build/*"]` (`*` crosses `/`); directory symlinks are skipped, symlinked files upload their target. Check `failed`. |
-| `computeMCP_file_download(target, remote_path, local_path, recursive?, job_id?)` | Stream a file to disk, replacing on success. A symlink or existing directory destination is refused; a failed download leaves the destination untouched; never delete, unlink or overwrite an existing local destination without user consent (ask for another path). For a tree use `recursive=True` (needs a live endpoint) and check `downloaded` and `failed`; a foreign or unknown job ID returns the same HTTP 404 (surfaced as `http_404`). |
+| `computeMCP_file_upload_tree(target, local_path, remote_path, overwrite?, skip_existing?, parents?, max_files?, include?, exclude?, job_id?)` | Recursive upload (no `recursive` flag). `overwrite` default true, `skip_existing` default false, `parents` accepted but unused, `max_files` default 0 (no limit) counts successful uploads; `include`/`exclude` are **lists** of fnmatch glob strings relative to `local_path`, e.g. `include=["*.py"], exclude=["build/*"]` (`*` crosses `/`), and `exclude` wins when both match; directory symlinks are skipped, symlinked files upload their target. Result reports `uploaded`, `skipped` and `failed`. |
+| `computeMCP_file_download(target, remote_path, local_path, recursive?, job_id?)` | Stream a file to disk, replacing on success. A symlink or existing directory destination is refused; a failed download leaves the destination untouched; never delete, unlink or overwrite an existing local destination without user consent (ask for another path). Missing local parent directories are created automatically. For a tree use `recursive=True` (needs a live endpoint) and check `downloaded` and `failed`; a foreign or unknown job ID returns the same HTTP 404 (surfaced as `http_404`). |
 | `computeMCP_file_mkdir(target, path, job_id?)` | Create the directory and missing parents. An existing destination is an error. |
 | `computeMCP_file_rename(target, source, destination, job_id?)` | Move or rename a remote path on the same endpoint. Supply both remote paths. |
 | `computeMCP_file_chmod(target, path, mode, job_id?)` | Set permissions with an octal string such as `"755"`, not a decimal number. |
@@ -574,7 +577,7 @@ own active resources; no MCP tool approves, denies or grants data
 
 | Tool | When to use it and what to check |
 | --- | --- |
-| `computeMCP_slurm(target, operation, queue?, environment?, job_id?, partition?, cursor?)` | Read scheduler inventory; §4 lists every operation and filter. Aliases are rejected. Follow `next_cursor` with unchanged filters; check `incomplete`. |
+| `computeMCP_slurm(target, operation, queue?, environment?, job_id?, partition?, cursor?)` | Read scheduler inventory; §4 lists every operation and filter. Target aliases are rejected; queue aliases are accepted only when configured and authorized. Follow `next_cursor` with unchanged filters; check `incomplete`. |
 | `computeMCP_target_draft(source_target, partition, name, overrides?, environment?, walltime?, association?, previous?)` | Propose a named target for a physical partition using authorized inventory. Omit `previous` for a new draft (including a new `name` or `partition`); pass `{draft_id, revision}` or a bare draft id only for a new revision of the same draft (current latest, else `stale_draft`). Check `draft_id`, `revision`, `status` (complete, incomplete, expired, revoked), `expires_at`, `tested_shapes` and `unresolved`; no `association_confirmed` output field. |
 | `computeMCP_job_test(target, draft_id?, revision?, queue?, environment?, walltime?, overrides?)` | Scheduler TEST_ONLY validation. Supply **either** `queue` with optional environment, walltime and overrides **or** a confirmed/authorized `draft_id` plus `revision` alone with the target. Check TEST_ONLY `status` and diagnostics; no submission or job ID. |
 
@@ -663,15 +666,16 @@ own active resources; no MCP tool approves, denies or grants data
   first and retains the current newest principal. Do not flood retries.
 - Gateway CLI counterparts: `slurm-inspect`, `target-draft`, `target-sbatch-test`,
   `target-sbatch --dry-run`, `job-diagnose`. Only the operator handles
-  `draft-export`, `installer-preview` and `installer-apply`. See
-  [managed queues](../../docs/slurm-managed-queues.md) and
-  [config v2](../../docs/config-v2.md) for permissions, deployment and rollback.
-  Site-specific behavior is fake-tested only in the offline suite;
-  [live-stack tests](../../docs/live-stack-testing.md) add localhost coverage.
+  `draft-export`, `installer-preview` and `installer-apply`. The computeMCP
+  repository guides `docs/slurm-managed-queues.md` and `docs/config-v2.md`
+  cover operator permissions, deployment and rollback;
+  `docs/live-stack-testing.md` describes the host-local live stack and adds
+  localhost coverage. Site-specific behavior is fake-tested only in the offline suite.
 
 When changing computeMCP code, validate external interfaces with Pydantic,
 type internal interfaces, satisfy backend Protocols in
-`src/compute_mcp/contracts.py`, and run `python -m pyright` and relevant pytest groups.
+`src/compute_mcp/contracts.py` in the computeMCP repository, and run
+`python -m pyright` and relevant pytest groups.
 
 Before sending or handing off a sequence of calls, check each independent
 workflow: targets then status (or full discovery), authorized operations,
