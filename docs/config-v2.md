@@ -2337,9 +2337,18 @@ under `<state-root>/data/` and job selection is always an explicit per-job
 `data_mounts_v1` (also in helper `--capabilities` and manifest/gateway
 negotiation) and the typed helper operations `DATA_PROBE` (route-node
 directory observation without shell interpolation) and `DATA_ACTIVATE`
-(one-use activation decision file write). Top-level target status `data.{supported,request,mounts,job_kinds,max_handles}` reports target eligibility (multijob and policy-enabled) offline and is not helper-negotiated; `slurm_capabilities.data.mounts` and `helper_protocol_capabilities.data_mounts_v1` are the helper-gated values and are what callers must gate data mounts on. `DATA_PROBE` remains read-only and
-its missing-directory records include `parent_canonical_path`, `parent_exists`,
-`parent_is_directory` and `parent_writable` on the route. Revision 4 added
+(one-use activation decision file write). Top-level target status
+`data.{supported,request,mounts,job_kinds,max_handles,capability}` reports
+target eligibility (multijob and policy-enabled) offline and is not
+helper-negotiated; `capability` is always `"data_mounts_v1"` and does not
+imply helper support. `slurm_capabilities.data.mounts` and
+`slurm_capabilities.helper_protocol_capabilities.data_mounts_v1` are the
+helper-gated values, and are what callers must gate data mounts on (on the
+`/v1/targets/{target}/slurm-capabilities` payload
+`helper_protocol_capabilities` is at the top level). `DATA_PROBE` remains
+read-only and its missing-directory records include `parent_canonical_path`,
+`parent_exists`, `parent_is_directory` and `parent_writable` on the route.
+Revision 4 added
 capability `data_source_create_v1` (included in current bundle revision 8) and typed operation
 `DATA_CREATE_SOURCE` (remote cost 0): only admin approval of a pending data
 request whose source directory is missing creates that single-level directory
@@ -2556,13 +2565,41 @@ protocol 2 and legacy mux aliases/actions are rejected or removed.
 
 ### 9.1 Upgrading from v1 (checklist)
 
-- Removed v1 keys fail closed at load: client `targets` and `job_limits` (moved to `clients.<id>.access.*`), unprofiled Slurm targets (use `[targets.<T>.queues.<Q>]`), `sbatch-map`/`srun-map` (use stage `mapping`), target-level environment host pins (queue-local `[targets.<T>.queues.<Q>.environments.<E>]` owns `host_key_sha256`; target pins are never inherited), and `bundle.source = "computemcp-slurm"` (only `computemcp-container`).
-- CLI/approval breaking flags: `approve` takes `--access-json`/`--access-target`/`--access-*` plus optional `--resource-limit`; `--job-limit` and legacy grant flags are removed; there is no `--preset` flag; new subcommands are listed in §7.1.
-- HTTP: new routes and structured JSON errors with correlation IDs; an unknown remote path returns 404 `not_found` (not 502 `transport_error`); malformed bodies return 400 `invalid_request`; `/shared` rejects `queue`/`walltime` (§7.3).
-- Bundle: redeploy revision 8 (renderer v3, parser v8, helper protocol 1, manifest capabilities incl. `placement_overrides_v1`, `test_only_placement_verify_v1`); deploy the gateway before the bundle; with `auto-deploy = false` the new gateway rejects the pinned old helper fail-closed until the operator copies the new bundle manually.
-- Job records: no migration; record envelope `version = 2` is required (other envelope versions are rejected); schema 1/2 records and `remote_state = "gateway"` are rejected; schema 3-7 are readable. Drain schema 4-7 jobs before downgrading (§12).
-- Host-key pins: queue-local `host_key_sha256`/accept-new rules in §6; a pinless job admitted under `accept-new` needs operator-only `Gateway.adopt_pending_job_host_key`; `pending_trust` jobs fail closed until pinned (see also operations.md operator pins).
-- MCP surface: added `computeMCP_job_preview`, `computeMCP_slurm`, `computeMCP_target_draft`, `computeMCP_job_test`, `computeMCP_job_diagnose`; optional `environment` on the routes in §7.3; closed schemas (`additionalProperties: false`), readOnly/destructive annotations, `job_wait` timeout 0..86400, no `preset` parameter (§7.2).
+- Removed v1 keys fail closed at load: client `targets` and `job_limits`
+  (moved to `clients.<id>.access.*`), unprofiled Slurm targets (use
+  `[targets.<T>.queues.<Q>]`), `sbatch-map`/`srun-map` (use stage `mapping`),
+  target-level environment recipe host pins on canonical Slurm targets
+  (queue-local `[targets.<T>.queues.<Q>.environments.<E>]` owns
+  `host_key_sha256`; non-Slurm v2 dotted environments still accept
+  `host_key_sha256`; target pins are never inherited), and
+  `bundle.source = "computemcp-slurm"` (only `computemcp-container`).
+- CLI/approval breaking flags: `approve` takes
+  `--access-json`/`--access-target`/`--access-*` plus optional
+  `--resource-limit`; `--job-limit` and legacy grant flags are removed; there
+  is no `--preset` flag; new subcommands are listed in §7.1.
+- HTTP: new routes and structured JSON errors with correlation IDs; an unknown
+  remote path returns 404 `not_found` (not 502 `transport_error`); malformed
+  bodies return 400 `invalid_request`; `/shared` rejects `queue`/`walltime`
+  (§7.3).
+- Bundle: redeploy revision 8 (renderer v3, parser v8, helper protocol 1,
+  manifest capabilities incl. `placement_overrides_v1`,
+  `test_only_placement_verify_v1`); deploy the gateway before the bundle; with
+  `auto-deploy = false` the deployed copy stays pinned with a warning, and
+  typed/capability-gated operations against the old helper fail closed until
+  the operator copies the new bundle manually.
+- Job records: no migration; record envelope `version = 2` is required (other
+  envelope versions are rejected); schema 1/2 records and
+  `remote_state = "gateway"` are rejected; schema 3-7 are readable. Drain
+  schema 4-7 jobs before downgrading (§12).
+- Host-key pins: queue-local `host_key_sha256`/accept-new rules in §6; a
+  pinless job admitted under `accept-new` needs operator-only
+  `Gateway.adopt_pending_job_host_key`; `pending_trust` jobs fail closed until
+  pinned (see also operations.md operator pins).
+- MCP surface: added `computeMCP_job_preview`, `computeMCP_slurm`,
+  `computeMCP_target_draft`, `computeMCP_job_test`, `computeMCP_job_diagnose`;
+  optional `environment` on the routes in §7.3; closed schemas
+  (`additionalProperties: false`), readOnly/destructive annotations, `job_wait`
+  timeout 0..86400, no `preset` parameter (§7.2).
 
 ## 10. Security boundaries and threat model
 
