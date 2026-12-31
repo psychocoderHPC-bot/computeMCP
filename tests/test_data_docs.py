@@ -1154,8 +1154,11 @@ def test_skill_inlines_closed_schema_literals_bounds_and_safe_handle_rules() -> 
         in job_test_section
     )
     assert (
-        "if transport fails at dispatch time the result is `inconclusive` with a "
-        "`route_not_connected` diagnostic" in job_test_section
+        "if transport fails at dispatch time, the result status is `inconclusive`: "
+        "a raised transport exception yields a `transport_unavailable` diagnostic, "
+        "while a transport `route_not_connected` result is not in the known "
+        "diagnostic-code set and may leave the diagnostics list empty"
+        in job_test_section
     )
     assert (
         "returns 403 `operation_denied` with message `default environment is not "

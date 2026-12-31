@@ -591,10 +591,12 @@ computeMCP_job_test(target="rosi", draft_id="draft-aaaaaaaaaaaaaaaaaaaaaaaa", re
   `revision` alone with the target. It requires source access, a discovery
   queue entry with `test = true`, a configured `Q.test` policy and an open
   route. With a closed or never-opened route the deployed-capability check
-  fails and returns status `unsupported` with `unsupported_capability`; if
-  transport fails at dispatch time the result is `inconclusive` with a
-  `route_not_connected` diagnostic. Check `status` (passed, rejected,
-  inconclusive, unsupported), not HTTP success. No allocation, submission or
+  fails and returns status `unsupported` with `unsupported_capability`. If
+  transport fails at dispatch time, the result status is `inconclusive`: a
+  raised transport exception yields a `transport_unavailable` diagnostic, while
+  a transport `route_not_connected` result is not in the known diagnostic-code
+  set and may leave the diagnostics list empty. Check `status` (passed,
+  rejected, inconclusive, unsupported), not HTTP success. No allocation, submission or
   job ID.
   A pass grants no authority. Respect attempt budgets and `Retry-After`;
   never create a draft to reset limits or retry a failed test as a real job.
