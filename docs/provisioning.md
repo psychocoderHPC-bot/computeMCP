@@ -238,7 +238,7 @@ exits 75 without changing writable, home or template files.
 
 The bundle ships the fixed helpers (`computemcp-provision.sh`,
 `computemcp-container.sh`, `computemcp-job.sh`, `computemcp-relay.py`,
-`computemcp-mux.py`, and the typed operations helper
+`computemcp-mux.py`, `computemcp-sudo.sh` and the typed operations helper
 `computemcp-slurm-ops.py`), `bundle-manifest.json` and its `README.md`.
 Managed profiles, inspection, drafts and `sbatch --test-only` use the typed
 operations helper through fixed argv or mux protocol version 3 with minimum
@@ -1205,7 +1205,8 @@ D/writable/<generation>/shared/sandbox/                shared job root
   `environment_support`, `stdout_stderr_separated`, `test_only_estimate`,
   `build_manifest_v2`, `job_name_binding_v1`, `job_artifacts_v1`,
   `headless_jobs_v1`, `target_workspace_v1`, `data_mounts_v1`,
-  `data_source_create_v1`, a matching
+  `data_source_create_v1`, `placement_overrides_v1` and
+  `test_only_placement_verify_v1`, a matching
   `renderer_revision`, an exact `inspect_kinds` set or matching parser v8
   contracts as required by the operation, canonical actions fail closed with
   `unsupported` / `unsupported_capability` and no numeric fallback.
@@ -1392,7 +1393,7 @@ before enabling v2 environments. See
 
 ## 6. Examples index
 
-The full six-column table is at
+The full five-column table is at
 [`examples/README.md`](../examples/README.md). Inline summary:
 
 | Example | Purpose | Prerequisites | Required customization | Execution location | Related configuration |

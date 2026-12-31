@@ -107,10 +107,10 @@ semantic versioning.
   are removed. Scheduler binding requires the exact canonical job name, plain
   decimal scheduler id, partition, user, cluster, unique allocation row and
   strict accounting timing; comments are ignored. Renderer revision is
-  `computemcp-slurm-renderer-v2`, helper parser
-  `computemcp-slurm-ops-parser-v5`, binding parsers `squeue-binding-v4` /
+  `computemcp-slurm-renderer-v3`, helper parser
+  `computemcp-slurm-ops-parser-v8`, binding parsers `squeue-binding-v4` /
   `sacct-binding-v4`, manifest capability `job_name_binding_v1` and
-  `bundle_revision` 2. Old comment-based rendered argv and old
+  `bundle_revision` 8. Old comment-based rendered argv and old
   `computemcp-job-<job_id>` names fail closed; no dual mode exists.
 
 ### Added
@@ -272,7 +272,7 @@ semantic versioning.
   guarantee; copied data/UNIX privileges/hard links remain outside the grant, and multi-node allocations
   still launch one container on the first allocated node. Unit/boundary,
   documentation-contract, live-stack fixture/scenario and skill updates are
-  included; live-stack coverage exercises all Docker/Apptainer × off/secured
+  included; live-stack coverage exercises all Docker/Podman/Apptainer × off/secured
   cells plus direct/mux transport and restart/activation/revocation flows.
 - Persistent PTY session foreground completion detection. Bash >= 4.4
   sessions are launched with a per-session rcfile on `/dev/fd/3` that emits
@@ -323,7 +323,7 @@ semantic versioning.
   validate only the published wire names (`validate_by_alias=True`,
   `validate_by_name=False`). Backend capabilities are expressed as
   `typing.Protocol` contracts in `src/compute_mcp/contracts.py`.
-- All 33 MCP tools validate raw arguments once at the handler top against their
+- All 42 MCP tools validate raw arguments once at the handler top against their
   `schemas.mcp` model before any gateway call or side effect, and publish the
   closed model JSON schema with `additionalProperties: false`; the MCP SDK
   still builds its lax per-parameter argument model first. Wired gateway routes
@@ -334,7 +334,8 @@ semantic versioning.
   and static backend conformance (`tests/test_schemas_mcp.py`,
   `tests/test_schemas_gateway.py`, `tests/test_schemas_records.py`,
   `tests/test_schemas_settings.py`, `tests/test_validation_boundaries.py`,
-  `tests/test_mcp_boundary.py`, `tests/test_contracts.py`).
+  `tests/test_mcp_boundary.py`, `tests/test_contracts.py`,
+  `tests/test_data_paths.py`).
 - Staged Pyright static checking with `pyrightconfig.json` enforcing `strict`
   mode over the boundary schema package (`base.py`, `mcp.py`, `gateway.py`,
   `settings.py`, `responses.py`, `records.py`), `contracts.py`,
@@ -342,7 +343,7 @@ semantic versioning.
   settings. Pyright 1.1.414 is available through the new `typecheck` optional
   dependency group for development and CI only. A new `typecheck` CI job on
   Python 3.12 runs `python -m pyright`, and a `boundary-tests` job runs the
-  seven boundary test modules on Python 3.11, 3.12 and 3.14. Legacy modules,
+  eight boundary test modules on Python 3.11, 3.12 and 3.14. Legacy modules,
   scripts and other tests stay outside the strict scope until migrated
   (measured baseline: 3241 errors in `basic` mode over 173 files).
 - Contributor typing guide `docs/typing.md` and boundary inventory
@@ -351,7 +352,7 @@ semantic versioning.
   scope, local checks, per-boundary compatibility notes and remaining migration
   work.
 - GitHub-hosted live-stack CI on `ubuntu-24.04` (`.github/workflows/live-stack.yml`,
-  `scripts/ci/live_stack/`, `tests_live/`): the matrix over Docker/Apptainer
+  `scripts/ci/live_stack/`, `tests_live/`): the matrix over Docker/Podman/Apptainer
   and host-key `off`/`secured` modes provisions a localhost SSH route, real
   single-node CPU-only Slurm (`CPUs=2`, no GRES/GPU), Munge, real MariaDB +
   `slurmdbd` accounting (cluster `cmcp-live`, account `live`, verified with a
@@ -580,8 +581,8 @@ semantic versioning.
   and additive `slurm_capabilities` in `computeMCP_status`.
 - Fixed typed operations helper `computemcp-slurm-ops.py` and
   `bundle-manifest.json` (helper protocol 1, renderer revision
-  `computemcp-slurm-renderer-v2`, parser contract
-  `computemcp-slurm-ops-parser-v5`), typed `INSPECT`, `TEST_ONLY`, `SUBMIT`,
+  `computemcp-slurm-renderer-v3`, parser contract
+  `computemcp-slurm-ops-parser-v8`), typed `INSPECT`, `TEST_ONLY`, `SUBMIT`,
   `OBSERVE`, `CANCEL`, `ATTACH`, `DETACH` operations over direct helper
   invocation or mux protocol version 3. Mux protocol 3 with minimum 3 carries
   the typed operations; older peers fail closed as `unsupported_protocol` with
