@@ -1103,3 +1103,33 @@ def test_skill_inlines_closed_schema_literals_bounds_and_safe_handle_rules() -> 
     assert "never an mcp argument" in section_six
     assert "one host fingerprint out of band" in section_six
     assert "400 `invalid_request` with message `invalid cursor`" in lower
+
+    assert "`status` requires the physical target name, not a preset alias" in section_one
+    assert "invent job ids (`job-...` literals)" in section_one
+    assert "require the marker to report exit status 0" in section_two
+    assert (
+        "walltime resolves request `walltime`, then local environment `walltime`, "
+        "then queue `default-time`" in section_three
+    )
+    assert "pool caps aggregate across all pool queues" in section_three
+    assert "client `resource_limits` across the client's jobs in that pool" in section_three
+    assert (
+        "start/reuse of a mismatched or rotated shared profile returns "
+        "`shared_profile_conflict`" in section_three
+    )
+    assert "only an operator may replace or stop an active shared job" in section_three
+    assert (
+        "revocation does not recalculate a running shared job's frozen `ro`/`rw` mode"
+        in section_three
+    )
+    assert (
+        "job metadata `data_mounts[]` carries effective `access` (`ro`/`rw`) and your own "
+        "`grant_id` per entry" in section_three
+    )
+    assert "in a dry run, describe the shared preview/start instead of emitting them" in section_three
+    section_five = lower[lower.index("## 5.") : lower.index("## 6.")]
+    assert (
+        "use those cross-client admin tools only when the user explicitly asks "
+        "about that other client" in section_five
+    )
+    assert "no computemcp call is possible while the bridge is unconfigured" in section_six

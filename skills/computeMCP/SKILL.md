@@ -24,7 +24,8 @@ computeMCP_status(target="hal")
 
 1. Use only returned targets and explicitly granted presets; never hard-code a
    target name. A user-supplied alias is usable only where the user or
-   discovery grants it; status takes a physical target name. `detail` is
+   discovery grants it; `status` requires the physical target name, not a
+   preset alias. `detail` is
    `"minimal"` or `"full"`; minimal rows give `name`, `state`, `sharing`,
    `connected` and `remaining_jobs` (null means unknown). Default full
    discovery can supply details for all targets, but full rows omit compact
@@ -53,7 +54,9 @@ Use the exact tool name and named arguments from §5. Don't copy parameters
 between related tools. A client may add a prefix, e.g. Terok's `compute`
 server may expose `computeMCP_exec` as `compute_computeMCP_exec`. Substitute
 discovered names, returned IDs and real paths in examples. Copy IDs exactly
-from results; never shorten them or pass placeholders. Tool errors use
+from results; never shorten them, pass placeholders or invent job IDs
+(`job-...` literals) - use the exact ID returned by the call or describe the
+check instead. Tool errors use
 envelope {code, message, retry_after?, path?, reason?, correlation_id?};
 `preset_locked` always sets `path` and `reason`; unknown keys and invalid
 literals fail locally with `invalid_request`; foreign and unknown job/artifact
@@ -126,7 +129,8 @@ computeMCP_session_read(session_id="s1", wait=30, clean=True)
   session (closed sessions fail: naturally closed reports closed, explicitly
   closed ID is unknown), `rm -f` a stale marker via exec, run the command followed by
   `; echo $? > <fresh marker>` (POSIX `$?`; tcsh/csh use `$status`), drain
-  with session_read, and require 0 from file_read before closing.
+  with session_read, read the marker with file_read and require the marker to
+  report exit status 0 before closing.
 - Session output lives in a RAM buffer (`output_buffer_bytes`, default 4 MiB)
   that drops the oldest output when full; idle sessions close after
   `idle_timeout` (default 3600 s). Route loss or refresh closes sessions; a
@@ -222,7 +226,9 @@ the managed computeMCP `job_id`, not `slurm_job_id`.
   no environment default sets it; `mem-per-node` a positive whole-MiB int
   or memory string `<number><unit>` with K/M/G/T and optional `i`/`B` (e.g.
   `378000M`), which must resolve exactly to whole MiB without rounding; `mode`
-  in {gpu-proportional, cpu-proportional, full, exclusive}. Never pass raw scheduler options, batch scripts, account, QoS,
+  in {gpu-proportional, cpu-proportional, full, exclusive}. Walltime resolves
+  request `walltime`, then local environment `walltime`, then queue
+  `default-time`. Never pass raw scheduler options, batch scripts, account, QoS,
   partition or arbitrary parameters as overrides.
 - Placement keys `constraint`, `exclude`, `nodelist` go **inside the same
   `overrides` object** as resource keys, for private preview/start and
@@ -251,7 +257,10 @@ the managed computeMCP `job_id`, not `slurm_job_id`.
   `preset_quota_exceeded`; never switch to the physical target to bypass a
   rejection.
 - Check preview charges, nested `queue_limits`, pool and client budgets.
-  `environment-limits` span queues. Presets cannot override caps
+  `environment-limits` span queues; pool caps aggregate across all pool queues,
+  partition caps across all queues on that physical partition, and client
+  `resource_limits` across the client's jobs in that pool. Presets
+  cannot override caps
   (`plan_invalid`). `quota_available: false` or `state_corrupt` means unavailable,
   not zero usage. Check `multi_node_scope`: all allocated nodes are charged,
   but the container and relay launch only on the first allocated node while
@@ -306,8 +315,10 @@ computeMCP_data_resolve(target="rosi", path="/data/run42/raw/spectrum.csv", acce
    resources.
 5. For shared jobs every eligible non-admin shared-use client needs a
    compatible grant; effective mode is read-only unless all have write access.
-   Reuse requires exactly matching normalized mounts and plan. Shared previews
-   and job metadata expose your own grant IDs. Shared jobless access with
+   Reuse requires exactly matching normalized mounts and plan. Job metadata
+   `data_mounts[]` carries effective `access` (`ro`/`rw`) and your own
+   `grant_id` per entry; shared previews and job metadata expose your own grant
+   IDs. Shared jobless access with
    selected data needs a prior selection/attach: preview alone does not
    attach; start or an explicit job id records the attach, otherwise 409
    `shared_data_access_conflict` with no inherited mounts. On conflict, report
@@ -375,12 +386,15 @@ than preventing external writers.
   null `request_id` on `job_start`); queue, walltime, overrides, root_mode,
   workspace, run_mode, command, env and cwd are rejected. Response exposes `route`,
   `route_state`, `job` and `job_state`. Preview reports `settings_conflict`;
-  a managed creation differing from the pinned plan returns
-  `shared_profile_conflict`, and the gateway never replaces the shared job. A
-  reload rotating provisioning, hooks, renderer or deployment identity makes
-  reusing an existing shared job return `shared_profile_conflict` even when
-  argv looks unchanged. Shared jobs consume no private client slot, so a full
-  private quota never blocks shared creation.
+  start/reuse of a mismatched or rotated shared profile returns
+  `shared_profile_conflict`, and the gateway never replaces the shared job;
+  only an operator may replace or stop an active shared job. A reload rotating
+  provisioning, hooks, renderer or deployment identity makes reusing an
+  existing shared job return `shared_profile_conflict` even when argv looks
+  unchanged. Revocation does not recalculate a running shared job's frozen
+  `ro`/`rw` mode: current grants must remain sufficient for the frozen mode,
+  and a stronger grant never upgrades it. Shared jobs consume no private client
+  slot, so a full private quota never blocks shared creation.
   If any eligible non-admin shared-use client lacks a compatible grant,
   preview or start fails closed with 409 `shared_data_access_conflict` (or
   `shared_profile_conflict` against an active shared job). computeMCP has no
@@ -391,7 +405,9 @@ than preventing external writers.
 ### Preview, submit once, then wait
 
 Preview is offline: it opens no route, reserves nothing and reports data
-availability as `unchecked`. Verify effective settings, mounts and charges.
+availability as `unchecked`. Verify effective settings, mounts and charges. In
+a dry run, describe the shared preview/start instead of emitting them until
+live flags and allowances are observed.
 For example, after resolving the grant above on an authorized queue:
 
 ```python
@@ -610,7 +626,8 @@ outputs use the job artifact tools instead.
 With `admin=true`, `data_requests`/`data_request_status`/
 `data_request_cancel`/`data_release` span all clients, but `data_list` shows your
 own active resources; no MCP tool approves, denies or grants data
-(CLI only).
+(CLI only). Use those cross-client admin tools only when the user explicitly
+asks about that other client; otherwise report it.
 
 | Tool | When to use it and what to check |
 | --- | --- |
@@ -654,9 +671,9 @@ own active resources; no MCP tool approves, denies or grants data
 
 ### Connection and trust
 
-- If the bridge is not configured, run the local CLI
-  `computeMCP-handshake PROJECT --port PORT [--system TARGET]` with the
-  operator's settings. Report the request ID. A human must approve it on the
+- No computeMCP call is possible while the bridge is unconfigured; run the
+  local CLI `computeMCP-handshake PROJECT --port PORT [--system TARGET]` with
+  the operator's settings first. Report the request ID. A human must approve it on the
   gateway host with an explicit config v2 access tree:
   `computeMCP-gatewayctl approve ID --access-target TARGET`
   (also `--access-environment`, `--access-environment-limit` or `--access-json`).
