@@ -4662,8 +4662,9 @@ def _write_writable_stub_bundle(tmp_path, port, log):
         bundle / "computemcp-container.sh",
         "#!/usr/bin/env bash\n"
         "set -euo pipefail\n"
-        f"printf '%s\\n' \"$1\" >> '{log}'\n"
+        f"if [ \"$1\" != sandbox-marker ]; then printf '%s\\n' \"$1\" >> '{log}'; fi\n"
         'case "$1" in\n'
+        "    sandbox-marker) exit 0 ;;\n"
         f"    start) printf '%s\\n' '{port}' > \"$COMPUTEMCP_STATE_DIR/container.port\" ;;\n"
         "    stop) exit 0 ;;\n"
         "    configure)\n"
@@ -5015,8 +5016,9 @@ def test_job_sh_interrupt_during_deferred_configure_cleans_without_start(tmp_pat
         bundle / "computemcp-container.sh",
         "#!/usr/bin/env bash\n"
         "set -euo pipefail\n"
-        f"printf '%s\\n' \"$1\" >> '{log}'\n"
+        f"if [ \"$1\" != sandbox-marker ]; then printf '%s\\n' \"$1\" >> '{log}'; fi\n"
         "case \"$1\" in\n"
+        "  sandbox-marker) exit 0 ;;\n"
         "  configure) sleep 5; exit 0 ;;\n"
         "  start) exit 0 ;;\n"
         "esac\n",
@@ -8259,8 +8261,9 @@ def test_job_sh_term_releases_writable_lock_immediately(
         bundle / "computemcp-container.sh",
         "#!/usr/bin/env bash\n"
         "set -euo pipefail\n"
-        f"printf '%s\\n' \"$1\" >> '{log}'\n"
+        f"if [ \"$1\" != sandbox-marker ]; then printf '%s\\n' \"$1\" >> '{log}'; fi\n"
         'case "$1" in\n'
+        "    sandbox-marker) exit 0 ;;\n"
         f"    start) printf '%s\\n' '{port}' > \"$COMPUTEMCP_STATE_DIR/container.port\" ;;\n"
         "    stop) exit 0 ;;\n"
         "esac\n",

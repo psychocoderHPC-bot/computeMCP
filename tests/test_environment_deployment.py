@@ -701,6 +701,24 @@ def test_fakeroot_private_isolation_template_unchanged_and_lock(tmp_path):
     started_a = _start_container(settings_file_a, env_a, tmp_path)
     assert started_a.returncode == 0, started_a.stderr
     _kill_banner(settings_file_a.parent)
+    # The writer marker persists until `stop`; release it to exercise the
+    # architecture check below rather than the marker refusal.
+    released = subprocess.run(
+        [
+            "bash",
+            "-c",
+            (
+                f"source {shlex.quote(str(settings_file_a))}; "
+                f"exec bash {shlex.quote(str(CONTAINER))} sandbox-marker writer-release"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env=env_a,
+        cwd=tmp_path,
+    )
+    assert released.returncode == 0, released.stderr
     # Architecture mismatch is rejected before instance start.
     arch = _start_container(
         settings_file_a,
@@ -989,7 +1007,10 @@ def test_direct_start_retains_writable_lock_for_container_lifetime(tmp_path):
             second_start.returncode,
             second_start.stderr,
         )
-        assert "already in use" in second_start.stderr, second_start.stderr
+        assert (
+            "already in use" in second_start.stderr
+            or "is busy" in second_start.stderr
+        ), second_start.stderr
     finally:
         _kill_banner(settings_file.parent)
     deadline = time.monotonic() + 5.0
@@ -2735,7 +2756,7 @@ def _writer_contention_env(
             #!/usr/bin/env bash
             set -euo pipefail
             case "$1" in
-              prepare-run|configure|stop) exit 0 ;;
+              prepare-run|configure|stop|sandbox-marker) exit 0 ;;
               run)
                 python3 - "$COUNTER_FILE" "$EVENT_FILE" "$JOB_TAG" inc <<'PY'
             import fcntl, os, sys, time
@@ -3144,3 +3165,719 @@ def test_v2_fakeroot_and_clean_interactive_verify_mounts_before_endpoint(
         _assert_apptainer_join_uses_userns(log_text)
     finally:
         _kill_banner(clean_state)
+
+
+# -- prepared_sandbox reader reuse -----------------------------------------
+
+
+def _tree_fingerprint(root: Path) -> list[tuple]:
+    entries: list[tuple] = []
+    for path in sorted(root.rglob("*")):
+        rel = str(path.relative_to(root))
+        st = path.lstat()
+        if path.is_symlink():
+            entries.append((rel, "link", os.readlink(path)))
+        elif path.is_dir():
+            entries.append((rel, "dir", st.st_mode & 0o777))
+        else:
+            entries.append(
+                (
+                    rel,
+                    "file",
+                    st.st_mode & 0o777,
+                    hashlib.sha256(path.read_bytes()).hexdigest(),
+                )
+            )
+    return entries
+
+
+def _stop_container(settings_file: Path, env, cwd):
+    return subprocess.run(
+        [
+            "bash",
+            "-c",
+            (
+                f"source {shlex.quote(str(settings_file))}; "
+                f"exec bash {shlex.quote(str(CONTAINER))} stop"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=env,
+        cwd=cwd,
+    )
+
+
+def _marker_env(tmp_path: Path, writable: Path, job_id: str, state_name: str):
+    bindir = tmp_path / "marker-bin"
+    bindir.mkdir(exist_ok=True)
+    _write_tool(bindir / "apptainer", "#!/bin/sh\nexit 0\n")
+    state = tmp_path / "marker-states" / state_name
+    state.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ)
+    env.pop("COMPUTEMCP_PREPARED_SANDBOX", None)
+    env.update(
+        {
+            "PATH": str(bindir) + os.pathsep + os.environ.get("PATH", ""),
+            "COMPUTEMCP_CONTAINER_RUNTIME": "apptainer",
+            "COMPUTEMCP_ROOT_MODE": "fakeroot",
+            "COMPUTEMCP_SYSTEM": "marker",
+            "COMPUTEMCP_STORAGE_ROOT": str(tmp_path / "marker-storage"),
+            "COMPUTEMCP_WRITABLE_SANDBOX_DIR": str(writable),
+            "COMPUTEMCP_JOB_ID": job_id,
+            "COMPUTEMCP_STATE_DIR": str(state),
+            "COMPUTEMCP_CONTAINER_PORT": "0",
+            "COMPUTEMCP_SSH_PUBLIC_KEY": "ssh-ed25519 AAA test",
+        }
+    )
+    return env
+
+
+def _sandbox_marker(env, cwd, subcommand):
+    return subprocess.run(
+        ["bash", str(CONTAINER), "sandbox-marker", subcommand],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=env,
+        cwd=cwd,
+    )
+
+
+def _prepared_overlay_probe_script() -> str:
+    text = CONTAINER.read_text(encoding="utf-8")
+    start = text.index("v2_assert_prepared_overlay() {")
+    end = text.index("\n}\n", start) + 3
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            "set -euo pipefail\n"
+            + text[start:end]
+            + "\nv2_assert_prepared_overlay",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    return result.stdout
+
+
+def test_prepared_sandbox_absent_preserves_writer_path(tmp_path):
+    """Without the flag the fakeroot writer argv and settings stay unchanged."""
+    path, config, target = _load(tmp_path)
+    plan = _plan(config, queue="q1")
+    tools = _make_tools(tmp_path)
+    env, settings, _state = _env_for(
+        target, plan, tmp_path, tools, job_id="writer-default"
+    )
+    prepared = _prepare(env, tmp_path, "writer-default")
+    assert prepared.returncode == 0, prepared.stderr
+    settings_file = _settings_path_from(prepared)
+    assert "COMPUTEMCP_PREPARED_SANDBOX" not in settings_file.read_text(
+        encoding="utf-8"
+    )
+    started = _start_container(settings_file, env, tmp_path)
+    assert started.returncode == 0, started.stderr
+    try:
+        log_text = _runtime_log_text(tools["log"])
+        start_line = [
+            line for line in log_text.splitlines() if "instance start" in line
+        ][-1]
+        assert (
+            "instance start --fakeroot --writable --containall "
+            "--no-mount home,cwd,hostfs,bind-paths" in start_line
+        ), start_line
+        assert "--writable-tmpfs" not in start_line, start_line
+        assert f"--bind {_state}/runtime/tmp:/tmp" not in start_line, start_line
+        assert "computemcp-overlay-probe" not in log_text, log_text
+    finally:
+        _stop_container(settings_file, env, tmp_path)
+        _kill_banner(Path(env["COMPUTEMCP_STATE_DIR"]))
+
+
+def test_prepared_sandbox_reader_interactive_argv_marker_and_no_sandbox_write(
+    tmp_path,
+):
+    path, config, target = _load(tmp_path)
+    plan = _plan(config, queue="q1")
+    tools = _make_tools(tmp_path)
+
+    missing_env, _settings, _ = _env_for(
+        target,
+        plan,
+        tmp_path,
+        tools,
+        job_id="reader-missing",
+        extra={"COMPUTEMCP_PREPARED_SANDBOX": "1"},
+    )
+    missing = _prepare(missing_env, tmp_path, "reader-missing")
+    assert missing.returncode == 1, (missing.returncode, missing.stderr)
+    assert (
+        "Missing writable sandbox; prepare it with a writer job first."
+        in missing.stderr
+    ), missing.stderr
+
+    writer_env, writer_settings, _ = _env_for(
+        target, plan, tmp_path, tools, job_id="writer-prep"
+    )
+    writer_prep = _prepare(writer_env, tmp_path, "writer-prep")
+    assert writer_prep.returncode == 0, writer_prep.stderr
+    layout = environment_deployment_layout(
+        target, "q1", "dev", principal="alpaka"
+    )
+    writable = Path(layout.private_sandbox)
+    before = _tree_fingerprint(writable)
+
+    reader_env, settings, reader_state = _env_for(
+        target,
+        plan,
+        tmp_path,
+        tools,
+        job_id="reader-int",
+        extra={"COMPUTEMCP_PREPARED_SANDBOX": "1"},
+    )
+    reader_prep = _prepare(reader_env, tmp_path, "reader-int")
+    assert reader_prep.returncode == 0, reader_prep.stderr
+    settings_file = _settings_path_from(reader_prep)
+    settings_text = settings_file.read_text(encoding="utf-8")
+    assert "COMPUTEMCP_PREPARED_SANDBOX" in settings_text
+    assert _tree_fingerprint(writable) == before
+    assert not Path(str(writable) + ".writer").exists()
+    host_home = Path(layout.private_home).resolve()
+    identity_dir = Path(settings["COMPUTEMCP_IMAGE_DIR"]) / "identity"
+    assert (host_home / ".ssh" / "authorized_keys").is_file()
+
+    started = _start_container(settings_file, reader_env, tmp_path)
+    assert started.returncode == 0, started.stderr
+    try:
+        log_text = _runtime_log_text(tools["log"])
+        start_line = [
+            line for line in log_text.splitlines() if "instance start" in line
+        ][-1]
+        assert (
+            "instance start --fakeroot --containall --writable-tmpfs "
+            "--no-mount home,cwd,hostfs,bind-paths" in start_line
+        ), start_line
+        assert " --writable " not in start_line, start_line
+        assert f"--bind {host_home}:/root" in start_line, start_line
+        assert (
+            f"--bind {host_home}:/home/{settings['COMPUTEMCP_SSH_USER']}"
+            in start_line
+        ), start_line
+        assert (
+            f"--bind {identity_dir}:/computemcp-identity:ro" in start_line
+        ), start_line
+        assert (
+            f"--bind {reader_state}/runtime:/computemcp-runtime" in start_line
+        ), start_line
+        assert f"--bind {reader_state}/runtime/run:/run" in start_line, start_line
+        assert f"--bind {reader_state}/runtime/tmp:/tmp" in start_line, start_line
+        assert str(writable) in start_line, start_line
+        assert layout.sandbox_template not in start_line, start_line
+        probe_calls = [
+            line
+            for line in log_text.splitlines()
+            if line.startswith("apptainer exec --userns --cleanenv instance://")
+        ]
+        assert probe_calls, log_text
+        assert "computemcp-overlay-probe" in log_text, log_text
+        marker = Path(str(writable) + ".readers") / "reader-int"
+        assert marker.is_file()
+        assert (marker.stat().st_mode & 0o777) == 0o600
+        assert not (reader_state / "writable-lock.holder.pid").exists()
+        lock_path = Path(str(writable) + ".lock")
+        with lock_path.open("a+") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+    finally:
+        stopped = _stop_container(settings_file, reader_env, tmp_path)
+        _kill_banner(reader_state)
+    assert stopped.returncode == 0, stopped.stderr
+    assert not Path(str(writable) + ".readers").exists()
+    terminal = reader_state / "terminal.json"
+    assert terminal.is_file() and not terminal.is_symlink()
+    assert (terminal.stat().st_mode & 0o777) == 0o600
+    terminal_payload = json.loads(terminal.read_text(encoding="utf-8"))
+    assert terminal_payload["job_id"] == "reader-int"
+    assert terminal_payload["terminal"] is True
+    assert _tree_fingerprint(writable) == before
+
+
+def test_prepared_sandbox_reader_headless_argv_and_marker_requirement(tmp_path):
+    path, config, target = _load(tmp_path)
+    plan = _plan(config, queue="q1")
+    tools = _make_tools(tmp_path)
+    writer_env, _settings, _ = _env_for(
+        target, plan, tmp_path, tools, job_id="writer-h"
+    )
+    writer_prep = _prepare(writer_env, tmp_path, "writer-h")
+    assert writer_prep.returncode == 0, writer_prep.stderr
+    layout = environment_deployment_layout(
+        target, "q1", "dev", principal="alpaka"
+    )
+    writable = Path(layout.private_sandbox)
+    before = _tree_fingerprint(writable)
+
+    reader_env, settings, reader_state = _env_for(
+        target,
+        plan,
+        tmp_path,
+        tools,
+        job_id="reader-h",
+        extra={"COMPUTEMCP_PREPARED_SANDBOX": "1"},
+    )
+    reader_prep = _prepare(reader_env, tmp_path, "reader-h")
+    assert reader_prep.returncode == 0, reader_prep.stderr
+    settings_file = _settings_path_from(reader_prep)
+    (reader_state / "run.argv").write_bytes(b"/bin/true\x00")
+    (reader_state / "run.env").write_bytes(b"")
+    (reader_state / "run.cwd").write_text(
+        f"/home/{settings['COMPUTEMCP_SSH_USER']}\n", encoding="utf-8"
+    )
+
+    def run_headless(held: bool):
+        exports = "export COMPUTEMCP_RUN_MODE=headless; "
+        if held:
+            exports += "export COMPUTEMCP_SANDBOX_MARKER_HELD=1; "
+        else:
+            exports += "unset COMPUTEMCP_SANDBOX_MARKER_HELD; "
+        return subprocess.run(
+            [
+                "bash",
+                "-c",
+                f"source {shlex.quote(str(settings_file))}; {exports}"
+                f"exec bash {shlex.quote(str(CONTAINER))} run",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env=reader_env,
+            cwd=tmp_path,
+        )
+
+    refused = run_headless(held=False)
+    assert refused.returncode == 2, (refused.returncode, refused.stderr)
+    assert (
+        "prepared_sandbox headless run requires a managed job reader marker."
+        in refused.stderr
+    ), refused.stderr
+
+    ran = run_headless(held=True)
+    assert ran.returncode == 0, (ran.returncode, ran.stderr)
+    log_text = _runtime_log_text(tools["log"])
+    host_home = Path(layout.private_home).resolve()
+    run_lines = [
+        line
+        for line in log_text.splitlines()
+        if line.startswith("apptainer exec --fakeroot --containall --cleanenv")
+    ]
+    assert run_lines, log_text
+    run_line = run_lines[-1]
+    assert (
+        "exec --fakeroot --containall --cleanenv "
+        "--no-mount home,cwd,hostfs,bind-paths --writable-tmpfs --pwd"
+    ) in run_line, run_line
+    assert " --writable " not in run_line, run_line
+    assert f"--bind {host_home}:/root" in run_line
+    assert (
+        f"--bind {host_home}:/home/{settings['COMPUTEMCP_SSH_USER']}"
+        in run_line
+    )
+    assert f"--bind {reader_state}/runtime/run:/run" in run_line
+    assert f"--bind {reader_state}/runtime/tmp:/tmp" in run_line
+    assert str(writable) in run_line
+    assert layout.sandbox_template not in run_line
+    assert "/bin/sh -c" in run_line
+    assert "prepared_sandbox requires a writable tmpfs overlay" in log_text
+    assert _tree_fingerprint(writable) == before
+
+
+def test_prepared_sandbox_overlay_probe_fail_closed(tmp_path):
+    probe = _prepared_overlay_probe_script()
+    assert "computemcp-overlay-probe.$$" in probe
+    non_overlay = tmp_path / "mountinfo-ext4"
+    non_overlay.write_text(
+        "36 35 0:1 / / rw,relatime - ext4 /dev/root rw\n", encoding="utf-8"
+    )
+    failed = subprocess.run(
+        ["/bin/sh", "-c", probe, "computemcp-overlay-probe", str(non_overlay)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert failed.returncode == 1, failed.stderr
+    assert (
+        "prepared_sandbox requires a writable tmpfs overlay: "
+        "root filesystem is ext4, not overlay" in failed.stderr
+    ), failed.stderr
+
+    overlay_root = tmp_path / "probe-root"
+    overlay_root.mkdir()
+    overlay = tmp_path / "mountinfo-overlay"
+    overlay.write_text(
+        "36 35 0:1 / / rw,relatime shared:1 - overlay overlay rw\n",
+        encoding="utf-8",
+    )
+    ok = subprocess.run(
+        [
+            "/bin/sh",
+            "-c",
+            probe,
+            "computemcp-overlay-probe",
+            str(overlay),
+            str(overlay_root),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert ok.returncode == 0, ok.stderr
+    assert list(overlay_root.iterdir()) == []
+
+    fuse = tmp_path / "mountinfo-fuse"
+    fuse.write_text(
+        "36 35 0:1 / / rw,relatime - fuse-overlayfs overlay rw\n",
+        encoding="utf-8",
+    )
+    fuse_ok = subprocess.run(
+        [
+            "/bin/sh",
+            "-c",
+            probe,
+            "computemcp-overlay-probe",
+            str(fuse),
+            str(overlay_root),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert fuse_ok.returncode == 0, fuse_ok.stderr
+
+    missing_root = tmp_path / "missing-probe-root"
+    write_failed = subprocess.run(
+        [
+            "/bin/sh",
+            "-c",
+            probe,
+            "computemcp-overlay-probe",
+            str(overlay),
+            str(missing_root),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert write_failed.returncode == 1, write_failed.stderr
+    assert (
+        "prepared_sandbox requires a writable tmpfs overlay: "
+        "root filesystem write failed:" in write_failed.stderr
+    ), write_failed.stderr
+
+
+def test_prepared_sandbox_marker_protocol_both_directions_and_pruning(tmp_path):
+    writable = tmp_path / "writable" / "sandbox"
+    writable.mkdir(parents=True)
+    writer_path = Path(str(writable) + ".writer")
+    readers_dir = Path(str(writable) + ".readers")
+    storage_root = tmp_path / "marker-storage"
+    system = "marker"
+
+    env_one = _marker_env(tmp_path, writable, "job-one", "s1")
+    env_two = _marker_env(tmp_path, writable, "job-two", "s2")
+    env_reader = _marker_env(tmp_path, writable, "job-reader", "s3")
+
+    acquired = _sandbox_marker(env_one, tmp_path, "writer-acquire")
+    assert acquired.returncode == 0, acquired.stderr
+    assert writer_path.is_file()
+    assert (writer_path.stat().st_mode & 0o777) == 0o600
+    content = writer_path.read_text(encoding="utf-8")
+    assert "job_id=job-one" in content
+    assert "pid=" in content and "host=" in content and "at=" in content
+
+    second_writer = _sandbox_marker(env_two, tmp_path, "writer-acquire")
+    assert second_writer.returncode == 75, second_writer.stderr
+    assert (
+        f"Prepared sandbox {writable} is busy: readers are active or a "
+        "writer marker is present." in second_writer.stderr
+    ), second_writer.stderr
+    assert writer_path.is_file()
+
+    blocked_reader = _sandbox_marker(env_reader, tmp_path, "reader-acquire")
+    assert blocked_reader.returncode == 75, blocked_reader.stderr
+    assert (
+        f"Prepared sandbox {writable} is being written; refusing a reader."
+        in blocked_reader.stderr
+    ), blocked_reader.stderr
+    assert not (readers_dir / "job-reader").exists()
+
+    wrong_release = _sandbox_marker(env_two, tmp_path, "writer-release")
+    assert wrong_release.returncode == 0
+    assert writer_path.is_file()
+    released = _sandbox_marker(env_one, tmp_path, "writer-release")
+    assert released.returncode == 0
+    assert not writer_path.exists()
+
+    reader_ok = _sandbox_marker(env_reader, tmp_path, "reader-acquire")
+    assert reader_ok.returncode == 0, reader_ok.stderr
+    marker = readers_dir / "job-reader"
+    assert marker.is_file()
+    assert (marker.stat().st_mode & 0o777) == 0o600
+    assert "job_id=job-reader" in marker.read_text(encoding="utf-8")
+
+    duplicate = _sandbox_marker(env_reader, tmp_path, "reader-acquire")
+    assert duplicate.returncode == 75, duplicate.stderr
+    assert (
+        f"Prepared sandbox reader marker {marker} already exists."
+        in duplicate.stderr
+    ), duplicate.stderr
+
+    blocked_writer = _sandbox_marker(env_one, tmp_path, "writer-acquire")
+    assert blocked_writer.returncode == 75, blocked_writer.stderr
+    assert "is busy" in blocked_writer.stderr, blocked_writer.stderr
+    assert not writer_path.exists()
+    assert marker.is_file()
+
+    reader_released = _sandbox_marker(env_reader, tmp_path, "reader-release")
+    assert reader_released.returncode == 0
+    assert not marker.exists()
+    assert not readers_dir.exists()
+
+    # A stale reader marker is pruned by a writer only when the owning job's
+    # state directory holds a regular non-symlink terminal.json.
+    stale = readers_dir / "terminal-job"
+    readers_dir.mkdir(mode=0o700)
+    stale.write_text("job_id=terminal-job\n", encoding="utf-8")
+    job_state = storage_root / system / "state" / "jobs" / "terminal-job"
+    job_state.mkdir(parents=True)
+    live_env = _marker_env(tmp_path, writable, "job-live", "s-live")
+    no_terminal = _sandbox_marker(live_env, tmp_path, "writer-acquire")
+    assert no_terminal.returncode == 75, no_terminal.stderr
+    assert stale.exists()
+
+    (job_state / "terminal.json").symlink_to(tmp_path / "does-not-exist")
+    symlink_terminal = _sandbox_marker(live_env, tmp_path, "writer-acquire")
+    assert symlink_terminal.returncode == 75, symlink_terminal.stderr
+    assert stale.exists()
+    (job_state / "terminal.json").unlink()
+
+    (job_state / "terminal.json").write_text("{}\n", encoding="utf-8")
+    pruned = _sandbox_marker(live_env, tmp_path, "writer-acquire")
+    assert pruned.returncode == 0, pruned.stderr
+    assert not stale.exists()
+    assert writer_path.is_file()
+    assert _sandbox_marker(live_env, tmp_path, "writer-release").returncode == 0
+
+    # A canonical per-job COMPUTEMCP_STATE_DIR derives the sibling jobs
+    # directory (<storage>/<system>/state/jobs/<id>), matching the path the
+    # gateway JobStore mirror and the OBSERVE helper write.
+    canonical_state = (
+        tmp_path / "cluster" / "live" / "state" / "jobs" / "sibling-writer"
+    )
+    canonical_state.mkdir(parents=True)
+    sibling_dir = canonical_state.parent / "sibling-reader"
+    sibling_dir.mkdir()
+    (sibling_dir / "terminal.json").write_text("{}\n", encoding="utf-8")
+    sibling_marker = readers_dir / "sibling-reader"
+    readers_dir.mkdir(mode=0o700, exist_ok=True)
+    sibling_marker.write_text("job_id=sibling-reader\n", encoding="utf-8")
+    canonical_env = _marker_env(tmp_path, writable, "sibling-writer", "canonical")
+    canonical_env["COMPUTEMCP_STATE_DIR"] = str(canonical_state)
+    canonical_prune = _sandbox_marker(canonical_env, tmp_path, "writer-acquire")
+    assert canonical_prune.returncode == 0, canonical_prune.stderr
+    assert not sibling_marker.exists()
+    assert (
+        _sandbox_marker(canonical_env, tmp_path, "writer-release").returncode
+        == 0
+    )
+
+    # A stale writer marker is never pruned automatically, even when its job
+    # has a terminal.json.
+    stale_writer = writer_path
+    stale_writer.write_text(
+        "job_id=dead-job\npid=1\nhost=nowhere\nat=1\n", encoding="utf-8"
+    )
+    dead_state = storage_root / system / "state" / "jobs" / "dead-job"
+    dead_state.mkdir(parents=True)
+    (dead_state / "terminal.json").write_text("{}\n", encoding="utf-8")
+    refused = _sandbox_marker(env_one, tmp_path, "writer-acquire")
+    assert refused.returncode == 75, refused.stderr
+    assert stale_writer.is_file()
+    stale_reader = _sandbox_marker(env_reader, tmp_path, "reader-acquire")
+    assert stale_reader.returncode == 75, stale_reader.stderr
+    assert "is being written; refusing a reader." in stale_reader.stderr
+
+
+def test_prepared_sandbox_direct_reader_marker_name_and_release(tmp_path):
+    writable = tmp_path / "writable-direct" / "sandbox"
+    writable.mkdir(parents=True)
+    env = _marker_env(tmp_path, writable, "default", "direct")
+    acquired = _sandbox_marker(env, tmp_path, "reader-acquire")
+    assert acquired.returncode == 0, acquired.stderr
+    readers_dir = Path(str(writable) + ".readers")
+    names = sorted(p.name for p in readers_dir.iterdir())
+    assert len(names) == 1, names
+    assert names[0].startswith("direct-"), names
+    assert env["COMPUTEMCP_STATE_DIR"] in str(
+        Path(env["COMPUTEMCP_STATE_DIR"]) / "sandbox-marker.reader"
+    )
+    state_file = Path(env["COMPUTEMCP_STATE_DIR"]) / "sandbox-marker.reader"
+    assert state_file.read_text(encoding="utf-8").strip() == names[0]
+    released = _sandbox_marker(env, tmp_path, "reader-release")
+    assert released.returncode == 0
+    assert not readers_dir.exists()
+    assert not state_file.exists()
+
+
+def test_prepared_sandbox_invalid_env_rejected_by_helper_and_provision(tmp_path):
+    writable = tmp_path / "writable-invalid" / "sandbox"
+    writable.mkdir(parents=True)
+    env = _marker_env(tmp_path, writable, "job-invalid", "invalid")
+    env["COMPUTEMCP_PREPARED_SANDBOX"] = "2"
+    bad = _sandbox_marker(env, tmp_path, "writer-release")
+    assert bad.returncode == 2, (bad.returncode, bad.stderr)
+    assert (
+        "Invalid COMPUTEMCP_PREPARED_SANDBOX: 2 (expected 0 or 1)."
+        in bad.stderr
+    ), bad.stderr
+
+    env = _marker_env(tmp_path, writable, "job-invalid", "invalid2")
+    env["COMPUTEMCP_PREPARED_SANDBOX"] = "1"
+    env["COMPUTEMCP_CONTAINER_RUNTIME"] = "docker"
+    bad_runtime = _sandbox_marker(env, tmp_path, "writer-release")
+    assert bad_runtime.returncode == 2, (bad_runtime.returncode, bad_runtime.stderr)
+    assert (
+        "prepared_sandbox requires Apptainer fakeroot root mode, not clean or "
+        "Docker/Podman." in bad_runtime.stderr
+    ), bad_runtime.stderr
+
+    env = _marker_env(tmp_path, writable, "job-invalid", "invalid3")
+    env["COMPUTEMCP_PREPARED_SANDBOX"] = "1"
+    env["COMPUTEMCP_ROOT_MODE"] = "clean"
+    env["COMPUTEMCP_CLEAN_IMAGE"] = str(tmp_path / "base.sif")
+    bad_clean = _sandbox_marker(env, tmp_path, "writer-release")
+    assert bad_clean.returncode == 2, (bad_clean.returncode, bad_clean.stderr)
+    assert "prepared_sandbox requires Apptainer fakeroot root mode" in bad_clean.stderr
+
+    provision_env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(tmp_path / "home"),
+        "COMPUTEMCP_CONTAINER_RUNTIME": "apptainer",
+        "COMPUTEMCP_ROOT_MODE": "fakeroot",
+        "COMPUTEMCP_STORAGE_ROOT": str(tmp_path / "prov-storage"),
+        "COMPUTEMCP_PREPARED_SANDBOX": "2",
+    }
+    rejected = subprocess.run(
+        ["bash", str(PROVISION), "status", "job-prov"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env=provision_env,
+        cwd=tmp_path,
+    )
+    assert rejected.returncode == 2, (rejected.returncode, rejected.stderr)
+    assert (
+        "Invalid COMPUTEMCP_PREPARED_SANDBOX: 2 (expected 0 or 1)."
+        in rejected.stderr
+    ), rejected.stderr
+
+
+def test_prepared_sandbox_job_reader_skips_writer_blocks(tmp_path):
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    action_log = tmp_path / "actions.log"
+    writable = tmp_path / "job-writable" / "sandbox"
+    writable.mkdir(parents=True)
+    fake_container = bundle / "computemcp-container.sh"
+    fake_container.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f"printf '%s|held=%s\\n' \"$*\" \"${{COMPUTEMCP_SANDBOX_MARKER_HELD:-0}}\" >> {action_log}\n"
+        "case \"${1:-}\" in\n"
+        "  sandbox-marker)\n"
+        "    case \"${2:-}\" in reader-acquire|reader-release) exit 0 ;; *) exit 9 ;; esac ;;\n"
+        "  prepare-run|run|stop) exit 0 ;;\n"
+        "  *) exit 2 ;;\n"
+        "esac\n",
+        encoding="utf-8",
+    )
+    fake_container.chmod(0o755)
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    payload = base64.b64encode(
+        json.dumps(
+            {
+                "version": 1,
+                "argv": ["/bin/true"],
+                "env": {},
+                "cwd": "/home/agent",
+            }
+        ).encode("utf-8")
+    ).decode("ascii")
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith(("COMPUTEMCP_", "SLURM_"))
+    }
+    env.update(
+        {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(tmp_path),
+            "USER": "agent",
+            "LOGNAME": "agent",
+            "SLURM_JOB_ID": "8888",
+            "COMPUTEMCP_STATE_DIR": str(state),
+            "COMPUTEMCP_BUNDLE_DIR": str(bundle),
+            "COMPUTEMCP_JOB_ID": "reader-job",
+            "COMPUTEMCP_SYSTEM": "site",
+            "COMPUTEMCP_RUN_MODE": "headless",
+            "COMPUTEMCP_RUN_PAYLOAD": payload,
+            "COMPUTEMCP_JOB_KIND": "private",
+            "COMPUTEMCP_CONTAINER_RUNTIME": "apptainer",
+            "COMPUTEMCP_DEPLOYMENT_ID": "site/queues/q1/environments/dev",
+            "COMPUTEMCP_ROOT_MODE": "fakeroot",
+            "COMPUTEMCP_WRITABLE_SANDBOX_DIR": str(writable),
+            "COMPUTEMCP_PREPARED_SANDBOX": "1",
+            "COMPUTEMCP_SSH_WAIT_SECONDS": "5",
+        }
+    )
+    ran = subprocess.run(
+        ["bash", str(JOB)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=env,
+        cwd=tmp_path,
+    )
+    assert ran.returncode == 0, (ran.returncode, ran.stdout, ran.stderr)
+    lines = action_log.read_text(encoding="utf-8").splitlines()
+    actions = [line.rsplit("|held=", 1)[0] for line in lines]
+    assert any(line.startswith("sandbox-marker reader-acquire") for line in actions), lines
+    assert any(line.startswith("prepare-run") for line in actions), lines
+    assert any(line.startswith("run") for line in actions), lines
+    assert any(line.startswith("stop") for line in actions), lines
+    assert any(
+        line.startswith("sandbox-marker reader-release") for line in actions
+    ), lines
+    assert not any("writer-acquire" in line for line in actions), lines
+    assert not any(line.startswith("configure") for line in actions), lines
+    assert not any(line.startswith("build") for line in actions), lines
+    assert not Path(str(writable) + ".lock").exists()
+    assert not Path(str(writable) + ".writer").exists()
+    assert all(
+        line.endswith("|held=1")
+        for line in lines
+        if not line.startswith("sandbox-marker reader-acquire")
+    ), lines
+    result = json.loads((state / "result.json").read_text(encoding="utf-8"))
+    assert result["exit_code"] == 0
+    terminal = state / "terminal.json"
+    assert terminal.is_file() and not terminal.is_symlink()
+    assert (terminal.stat().st_mode & 0o777) == 0o600
+    terminal_payload = json.loads(terminal.read_text(encoding="utf-8"))
+    assert terminal_payload["job_id"] == "reader-job"
+    assert terminal_payload["terminal"] is True
+    assert terminal_payload["source"].startswith("computemcp-")
