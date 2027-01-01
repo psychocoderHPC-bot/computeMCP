@@ -626,6 +626,7 @@ async def test_derived_clean_workflow(
                 "  sleep 0.2\n"
                 "done\n"
                 "printf 'marker=%s\\n' \"$marker\" > \"$out\"\n"
+                "printf 'marker=%s\\n' \"$marker\"\n"
                 f"printf 'token=%s\\n' {shlex.quote(own)} >> \"$out\"\n"
                 f"printf 'end %s %s\\n' {shlex.quote(own)} "
                 "\"$(date +%s%N)\" >> \"$events\"\n"
