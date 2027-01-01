@@ -264,6 +264,8 @@ MANAGED_SETTINGS_KEYS = frozenset(
         "COMPUTEMCP_CONTAINER_RUNTIME",
         "COMPUTEMCP_ROOT_MODE",
         "COMPUTEMCP_CLEAN_IMAGE",
+        "COMPUTEMCP_CLEAN_SOURCE",
+        "COMPUTEMCP_DERIVED_SOURCE_REVISION",
         "COMPUTEMCP_JOB_KIND",
         "COMPUTEMCP_CLIENT_ID",
         "COMPUTEMCP_CLEAN_HOME",
@@ -459,6 +461,7 @@ _RECIPE_REVISION_RE = re.compile(r"^sha256:[0-9a-f]{8,128}$")
 _IMAGE_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _BUILD_REVISION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _BUILD_MANIFEST_VERSION = 2
+_CLEAN_STAMP_TOKEN_RE = re.compile(r"^[0-9a-f]{32}$")
 _V2_IDENTITY_KEYS = (
     "COMPUTEMCP_QUEUE",
     "COMPUTEMCP_ENVIRONMENT",
@@ -4791,8 +4794,27 @@ def _build_setup_digest_from_settings(settings):
     return "sha256:" + hashlib.sha256(canonical).hexdigest()
 
 
-def _source_identity(root_mode, image, clean_image, image_digest):
+def _source_identity(
+    root_mode,
+    image,
+    clean_image,
+    image_digest,
+    clean_source="",
+    derived_source_revision="",
+):
     if root_mode == "clean":
+        if not clean_source:
+            if clean_image or image_digest:
+                clean_source = "operator"
+            elif derived_source_revision:
+                clean_source = "derived"
+        if clean_source == "derived":
+            return {
+                "kind": "derived-sandbox",
+                "ref": derived_source_revision,
+                "digest": None,
+                "verified": False,
+            }
         ref = clean_image or ""
         digest = image_digest or None
         verified = bool(
@@ -5016,14 +5038,37 @@ def _validate_v2_settings(settings):
         raise RequestRejected("invalid_settings")
     clean_image = settings.get("COMPUTEMCP_CLEAN_IMAGE", "")
     image_digest = settings.get("COMPUTEMCP_IMAGE_DIGEST", "")
+    clean_source = settings.get("COMPUTEMCP_CLEAN_SOURCE", "")
+    derived_revision = settings.get(
+        "COMPUTEMCP_DERIVED_SOURCE_REVISION", ""
+    )
     if root_mode == "clean":
-        if not clean_image or not image_digest:
+        if clean_source not in ("", "operator", "derived"):
             raise RequestRejected("invalid_settings")
-        _v2_safe_path(clean_image)
-        if not _IMAGE_DIGEST_RE.match(image_digest):
-            raise RequestRejected("invalid_settings")
+        if not clean_source:
+            if clean_image and image_digest:
+                clean_source = "operator"
+            elif not clean_image and not image_digest and derived_revision:
+                clean_source = "derived"
+            else:
+                raise RequestRejected("invalid_settings")
+        if clean_source == "operator":
+            if not clean_image or not image_digest or derived_revision:
+                raise RequestRejected("invalid_settings")
+            _v2_safe_path(clean_image)
+            if not _IMAGE_DIGEST_RE.match(image_digest):
+                raise RequestRejected("invalid_settings")
+        else:
+            if clean_image or image_digest:
+                raise RequestRejected("invalid_settings")
+            if not _RECIPE_REVISION_RE.match(derived_revision):
+                raise RequestRejected("invalid_settings")
+            if not _COMPONENT_RE.match(
+                derived_revision.split(":", 1)[-1]
+            ):
+                raise RequestRejected("invalid_settings")
     else:
-        if clean_image or image_digest:
+        if clean_image or image_digest or clean_source or derived_revision:
             raise RequestRejected("invalid_settings")
         if not settings.get("COMPUTEMCP_IMAGE"):
             raise RequestRejected("invalid_settings")
@@ -5201,7 +5246,32 @@ def _verify_environment_manifest(settings, *, require_exists):
         if isinstance(raw_image, str)
         else raw_image
     )
+    clean_source = settings.get("COMPUTEMCP_CLEAN_SOURCE", "")
+    derived_revision = settings.get(
+        "COMPUTEMCP_DERIVED_SOURCE_REVISION", ""
+    )
     if root_mode == "clean":
+        if not clean_source:
+            if settings.get("COMPUTEMCP_CLEAN_IMAGE") and settings.get(
+                "COMPUTEMCP_IMAGE_DIGEST"
+            ):
+                clean_source = "operator"
+            elif not settings.get("COMPUTEMCP_CLEAN_IMAGE") and not (
+                settings.get("COMPUTEMCP_IMAGE_DIGEST")
+            ) and derived_revision:
+                clean_source = "derived"
+        if clean_source == "derived":
+            if (
+                settings.get("COMPUTEMCP_CLEAN_IMAGE")
+                or settings.get("COMPUTEMCP_IMAGE_DIGEST")
+            ):
+                return "deployment_mismatch"
+            if not _RECIPE_REVISION_RE.match(derived_revision):
+                return "deployment_mismatch"
+            expected["clean_source"] = "derived"
+            expected["derived_source_revision"] = derived_revision
+        elif clean_source != "operator":
+            return "deployment_mismatch"
         expected["clean_image"] = settings.get("COMPUTEMCP_CLEAN_IMAGE", "")
         expected["image_digest"] = settings.get("COMPUTEMCP_IMAGE_DIGEST", "")
     else:
@@ -5217,6 +5287,8 @@ def _verify_environment_manifest(settings, *, require_exists):
         normalized_image,
         settings.get("COMPUTEMCP_CLEAN_IMAGE", ""),
         settings.get("COMPUTEMCP_IMAGE_DIGEST", ""),
+        clean_source,
+        derived_revision,
     )
     expected.update(
         {
@@ -5251,12 +5323,84 @@ def _verify_environment_manifest(settings, *, require_exists):
         try:
             bst = os.lstat(base)
         except OSError:
+            return "manifest_missing"
+        if (
+            os.path.islink(base)
+            or not stat.S_ISREG(bst.st_mode)
+            or bst.st_size <= 0
+        ):
             return "deployment_mismatch"
-        if os.path.islink(base) or not stat.S_ISREG(bst.st_mode):
-            return "deployment_mismatch"
-        expected_hex = settings.get("COMPUTEMCP_IMAGE_DIGEST", "")
-        if expected_hex.startswith("sha256:"):
-            expected_hex = expected_hex[len("sha256:"):]
+        if clean_source == "derived":
+            sif_digest = manifest.get("sif_digest")
+            if not isinstance(sif_digest, str) or not _IMAGE_DIGEST_RE.match(
+                sif_digest
+            ):
+                return "deployment_mismatch"
+            derived_source = manifest.get("derived_source")
+            source_gen = derived_revision.split(":", 1)[-1]
+            if (
+                not isinstance(derived_source, dict)
+                or set(derived_source) != {"kind", "generation", "stamp"}
+            ):
+                return "deployment_mismatch"
+            if derived_source.get("generation") != source_gen:
+                return "deployment_mismatch"
+            kind = derived_source.get("kind")
+            if kind == "shared-sandbox":
+                stamp = derived_source.get("stamp")
+                if not isinstance(stamp, str) or not _CLEAN_STAMP_TOKEN_RE.match(
+                    stamp
+                ):
+                    return "deployment_mismatch"
+                environment_dir = os.path.dirname(os.path.dirname(image_dir))
+                stamp_path = os.path.join(
+                    environment_dir,
+                    "writable",
+                    source_gen,
+                    "shared",
+                    "sandbox.stamp",
+                )
+                try:
+                    sst = os.lstat(stamp_path)
+                except OSError:
+                    return "manifest_missing"
+                if (
+                    os.path.islink(stamp_path)
+                    or not stat.S_ISREG(sst.st_mode)
+                    or sst.st_uid != os.geteuid()
+                    or stat.S_IMODE(sst.st_mode) != 0o600
+                    or sst.st_size <= 0
+                    or sst.st_size > 4096
+                ):
+                    return "deployment_mismatch"
+                try:
+                    with open(stamp_path, "rb") as handle:
+                        stamp_raw = handle.read(4097)
+                    stamp_doc = _load_strict_json_object(stamp_raw)
+                except OSError:
+                    return "deployment_mismatch"
+                if stamp_doc is None or set(stamp_doc) != {
+                    "version",
+                    "generation",
+                    "token",
+                }:
+                    return "deployment_mismatch"
+                if (
+                    stamp_doc.get("version") != 1
+                    or stamp_doc.get("generation") != source_gen
+                    or stamp_doc.get("token") != stamp
+                ):
+                    return "deployment_mismatch"
+            elif kind == "template":
+                if derived_source.get("stamp") != "template":
+                    return "deployment_mismatch"
+            else:
+                return "deployment_mismatch"
+            expected_hex = sif_digest[len("sha256:"):]
+        else:
+            expected_hex = settings.get("COMPUTEMCP_IMAGE_DIGEST", "")
+            if expected_hex.startswith("sha256:"):
+                expected_hex = expected_hex[len("sha256:"):]
         try:
             actual = _file_sha256(base)
         except OSError:
@@ -10311,6 +10455,7 @@ def capabilities_payload():
         "job_artifacts_v1": True,
         "placement_overrides_v1": True,
         "test_only_placement_verify_v1": True,
+        "derived_clean_v1": True,
         "parser_versions": dict(PARSER_VERSIONS),
     }
 

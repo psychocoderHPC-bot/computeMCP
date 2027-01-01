@@ -61,9 +61,11 @@ from compute_mcp.slurm_policy import (
     build_policy_snapshot,
     build_setup_digest_for,
     build_setup_digest_from_hooks,
+    clean_source_for,
     deployment_digest_for,
     deployment_id_for,
     deployment_identity_for,
+    derived_source_revision_for,
     effective_access_summary,
     effective_pool_limits,
     effective_queue_max_jobs,
@@ -3373,3 +3375,148 @@ def test_docker_inherits_container_compute_build_location_and_rejects_overrides(
             ConfigError, match="require container runtime 'apptainer'"
         ):
             validate_target_policy(_docker_target(override))
+
+
+# -- derived clean root mode ------------------------------------------------
+
+
+def _derived_benchmark_env():
+    return resolve_queue_environment(
+        "benchmark",
+        container=CONTAINER,
+        recipe=None,
+        local={
+            "architecture": "x86_64",
+            "container_user": "runner",
+            "root_mode": "clean",
+            "gpus-per-node": 4,
+            "walltime": "06:00:00",
+        },
+    )
+
+
+def _derived_profile(env=None):
+    policy = _complete_policy()
+    v100 = policy.queues["gpu-v100"]
+    return dataclasses.replace(
+        v100,
+        environments=MappingProxyType(
+            {
+                **dict(v100.environments),
+                "benchmark": env if env is not None else _derived_benchmark_env(),
+            }
+        ),
+    )
+
+
+def test_derived_clean_source_policy_identity_and_manifest():
+    assert clean_source_for("clean", CLEAN_IMAGE, IMAGE_DIGEST) == "operator"
+    assert clean_source_for("clean", None, None) == "derived"
+    assert clean_source_for("fakeroot", None, None) is None
+    for args in (
+        ("clean", CLEAN_IMAGE, None),
+        ("clean", None, IMAGE_DIGEST),
+        ("fakeroot", CLEAN_IMAGE, None),
+        ("fakeroot", None, IMAGE_DIGEST),
+        ("fakeroot", CLEAN_IMAGE, IMAGE_DIGEST),
+    ):
+        with pytest.raises(ValueError):
+            clean_source_for(*args)
+
+    env = _derived_benchmark_env()
+    assert env.root_mode == "clean"
+    assert env.clean_image is None and env.image_digest is None
+    assert env.image == CONTAINER.image
+    assert env.defaults_origin["image"] == "container"
+    assert env.defaults_origin["build_location"] == "container"
+    profile = _derived_profile(env)
+    target = _make_target()
+    expected_source_rev = recipe_build_revision_for(
+        target, profile, env, root_mode="fakeroot", container_user="runner"
+    )
+    assert (
+        derived_source_revision_for(
+            target, profile, env, container_user="runner"
+        )
+        == expected_source_rev
+    )
+    assert recipe_build_revision_for(target, profile, env) != expected_source_rev
+
+    manifest = build_manifest_inputs_for(target, profile, env)
+    assert manifest["clean_source"] == "derived"
+    assert manifest["derived_source_revision"] == expected_source_rev
+    assert manifest["source_identity"] == {
+        "kind": "derived-sandbox",
+        "ref": expected_source_rev,
+        "digest": None,
+        "verified": False,
+    }
+    assert manifest["source_identity_verified"] is False
+
+    identity = deployment_identity_for(target, profile, env)
+    assert identity["clean_source"] == "derived"
+    assert identity["derived_source_revision"] == expected_source_rev
+
+    # Operator clean may point at a different image than the fakeroot image
+    # and keeps its previous identity/manifest shape (no derived-only fields).
+    operator_env = _benchmark_env()
+    assert operator_env.clean_image == CLEAN_IMAGE
+    assert operator_env.clean_image != target.container.image
+    operator_profile = _complete_policy().queues["gpu-v100"]
+    operator_manifest = build_manifest_inputs_for(
+        target, operator_profile, operator_env
+    )
+    for key in ("clean_source", "derived_source_revision"):
+        assert key not in operator_manifest
+    assert operator_manifest["source_identity"]["kind"] == "clean-sif"
+    assert operator_manifest["source_identity"]["verified"] is True
+    operator_identity = deployment_identity_for(
+        target, operator_profile, operator_env
+    )
+    for key in ("clean_source", "derived_source_revision"):
+        assert key not in operator_identity
+
+
+def test_derived_clean_refuses_mixed_explicit_and_pinned_configs():
+    base_local = {
+        "architecture": "x86_64",
+        "container_user": "runner",
+        "root_mode": "clean",
+        "gpus-per-node": 4,
+        "walltime": "06:00:00",
+    }
+    for extra in (
+        {"clean-image": CLEAN_IMAGE},
+        {"image-digest": IMAGE_DIGEST},
+        {"image": "docker://example.invalid/benchmark:1"},
+        {"build-location": "compute"},
+        {"host_key_sha256": PIN_B},
+    ):
+        with pytest.raises(ConfigError):
+            resolve_queue_environment(
+                "benchmark",
+                container=CONTAINER,
+                local={**base_local, **extra},
+            )
+    for recipe in (
+        {**vars(DEV_RECIPE), "image": "docker://ubuntu:24.04"},
+        {
+            **vars(DEV_RECIPE),
+            "image": None,
+            "build_location": "compute",
+        },
+    ):
+        recipe_obj = SimpleNamespace(**recipe)
+        with pytest.raises(ConfigError):
+            resolve_queue_environment(
+                "benchmark",
+                container=CONTAINER,
+                recipe=recipe_obj,
+                local=base_local,
+            )
+    env = _derived_benchmark_env()
+    profile = _derived_profile(env)
+    docker_container = dataclasses.replace(CONTAINER, runtime="docker")
+    docker_target = _make_target(container=docker_container)
+    with pytest.raises(PlanInvalid, match="apptainer"):
+        deployment_identity_for(docker_target, profile, env)

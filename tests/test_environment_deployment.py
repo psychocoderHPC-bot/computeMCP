@@ -140,29 +140,52 @@ def _make_tools(
             case "$1" in
               --version) echo "apptainer version 1.3.3"; exit 0 ;;
               build)
+                HAS_SANDBOX=0
                 SANDBOX_DIR=""
+                OUT=""
+                SRC=""
                 shift
                 while [ $# -gt 0 ]; do
                   case "$1" in
-                    --sandbox) SANDBOX_DIR="$2"; shift 2 ;;
-                    *) shift ;;
+                    --sandbox) HAS_SANDBOX=1; SANDBOX_DIR="$2"; shift 2 ;;
+                    -*) shift ;;
+                    *) if [ -z "$OUT" ]; then OUT="$1"; else SRC="$1"; fi; shift ;;
                   esac
                 done
-                [ -n "$SANDBOX_DIR" ]
-                mkdir -p "$SANDBOX_DIR/usr/bin" "$SANDBOX_DIR/usr/sbin" \\
-                    "$SANDBOX_DIR/usr/lib/openssh" "$SANDBOX_DIR/etc/dropbear" \\
-                    "$SANDBOX_DIR/.singularity.d"
-                for rel in usr/bin/fakeroot usr/sbin/dropbear usr/lib/openssh/sftp-server; do
-                  printf '#!/bin/sh\\nexit 0\\n' > "$SANDBOX_DIR/$rel"
-                  chmod 755 "$SANDBOX_DIR/$rel"
-                done
-                printf 'not-a-real-key\\n' > "$SANDBOX_DIR/etc/dropbear/dropbear_ed25519_host_key"
-                printf 'root:x:0:0:root:/root:/bin/bash\\nubuntu:x:1000:1000:ubuntu:/home/ubuntu:/bin/bash\\n' > "$SANDBOX_DIR/etc/passwd"
-                printf 'root:*:19000:0:99999:7:::\\nubuntu:*:19000:0:99999:7:::\\n' > "$SANDBOX_DIR/etc/shadow"
-                printf 'root:x:0:\\nubuntu:x:1000:\\n' > "$SANDBOX_DIR/etc/group"
-                printf '/bin/sh\\n/bin/bash\\n' > "$SANDBOX_DIR/etc/shells"
-                if [ "{1 if configure_fail else 0}" = 1 ]; then
-                  rm -f "$SANDBOX_DIR/usr/bin/fakeroot"
+                if [ "$HAS_SANDBOX" = 1 ]; then
+                  [ -n "$SANDBOX_DIR" ]
+                  mkdir -p "$SANDBOX_DIR/usr/bin" "$SANDBOX_DIR/usr/sbin" \\
+                      "$SANDBOX_DIR/usr/lib/openssh" "$SANDBOX_DIR/etc/dropbear" \\
+                      "$SANDBOX_DIR/.singularity.d"
+                  for rel in usr/bin/fakeroot usr/sbin/dropbear usr/lib/openssh/sftp-server; do
+                    printf '#!/bin/sh\\nexit 0\\n' > "$SANDBOX_DIR/$rel"
+                    chmod 755 "$SANDBOX_DIR/$rel"
+                  done
+                  printf 'not-a-real-key\\n' > "$SANDBOX_DIR/etc/dropbear/dropbear_ed25519_host_key"
+                  printf 'root:x:0:0:root:/root:/bin/bash\\nubuntu:x:1000:1000:ubuntu:/home/ubuntu:/bin/bash\\n' > "$SANDBOX_DIR/etc/passwd"
+                  printf 'root:*:19000:0:99999:7:::\\nubuntu:*:19000:0:99999:7:::\\n' > "$SANDBOX_DIR/etc/shadow"
+                  printf 'root:x:0:\\nubuntu:x:1000:\\n' > "$SANDBOX_DIR/etc/group"
+                  printf '/bin/sh\\n/bin/bash\\n' > "$SANDBOX_DIR/etc/shells"
+                  if [ "{1 if configure_fail else 0}" = 1 ]; then
+                    rm -f "$SANDBOX_DIR/usr/bin/fakeroot"
+                  fi
+                  if [ "{1 if build_fail else 0}" = 1 ]; then exit 3; fi
+                  exit 0
+                fi
+                [ -n "$OUT" ] && [ -n "$SRC" ] || exit 9
+                mkdir -p "$(dirname "$OUT")"
+                {{
+                  printf 'fake-derived-sif-v1\\n'
+                  printf 'tree:\\n'
+                  (cd "$SRC" && find . -mindepth 1 | LC_ALL=C sort)
+                  printf 'key:\\n'
+                  cat "$SRC/etc/dropbear/dropbear_ed25519_host_key" 2>/dev/null || true
+                  printf '\\nstartscript:\\n'
+                  cat "$SRC/.singularity.d/startscript" 2>/dev/null || true
+                  printf '\\n'
+                }} > "$OUT"
+                if [ -n "${{FAKE_APPTAINER_BUILD_CREATE_IMAGE_DIR:-}}" ]; then
+                  mkdir -p "$FAKE_APPTAINER_BUILD_CREATE_IMAGE_DIR"
                 fi
                 if [ "{1 if build_fail else 0}" = 1 ]; then exit 3; fi
                 exit 0 ;;
@@ -173,6 +196,20 @@ def _make_tools(
                 if [ "{1 if verify_fail else 0}" = 1 ] && [[ "$*" == *computemcp-verify-mounts* ]]; then
                   echo "data mount rejected [mount_not_active]: test verification failure" >&2
                   exit 2
+                fi
+                if [[ "$*" == *dropbearkey* ]]; then
+                  for arg in "$@"; do
+                    if [[ "$arg" == */sandbox ]] && [ -d "$arg" ]; then
+                      mkdir -p "$arg/etc/dropbear"
+                      printf 'fresh-derived-host-key\\n' > "$arg/etc/dropbear/dropbear_ed25519_host_key"
+                      chmod 600 "$arg/etc/dropbear/dropbear_ed25519_host_key"
+                    fi
+                  done
+                  exit 0
+                fi
+                if [[ "$*" == *"id -u"* ]]; then
+                  echo "${{FAKE_APPTAINER_ACCOUNT_UID:-1000}}"
+                  exit 0
                 fi
                 echo 1000
                 exit 0 ;;
@@ -1676,6 +1713,8 @@ def test_clean_sif_materialization_digest_missing_base_unchanged_and_no_downgrad
     downgrade = dict(forged)
     downgrade["COMPUTEMCP_CLEAN_IMAGE"] = ""
     downgrade["COMPUTEMCP_IMAGE_DIGEST"] = ""
+    downgrade["COMPUTEMCP_CLEAN_SOURCE"] = ""
+    downgrade["COMPUTEMCP_DERIVED_SOURCE_REVISION"] = ""
     # Make the forged fakeroot start pass the template-presence check so the
     # immutable clean manifest itself is what rejects the downgrade.
     Path(layout.sandbox_template).mkdir(parents=True, exist_ok=True)
@@ -4747,3 +4786,647 @@ def test_v2_managed_interactive_data_start_spawns_writable_lock_holder(tmp_path)
         raise AssertionError(
             "writable sandbox lock was not released after holder stop"
         )
+
+
+# -- derived clean shell build/stage/reuse/start -----------------------------
+
+
+def _derived_config(tmp_path):
+    return _load(tmp_path, bench_derived=True, bench_pin=False)
+
+
+def _prepare_source_fakeroot_shared(tmp_path, target, derived_plan, derived_settings, tools, job_id):
+    layout = environment_deployment_layout(
+        target, "q1", "bench", principal="alpaka", kind="shared"
+    )
+    source_rev = derived_settings["COMPUTEMCP_DERIVED_SOURCE_REVISION"]
+    source_gen = source_rev.split(":", 1)[1]
+    src_image_dir = f"{layout.environment_dir}/images/{source_gen}"
+    src_sandbox = f"{src_image_dir}/sandbox"
+    src_writable = (
+        f"{layout.environment_dir}/writable/{source_gen}/shared/sandbox"
+    )
+    env, _, _ = _env_for(
+        target,
+        derived_plan,
+        tmp_path,
+        tools,
+        job_id=job_id,
+        kind="shared",
+    )
+    env.update(
+        {
+            "COMPUTEMCP_ROOT_MODE": "fakeroot",
+            "COMPUTEMCP_IMAGE": "docker://ubuntu:24.04",
+            "COMPUTEMCP_RECIPE_BUILD_REVISION": source_rev,
+            "COMPUTEMCP_IMAGE_DIR": src_image_dir,
+            "COMPUTEMCP_SANDBOX_DIR": src_sandbox,
+            "COMPUTEMCP_WRITABLE_SANDBOX_DIR": src_writable,
+            "COMPUTEMCP_CLEAN_SOURCE": "",
+            "COMPUTEMCP_DERIVED_SOURCE_REVISION": "",
+            "COMPUTEMCP_CLEAN_IMAGE": "",
+            "COMPUTEMCP_IMAGE_DIGEST": "",
+            "COMPUTEMCP_JOB_KIND": "shared",
+            "COMPUTEMCP_CLIENT_ID": "",
+            "COMPUTEMCP_BUILD_LOCATION": "login",
+        }
+    )
+    prepared = _prepare(env, tmp_path, job_id)
+    assert prepared.returncode == 0, (prepared.stdout, prepared.stderr)
+    assert Path(src_writable).is_dir()
+    assert Path(layout.source_stamp).is_file()
+    return layout, source_rev, Path(src_writable)
+
+
+def _build_count(tools):
+    return len(_build_lines(tools))
+
+
+def test_derived_clean_build_strip_reuse_start_rebuild_and_fail_closed(tmp_path):
+    path, config, target = _derived_config(tmp_path)
+    derived_plan = _plan(config, queue="q1", environment="bench")
+    tools = _make_tools(tmp_path)
+    layout, source_rev, source_writable = _prepare_source_fakeroot_shared(
+        tmp_path,
+        target,
+        derived_plan,
+        environment_settings_for_plan(
+            target, derived_plan, principal="alpaka", kind="private"
+        ),
+        tools,
+        "src-shared",
+    )
+    source_gen = source_rev.split(":", 1)[1]
+    source_sandbox = Path(layout.source_shared_sandbox)
+    assert source_sandbox == source_writable
+    # Inject host identity, home keys, runtime state and stale dropbear files
+    # that the derived stage must strip.
+    for rel in (
+        "computemcp-identity/OLD_IDENTITY",
+        "root/.ssh/OLD_ROOT_KEY",
+        "home/runner/.ssh/OLD_AUTH",
+        "computemcp-runtime/OLD_RUNTIME",
+        "run/OLD_RUN",
+        "tmp/OLD_TMP",
+        "etc/ssh/ssh_host_OLD",
+        "etc/dropbear/OLD_DROPBEAR",
+    ):
+        marker = source_sandbox / rel
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text("old\n", encoding="utf-8")
+    original_stamp = Path(layout.source_stamp).read_text(encoding="utf-8")
+    original_stamp_token = json.loads(original_stamp)["token"]
+    builds_before = _build_count(tools)
+
+    derived_env, derived_settings, _ = _env_for(
+        target, derived_plan, tmp_path, tools, job_id="derived-1"
+    )
+    prepared = _prepare(derived_env, tmp_path, "derived-1")
+    assert prepared.returncode == 0, (prepared.stdout, prepared.stderr)
+    assert _build_count(tools) == builds_before + 1
+    base = Path(layout.clean_image_target)
+    manifest_path = Path(layout.manifest_path)
+    assert base.is_file() and not base.is_symlink()
+    assert (base.stat().st_mode & 0o777) == 0o444
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    sif_text = base.read_text(encoding="utf-8")
+    assert manifest["clean_source"] == "derived"
+    assert manifest["derived_source_revision"] == source_rev
+    assert manifest["source_identity"] == {
+        "kind": "derived-sandbox",
+        "ref": source_rev,
+        "digest": None,
+        "verified": False,
+    }
+    assert manifest["source_identity_verified"] is False
+    assert manifest["derived_source"] == {
+        "kind": "shared-sandbox",
+        "generation": source_gen,
+        "stamp": original_stamp_token,
+    }
+    base_hex = hashlib.sha256(base.read_bytes()).hexdigest()
+    assert manifest["sif_digest"] == "sha256:" + base_hex
+    assert not list(Path(layout.environment_dir, "images").glob(".staging-*"))
+    # Staging preserves the workspace and fresh key, strips host identity/home
+    # markers, and updates the startscript host-key path.
+    assert "./computemcp/workspace" in sif_text
+    assert "fresh-derived-host-key" in sif_text
+    assert "OLD_" not in sif_text
+    assert "not-a-real-key" not in sif_text
+    assert "/computemcp-identity/dropbear_ed25519_host_key" not in sif_text
+    assert "/etc/dropbear/dropbear_ed25519_host_key" in sif_text
+    # Source sandbox is not mutated by the snapshot.
+    assert (source_sandbox / "computemcp-identity/OLD_IDENTITY").is_file()
+    assert (source_sandbox / "run/OLD_RUN").is_file()
+
+    # Reuse without rebuild when kind and stamp match.
+    settings_file = _settings_path_from(prepared)
+    base_inode = base.stat().st_ino
+    base_mtime = base.stat().st_mtime_ns
+    manifest_before = manifest_path.read_bytes()
+    reused = _prepare(derived_env, tmp_path, "derived-1")
+    assert reused.returncode == 0, reused.stderr
+    assert "Reused derived clean base" in reused.stderr
+    assert _build_count(tools) == builds_before + 1
+    assert base.stat().st_ino == base_inode
+    assert base.stat().st_mtime_ns == base_mtime
+    assert manifest_path.read_bytes() == manifest_before
+
+    # Clean start verifies manifest + sif_digest + stamp, never builds, and
+    # takes no generation lock (held here to prove it is lock-free).
+    lock_path = Path(layout.environment_dir) / "images" / (
+        f".generation-{layout.generation}.lock"
+    )
+    with open(lock_path, "a+") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            started = _start_container(settings_file, derived_env, tmp_path)
+            assert started.returncode == 0, started.stderr
+            try:
+                assert _build_count(tools) == builds_before + 1
+                start_line = [
+                    line
+                    for line in tools["log"].read_text(encoding="utf-8").splitlines()
+                    if "instance start" in line
+                ][-1]
+                assert str(base) in start_line
+                assert "--writable-tmpfs" in start_line
+            finally:
+                _kill_banner(settings_file.parent)
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+    # Stale stamp, tampered base, missing base and missing manifest fail closed
+    # at start.
+    stamp_path = Path(layout.source_stamp)
+    stamp_path.write_text(
+        json.dumps(
+            {"version": 1, "generation": source_gen, "token": "c" * 32},
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    os.chmod(stamp_path, 0o600)
+    stale = _start_container(settings_file, derived_env, tmp_path)
+    assert stale.returncode != 0
+    assert "Clean snapshot is stale" in stale.stderr, stale.stderr
+    stamp_path.write_text(original_stamp, encoding="utf-8")
+    os.chmod(stamp_path, 0o600)
+
+    os.chmod(base, 0o644)
+    base.write_bytes(base.read_bytes() + b"tamper")
+    os.chmod(base, 0o444)
+    tampered = _start_container(settings_file, derived_env, tmp_path)
+    assert tampered.returncode != 0
+    assert "Clean snapshot mismatch" in tampered.stderr, tampered.stderr
+    os.chmod(base, 0o644)
+    base.write_text(sif_text, encoding="utf-8")
+    os.chmod(base, 0o444)
+
+    base_hidden = base.with_name("base.sif.hidden")
+    base.rename(base_hidden)
+    missing_base = _start_container(settings_file, derived_env, tmp_path)
+    assert missing_base.returncode != 0
+    assert "Missing materialized clean base" in missing_base.stderr
+    base_hidden.rename(base)
+
+    manifest_hidden = manifest_path.with_name("manifest.json.hidden")
+    manifest_path.rename(manifest_hidden)
+    missing_manifest = _start_container(settings_file, derived_env, tmp_path)
+    assert missing_manifest.returncode != 0
+    assert "Deployment manifest missing" in missing_manifest.stderr
+    manifest_hidden.rename(manifest_path)
+
+    wrong_revision = _start_container(
+        settings_file,
+        derived_env,
+        tmp_path,
+        overrides={
+            "COMPUTEMCP_DERIVED_SOURCE_REVISION": "sha256:" + "c" * 64
+        },
+    )
+    assert wrong_revision.returncode != 0
+    assert "manifest" in wrong_revision.stderr.lower()
+
+    # A changed source stamp rebuilds base.sif in place under the lock.
+    (source_sandbox / "marker-after-update").write_text(
+        "updated\n", encoding="utf-8"
+    )
+    stamp_path.write_text(
+        json.dumps(
+            {"version": 1, "generation": source_gen, "token": "d" * 32},
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    os.chmod(stamp_path, 0o600)
+    rebuilt = _prepare(derived_env, tmp_path, "derived-1")
+    assert rebuilt.returncode == 0, rebuilt.stderr
+    assert "Rebuilt derived clean base" in rebuilt.stderr
+    assert _build_count(tools) == builds_before + 2
+    rebuilt_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert rebuilt_manifest["derived_source"]["stamp"] == "d" * 32
+    rebuilt_text = base.read_text(encoding="utf-8")
+    assert "marker-after-update" in rebuilt_text
+    assert rebuilt_manifest["sif_digest"] == (
+        "sha256:" + hashlib.sha256(base.read_bytes()).hexdigest()
+    )
+    assert (base.stat().st_mode & 0o777) == 0o444
+    restarted = _start_container(settings_file, derived_env, tmp_path)
+    assert restarted.returncode == 0, restarted.stderr
+    _kill_banner(settings_file.parent)
+
+    # A .writer marker refuses a derived snapshot instead of falling back.
+    writer_marker = Path(str(layout.source_shared_sandbox) + ".writer")
+    writer_marker.write_text("busy\n", encoding="utf-8")
+    os.chmod(writer_marker, 0o600)
+    try:
+        refused = _prepare(derived_env, tmp_path, "derived-1")
+        assert refused.returncode != 0
+        assert "writer marker" in refused.stderr, refused.stderr
+    finally:
+        writer_marker.unlink()
+
+    # Generation-lock contention returns 75 before building.
+    builds_locked = _build_count(tools)
+    with open(lock_path, "a+") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            busy_env = dict(derived_env)
+            busy_env["COMPUTEMCP_LOCK_WAIT_SECONDS"] = "1"
+            busy = _prepare(busy_env, tmp_path, "derived-busy")
+            assert busy.returncode == 75, (busy.returncode, busy.stderr)
+            assert "is busy" in busy.stderr
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+    assert _build_count(tools) == builds_locked
+
+
+def test_derived_clean_template_fallback_and_publish_race(tmp_path):
+    root = tmp_path / "template"
+    path, config, target = _derived_config(root)
+    derived_plan = _plan(config, queue="q1", environment="bench")
+    tools = _make_tools(root)
+    derived_settings = environment_settings_for_plan(
+        target, derived_plan, principal="alpaka", kind="private"
+    )
+    layout, source_rev, source_writable = _prepare_source_fakeroot_shared(
+        root, target, derived_plan, derived_settings, tools, "src-shared"
+    )
+    # Remove the shared writable sandbox and stamp so only the verified
+    # fakeroot template remains as the derived source.
+    shutil.rmtree(Path(layout.source_shared_sandbox))
+    Path(layout.source_stamp).unlink()
+    derived_env, _, _ = _env_for(
+        target, derived_plan, root, tools, job_id="derived-tpl"
+    )
+    prepared = _prepare(derived_env, root, "derived-tpl")
+    assert prepared.returncode == 0, (prepared.stdout, prepared.stderr)
+    manifest = json.loads(Path(layout.manifest_path).read_text(encoding="utf-8"))
+    assert manifest["derived_source"] == {
+        "kind": "template",
+        "generation": source_rev.split(":", 1)[1],
+        "stamp": "template",
+    }
+    base = Path(layout.clean_image_target)
+    assert manifest["sif_digest"] == (
+        "sha256:" + hashlib.sha256(base.read_bytes()).hexdigest()
+    )
+    settings_file = _settings_path_from(prepared)
+    started = _start_container(settings_file, derived_env, root)
+    assert started.returncode == 0, started.stderr
+    _kill_banner(settings_file.parent)
+
+    # Concurrent appearance of the destination during the derived build is
+    # rejected with exit 75 and leaves no staging directory.
+    race_root = tmp_path / "race"
+    path, config, target = _derived_config(race_root)
+    derived_plan = _plan(config, queue="q1", environment="bench")
+    tools = _make_tools(race_root)
+    derived_settings = environment_settings_for_plan(
+        target, derived_plan, principal="alpaka", kind="private"
+    )
+    race_layout, _, _ = _prepare_source_fakeroot_shared(
+        race_root, target, derived_plan, derived_settings, tools, "src-shared"
+    )
+    race_env, _, _ = _env_for(
+        target,
+        derived_plan,
+        race_root,
+        tools,
+        job_id="derived-race",
+        extra={
+            "FAKE_APPTAINER_BUILD_CREATE_IMAGE_DIR": race_layout.image_dir
+        },
+    )
+    raced = _prepare(race_env, race_root, "derived-race")
+    assert raced.returncode == 75, (raced.returncode, raced.stderr)
+    assert "appeared concurrently" in raced.stderr
+    assert not list(
+        Path(race_layout.environment_dir, "images").glob(".staging-*")
+    )
+
+
+def test_derived_clean_account_verify_failure_and_operator_clean_untouched(
+    tmp_path,
+):
+    root = tmp_path / "account"
+    path, config, target = _derived_config(root)
+    derived_plan = _plan(config, queue="q1", environment="bench")
+    tools = _make_tools(root)
+    derived_settings = environment_settings_for_plan(
+        target, derived_plan, principal="alpaka", kind="private"
+    )
+    layout, _, _ = _prepare_source_fakeroot_shared(
+        root, target, derived_plan, derived_settings, tools, "src-shared"
+    )
+    derived_env, _, _ = _env_for(
+        target,
+        derived_plan,
+        root,
+        tools,
+        job_id="derived-account",
+        extra={"FAKE_APPTAINER_ACCOUNT_UID": "0"},
+    )
+    failed = _prepare(derived_env, root, "derived-account")
+    assert failed.returncode != 0
+    assert "not a non-root account" in failed.stderr, failed.stderr
+    assert not Path(layout.image_dir).exists()
+    assert not list(Path(layout.environment_dir, "images").glob(".staging-*"))
+
+    # Operator clean materializes the explicit different image without any
+    # derived stamp, lock-free fields or manifest additions.
+    op_root = tmp_path / "operator"
+    op_path, op_config, op_target = _load(op_root)
+    op_plan = _plan(op_config, queue="q1", environment="bench")
+    op_tools = _make_tools(op_root)
+    op_env, op_settings, _ = _env_for(
+        op_target, op_plan, op_root, op_tools, job_id="operator-clean"
+    )
+    prepared = _prepare(op_env, op_root, "operator-clean")
+    assert prepared.returncode == 0, prepared.stderr
+    op_layout = environment_deployment_layout(
+        op_target, "q1", "bench", principal="alpaka"
+    )
+    op_manifest = json.loads(
+        Path(op_layout.manifest_path).read_text(encoding="utf-8")
+    )
+    for key in (
+        "clean_source",
+        "derived_source_revision",
+        "derived_source",
+        "sif_digest",
+    ):
+        assert key not in op_manifest, key
+    assert op_manifest["source_identity"]["kind"] == "clean-sif"
+    assert Path(op_layout.clean_image_target).read_bytes() == Path(
+        op_settings["COMPUTEMCP_CLEAN_IMAGE"]
+    ).read_bytes()
+    writable_root = Path(op_layout.environment_dir, "writable")
+    assert not writable_root.exists() or not list(writable_root.rglob("*.stamp"))
+    assert _build_count(op_tools) == 0
+
+
+# -- typed helper derived manifest verification ------------------------------
+
+
+def test_helper_derived_clean_manifest_verification_and_operator_old_path(
+    tmp_path,
+):
+    path, config, target = _load(
+        tmp_path / "derived", bench_derived=True, bench_pin=False
+    )
+    plan = _plan(config, queue="q1", environment="bench")
+    settings = environment_settings_for_plan(target, plan)
+    wire_settings, _ = _validated_settings(settings, job_id="job-1")
+    wire_settings["COMPUTEMCP_CPUS_PER_NODE"] = "24"
+    wire_settings["COMPUTEMCP_MEMORY_PER_NODE_MIB"] = "64000"
+    layout = environment_deployment_layout(
+        target, "q1", "bench", principal="alpaka"
+    )
+    revision = wire_settings["COMPUTEMCP_DERIVED_SOURCE_REVISION"]
+    source_gen = revision.split(":", 1)[1]
+    base_bytes = b"derived clean base\n"
+    stamp_token = "a" * 32
+    base = Path(layout.clean_image_target)
+    manifest_path = Path(layout.manifest_path)
+    stamp_path = Path(layout.source_stamp)
+    base_bytes_sha = "sha256:" + hashlib.sha256(base_bytes).hexdigest()
+    payload = deployment_manifest_payload(
+        layout,
+        recipe_build_revision=wire_settings[
+            "COMPUTEMCP_RECIPE_BUILD_REVISION"
+        ],
+        root_mode="clean",
+        container_user=wire_settings["COMPUTEMCP_SSH_USER"],
+        runtime=wire_settings["COMPUTEMCP_CONTAINER_RUNTIME"],
+        image=wire_settings["COMPUTEMCP_IMAGE"],
+        gpus=wire_settings["COMPUTEMCP_GPU_VENDORS"],
+        build_location=wire_settings["COMPUTEMCP_BUILD_LOCATION"],
+        architecture=wire_settings["COMPUTEMCP_ARCHITECTURE"],
+        clean_image="",
+        image_digest="",
+        build_manifest_version=2,
+        build_setup_digest=wire_settings["COMPUTEMCP_BUILD_SETUP_DIGEST"],
+        build_helper_revision=wire_settings[
+            "COMPUTEMCP_BUILD_HELPER_REVISION"
+        ],
+        build_revision=wire_settings["COMPUTEMCP_BUILD_REVISION"],
+        clean_source="derived",
+        derived_source_revision=revision,
+        derived_source={
+            "kind": "shared-sandbox",
+            "generation": source_gen,
+            "stamp": stamp_token,
+        },
+        sif_digest=base_bytes_sha,
+    )
+
+    def restore_fixture():
+        base.parent.mkdir(parents=True, exist_ok=True)
+        if base.exists():
+            os.chmod(base, 0o644)
+        base.write_bytes(base_bytes)
+        os.chmod(base, 0o444)
+        if manifest_path.exists():
+            os.chmod(manifest_path, 0o644)
+        manifest_path.write_text(
+            json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n",
+            encoding="utf-8",
+        )
+        os.chmod(manifest_path, 0o444)
+        stamp_path.parent.mkdir(parents=True, exist_ok=True)
+        stamp_path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "generation": source_gen,
+                    "token": stamp_token,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        os.chmod(stamp_path, 0o600)
+
+    restore_fixture()
+    bundle_dir, tools, _provision_log_path, _sbatch_log = _helper_bundle(
+        tmp_path
+    )
+
+    def submit(settings_obj):
+        return _helper_run(
+            bundle_dir,
+            tools,
+            _submit_request(bundle_dir, settings_obj, "job-1"),
+        )
+
+    accepted = submit(wire_settings)
+    assert accepted["status"] == "ok", accepted
+    assert accepted["code"] == "submitted"
+
+    # Missing base/manifest/stamp fail closed as manifest_missing.
+    base_hidden = base.with_name("base.sif.hidden")
+    base.rename(base_hidden)
+    missing_base = submit(wire_settings)
+    assert missing_base["code"] == "manifest_missing"
+    base_hidden.rename(base)
+
+    manifest_hidden = manifest_path.with_name("manifest.json.hidden")
+    manifest_path.rename(manifest_hidden)
+    missing_manifest = submit(wire_settings)
+    assert missing_manifest["code"] == "manifest_missing"
+    manifest_hidden.rename(manifest_path)
+
+    stamp_hidden = stamp_path.with_name("sandbox.stamp.hidden")
+    stamp_path.rename(stamp_hidden)
+    missing_stamp = submit(wire_settings)
+    assert missing_stamp["code"] == "manifest_missing"
+    stamp_hidden.rename(stamp_path)
+
+    # Forged sif_digest or stale stamp fail closed as deployment_mismatch.
+    forged = dict(payload)
+    forged["sif_digest"] = "sha256:" + "f" * 64
+    os.chmod(manifest_path, 0o644)
+    manifest_path.write_text(json.dumps(forged) + "\n", encoding="utf-8")
+    forged_result = submit(wire_settings)
+    assert forged_result["code"] == "deployment_mismatch"
+    restore_fixture()
+
+    stamp_path.write_text(
+        json.dumps(
+            {"version": 1, "generation": source_gen, "token": "b" * 32},
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    os.chmod(stamp_path, 0o600)
+    stale = submit(wire_settings)
+    assert stale["code"] == "deployment_mismatch"
+    restore_fixture()
+
+    #Wrong derived revision or clean_source fail closed.
+    wrong_revision = dict(wire_settings)
+    wrong_revision["COMPUTEMCP_DERIVED_SOURCE_REVISION"] = (
+        "sha256:" + "c" * 64
+    )
+    wrong_rev_result = submit(wrong_revision)
+    assert wrong_rev_result["code"] == "deployment_mismatch"
+
+    wrong_source = dict(wire_settings)
+    wrong_source["COMPUTEMCP_CLEAN_SOURCE"] = "operator"
+    wrong_source["COMPUTEMCP_CLEAN_IMAGE"] = "/scratch/clean.sif"
+    wrong_source["COMPUTEMCP_IMAGE_DIGEST"] = "sha256:" + "d" * 64
+    wrong_source["COMPUTEMCP_DERIVED_SOURCE_REVISION"] = ""
+    wrong_source_result = submit(wrong_source)
+    assert wrong_source_result["code"] == "deployment_mismatch"
+
+    mixed = dict(wire_settings)
+    mixed["COMPUTEMCP_CLEAN_IMAGE"] = "/scratch/clean.sif"
+    mixed_result = submit(mixed)
+    assert mixed_result["status"] == "rejected"
+    assert mixed_result["code"] == "invalid_settings"
+
+    # Operator clean still follows the old manifest path.
+    op_path, op_config, op_target = _load(tmp_path / "operator")
+    op_plan = _plan(op_config, queue="q1", environment="bench")
+    op_settings = environment_settings_for_plan(op_target, op_plan)
+    op_wire, _ = _validated_settings(op_settings, job_id="job-1")
+    op_wire["COMPUTEMCP_CPUS_PER_NODE"] = "24"
+    op_wire["COMPUTEMCP_MEMORY_PER_NODE_MIB"] = "64000"
+    op_layout = environment_deployment_layout(
+        op_target, "q1", "bench", principal="alpaka"
+    )
+    op_base = Path(op_layout.clean_image_target)
+    op_base.parent.mkdir(parents=True, exist_ok=True)
+    op_source = Path(op_settings["COMPUTEMCP_CLEAN_IMAGE"])
+    op_base.write_bytes(op_source.read_bytes())
+    os.chmod(op_base, 0o444)
+    op_payload = deployment_manifest_payload(
+        op_layout,
+        recipe_build_revision=op_wire["COMPUTEMCP_RECIPE_BUILD_REVISION"],
+        root_mode="clean",
+        container_user=op_wire["COMPUTEMCP_SSH_USER"],
+        runtime=op_wire["COMPUTEMCP_CONTAINER_RUNTIME"],
+        image=op_wire["COMPUTEMCP_IMAGE"],
+        gpus=op_wire["COMPUTEMCP_GPU_VENDORS"],
+        build_location=op_wire["COMPUTEMCP_BUILD_LOCATION"],
+        architecture=op_wire["COMPUTEMCP_ARCHITECTURE"],
+        clean_image=op_wire["COMPUTEMCP_CLEAN_IMAGE"],
+        image_digest=op_wire["COMPUTEMCP_IMAGE_DIGEST"],
+        build_manifest_version=2,
+        build_setup_digest=op_wire["COMPUTEMCP_BUILD_SETUP_DIGEST"],
+        build_helper_revision=op_wire["COMPUTEMCP_BUILD_HELPER_REVISION"],
+        build_revision=op_wire["COMPUTEMCP_BUILD_REVISION"],
+    )
+    Path(op_layout.manifest_path).write_text(
+        json.dumps(op_payload, sort_keys=True, separators=(",", ":")) + "\n",
+        encoding="utf-8",
+    )
+    op_accepted = submit(op_wire)
+    assert op_accepted["status"] == "ok", op_accepted
+    assert op_accepted["code"] == "submitted"
+
+
+def test_legacy_operator_clean_settings_without_clean_source_still_accepted(
+    tmp_path,
+):
+    path, config, target = _load(tmp_path)
+    plan = _plan(config, queue="q1", environment="bench")
+    tools = _make_tools(tmp_path)
+    env, settings, _ = _env_for(
+        target, plan, tmp_path, tools, job_id="legacy-clean"
+    )
+    legacy_env = dict(env)
+    legacy_env.pop("COMPUTEMCP_CLEAN_SOURCE", None)
+    legacy_env.pop("COMPUTEMCP_DERIVED_SOURCE_REVISION", None)
+    prepared = _prepare(legacy_env, tmp_path, "legacy-clean")
+    assert prepared.returncode == 0, (prepared.stdout, prepared.stderr)
+    layout = environment_deployment_layout(
+        target, "q1", "bench", principal="alpaka"
+    )
+    manifest = json.loads(
+        Path(layout.manifest_path).read_text(encoding="utf-8")
+    )
+    assert manifest["source_identity"]["kind"] == "clean-sif"
+    assert manifest["source_identity"]["verified"] is True
+    for key in (
+        "clean_source",
+        "derived_source_revision",
+        "derived_source",
+        "sif_digest",
+    ):
+        assert key not in manifest, key
+    settings_file = _settings_path_from(prepared)
+    started = _start_container(settings_file, legacy_env, tmp_path)
+    assert started.returncode == 0, started.stderr
+    _kill_banner(settings_file.parent)
+    assert _build_lines(tools) == []

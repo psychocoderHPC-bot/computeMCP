@@ -368,10 +368,11 @@ than preventing external writers.
   ran concurrently on rosi GPFS, so never treat the lock as a cross-node guard.
   For parallel jobs from one prepared sandbox use `prepared_sandbox: true`
   readers (see Prepare once, then run parallel readers). `root_mode="clean"`
-  requires operator `clean-image` and `image-digest` and is not the agent route
-  to parallelism. `writable_concurrency` and `queue_behavior` are in preview and
-  `budgets`; `active_writers` and `queued_writers` only in `usage` (nested in
-  preview); none are in `slurm_capabilities`.
+  requires operator `clean-image` and `image-digest`, is the lock-free
+  concurrent mode, and is never an agent-supplied setting.
+  `writable_concurrency` and `queue_behavior` are in preview and `budgets`;
+  `active_writers` and `queued_writers` only in `usage` (nested in preview);
+  none are in `slurm_capabilities`.
 - **Private interactive** (default): no `command`, `env` or `cwd` in the
   submission. Use endpoint tools once ready.
 - **Private headless**: set `run_mode="headless"` with `command` as a shell
@@ -430,6 +431,30 @@ than preventing external writers.
   `shared-use`/`shared-create` grants, so report needed grants to the
   operator. exec and connect never create a shared job.
 
+### Prove concurrency before a multi-job campaign
+
+Reader preview `writable_concurrency: null` and `queue_behavior: parallel`
+prove admission only. Before fanout, write every headless preview and start
+with a literal `command` and its own output path, never "repeat". Run one
+short canary pair with distinct outputs; confirm overlap and stop on early exit.
+
+Readers need `--writable-tmpfs` on the prepared sandbox. On GPFS/NFS sandboxes
+Apptainer disables it; the helper fails closed in seconds with `prepared_sandbox
+requires a writable tmpfs overlay: root filesystem is tmpfs, not overlay`; check
+and report `fuse-overlayfs` on the compute-node PATH as the site prerequisite.
+Interactive stderr is lost; probe with `run_mode="headless"` and `job_logs`.
+
+Concurrent plain fakeroot writers are serialized by the node-local shared-
+sandbox flock (a second job on the same node waits); it is not a cross-
+node guard, so never present plain writers as parallel work. `root_mode="clean"`
+is the lock-free concurrent mode; a `plan_invalid: clean root_mode requires
+clean-image and image-digest for this environment` refusal is final. Do not
+retry, request keys, or work around it; run sequentially or escalate.
+
+Never pack independent simulations into one multi-GPU job or raise
+`cpus-per-node`/`gpus-per-node` above real need to shorten queueing; both are
+rejected as workarounds.
+
 ### Prepare once, then run parallel readers
 
 Private Apptainer fakeroot jobs can reuse one prepared writable sandbox for
@@ -440,8 +465,8 @@ change is involved.
 | --- | --- | --- |
 | Install or edit inside the persistent sandbox | one private Apptainer fakeroot job, `root_mode="fakeroot"` (interactive or `run_mode="headless"`) as the prepare job | preview `writable_concurrency: 1`, `queue_behavior: serialized`; wait for terminal state |
 | N parallel jobs from one prepared sandbox | N private Apptainer fakeroot jobs with `prepared_sandbox: true` | prepare job terminal; `active_writers` and `queued_writers` 0; reader preview `writable_concurrency: null`, `queue_behavior: parallel` |
-| Environment has operator `clean-image` and `image-digest` | `root_mode="clean"` only when an operator configured those keys | keys are operator-only; an agent never adds them; not the route for parallel agent work |
-| One job needs several GPUs or one allocation | one private job with `overrides={"gpus-per-node": N}` | multi-node results carry `multi_node_scope` |
+| Environment has operator `clean-image` and `image-digest` | `root_mode="clean"` only when an operator configured those keys | keys are operator-only; an agent never adds them; it is the lock-free concurrent mode |
+| One job legitimately needs several GPUs or one allocation | one private job with `overrides={"gpus-per-node": N}` | multi-node results carry `multi_node_scope` |
 
 Steps:
 
@@ -464,9 +489,8 @@ Docker and Podman are rejected. A reader starts read-only off the existing
 persistent writable sandbox with `--fakeroot --containall --writable-tmpfs` and
 no `--writable`. It skips the writable-sandbox lock and takes a verify-only
 path that skips build, configure, update and data-destination preparation. A
-reader still occupies one private job slot. On GPFS the tmpfs overlay needs
-`fuse-overlayfs` on the compute node; with Apptainer's 64 MiB `sessiondir max
-size` default, rootfs writes beyond that limit fail with `No space left on
+reader still occupies one private job slot. With Apptainer's 64 MiB `sessiondir
+max size` default, rootfs writes beyond that limit fail with `No space left on
 device` (a site configuration may raise the limit). A job without the flag
 takes the existing writer path (no new start branch) and keeps the same plan
 digest: `writable_concurrency: 1`, `queue_behavior: serialized`.
@@ -536,9 +560,10 @@ Refusals and recovery:
   prepare it with a writer job first.`, `Missing writable sandbox; configure
   first.` or headless `Missing writable sandbox.`): run a prepare job first.
 
-`root_mode="clean"` is not the user route to parallel jobs. It works only where
-an operator configured `clean-image` and `image-digest`; an agent never adds
-them. Use `prepared_sandbox: true` readers instead.
+`root_mode="clean"` is the lock-free concurrent mode where an operator
+configured `clean-image` and `image-digest`; an agent never adds them. Use
+`prepared_sandbox: true` readers instead only after proving them concurrent,
+otherwise run sequentially or escalate.
 
 ### Preview, submit once, then wait
 

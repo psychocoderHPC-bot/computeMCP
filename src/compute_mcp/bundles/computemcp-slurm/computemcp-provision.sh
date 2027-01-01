@@ -266,6 +266,15 @@ case "$ROOT_MODE" in
         ;;
 esac
 CLEAN_IMAGE="${COMPUTEMCP_CLEAN_IMAGE:-}"
+CLEAN_SOURCE="${COMPUTEMCP_CLEAN_SOURCE:-}"
+DERIVED_SOURCE_REVISION="${COMPUTEMCP_DERIVED_SOURCE_REVISION:-}"
+case "$CLEAN_SOURCE" in
+    ""|operator|derived) ;;
+    *)
+        echo "Invalid COMPUTEMCP_CLEAN_SOURCE: $CLEAN_SOURCE (expected operator or derived)." >&2
+        exit 2
+        ;;
+esac
 PREPARED_SANDBOX="${COMPUTEMCP_PREPARED_SANDBOX:-0}"
 case "$PREPARED_SANDBOX" in
     0|1) ;;
@@ -351,6 +360,23 @@ BUILD_REVISION="${COMPUTEMCP_BUILD_REVISION:-}"
 BUILD_SETUP_DIGEST="${COMPUTEMCP_BUILD_SETUP_DIGEST:-}"
 BUILD_HELPER_REVISION="${COMPUTEMCP_BUILD_HELPER_REVISION:-}"
 COMPUTE_PROVISION_ENV="${COMPUTEMCP_COMPUTE_PROVISION_ENV:-}"
+if [ "$ROOT_MODE" = clean ]; then
+    if [ "$V2_ENV" = 0 ]; then
+        if [ "$CLEAN_SOURCE" = derived ] || [ -n "$DERIVED_SOURCE_REVISION" ]; then
+            echo 'derived clean root mode requires a queue environment.' >&2
+            exit 2
+        fi
+    elif [ -z "$CLEAN_SOURCE" ]; then
+        if [ -n "$CLEAN_IMAGE" ] || [ -n "$IMAGE_DIGEST" ]; then
+            CLEAN_SOURCE=operator
+        elif [ -n "$DERIVED_SOURCE_REVISION" ]; then
+            CLEAN_SOURCE=derived
+        fi
+    fi
+elif [ -n "$CLEAN_SOURCE" ] || [ -n "$DERIVED_SOURCE_REVISION" ]; then
+    echo 'clean source settings require root mode clean.' >&2
+    exit 2
+fi
 if [ "$V2_ENV" = 1 ]; then
     if [ -z "${COMPUTEMCP_HOME_BASE:-}" ]; then
         # Mirror the Python layout resolver and computemcp-container.sh: a
@@ -370,7 +396,8 @@ if [ "$V2_ENV" = 1 ]; then
         "$ARCHITECTURE" "$JOB_KIND" "$CLIENT_ID" "$COMPUTEMCP_HOME_BASE" \
         "$IMAGE" "$BUILD_LOCATION" "$RUNTIME" \
         "$BUILD_REVISION" "$BUILD_SETUP_DIGEST" "$BUILD_HELPER_REVISION" \
-        "$STATE_ROOT" "${COMPUTEMCP_HOST_HOME:-}" <<'PYLAYOUT'
+        "$STATE_ROOT" "${COMPUTEMCP_HOST_HOME:-}" \
+        "$CLEAN_SOURCE" "$DERIVED_SOURCE_REVISION" <<'PYLAYOUT'
 import re
 import sys
 
@@ -407,7 +434,9 @@ def fail(message):
     build_helper_revision,
     state_root,
     host_home_explicit,
-) = sys.argv[1:27]
+    clean_source,
+    derived_source_revision,
+) = sys.argv[1:29]
 
 COMPONENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 PATH_RE = re.compile(r"^/[A-Za-z0-9._/@+=-]*\Z")
@@ -490,13 +519,34 @@ if container_user == "root" or not USER_RE.match(container_user):
 if architecture and not ARCH_RE.match(architecture):
     fail("invalid architecture")
 if root_mode == "clean":
-    if not clean_image:
-        fail("clean root mode requires clean-image")
-    safe_path(clean_image, "clean image")
-    if not DIGEST_RE.match(image_digest):
-        fail("clean root mode requires a valid image-digest")
+    if clean_source not in ("", "operator", "derived"):
+        fail("invalid clean source")
+    if not clean_source:
+        if clean_image or image_digest:
+            clean_source = "operator"
+        elif derived_source_revision:
+            clean_source = "derived"
+        else:
+            clean_source = "operator"
+    if clean_source == "derived":
+        if clean_image or image_digest:
+            fail("derived clean root mode must not set clean-image/image-digest")
+        if not REV_RE.match(derived_source_revision):
+            fail("derived clean root mode requires a valid derived-source-revision")
+        if not COMPONENT.match(derived_source_revision.split(":", 1)[-1]):
+            fail("invalid derived source revision")
+    else:
+        if not clean_image:
+            fail("clean root mode requires clean-image")
+        safe_path(clean_image, "clean image")
+        if not DIGEST_RE.match(image_digest):
+            fail("clean root mode requires a valid image-digest")
+        if derived_source_revision:
+            fail("derived-source-revision requires clean_source derived")
 elif clean_image or image_digest:
     fail("clean-image/image-digest require root mode clean")
+elif clean_source or derived_source_revision:
+    fail("clean source settings require root mode clean")
 elif not image:
     fail("fakeroot root mode requires an image")
 safe_path(home_base, "home base")
@@ -595,6 +645,8 @@ PYLAYOUT
     export COMPUTEMCP_SANDBOX_DIR="$SANDBOX"
     export COMPUTEMCP_WRITABLE_SANDBOX_DIR="$WRITABLE_SANDBOX"
     export COMPUTEMCP_IMAGE_DIGEST="$IMAGE_DIGEST"
+    export COMPUTEMCP_CLEAN_SOURCE="$CLEAN_SOURCE"
+    export COMPUTEMCP_DERIVED_SOURCE_REVISION="$DERIVED_SOURCE_REVISION"
     export COMPUTEMCP_ARCHITECTURE="$ARCHITECTURE"
     export COMPUTEMCP_COMPUTE_PROVISION_ENV="$COMPUTE_PROVISION_ENV"
     export COMPUTEMCP_HOME_BASE="$COMPUTEMCP_HOME_BASE"
@@ -1010,6 +1062,8 @@ if [ "$PREPARED_SANDBOX" = 1 ]; then
     export COMPUTEMCP_PREPARED_SANDBOX=1
 fi
 export COMPUTEMCP_CLEAN_IMAGE="$CLEAN_IMAGE"
+export COMPUTEMCP_CLEAN_SOURCE="${CLEAN_SOURCE:-}"
+export COMPUTEMCP_DERIVED_SOURCE_REVISION="${DERIVED_SOURCE_REVISION:-}"
 export COMPUTEMCP_JOB_KIND="$JOB_KIND"
 export COMPUTEMCP_CLIENT_ID="$CLIENT_ID"
 export COMPUTEMCP_CLEAN_HOME="$CLEAN_HOME"
@@ -1124,7 +1178,11 @@ if [ "$ROOT_MODE" = clean ] && { [ "$ACTION" = prepare ] || [ "$ACTION" = submit
         echo 'clean root mode requires Apptainer (an immutable SIF), not Docker or Podman.' >&2
         exit 2
     fi
-    [ -n "$CLEAN_IMAGE" ] || { echo 'COMPUTEMCP_CLEAN_IMAGE is required for clean root mode.' >&2; exit 2; }
+    if [ "$CLEAN_SOURCE" = derived ]; then
+        [ "$V2_ENV" = 1 ] || { echo 'derived clean root mode requires a queue environment.' >&2; exit 2; }
+    else
+        [ -n "$CLEAN_IMAGE" ] || { echo 'COMPUTEMCP_CLEAN_IMAGE is required for clean root mode.' >&2; exit 2; }
+    fi
     if [ "$BUILD_LOCATION" = compute ] && [ "$V2_ENV" != 1 ]; then
         echo 'clean root mode uses a prepared image; build-location = compute is not supported.' >&2
         exit 2
@@ -1907,7 +1965,11 @@ runtime_tool() {
 }
 container_missing() {
     if [ "$ROOT_MODE" = clean ]; then
-        [ ! -r "$CLEAN_IMAGE" ]
+        if [ "${CLEAN_SOURCE:-}" = derived ]; then
+            [ ! -f "$IMAGE_DIR/base.sif" ] || [ -L "$IMAGE_DIR/base.sif" ]
+        else
+            [ ! -r "$CLEAN_IMAGE" ]
+        fi
         return
     fi
     case "$RUNTIME" in
@@ -1942,7 +2004,9 @@ ensure_container() {
     runtime_tool
     if [ "$RUN_MODE" = headless ]; then
         if [ "$ROOT_MODE" = clean ]; then
-            [ -r "$CLEAN_IMAGE" ] || { echo "Clean image missing/unreadable: $CLEAN_IMAGE" >&2; exit 1; }
+            if [ "${CLEAN_SOURCE:-}" != derived ]; then
+                [ -r "$CLEAN_IMAGE" ] || { echo "Clean image missing/unreadable: $CLEAN_IMAGE" >&2; exit 1; }
+            fi
             COMPUTEMCP_SKIP_SSH_KEY=1 bash "$CONTAINER_SCRIPT" prepare-run
             return 0
         fi
@@ -1963,7 +2027,9 @@ ensure_container() {
     fi
     resolve_ssh_key
     if [ "$ROOT_MODE" = clean ]; then
-        [ -r "$CLEAN_IMAGE" ] || { echo "Clean image missing/unreadable: $CLEAN_IMAGE" >&2; exit 1; }
+        if [ "${CLEAN_SOURCE:-}" != derived ]; then
+            [ -r "$CLEAN_IMAGE" ] || { echo "Clean image missing/unreadable: $CLEAN_IMAGE" >&2; exit 1; }
+        fi
         bash "$CONTAINER_SCRIPT" configure
         return 0
     fi
@@ -2112,6 +2178,10 @@ PYWAIT
             printf 'export COMPUTEMCP_IMAGE_DIR=%q\n' "$IMAGE_DIR"
             printf 'export COMPUTEMCP_WRITABLE_SANDBOX_DIR=%q\n' "$WRITABLE_SANDBOX"
             printf 'export COMPUTEMCP_IMAGE_DIGEST=%q\n' "$IMAGE_DIGEST"
+            if [ "$ROOT_MODE" = clean ]; then
+                printf 'export COMPUTEMCP_CLEAN_SOURCE=%q\n' "$CLEAN_SOURCE"
+                printf 'export COMPUTEMCP_DERIVED_SOURCE_REVISION=%q\n' "$DERIVED_SOURCE_REVISION"
+            fi
             printf 'export COMPUTEMCP_ARCHITECTURE=%q\n' "$ARCHITECTURE"
             printf 'export COMPUTEMCP_COMPUTE_PROVISION_ENV=%q\n' "$COMPUTE_PROVISION_ENV"
             printf 'export COMPUTEMCP_BUILD_REVISION=%q\n' "$BUILD_REVISION"

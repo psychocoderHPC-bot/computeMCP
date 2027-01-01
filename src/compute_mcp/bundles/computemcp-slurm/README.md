@@ -399,6 +399,7 @@ D/images/<generation>/base.sif                         verified clean artifact
 D/images/<generation>/manifest.json                    immutable provenance
 D/writable/<generation>/agents/<client>/sandbox/       persistent private root
 D/writable/<generation>/shared/sandbox/                shared job root
+D/writable/<generation>/shared/sandbox.stamp           clean-source snapshot stamp
 ```
 
 Target-scoped workspaces live outside `D` at
@@ -500,8 +501,9 @@ stale `.writer` is removed only by an operator; a stale reader marker is
 pruned by the next writer only when the job state directory carries
 `terminal.json`). `COMPUTEMCP_PREPARED_SANDBOX` (`1` for readers, absent or `0`
 otherwise) is allowlisted and value-checked as `0`/`1`; the manifest declares
-`prepared_sandbox_v1` without changing `bundle_revision`. Clean root mode
-keeps disposable per-job writes and remains parallel without the lock, and
+`prepared_sandbox_v1` without changing `bundle_revision`; the manifest also
+advertises `derived_clean_v1`. Clean root mode keeps disposable per-job writes
+and remains parallel without the lock, and
 Docker/Podman runs (interactive and headless) skip the persistent sandbox
 lock. `usage` and preview report additive `writable_concurrency` (1 for
 Apptainer fakeroot, null for clean, non-Apptainer and `prepared_sandbox`
@@ -876,8 +878,9 @@ the frozen identity keys are mandatory and there is no legacy layout fallback.
   (`format_version = 2`, `build_manifest_version = 2`) and records the
   generation/recipe revision, target/queue/environment, runtime, root mode,
   container account, architecture, image fields, canonical `source_identity`
-  (`clean-sif`, digest-pinned `oci-digest`, or explicitly unverified
-  `mutable-tag`), `source_identity_verified`, the effective selected
+  (`clean-sif`, digest-pinned `oci-digest`, explicitly unverified
+  `mutable-tag`, or derived clean `derived-sandbox` with `verified=false`),
+  `source_identity_verified`, the effective selected
   build-stage hook setup digest (`build_setup_digest`), the actual build helper
   revision (`build_helper_revision`) and the operator `build_revision` token.
   The generation hash is derived from these same versioned inputs, so changing
@@ -944,16 +947,47 @@ the frozen identity keys are mandatory and there is no legacy layout fallback.
   holder PID.
   Architecture checks compare the selected sandbox and requested
   `COMPUTEMCP_ARCHITECTURE` with the node.
-* **clean** requires the operator-prepared `COMPUTEMCP_CLEAN_IMAGE` plus a
-  matching `COMPUTEMCP_IMAGE_DIGEST` (`sha256:<64 hex>`).  It verifies the
-  source digest, materializes an immutable `0444` copy at
-  `<image-dir>/base.sif` with an immutable manifest under a lock, verifies the
-  prepared image supports the configured non-root account, and never builds a
-  writable sandbox.  A missing file, bad digest, tampered base/manifest or
-  missing digest fails closed with no warning fallback.  The instance starts
-  with `--fakeroot --writable-tmpfs` and disposable per-job `/run` and `/tmp`
-  binds, leaving the base unchanged.  Config v2 clean mode always requires the
-  matching digest; there is no record/warn fallback.
+* **clean** has two sources, selected by `COMPUTEMCP_CLEAN_SOURCE`:
+  * **operator** (`COMPUTEMCP_CLEAN_SOURCE=operator`, or legacy settings that
+    supply both keys) requires the operator-prepared
+    `COMPUTEMCP_CLEAN_IMAGE` plus a matching `COMPUTEMCP_IMAGE_DIGEST`
+    (`sha256:<64 hex>`).  It verifies the source digest, materializes an
+    immutable `0444` copy at `<image-dir>/base.sif` with an immutable manifest
+    under a lock, verifies the prepared image supports the configured non-root
+    account, and never builds a writable sandbox.  Operator clean may use a
+    different image than the fakeroot template and never consults a fakeroot
+    generation or stamp.  A missing file, bad digest, tampered base/manifest or
+    missing digest fails closed with no warning fallback.
+  * **derived** (`COMPUTEMCP_CLEAN_SOURCE=derived` with
+    `COMPUTEMCP_DERIVED_SOURCE_REVISION`, both `COMPUTEMCP_CLEAN_IMAGE` and
+    `COMPUTEMCP_IMAGE_DIGEST` empty) snapshots the fakeroot generation named by
+    the source revision under the same environment directory.  It prefers the
+    shared writable sandbox when its `<sandbox>.stamp` is valid and no
+    `<sandbox>.writer` marker exists, and otherwise falls back to the verified
+    fakeroot template manifest.  The snapshot is staged in
+    `images/.staging-<generation>.XXXXXX` (0700, private tmp), stripped of host
+    identity, homes, keys, markers and runtime state, given
+    `/computemcp/workspace`, a fresh Dropbear host key inside the image and the
+    operator host-key path, built with `apptainer build --fakeroot`, verified
+    as a regular non-symlink SIF owned by the operator account
+    (`chmod 0444`, setuid-built root-owned SIFs fail closed), and published
+    atomically under the generation lock (exit 75 when the generation appears
+    concurrently).  The manifest records `clean_source="derived"`,
+    `derived_source_revision`, `source_identity.kind="derived-sandbox"` with
+    `verified=false`, `derived_source={kind,generation,stamp}` and
+    `sif_digest`.  Existing derived generations are reused when kind and stamp
+    match; a changed stamp/kind rebuilds `base.sif` then `manifest.json` in
+    place under the lock.  Start and headless run never build and take no
+    generation lock: they verify the manifest, require `base.sif` SHA-256 to
+    equal `sif_digest`, and require the current shared-sandbox stamp to match,
+    failing closed with `Missing materialized clean base: <path>`,
+    `Deployment manifest missing for <image_dir>.`,
+    `Clean snapshot mismatch for <path>: expected ..., got ...` or
+    `Clean snapshot is stale: <path>`.
+  Both modes start with `--fakeroot --writable-tmpfs` and disposable per-job
+  `/run` and `/tmp` binds, leaving the base unchanged.  Config v2 clean mode
+  always requires the matching digest in operator mode; there is no
+  record/warn fallback.
 * **Hooks and stages** stay separate: the login stage applies
   `COMPUTEMCP_PROVISION_ENV` (the queue's `login` provision-env) while the
   compute batch job applies `COMPUTEMCP_COMPUTE_PROVISION_ENV` (the queue's

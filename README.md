@@ -517,15 +517,20 @@ never submits a Slurm job and never starts a container.
 computeMCP-gatewayctl target-open frontier --2fa     # route only, reconcile jobs
 computeMCP-gatewayctl target-shared frontier         # target-wide shared job
 computeMCP-gatewayctl target-sbatch frontier \
-    --root-mode clean --clean-home /benchmarks/run-42   # private job (needs operator clean-image config)
+    --root-mode clean --clean-home /benchmarks/run-42   # private clean job
 computeMCP-gatewayctl job-list --target frontier
 computeMCP-gatewayctl job-wait job-<id> --timeout 3600
 computeMCP-gatewayctl job-stop job-<id>              # explicit cancel
 ```
 
-`root_mode = "clean"` needs an operator `clean-image` and `image-digest` pair.
-Without them, prepare a fakeroot sandbox in a writer job and reuse it in
-parallel with `prepared_sandbox: true` (`target-sbatch --prepared-sandbox`); see
+`root_mode = "clean"` uses operator mode when `clean-image` and `image-digest`
+are both present (the clean SIF may differ from the fakeroot image) and derived
+mode when both are absent: derived mode snapshots the same environment's
+fakeroot generation's shared sandbox or template into an immutable SIF and
+starts lock-free without building. One-key clean configs, explicit local/recipe
+image or build-location, non-Apptainer runtimes and an explicit host pin are
+rejected for derived clean. For a read-only reader of a prepared fakeroot
+sandbox, use `prepared_sandbox: true` (`target-sbatch --prepared-sandbox`); see
 [Prepare and reuse a prepared sandbox](#prepare-and-reuse-a-prepared-sandbox).
 
 - On a multi-job Slurm target, `target-connect` is route-only like
@@ -661,7 +666,8 @@ parallel with `prepared_sandbox: true` (`target-sbatch --prepared-sandbox`); see
   on the writable-sandbox lock with a bounded interruptible deadline instead of
   failing fast; clean root mode remains concurrent, and preview/usage expose
   `writable_concurrency` and active/queued writer counts alongside max_jobs;
-  lock-wait budget defaults to 3600 s (maximum 86400 s, configurable through
+  derived clean starts take no generation lock and never build; lock-wait
+  budget defaults to 3600 s (maximum 86400 s, configurable through
   `COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS`). The writable-sandbox lock is an
   OS `flock` on `<WRITABLE_SANDBOX>.lock`; its exclusion holds per compute
   node. On a filesystem where `flock` does not coordinate nodes, same-key
@@ -766,7 +772,8 @@ root mode. No config change is involved.
 | --- | --- | --- |
 | Install or edit inside the persistent sandbox | plain private Apptainer fakeroot job (interactive or `run_mode = "headless"`) | preview `writable_concurrency: 1`, `queue_behavior: serialized`; `active_writers` in `usage` |
 | N parallel jobs from one prepared rootfs | private Apptainer fakeroot job with `prepared_sandbox: true` (`target-sbatch --prepared-sandbox`) | no other non-terminal job on the same sandbox key; preview `writable_concurrency: null`, `queue_behavior: parallel` |
-| Operator-prepared clean SIF | `root_mode = "clean"` with operator `clean-image` and `image-digest` | keys are operator-only |
+| Operator-prepared clean SIF | `root_mode = "clean"` with operator `clean-image` and `image-digest` | keys are operator-only; may name a different SIF than fakeroot |
+| Derived clean SIF (same fakeroot image) | `root_mode = "clean"` with both `clean-image` and `image-digest` absent | inherited image/build-location, Apptainer runtime, no queue-local `host_key_sha256` |
 
 ```bash
 # 1. Prepare: ordinary private fakeroot job; install by hand or with sudo
@@ -1098,8 +1105,9 @@ computeMCP-slurm --target rosi sacct --job-id job-example
   `stdout_stderr_separated`, `test_only_estimate`, `build_manifest_v2`,
   `headless_jobs_v1`, `target_workspace_v1`, `data_mounts_v1`,
   `job_artifacts_v1`, `data_source_create_v1`, `placement_overrides_v1`,
-  `test_only_placement_verify_v1` and `prepared_sandbox_v1`; the bundle
-  manifest declares `prepared_sandbox_v1` without changing `bundle_revision`
+  `test_only_placement_verify_v1`, `prepared_sandbox_v1` and
+  `derived_clean_v1`; the bundle manifest declares `prepared_sandbox_v1` and
+  `derived_clean_v1` without changing `bundle_revision`
   8 (revision 5 added `placement_overrides_v1` and
   renderer `computemcp-slurm-renderer-v3`; revision 6 added the closed `nodes`
   inspection kind and `nodes-delimited-v1` parser; revision 7 added the
@@ -1864,9 +1872,15 @@ partition.
   templates/writable copies fail closed and must be rebuilt by removing the
   stale generation, while non-v2 sandboxes are upgraded by `configure`. A
   bundle update changes the build helper revision and deployment generation.
-  `clean` requires an operator-prepared SIF and `sha256` digest, uses
-  `--fakeroot --containall --writable-tmpfs`, and never downgrades or builds a
-  writable sandbox. Fakeroot Dropbear host identity is generated during the
+  `clean` uses operator mode (`clean-image` + `image-digest`, unchanged) or
+  derived mode (both absent, snapshotting the same environment's fakeroot
+  shared sandbox/template, recorded with `clean_source="derived"`,
+  `derived_source_revision`, `derived_source`, `sif_digest` and source identity
+  `derived-sandbox` verified false). Both use `--fakeroot --containall
+  --writable-tmpfs`, never downgrade or build a writable sandbox, and start
+  lock-free; derived start verifies manifest, `sif_digest` and stamp and never
+  builds, and a setuid Apptainer root-owned SIF or host pin fails closed.
+  Fakeroot Dropbear host identity is generated during the
   build and moved out of writable layers to
   `<image-dir>/identity/dropbear_ed25519_host_key` (`0700` dir, `0600` key),
   bound read-only at `/computemcp-identity`; build/start/configure fail closed
@@ -1879,8 +1893,9 @@ partition.
 - Image generations use versioned build manifest v2: selected build-stage setup
   digest (login hooks for login builds, compute hooks for compute builds;
   runtime-only/non-selected edits do not rebuild), build helper revision,
-  architecture, canonical source identity (clean SIF digest or OCI `@sha256:`
-  verified; mutable OCI tags `verified = false`) and optional recipe/local
+  architecture, canonical source identity (operator clean SIF digest or OCI
+  `@sha256:` verified; derived clean `derived-sandbox` unverified; mutable OCI
+  tags `verified = false`) and optional recipe/local
   `build-revision` token (default `"0"`, scalar local override; explicit
   rebuild/rotation control). Builds stage under `.staging-<generation>.XXXXXX`
   and publish atomically to `images/<generation>`; interrupted staging is not

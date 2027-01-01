@@ -1762,11 +1762,31 @@ emitted by `write_settings`. Login prepare for every managed Apptainer fakeroot
 job defers writable/home configuration to the compute node via the per-job
 `writable-deferred` marker. Docker and Podman runs (interactive and headless)
 have no persistent Apptainer writable sandbox, skip that lock, and may run
-concurrently. Clean root mode uses disposable tmpfs writes, has no persistent
-writable sandbox, and can run concurrently; preview/usage report additive
-`writable_concurrency` (1 for Apptainer fakeroot, null for clean, non-Apptainer
-and `prepared_sandbox` readers) and active/queued writer counts without
-changing max-jobs admission.
+concurrently. Clean root mode is lock-free at start: it uses disposable tmpfs
+writes, has no persistent writable sandbox, takes no writable-sandbox lock, and
+derived clean starts also take no generation lock, so concurrent jobs run in
+parallel. Operator clean uses an approved `clean-image`/`image-digest` pair;
+derived clean leaves both keys absent and snapshots the same environment's
+fakeroot shared sandbox or template, with start verifying the manifest,
+`sif_digest` and stamp and never building. Example:
+
+```toml
+[targets.rosi.queues.gpu-v100.environments.benchmark]
+architecture = "x86_64"
+container_user = "runner"
+root_mode = "clean"
+# Operator mode (may name a different image than fakeroot):
+# clean-image = "/scratch/operator/prepared/benchmark.sif"
+# image-digest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+# Derived mode: omit clean-image and image-digest and omit host_key_sha256;
+# image and build-location are inherited from the container or target.
+gpus-per-node = 4
+walltime = "06:00:00"
+```
+
+Preview/usage report additive `writable_concurrency` (1 for Apptainer fakeroot,
+null for clean, non-Apptainer and `prepared_sandbox` readers) and active/queued
+writer counts without changing max-jobs admission.
 
 A private Apptainer fakeroot job with `prepared_sandbox: true` is a reader: it
 starts the existing persistent writable sandbox read-only with `--fakeroot

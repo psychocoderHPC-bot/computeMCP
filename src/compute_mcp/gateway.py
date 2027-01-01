@@ -7354,6 +7354,17 @@ class Gateway:
             return True
         user = identity.get("container_user")
         root_mode = identity.get("root_mode")
+        settings_clean_source = settings.get("COMPUTEMCP_CLEAN_SOURCE")
+        if settings_clean_source is None:
+            # Legacy clean settings predate COMPUTEMCP_CLEAN_SOURCE; infer
+            # operator mode only when the explicit artifact pair is present.
+            if (
+                settings.get("COMPUTEMCP_CLEAN_IMAGE")
+                and settings.get("COMPUTEMCP_IMAGE_DIGEST")
+            ):
+                settings_clean_source = "operator"
+        if not settings_clean_source:
+            settings_clean_source = None
         checks: list[tuple[Any, Any]] = [
             (identity.get("target"), record.target),
             (identity.get("queue"), record.queue),
@@ -7404,6 +7415,11 @@ class Gateway:
             (
                 settings.get("COMPUTEMCP_IMAGE_DIGEST") or None,
                 identity.get("image_digest"),
+            ),
+            (settings_clean_source, identity.get("clean_source")),
+            (
+                settings.get("COMPUTEMCP_DERIVED_SOURCE_REVISION") or None,
+                identity.get("derived_source_revision"),
             ),
             (settings.get("COMPUTEMCP_JOB_ID"), record.job_id),
         ]

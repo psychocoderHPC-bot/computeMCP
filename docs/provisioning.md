@@ -275,8 +275,8 @@ protocol 1, renderer revision `computemcp-slurm-renderer-v3`, parser version
 `environment_support`, `job_name_binding_v1`, `stdout_stderr_separated`,
 `test_only_estimate`, `build_manifest_v2`, `headless_jobs_v1`,
 `target_workspace_v1`, `data_mounts_v1`, `job_artifacts_v1`,
-`data_source_create_v1`, `placement_overrides_v1` and
-`test_only_placement_verify_v1`; its operation list adds `DATA_CREATE_SOURCE` at
+`data_source_create_v1`, `placement_overrides_v1`,
+`test_only_placement_verify_v1` and `derived_clean_v1`; its operation list adds `DATA_CREATE_SOURCE` at
 remote cost 0 for pending-request approval of a missing single-level source. It
 participates in the bundle content digest so an upgraded bundle is redeployed
 on the next connect. Deploy the gateway before deploying this bundle revision:
@@ -1012,6 +1012,7 @@ D/images/<generation>/identity/dropbear_ed25519_host_key  protected Apptainer ho
 D/images/<generation>/identity/ssh_host_ed25519_key       protected Docker host identity (0700 dir, 0600 key)
 D/writable/<generation>/agents/<client>/sandbox/       persistent private root
 D/writable/<generation>/shared/sandbox/                shared job root
+D/writable/<generation>/shared/sandbox.stamp           derived clean source stamp
 ```
 
 - Homes are disjoint from `D`: when `T.home_base` is unset the environment home
@@ -1098,20 +1099,44 @@ D/writable/<generation>/shared/sandbox/                shared job root
   overlaps a writable tree, or the protected path cannot be created. The agent
   account cannot read or mutate that identity directory. Sites unable to
   guarantee protected storage and the read-only bind must disable fakeroot
-  provisioning; never restore a shared key in a writable layer. `clean` requires
-  an operator-prepared `clean-image` SIF and expected `image-digest`
-  (`sha256:<64 hex>`), verifies regular non-symlink content and hash,
-  materializes an immutable 0444 `D/images/<gen>/base.sif` if absent, verifies
-  the prepared image account and runs with `--fakeroot --containall
-  --writable-tmpfs` (disposable writes; not strictly read-only, no sandbox
-  build, no fakeroot/clean downgrade). A missing artifact, digest/account
-  mismatch or explicit image/build conflict fails closed. A `prepared_sandbox:
-  true` request under `clean` or a non-Apptainer runtime is rejected with 422
-  `plan_invalid` (`prepared_sandbox requires Apptainer fakeroot root mode`). A host key embedded
-  in a shared SIF is never cloned; trusted provisioning supplies the scoped SSH
-  identity and clean mode keeps the SIF's own host identity. Headless retrieval
-  never rebuilds, starts or mounts containers; it reads recorded workspace/data
-  paths and protected job state directly over the route.
+  provisioning; never restore a shared key in a writable layer. `clean` has
+  two sources. Operator mode (`clean-image` and `image-digest` both present,
+  unchanged, and the clean image may differ from the fakeroot image) verifies
+  the regular non-symlink source and `sha256:<64 hex>` digest, materializes an
+  immutable 0444 `D/images/<gen>/base.sif` if absent, verifies the prepared
+  image account and runs with `--fakeroot --containall --writable-tmpfs`. A
+  missing artifact, digest/account mismatch or explicit image/build conflict
+  fails closed. A host key embedded in a shared SIF is never cloned; operator
+  clean keeps the SIF's own host identity. Derived mode applies when both clean
+  keys are absent: it selects the same environment's fakeroot generation named
+  by `COMPUTEMCP_DERIVED_SOURCE_REVISION`, prefers the shared writable sandbox
+  when its `<sandbox>.stamp` is valid and no `<sandbox>.writer` marker exists,
+  and falls back to the verified fakeroot template manifest. The snapshot is
+  staged under `D/images/.staging-<gen>.XXXXXX` (private tmp), stripped of host
+  identity, homes, SSH keys, runtime state and stale Dropbear files, given
+  `/computemcp/workspace`, a fresh Dropbear host key inside the image and the
+  `/etc/dropbear/dropbear_ed25519_host_key` startscript path, built with
+  `apptainer build --fakeroot`, verified as a regular non-symlink SIF owned by
+  the operator account (`chmod 0444`; a setuid Apptainer root-owned SIF fails
+  closed), and published atomically under the generation lock. The manifest
+  records `clean_source="derived"`, `derived_source_revision`,
+  `source_identity.kind="derived-sandbox"` with `verified=false`,
+  `derived_source={kind, generation, stamp}` and `sif_digest`. Reuse requires
+  matching kind and stamp; a changed stamp rebuilds `base.sif` then
+  `manifest.json` in place under the lock. Clean start never builds and takes
+  no generation or writer lock: it verifies the manifest, requires `base.sif`
+  SHA-256 to equal `sif_digest`, and requires the current shared stamp to
+  match, failing closed otherwise (`Missing materialized clean base`,
+  `Deployment manifest missing`, `Clean snapshot mismatch`, `Clean snapshot is
+  stale`). Derived limits: it snapshots only the same environment's shared
+  sandbox or template under the same environment directory; an explicit host
+  pin, one-key clean config, explicit local/recipe image or build-location,
+  non-Apptainer runtime or an active/stale `.writer` marker is refused.
+  `prepared_sandbox: true` under `clean` or a non-Apptainer runtime is rejected
+  with 422 `plan_invalid` (`prepared_sandbox requires Apptainer fakeroot root
+  mode`). Headless retrieval never rebuilds, starts or mounts containers; it
+  reads recorded workspace/data paths and protected job state directly over
+  the route.
 - Gateway → helper v2 settings add the frozen identity and protected paths.
   `bundle.environment_settings_for_plan` emits `COMPUTEMCP_QUEUE`,
   `COMPUTEMCP_ENVIRONMENT`, `COMPUTEMCP_DEPLOYMENT_ID`,
@@ -1119,7 +1144,10 @@ D/writable/<generation>/shared/sandbox/                shared job root
   `COMPUTEMCP_IMAGE_DIR`, `COMPUTEMCP_SANDBOX_DIR` (template),
   `COMPUTEMCP_WRITABLE_SANDBOX_DIR`, `COMPUTEMCP_HOME_BASE`,
   `COMPUTEMCP_SSH_USER`, `COMPUTEMCP_ROOT_MODE`, `COMPUTEMCP_CLEAN_IMAGE`,
-  `COMPUTEMCP_IMAGE_DIGEST`, `COMPUTEMCP_ARCHITECTURE`,
+  `COMPUTEMCP_IMAGE_DIGEST`, `COMPUTEMCP_CLEAN_SOURCE` and
+  `COMPUTEMCP_DERIVED_SOURCE_REVISION` (both emitted only for clean mode;
+  legacy clean settings without `CLEAN_SOURCE` infer operator when both clean
+  artifact keys are present), `COMPUTEMCP_ARCHITECTURE`,
   `COMPUTEMCP_BUILD_REVISION`, `COMPUTEMCP_BUILD_SETUP_DIGEST`,
   `COMPUTEMCP_PREPARED_SANDBOX` (emitted only as `1` for
   `prepared_sandbox: true` readers; allowlisted and value-checked as `0`/`1`),
@@ -1143,7 +1171,12 @@ D/writable/<generation>/shared/sandbox/                shared job root
   mode, account, runtime, image/GPUs/build location, architecture, canonical
   source identity with `source_identity_verified`, selected build-stage setup
   digest, build helper revision and `build-revision`; the host pin is
-  deliberately excluded. Mutable OCI tags are recorded `verified = false`
+  deliberately excluded. Derived clean manifests add `clean_source="derived"`,
+  `derived_source_revision`, `derived_source={kind, generation, stamp}` and
+  `sif_digest`, with source identity kind `derived-sandbox` and `verified =
+  false` (the on-disk SIF digest is the content check); operator clean and
+  fakeroot manifests keep their previous fields. Mutable OCI tags are recorded
+  `verified = false`
   (never content-verified); an OCI `@sha256:` ref or clean SIF with digest is
   verified. `build-revision` (optional token default `"0"`, recipe value
   overridden by local) is the explicit rebuild/rotation control. Builds stage
