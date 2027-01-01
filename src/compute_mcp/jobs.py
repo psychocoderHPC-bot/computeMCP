@@ -1241,6 +1241,10 @@ class JobRecord:
     deployment_binding_digest: str | None = None
     host_key_adopted_fingerprint: str | None = None
     host_key_adopted_at: float | None = None
+    # Additive per-job prepared-sandbox reader flag.  Persisted so the
+    # admission guard can distinguish a reader from a writer using the
+    # durable record alone; the default preserves existing records.
+    prepared_sandbox: bool = False
 
     def __post_init__(self) -> None:
         validate_job_id(self.job_id)
@@ -1771,6 +1775,7 @@ class JobRecord:
             "deployment_binding_digest": self.deployment_binding_digest,
             "host_key_adopted_fingerprint": self.host_key_adopted_fingerprint,
             "host_key_adopted_at": self.host_key_adopted_at,
+            "prepared_sandbox": self.prepared_sandbox,
         }
 
     @classmethod
@@ -1883,6 +1888,7 @@ class JobRecord:
             "data_plan_digest": payload.get("data_plan_digest"),
             "data_attached_clients": payload.get("data_attached_clients") or (),
             "data_activated_at": payload.get("data_activated_at"),
+            "prepared_sandbox": bool(payload.get("prepared_sandbox", False)),
         }
         return cls(
             job_id=str(payload["job_id"]),
@@ -3403,6 +3409,79 @@ def _record_is_fakeroot_apptainer(record: JobRecord) -> bool:
     return True
 
 
+def _record_prepared_sandbox(record: JobRecord) -> bool:
+    """True when the record is a read-only prepared-sandbox reader."""
+    return bool(getattr(record, "prepared_sandbox", False))
+
+
+@dataclass(frozen=True)
+class _SandboxKeyAttrs:
+    """Record-shaped attributes for the not-yet-persisted submission."""
+
+    target: str
+    kind: str
+    owner_client_id: str | None
+    queue: str | None
+    environment: str | None
+    recipe_build_revision: str | None = None
+
+
+def _sandbox_key(
+    record_attrs: Any,
+) -> tuple[str, str, str | None, str | None, str | None, str | None]:
+    """Persistent sandbox key, matching the ``_writer_counts`` grouping.
+
+    The tuple is ``(target, kind, principal_or_none, queue, environment,
+    generation_or_none)``.  Private records group by their client principal,
+    shared records ignore it.  The generation comes from
+    :func:`_record_sandbox_generation`; a ``None`` generation groups
+    conservatively with every generation of the same prefix (see
+    :func:`_sandbox_keys_conflict`).
+    """
+    kind_raw = getattr(record_attrs, "kind", None)
+    kind = kind_raw if isinstance(kind_raw, str) else ""
+    owner = getattr(record_attrs, "owner_client_id", None)
+    principal: str | None = (
+        owner
+        if kind == "private" and isinstance(owner, str)
+        else None
+    )
+    target_raw = getattr(record_attrs, "target", None)
+    queue_raw = getattr(record_attrs, "queue", None)
+    environment_raw = getattr(record_attrs, "environment", None)
+    return (
+        target_raw if isinstance(target_raw, str) else "",
+        kind,
+        principal,
+        queue_raw if isinstance(queue_raw, str) else None,
+        environment_raw if isinstance(environment_raw, str) else None,
+        _record_sandbox_generation(record_attrs),
+    )
+
+
+def _sandbox_keys_conflict(
+    left: tuple[str, str, str | None, str | None, str | None, str | None],
+    right: tuple[str, str, str | None, str | None, str | None, str | None],
+) -> bool:
+    """Whether two sandbox keys name the same persistent sandbox."""
+    if left[:5] != right[:5]:
+        return False
+    if left[5] is None or right[5] is None:
+        return True
+    return left[5] == right[5]
+
+
+def _plan_is_fakeroot_apptainer(plan: Any) -> bool:
+    """Incoming plan writes or reads a persistent fakeroot Apptainer sandbox."""
+    root_mode = getattr(plan, "root_mode", None)
+    runtime = getattr(plan, "runtime", None)
+    if root_mode is not None and root_mode != "fakeroot":
+        return False
+    if runtime is not None and runtime != "apptainer":
+        return False
+    return True
+
+
 def _writer_counts(
     snapshot: Any,
     records: list[JobRecord],
@@ -3418,8 +3497,9 @@ def _writer_counts(
     Counts active records sharing a private client/environment/generation
     sandbox (legacy records without generation are conservatively grouped
     together) and shared sandboxes globally across clients.  The visible
-    report uses the busiest sandbox key.  Clean/non-Apptainer modes have no
-    persistent sandbox writer and report zero.
+    report uses the busiest sandbox key.  Prepared-sandbox readers never
+    write the sandbox and are excluded from writer counts.  Clean/non-Apptainer
+    modes have no persistent sandbox writer and report zero.
     """
     if writable_concurrency is None:
         return {"active_writers": 0, "queued_writers": 0}
@@ -3432,6 +3512,8 @@ def _writer_counts(
         if environment is not None and getattr(record, "environment", None) != environment:
             continue
         if not _record_is_fakeroot_apptainer(record):
+            continue
+        if _record_prepared_sandbox(record):
             continue
         if record.kind == "private":
             if record.owner_client_id != principal:
@@ -4645,6 +4727,70 @@ class JobStore:
 
     def save_terminal(self, job_id: str, payload: Mapping[str, Any]) -> None:
         self._write_json(job_id, "terminal.json", payload)
+        self._mirror_cluster_terminal_marker(job_id, payload)
+
+    def _mirror_cluster_terminal_marker(
+        self, job_id: str, payload: Mapping[str, Any]
+    ) -> None:
+        """Best-effort mirror of terminal evidence for the sandbox backstop.
+
+        The shell ``sandbox-marker`` pruning reads
+        ``<storage>/<system>/state/jobs/<job_id>/terminal.json`` from shared
+        storage, while the durable gateway state root is local to the gateway.
+        When the gateway host can see that existing cluster-side per-job state
+        directory (for example the single-host live stack), mirror the
+        terminal evidence there.  When the directory is absent, symlinked or
+        unwritable this is a no-op: the login helper OBSERVE writer and the
+        managed job shell cleanup provide the marker on shared storage.  This
+        never touches any sandbox ``.writer`` marker.
+        """
+        try:
+            record = self.try_load_record(job_id)
+            if record is None:
+                return
+            state_dir = _cluster_terminal_state_dir(record)
+            if state_dir is None:
+                return
+            if os.path.islink(state_dir) or not os.path.isdir(state_dir):
+                return
+            if os.path.realpath(state_dir) != state_dir:
+                return
+            target = os.path.join(state_dir, "terminal.json")
+            if os.path.islink(target):
+                return
+            mirror = dict(payload)
+            mirror.setdefault("job_id", job_id)
+            mirror["marker_source"] = "gateway:job-store"
+            document = (
+                json.dumps(mirror, sort_keys=True, indent=2, default=str)
+                + "\n"
+            ).encode("utf-8")
+            tmp = os.path.join(
+                state_dir,
+                f".terminal.json.tmp-{os.getpid()}-{uuid.uuid4().hex}",
+            )
+            fd = os.open(
+                tmp,
+                os.O_CREAT
+                | os.O_EXCL
+                | os.O_WRONLY
+                | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
+            try:
+                _write_all(fd, document)
+                os.fsync(fd)
+            except BaseException:
+                os.close(fd)
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp)
+                raise
+            else:
+                os.close(fd)
+            os.replace(tmp, target)
+            _fsync_dir(Path(state_dir))
+        except OSError:
+            return
 
     def load_terminal(self, job_id: str) -> dict[str, Any] | None:
         return self._read_json(job_id, "terminal.json")
@@ -5672,6 +5818,50 @@ class JobStore:
                     )
                 active_records.append(record)
 
+            # Authoritative cross-node prepared-sandbox admission guard.
+            # The node-local writable-sandbox flock is not an exclusion
+            # guard: it was measured not to exclude writers on different
+            # compute nodes.  Readers and writers of one sandbox key are
+            # mutually exclusive while either side is non-terminal; readers
+            # never consume writer slots.  This check and the record write
+            # below both run under the same durable lock, so two concurrent
+            # submissions cannot both pass.
+            prepared_sandbox = bool(
+                getattr(plan, "prepared_sandbox", False)
+                or getattr(request, "prepared_sandbox", False)
+            )
+            if _plan_is_fakeroot_apptainer(plan):
+                incoming_key = _sandbox_key(
+                    _SandboxKeyAttrs(
+                        target=physical_target,
+                        kind=kind,
+                        owner_client_id=principal,
+                        queue=getattr(plan, "queue", None),
+                        environment=getattr(plan, "environment", None),
+                        recipe_build_revision=getattr(
+                            plan, "recipe_build_revision", None
+                        ),
+                    )
+                )
+                for record in active_records:
+                    if not _sandbox_keys_conflict(
+                        incoming_key, _sandbox_key(record)
+                    ):
+                        continue
+                    if prepared_sandbox:
+                        # A reader may not start while a writer is active.
+                        if _record_is_fakeroot_apptainer(
+                            record
+                        ) and not _record_prepared_sandbox(record):
+                            return Admission(
+                                ADMISSION_DENIED, code="sandbox_busy"
+                            )
+                    elif _record_prepared_sandbox(record):
+                        # A writer may not start while a reader is active.
+                        return Admission(
+                            ADMISSION_DENIED, code="sandbox_busy"
+                        )
+
             if pool_id:
                 pool_records: list[JobRecord] = []
                 for record in active_records:
@@ -6112,6 +6302,7 @@ class JobStore:
                 preset_parent_chain=(
                     plan_parent_chain if incoming_alias is not None else ()
                 ),
+                prepared_sandbox=prepared_sandbox,
             )
             if settings_factory is not None:
                 try:
@@ -7232,6 +7423,42 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
     text = json.dumps(payload, sort_keys=True, indent=2, default=str) + "\n"
     _atomic_write_bytes(path, text.encode("utf-8"))
+
+
+def _cluster_terminal_state_dir(record: JobRecord) -> str | None:
+    """Validate the frozen cluster-side per-job state directory of a record.
+
+    Only the canonical managed layout ``<storage>/<system>/state/jobs/<job_id>``
+    is accepted; the gateway-local state root is deliberately not used for
+    sandbox marker evidence.
+    """
+    settings = record.settings if isinstance(record.settings, Mapping) else {}
+    state_dir = settings.get("COMPUTEMCP_STATE_DIR")
+    if not isinstance(state_dir, str) or not state_dir.startswith("/"):
+        return None
+    if settings.get("COMPUTEMCP_JOB_ID") != record.job_id:
+        return None
+    settings_path = record.settings_path
+    if (
+        not isinstance(settings_path, str)
+        or not settings_path.startswith(state_dir + "/")
+    ):
+        return None
+    if "/" in settings_path[len(state_dir) + 1:]:
+        return None
+    parts = state_dir.split("/")
+    if (
+        len(parts) < 5
+        or parts[-1] != record.job_id
+        or parts[-2] != "jobs"
+        or parts[-3] != "state"
+    ):
+        return None
+    if any(part in ("", ".", "..") for part in parts[1:]):
+        return None
+    if any(ch in state_dir for ch in ("\x00", "\r", "\n")):
+        return None
+    return state_dir
 
 
 def _read_json(path: Path) -> dict[str, Any] | None:
