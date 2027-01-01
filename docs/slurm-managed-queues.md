@@ -2726,13 +2726,21 @@ Apptainer destinations are created and re-asserted on the host before the
 bind set is mounted for both v2 and legacy headless runs (never inside the
 container verifier) and are pruned only while cleanup holds the
 writable-sandbox lock, so no job can be between destination preparation and
-its bind; when another job holds that lock or an owner's death cannot be
-proven on the cleaning host, cleanup fails closed and leaves the empty
-destination tracked for a later retry. Own references are released only once
-instance teardown is proven (the stop returned 0 or the instance is absent);
-a failed or unverified stop fails closed and keeps the detached lock holder
-alive as the live marker anchor so a later cleanup cannot prune a possibly
-mounted destination. Data-enabled headless
+its bind. When another job holds that lock, cleanup still releases provably
+dead owners (a same-host marker whose recorded process is gone) and prunes
+their now-empty destinations, while owners whose death cannot be proven on
+the cleaning host (missing owner state, unreadable process metadata, missing
+/proc, or a free cross-node holder lock observed under a busy sandbox lock)
+fail closed and keep their empty destination tracked for a later retry; a
+free cross-node holder lock observed while cleanup itself holds the sandbox
+lock is treated as dead. Own references are released only once instance
+teardown is proven: the stop returned 0, or a readable instance list proves
+absence for a direct-interactive start whose recorded writable-lock holder
+PID is live; headless exec stays fail-closed because an absent instance does
+not prove the exec process ended, and an unreadable list or a missing/failing
+awk leaves teardown unproven, so a failed or unverified stop fails closed and
+keeps the detached lock holder alive as the live marker anchor so a later
+cleanup cannot prune a possibly mounted destination. Data-enabled headless
 Apptainer runs use `--pwd /` and verify before entering the requested cwd;
 Docker headless wrappers verify a read-only `/run/computemcp-mount-spec` mount
 before `cd`/exec.

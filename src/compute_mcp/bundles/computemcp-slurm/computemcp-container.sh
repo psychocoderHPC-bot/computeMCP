@@ -3376,6 +3376,9 @@ while [ "$VERIFY_INDEX" -lt "$VERIFY_COUNT" ]; do
             *"Stale file handle"*) VERIFY_FAIL_ERRNO="estale" ;;
         esac
         VERIFY_FAIL_DEST="missing"
+        if [ "$VERIFY_FAIL_ERRNO" != enoent ]; then
+            VERIFY_FAIL_DEST="unknown"
+        fi
         if [ -L "$VERIFY_DEST" ]; then
             VERIFY_FAIL_DEST="symlink"
         elif [ -e "$VERIFY_DEST" ]; then
@@ -4069,16 +4072,19 @@ def owner_liveness(token, owner):
                 fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
             os.close(fd)
+    # Validate and probe the marker lock before the missing-marker and
+    # same-host PID fast paths: a tampered, symlinked or too-broad marker
+    # lock must fail closed as state_invalid, and a live holder lock keeps
+    # the owner live even when the marker file is gone.
+    lock_live = probe_marker_lock(state, token)
     if marker_doc is None:
+        if lock_live:
+            return "live"
         if token == current_token or CLEANUP_MODE == "quiescent":
             # prepare writes the marker before it publishes references, so an
             # in-flight run of this job always has one.
             return "dead"
         return "unknown"
-    # Validate and probe the marker lock before the same-host PID fast path:
-    # a tampered, symlinked or too-broad marker lock must fail closed as
-    # state_invalid instead of yielding a liveness verdict.
-    lock_live = probe_marker_lock(state, token)
     if marker_doc["host"] == host_identity():
         return pid_state(marker_doc["pid"], marker_doc["start_time"])
     if lock_live:
@@ -4979,14 +4985,15 @@ def owner_liveness(token, owner):
                 fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
             os.close(fd)
+    # Validate and probe the marker lock before the missing-marker and
+    # same-host PID fast paths: a tampered, symlinked or too-broad marker
+    # lock must fail closed as state_invalid, and a live holder lock keeps
+    # the owner live even when the marker file is gone.
+    lock_live = probe_marker_lock(state, token)
     if marker_doc is None:
         # No marker: death is not provable during preparation; keep the
         # reference so a quiescent cleanup can retry.
-        return "unknown"
-    # Validate and probe the marker lock before the same-host PID fast path:
-    # a tampered, symlinked or too-broad marker lock must fail closed as
-    # state_invalid instead of yielding a liveness verdict.
-    lock_live = probe_marker_lock(state, token)
+        return "live" if lock_live else "unknown"
     if marker_doc["host"] == host_identity():
         return pid_state(marker_doc["pid"], marker_doc["start_time"])
     if lock_live:

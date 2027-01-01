@@ -666,11 +666,14 @@ non-empty directories, files and symlinks are never removed or followed.
 Cleanup prunes only while it holds the writable-sandbox lock (reused from
 fd 6/7 or taken without waiting after validating the lock path and opening it
 without truncation), so no job can be between destination
-preparation and its bind; when another job holds that lock, or when an owner's
-death cannot be proven on the cleaning host (missing owner state, unreadable
-process metadata, missing /proc, or a free cross-node holder lock observed
-under a busy sandbox lock), cleanup fails closed and leaves the empty
-directory tracked for a later retry. Both v2 and legacy headless Apptainer
+preparation and its bind. When another job holds that lock, cleanup still
+releases provably dead owners (a same-host marker whose recorded process is
+gone) and prunes their now-empty directories, while owners whose death cannot
+be proven on the cleaning host (missing owner state, unreadable process
+metadata, missing /proc, or a free cross-node holder lock observed under a
+busy sandbox lock) keep their reference and tracked empty directory for a
+later retry; a free cross-node holder lock observed while cleanup itself holds
+the sandbox lock is treated as dead. Both v2 and legacy headless Apptainer
 runs re-assert tracked destinations host-side under the lock immediately
 before the bind set is mounted, never inside the container verifier. A job is
 live while its allocation holds the state

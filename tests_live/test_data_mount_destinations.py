@@ -668,7 +668,7 @@ def test_apptainer_deployed_stop_preserves_sibling_destination(
     the writable-sandbox lock, and the helper's real ``stop`` path runs
     cleanup with B's token.
 
-    Failure reasoning against the pre-fix parent (fe045cf reverted): old
+    Failure reasoning against the pre-fix parent (15cbaf6e1a8da1042885ff2ed011f009cbcfeaec): old
     ``apptainer_stop`` called cleanup without taking or checking the
     writable-sandbox lock, old cleanup deleted the invoking token's own
     references unconditionally, and old owner liveness treated a foreign-host

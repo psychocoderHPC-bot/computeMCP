@@ -5035,6 +5035,68 @@ def test_apptainer_liveness_marker_tamper_fails_closed(tmp_path, case):
     assert outside.read_text(encoding="utf-8") == "keep\n"
 
 
+
+@pytest.mark.parametrize("case", ["lock_symlink", "lock_broad", "lock_held"])
+def test_deleted_marker_validates_and_probes_marker_lock(tmp_path, case):
+    root = tmp_path / ("deleted-marker-" + case)
+    root.mkdir()
+    sandbox = _make_apptainer_headless_sandbox(root)
+    state_owner = root / "state-owner"
+    prepared = _run_prepare_block(
+        sandbox, state_owner, "job-owner", "/srv/owner/input"
+    )
+    assert prepared.returncode == 0, prepared.stderr
+    dest_dir = sandbox / "srv" / "owner" / "input"
+    sidecar = Path(str(sandbox) + ".data-mount-dirs.json")
+    marker = _marker_path(state_owner, "job-owner")
+    token = _owner_token("job-owner", state_owner)
+    marker_lock = Path(str(marker) + ".lock")
+    assert dest_dir.is_dir() and sidecar.is_file() and marker.is_file()
+    sidecar_before = sidecar.read_bytes()
+    marker.unlink()
+    outside = root / "outside-lock"
+    outside.write_text("keep\n", encoding="utf-8")
+    held_fd = None
+    if case == "lock_symlink":
+        if marker_lock.exists():
+            marker_lock.unlink()
+        marker_lock.symlink_to(outside)
+    elif case == "lock_broad":
+        if not marker_lock.exists():
+            marker_lock.write_text("", encoding="utf-8")
+        marker_lock.chmod(0o644)
+    else:
+        if not marker_lock.exists():
+            marker_lock.write_text("", encoding="utf-8")
+        marker_lock.chmod(0o600)
+        held_fd = os.open(marker_lock, os.O_RDONLY)
+        fcntl.flock(held_fd, fcntl.LOCK_EX)
+    try:
+        prepare = _run_prepare_block(
+            sandbox, root / "state-other", "job-other", "/srv/other/input"
+        )
+        cleanup = _run_cleanup_function(
+            sandbox, "job-clean", root / "state-clean"
+        )
+    finally:
+        if held_fd is not None:
+            fcntl.flock(held_fd, fcntl.LOCK_UN)
+            os.close(held_fd)
+    if case == "lock_held":
+        assert prepare.returncode == 0, prepare.stderr
+        assert cleanup.returncode == 0, cleanup.stderr
+    else:
+        assert prepare.returncode != 0, prepare.stderr
+        assert "data mount preparation failed [state_invalid]" in prepare.stderr
+        assert "data mount cleanup failed [state_invalid]" in cleanup.stderr
+        assert cleanup.returncode != 0, cleanup.stderr
+        assert sidecar.read_bytes() == sidecar_before
+    assert dest_dir.is_dir()
+    doc = json.loads(sidecar.read_text(encoding="utf-8"))
+    assert token in doc["owners"]
+    assert outside.read_text(encoding="utf-8") == "keep\n"
+
+
 def test_apptainer_liveness_marker_shape_variants_fail_closed(tmp_path):
     (
         env,
@@ -6568,6 +6630,7 @@ def test_verify_data_mount_script_reports_unreadable_destination_errno(tmp_path)
         in result.stderr
     ), result.stderr
     assert "errno=eacces" in result.stderr, result.stderr
+    assert "dest=unknown" in result.stderr, result.stderr
     assert dest.is_dir()
 
 
