@@ -580,7 +580,12 @@ async def test_derived_clean_workflow(
         assert code == 0, (first_job, code, stdout, stderr)
         assert f"marker={marker_token}" in stdout, (stdout, stderr)
         assert "derived-clean-ok" in stdout, (stdout, stderr)
-        assert first_terminal.get("root_mode") == "clean", first_terminal
+        assert first_terminal.get("environment") == DERIVED_ENV, first_terminal
+        assert (
+            first_terminal.get("deployment_id")
+            == f"live/queues/cpu/environments/{DERIVED_ENV}"
+        ), first_terminal
+        assert first_terminal.get("run_mode") == "headless", first_terminal
         first_manifest, first_digest = _assert_materialized_base(
             clean_image_dir,
             source_revision=source_revision,

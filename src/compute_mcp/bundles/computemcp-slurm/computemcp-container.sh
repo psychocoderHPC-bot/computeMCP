@@ -9027,6 +9027,31 @@ if os.path.lexists(path):
 PYK
 }
 
+v2_verify_source_regular() {
+    python3 - "$1" "$2" <<'PYSRC'
+import os
+import stat
+import sys
+
+path, label = sys.argv[1], sys.argv[2]
+sentence = label[:1].upper() + label[1:]
+try:
+    st = os.lstat(path)
+except OSError:
+    raise SystemExit("%s missing/unreadable: %s" % (label, path))
+if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
+    raise SystemExit("%s must be a regular non-symlink file: %s" % (label, path))
+if st.st_mode & (stat.S_ISUID | stat.S_ISGID):
+    raise SystemExit("%s has unsafe setuid/setgid mode bits: %s" % (sentence, path))
+if st.st_mode & 0o022:
+    raise SystemExit(
+        "%s has unsafe group/other write mode bits: %s" % (sentence, path)
+    )
+if not os.access(path, os.R_OK):
+    raise SystemExit("%s is not readable: %s" % (label, path))
+PYSRC
+}
+
 file_sha256_hex() {
     local FILE="$1"
     if command -v sha256sum >/dev/null 2>&1; then
@@ -11824,8 +11849,13 @@ v2_clean_configure() {
         echo "A canonical clean deployment requires COMPUTEMCP_IMAGE_DIGEST (sha256:<64 hex>)." >&2
         exit 1
     }
+    # The operator-provided source SIF is only read and copied; it may be
+    # owned by root or an Apptainer userns-mapped uid.  Validate it as a
+    # source artifact and enforce the strict materialized-base owner/mode rule
+    # on the operator-owned 0444 copy below.
+    v2_verify_source_regular "$CLEAN_IMAGE" "clean image" || exit 1
     local SOURCE_DIGEST
-    SOURCE_DIGEST="$(v2_clean_base_digest "$CLEAN_IMAGE" "clean image")" || exit 1
+    SOURCE_DIGEST="$(file_sha256_hex "$CLEAN_IMAGE")" || exit 1
     # Take the shared generation lock before creating the host home so a
     # refused clean configure leaves a fresh home/clean_home tree untouched.
     v2_lock_generation
@@ -11872,6 +11902,16 @@ v2_clean_configure() {
         chmod 700 "$STAGE"
         cp -- "$CLEAN_IMAGE" "$STAGE/base.sif"
         chmod 444 "$STAGE/base.sif"
+        local STAGE_DIGEST
+        if ! STAGE_DIGEST="$(v2_clean_base_digest "$STAGE/base.sif")"; then
+            rm -rf -- "$STAGE"
+            exit 1
+        fi
+        if [ "$STAGE_DIGEST" != "$EXPECTED" ]; then
+            rm -rf -- "$STAGE"
+            echo "Clean image digest mismatch for $STAGE/base.sif: expected $EXPECTED, got $STAGE_DIGEST. Refusing to use a different base than the pinned digest." >&2
+            exit 1
+        fi
         if ! v2_write_manifest "$STAGE/manifest.json" "$GENERATION"; then
             rm -rf -- "$STAGE"
             exit 1

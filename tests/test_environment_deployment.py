@@ -6363,6 +6363,72 @@ def test_operator_clean_enforces_sif_ownership_and_mode_rules(tmp_path):
         os.chmod(base, 0o444)
 
 
+def test_operator_clean_live_layout_source_outside_environment_succeeds(tmp_path):
+    """Operator clean configure/start with the live-stack layout.
+
+    The operator SIF lives outside the environment tree and may be owned by
+    root or an Apptainer userns-mapped uid after ``sudo chmod 0444``.  The
+    source is copied into the generation as an operator-owned 0444 base whose
+    strict owner/mode rule still applies, and the digest pin is verified on
+    the materialized copy.
+    """
+    import textwrap
+
+    for name, spoof_uid in (("root-0444", 0), ("mapped-0444", 65534)):
+        case_root = tmp_path / name
+        path, config, target = _load(case_root)
+        plan = _plan(config, queue="q1", environment="bench")
+        tools = _make_tools(case_root)
+        env, settings, _state = _env_for(
+            target, plan, case_root, tools, job_id=f"operator-{name}"
+        )
+        layout = environment_deployment_layout(
+            target, "q1", "bench", principal="alpaka"
+        )
+        source = Path(settings["COMPUTEMCP_CLEAN_IMAGE"])
+        assert not str(source).startswith(
+            str(settings["COMPUTEMCP_ENVIRONMENT_DIR"]) + "/"
+        )
+        os.chmod(source, 0o444)
+        shim = case_root / "source-owner-shim"
+        shim.mkdir()
+        (shim / "sitecustomize.py").write_text(
+            textwrap.dedent(
+                f"""                import os
+                _REAL_LSTAT = os.lstat
+                _TARGET = {str(source)!r}
+                def _lstat(path, *args, **kwargs):
+                    st = _REAL_LSTAT(path, *args, **kwargs)
+                    if os.fspath(path) == _TARGET:
+                        st = os.stat_result(
+                            (st.st_mode, st.st_ino, st.st_dev, st.st_nlink,
+                             {spoof_uid!r}, st.st_gid, st.st_size,
+                             st.st_atime, st.st_mtime, st.st_ctime)
+                        )
+                    return st
+                os.lstat = _lstat
+                """
+            ),
+            encoding="utf-8",
+        )
+        pythonpath = str(shim)
+        if env.get("PYTHONPATH"):
+            pythonpath += os.pathsep + env["PYTHONPATH"]
+        env["PYTHONPATH"] = pythonpath
+
+        prepared = _prepare(env, case_root, f"operator-{name}")
+        assert prepared.returncode == 0, (name, prepared.stderr)
+        settings_file = _settings_path_from(prepared)
+        base = Path(layout.clean_image_target)
+        base_stat = base.stat()
+        assert base_stat.st_uid == os.getuid(), (name, base_stat)
+        assert (base_stat.st_mode & 0o7777) == 0o444, (name, oct(base_stat.st_mode))
+
+        started = _start_container(settings_file, env, case_root)
+        assert started.returncode == 0, (name, started.stderr)
+        _kill_banner(_state)
+
+
 def test_derived_clean_rejects_symlink_and_unsafe_source_or_stamp(tmp_path):
     # Symlinked writable parent is refused at prepare; start fails closed on
     # the stale snapshot after a later symlink swap.

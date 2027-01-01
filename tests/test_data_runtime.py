@@ -4143,6 +4143,8 @@ def test_apptainer_clean_start_includes_data_binds(tmp_path):
         {
             "COMPUTEMCP_ROOT_MODE": "clean",
             "COMPUTEMCP_CLEAN_IMAGE": str(clean_image),
+            "COMPUTEMCP_IMAGE_DIGEST": "sha256:"
+            + hashlib.sha256(clean_image.read_bytes()).hexdigest(),
             "COMPUTEMCP_DATA_PLAN_FILE": str(plan_path),
             "COMPUTEMCP_CONTAINER_PORT": str(_free_port()),
         }
@@ -6358,6 +6360,8 @@ def test_apptainer_clean_sif_nonempty_destination_fails_closed_without_quarantin
         {
             "COMPUTEMCP_ROOT_MODE": "clean",
             "COMPUTEMCP_CLEAN_IMAGE": str(clean_image),
+            "COMPUTEMCP_IMAGE_DIGEST": "sha256:"
+            + hashlib.sha256(clean_image.read_bytes()).hexdigest(),
             "COMPUTEMCP_DATA_PLAN_FILE": str(plan_path),
             "COMPUTEMCP_CONTAINER_PORT": str(_free_port()),
             "FAKE_APPTAINER_INSPECT_OUTPUT": "non_empty_directory\t/mnt/computemcp/data\n",
@@ -6796,6 +6800,8 @@ def test_apptainer_clean_interactive_verification_failure_stops_before_endpoint(
         {
             "COMPUTEMCP_ROOT_MODE": "clean",
             "COMPUTEMCP_CLEAN_IMAGE": str(clean_image),
+            "COMPUTEMCP_IMAGE_DIGEST": "sha256:"
+            + hashlib.sha256(clean_image.read_bytes()).hexdigest(),
             "COMPUTEMCP_DATA_PLAN_FILE": str(plan_path),
             "COMPUTEMCP_CONTAINER_PORT": str(_free_port()),
             "FAKE_APPTAINER_VERIFY_RC": "2",
