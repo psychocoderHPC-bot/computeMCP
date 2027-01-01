@@ -1642,6 +1642,13 @@ affected records before downgrade and never rewrite schema 4 or redirect an
 alias job to a direct target. Parser v8 requires a bundle
 redeploy and old v3 helper output fails closed. Schema-7 placement-override
 jobs fail closed on older readers: drain or finish them before downgrading.
+`prepared_sandbox: true` readers require `COMPUTEMCP_PREPARED_SANDBOX` settings
+support: the manifest capability `prepared_sandbox_v1` is manifest-only and not
+enforced as a gateway capability gate, so a mixed-version submit relies on an
+older deployed bundle rejecting the reader settings file with
+`invalid_settings`/`settings_mismatch` instead of downgrading to `--writable`;
+deploy the new bundle before admitting readers and drain or finish readers
+before downgrading.
 Queue placement overrides are available by default when the `placement` table
 is absent (`mode = "allow"`); `mode = "allowlist"` keeps legacy restrictive
 behaviour and `mode = "deny"` disables them. Queues whose effective policy is
@@ -2321,13 +2328,28 @@ shield:
   already-submitted pinless job requires the operator-only one-time
   `adopt_pending_job_host_key` flow (enrollment alone does not bind it). Clean images
   require an operator-verified SIF and SHA-256; fakeroot templates are protected
-  from per-client writable copies; managed concurrent writers wait and serialize
-  on the writable-sandbox lock with a bounded interruptible deadline (timeout
-  exits 75), while manual/direct contention is refused. `clean` is not a
+  from per-client writable copies; managed concurrent writers serialize while
+  they contend for the writable-sandbox lock on the same compute node with a
+  bounded interruptible deadline (timeout exits 75), while manual/direct
+  contention is refused. The lock is an OS `flock` on `<WRITABLE_SANDBOX>.lock`;
+  its exclusion holds per compute node and does not exclude same-key writers on
+  different nodes where `flock` does not coordinate nodes (measured on rosi
+  GPFS: three same-key pairs ran concurrently). `prepared_sandbox: true`
+  readers take no lock, start read-only off the existing persistent writable
+  sandbox with a per-job tmpfs overlay (`--fakeroot --containall
+  --writable-tmpfs`, no `--writable`; rootfs writes discarded at job exit), have
+  no configure or data-destination preparation, verify the overlay fail-closed
+  (`prepared_sandbox requires a writable tmpfs overlay: <detail>`, exit 1), and
+  are guarded by gateway admission (`sandbox_busy` 409) plus the shared-storage
+  `<sandbox>.writer` and `<sandbox>.readers/<job_id>` markers (exit 75, fail
+  closed on stale entries; direct reader starts without a managed job identity
+  exit 2). `clean` is not a
   strictly read-only filesystem, runs concurrently without a persistent
   writable sandbox, and never downgrades fakeroot or builds a writable sandbox;
-  preview/usage expose additive `writable_concurrency` and active/queued writer
-  counts without changing max-jobs admission.
+  preview/usage expose additive `writable_concurrency` (1 for Apptainer
+  fakeroot, null for clean, non-Apptainer and `prepared_sandbox` readers) and
+  active/queued writer counts without changing max-jobs admission; readers are
+  excluded from writer counts and still occupy one private job slot.
 - Isolation is site-verified: untrusted containers must not authenticate
   directly to Slurm, reach privileged scheduler sockets, modify trusted helpers
   or host-executed state. A PATH shim is not enforcement. Keep the
@@ -2521,10 +2543,11 @@ New routes use structured error bodies and `Retry-After` on 429;
 `test_attempts_exhausted` is 409 (not 429, no `Retry-After`), admin/ACL denial
 returns structured JSON `operation_denied` with HTTP 403, and v2 adds
 `environment_quota_exceeded` (409), `preset_quota_exceeded` (409),
-`unsupported_history` (409), `EnrollmentBusy` (409) and `acl_not_in_fragment`
+`unsupported_history` (409), `EnrollmentBusy` (409), `sandbox_busy` (409) and
+`acl_not_in_fragment`
 (400). Admission and state codes added for new routes: 409
 `pool_quota_exceeded`/`partition_quota_exceeded`/`client_quota_exceeded`,
-409 `already_dispatched`, 422 `invalid_resources`, 503 `state_write_failed`,
+409 `already_dispatched`/`sandbox_busy`, 422 `invalid_resources`, 503 `state_write_failed`,
 503 `rate_state_unavailable`, 503 `rate_limit_unavailable`, and ambiguous
 submission HTTP 503 (audit `submission_uncertain`, record
 `uncertainty_code = submit_uncertain`). Preview/status return HTTP 200 on a
@@ -2550,7 +2573,10 @@ See
 [...]}`. `POST
 /v1/targets/{target}/sbatch` accepts `{"set": {...}, "queue": "...",
 "environment": "...", "walltime": "...", "root_mode": "...", "clean_home":
-"...", "request_id": "...", "data_handles": [...]}`. Config v2 canonical shared pins its fixed
+"...", "request_id": "...", "data_handles": [...], "prepared_sandbox": true}`
+(the private Apptainer fakeroot reader flag; `/shared` rejects
+`prepared_sandbox` with 400 `invalid_request` `prepared_sandbox is only
+permitted for private jobs`). Config v2 canonical shared pins its fixed
 queue/default environment and rejects overrides/root/home/environment changes.
 A rotated deployment identity (`container.host_home`, target `clean_home`, pin,
 `home_base` or `container.storage-root`)

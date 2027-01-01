@@ -311,6 +311,7 @@ MANAGED_SETTINGS_KEYS = frozenset(
         "COMPUTEMCP_DEPLOYMENT_GENERATION",
         "COMPUTEMCP_DATA_ACTIVATION_TIMEOUT",
         "COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS",
+        "COMPUTEMCP_PREPARED_SANDBOX",
     }
 )
 MANAGED_SETTINGS_REQUIRED = frozenset(
@@ -6130,6 +6131,9 @@ def _validate_retrieval_settings(
             raise RequestRejected("settings_invalid")
         if not 1 <= int(activation_timeout) <= 3600:
             raise RequestRejected("settings_invalid")
+    if "COMPUTEMCP_PREPARED_SANDBOX" in result:
+        if result["COMPUTEMCP_PREPARED_SANDBOX"] not in ("0", "1"):
+            raise RequestRejected("settings_invalid")
     if "COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS" in result:
         wait_value = result["COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS"]
         if not isinstance(wait_value, str) or not re.match(
@@ -7215,6 +7219,9 @@ def _validate_managed_settings(
         if not re.match(r"^[0-9]{1,5}$", activation_timeout):
             raise RequestRejected("invalid_settings")
         if not 1 <= int(activation_timeout) <= 3600:
+            raise RequestRejected("invalid_settings")
+    if "COMPUTEMCP_PREPARED_SANDBOX" in result:
+        if result["COMPUTEMCP_PREPARED_SANDBOX"] not in ("0", "1"):
             raise RequestRejected("invalid_settings")
     if "COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS" in result:
         wait_value = result["COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS"]
@@ -8556,6 +8563,31 @@ def _defer_apptainer_writable_prepare(settings, data_mounts=None):
     )
 
 
+_PREPARED_SANDBOX_PREPARE_EXIT_CODES = {
+    75: "sandbox_busy",
+    1: "prepared_sandbox_failed",
+    2: "invalid_settings",
+}
+
+
+def _prepare_failure_code(settings, outcome):
+    """Stable prepare failure code; prepared readers map sandbox exit codes.
+
+    Writers (and every job without ``COMPUTEMCP_PREPARED_SANDBOX=1``) keep
+    the historical ``prepare_failed`` code so absent-flag behaviour is
+    unchanged.  Reader login-side verification maps exit 75 (marker/lock
+    busy), exit 1 (overlay probe or missing prepared sandbox) and exit 2
+    (invalid argument or settings).
+    """
+    if settings.get("COMPUTEMCP_PREPARED_SANDBOX") != "1":
+        return "prepare_failed"
+    if outcome.status != "ok":
+        return "prepare_failed"
+    return _PREPARED_SANDBOX_PREPARE_EXIT_CODES.get(
+        outcome.returncode, "prepare_failed"
+    )
+
+
 def _provision_environment(
     settings,
     *,
@@ -9001,7 +9033,7 @@ def _handle_submit(obj, fields):
             record["status"] = outcome.status
         return make_result(
             "rejected",
-            "prepare_failed",
+            _prepare_failure_code(settings, outcome),
             records=[record],
             observed_at=utc_now(),
             parser_version="computemcp-provision-prepare-v1",

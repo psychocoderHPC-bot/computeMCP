@@ -116,6 +116,11 @@ PLACEMENT_OVERRIDES_CAPABILITY = "placement_overrides_v1"
 #: Additive manifest/helper capability flag for TEST_ONLY placement and srun
 #: verification parity with submit.
 TEST_ONLY_PLACEMENT_VERIFY_CAPABILITY = "test_only_placement_verify_v1"
+#: Additive manifest/helper capability flag for read-only reuse of the
+#: prepared Apptainer fakeroot writable sandbox with a per-job tmpfs overlay.
+PREPARED_SANDBOX_CAPABILITY = "prepared_sandbox_v1"
+#: Per-job settings key selecting the read-only prepared-sandbox reader path.
+PREPARED_SANDBOX_SETTINGS_KEY = "COMPUTEMCP_PREPARED_SANDBOX"
 ARTIFACT_MOUNT_RE = re.compile(r"^(workspace|data_[A-Za-z0-9_-]{16,64})$")
 _ARTIFACT_PATH_MAX_BYTES = 1024
 _ARTIFACT_PATH_COMPONENT_MAX_BYTES = 255
@@ -238,6 +243,7 @@ FEATURE_SETTINGS_KEYS = frozenset(
         "COMPUTEMCP_DEPLOYMENT_GENERATION",
         "COMPUTEMCP_DATA_ACTIVATION_TIMEOUT",
         "COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS",
+        "COMPUTEMCP_PREPARED_SANDBOX",
     }
 )
 MANAGED_SETTINGS_ALLOWED_KEYS = (
@@ -1513,6 +1519,7 @@ class BundleManifest:
     data_source_create_v1: bool = False
     placement_overrides_v1: bool = False
     test_only_placement_verify_v1: bool = False
+    prepared_sandbox_v1: bool = False
     parser_versions: Mapping[str, str] = field(default_factory=dict)
 
 
@@ -1755,6 +1762,9 @@ def _parse_manifest_mapping(
     test_only_placement_verify_v1 = _optional_deployed_bool(
         TEST_ONLY_PLACEMENT_VERIFY_CAPABILITY
     )
+    prepared_sandbox_v1 = _optional_deployed_bool(
+        PREPARED_SANDBOX_CAPABILITY
+    )
     if "parser_versions" not in raw:
         raise BundleError(
             f"bundle {source!r} manifest is missing 'parser_versions'"
@@ -1801,6 +1811,7 @@ def _parse_manifest_mapping(
         DATA_SOURCE_CREATE_CAPABILITY,
         PLACEMENT_OVERRIDES_CAPABILITY,
         TEST_ONLY_PLACEMENT_VERIFY_CAPABILITY,
+        PREPARED_SANDBOX_CAPABILITY,
         "parser_versions",
     }
     unknown_manifest_keys = sorted(set(raw) - known_manifest_keys)
@@ -1834,6 +1845,7 @@ def _parse_manifest_mapping(
         data_source_create_v1=data_source_create_v1,
         placement_overrides_v1=placement_overrides_v1,
         test_only_placement_verify_v1=test_only_placement_verify_v1,
+        prepared_sandbox_v1=prepared_sandbox_v1,
         parser_versions=parser_versions,
     )
 
@@ -3446,6 +3458,9 @@ def _validate_managed_binding_fields(
             raise _RequestRejected("invalid_settings")
         if wait_seconds < 0 or wait_seconds > 86400:
             raise _RequestRejected("invalid_settings")
+    prepared_sandbox = parsed.get(PREPARED_SANDBOX_SETTINGS_KEY)
+    if prepared_sandbox is not None and prepared_sandbox not in ("0", "1"):
+        raise _RequestRejected("invalid_settings")
     _validate_v2_settings_dict(parsed)
     return parsed, path
 

@@ -1974,6 +1974,11 @@ class PlanInput:
     # the data-access service (mounts, effective mode, audience, digest).
     data_handles: object = None
     data_plan: object = None
+    # Additive per-job reader flag: reuse the prepared Apptainer fakeroot
+    # writable sandbox read-only with a per-job tmpfs overlay instead of
+    # starting it writable under the sandbox lock.  Absent/false keeps every
+    # existing plan and digest unchanged.
+    prepared_sandbox: bool = False
 
 
 @dataclass(frozen=True)
@@ -2103,6 +2108,9 @@ class EffectivePlan:
     placement_overrides: Mapping[str, str] = field(
         default_factory=_empty_map, repr=False, compare=False
     )
+    # Additive per-job reader flag.  False for every ordinary writer plan so
+    # existing plan/intent digests do not rotate.
+    prepared_sandbox: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -3521,6 +3529,8 @@ def _intent_digest_for(
     data_handles = tuple(getattr(request, "data_handles", ()) or ())
     if data_handles:
         payload["data_handles"] = list(data_handles)
+    if request.prepared_sandbox:
+        payload["prepared_sandbox"] = True
     if include_environment:
         payload["environment"] = _selector_for(request.environment)
     if preset_alias is not None:
@@ -3571,6 +3581,7 @@ def _plan_digest_for(
     workspace_dir: str | None = None,
     data_handles: tuple[str, ...] = (),
     data_plan_digest: str | None = None,
+    prepared_sandbox: bool = False,
 ) -> str:
     payload = {
         "intent_digest": intent_digest,
@@ -3642,6 +3653,8 @@ def _plan_digest_for(
             "handles": list(data_handles),
             "plan_digest": data_plan_digest,
         }
+    if prepared_sandbox:
+        payload["prepared_sandbox"] = True
     return _digest(payload)
 
 
@@ -4262,6 +4275,9 @@ def _resolve_home_base(
 def _validate_run_features(request: PlanInput) -> dict[str, object]:
     """Validate and normalize additive headless/workspace request fields."""
     raw_mode = request.run_mode
+    raw_prepared_sandbox = request.prepared_sandbox
+    if not isinstance(raw_prepared_sandbox, bool):
+        raise _invalid_request("prepared_sandbox must be a boolean")
     if request.kind == "shared" and (
         raw_mode is not None
         or request.run_command is not None
@@ -4273,6 +4289,10 @@ def _validate_run_features(request: PlanInput) -> dict[str, object]:
         raise _invalid_request(
             "run_mode, command, env, cwd and workspace are only permitted "
             "for private jobs"
+        )
+    if raw_prepared_sandbox and request.kind == "shared":
+        raise _invalid_request(
+            "prepared_sandbox is only permitted for private jobs"
         )
     if raw_mode is None or raw_mode == "interactive":
         run_mode = None
@@ -4405,6 +4425,7 @@ def _validate_run_features(request: PlanInput) -> dict[str, object]:
         "run_cwd": run_cwd,
         "workspace_scope": scope,
         "workspace_mode": mode,
+        "prepared_sandbox": raw_prepared_sandbox,
     }
 
 
@@ -5108,6 +5129,7 @@ def writable_concurrency_for(
     kind: str = "private",
     runtime: str | None = None,
     root_mode: str | None = None,
+    prepared_sandbox: bool = False,
 ) -> int | None:
     """Effective persistent-writable-sandbox concurrency for one selection.
 
@@ -5116,8 +5138,13 @@ def writable_concurrency_for(
     shared sandbox); clean root mode and non-Apptainer runtimes have no
     persistent writable sandbox and return ``None`` (unlimited for this
     capacity).  ``kind`` is accepted so callers can query both private and
-    shared sandboxes; both report one writer slot per sandbox key.
+    shared sandboxes; both report one writer slot per sandbox key.  A
+    ``prepared_sandbox`` reader never acquires a writer slot: it reads the
+    prepared sandbox read-only behind a per-job tmpfs overlay and reports
+    ``None`` (concurrent readers, ``queue_behavior: parallel``).
     """
+    if prepared_sandbox:
+        return None
     del kind
     resolved_runtime, resolved_root = _effective_runtime_and_root_mode(
         snapshot, target, queue, environment
@@ -5134,6 +5161,9 @@ def writable_concurrency_for(
 def writable_concurrency_for_plan(
     snapshot: "PolicySnapshot | None", plan: object
 ) -> int | None:
+    prepared_sandbox = bool(getattr(plan, "prepared_sandbox", False))
+    if prepared_sandbox:
+        return None
     return writable_concurrency_for(
         snapshot,
         getattr(plan, "target", ""),
@@ -6975,6 +7005,9 @@ def resolve_effective_plan(
 
     data_selection = _normalize_data_selection(effective_request)
     normalized = {**normalized, **data_selection}
+    prepared_sandbox_value = bool(
+        normalized.get("prepared_sandbox", effective_request.prepared_sandbox)
+    )
     effective_request = replace(
         effective_request,
         run_mode=normalized.get("run_mode"),
@@ -6985,6 +7018,7 @@ def resolve_effective_plan(
         workspace_mode=normalized.get("workspace_mode"),
         data_handles=data_selection["data_handles"],
         data_plan=None,
+        prepared_sandbox=prepared_sandbox_value,
     )
 
     # Authorize the resolved physical target before any resolution/default.
@@ -7124,6 +7158,10 @@ def resolve_effective_plan(
         if target_config.container is not None
         else None
     )
+    if prepared_sandbox_value and (
+        runtime != "apptainer" or (root_mode_value or "fakeroot") != "fakeroot"
+    ):
+        raise PlanInvalid("prepared_sandbox requires Apptainer fakeroot root mode")
     bundle_revision = _bundle_revision(target_config)
     plan_digest = _plan_digest_for(
         intent_digest=intent_digest,
@@ -7163,6 +7201,7 @@ def resolve_effective_plan(
         workspace_dir=workspace_dir_value,
         data_handles=tuple(normalized.get("data_handles", ()) or ()),
         data_plan_digest=normalized.get("data_plan_digest"),
+        prepared_sandbox=prepared_sandbox_value,
     )
     effective = EffectivePlan(
         principal=request.principal,
@@ -7227,6 +7266,7 @@ def resolve_effective_plan(
                 for key, value in dict(placement_overrides_value).items()
             }
         ),
+        prepared_sandbox=prepared_sandbox_value,
     )
     render_mode: RenderMode = "test_only" if mode == "test" else "submit"
     rendered = _render_plan_impl(effective, render_mode)
@@ -7902,6 +7942,7 @@ def _validated_plan_render_inputs(
         workspace_dir=plan.workspace_dir,
         data_handles=tuple(plan.data_handles or ()),
         data_plan_digest=plan.data_plan_digest,
+        prepared_sandbox=bool(plan.prepared_sandbox),
     )
     if expected_digest != plan.plan_digest:
         raise PlanInvalid("effective plan digest does not match the plan fields")

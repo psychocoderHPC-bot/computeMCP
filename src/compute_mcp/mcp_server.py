@@ -1571,6 +1571,7 @@ def build_server(client: GatewayClient) -> MCPServer:
         environment: str | None = None,
         walltime: str | None = None,
         run_mode: str | None = None,
+        prepared_sandbox: bool | None = None,
         command: str | list[str] | None = None,
         env: dict[str, str] | None = None,
         cwd: str | None = None,
@@ -1619,6 +1620,10 @@ def build_server(client: GatewayClient) -> MCPServer:
         `command` (a shell string or argv list) with optional `env` and `cwd`
         inside the configured container, without sshd, relay or a ready
         endpoint; `computeMCP_job_wait` returns when it reaches terminal.
+        `prepared_sandbox=True` starts a private Apptainer fakeroot job as a
+        read-only reader of the prepared writable sandbox with a disposable
+        per-job tmpfs root overlay; shared jobs and non-Apptainer or clean
+        root mode reject it.
         `workspace` mounts the target-scoped workspace at
         `/computemcp/workspace` for private interactive and headless jobs:
         `{"scope":"private"|"shared","mode":"ro"|"rw"}`. Shared scope requires
@@ -1697,6 +1702,7 @@ def build_server(client: GatewayClient) -> MCPServer:
                         "walltime": request.walltime,
                         "request_id": request.request_id,
                         "run_mode": request.run_mode,
+                        "prepared_sandbox": request.prepared_sandbox,
                         "command": request.command,
                         "env": request.env,
                         "cwd": request.cwd,
@@ -1754,6 +1760,7 @@ def build_server(client: GatewayClient) -> MCPServer:
         root_mode: str | None = None,
         clean_home: str | None = None,
         run_mode: str | None = None,
+        prepared_sandbox: bool | None = None,
         command: str | list[str] | None = None,
         env: dict[str, str] | None = None,
         cwd: str | None = None,
@@ -1773,7 +1780,10 @@ def build_server(client: GatewayClient) -> MCPServer:
         `kind` must be
         `private` or `shared`. Optional `run_mode`, `command`, `env`, `cwd`
         and `workspace` preview the headless/workspace request validation and
-        sanitized mount metadata. Optional `data_handles` selects approved
+        sanitized mount metadata. Optional `prepared_sandbox=True` previews
+        the read-only prepared-sandbox reader plan and reports
+        `writable_concurrency: null` with `queue_behavior: "parallel"`.
+        Optional `data_handles` selects approved
         data resource handles (`data_...`) for private, headless or shared
         preview; omitted, null or `[]` selects no data mounts, valid handles
         are normalized to sorted order, and at most 32 unique handles are
@@ -1848,6 +1858,7 @@ def build_server(client: GatewayClient) -> MCPServer:
                         "walltime": request.walltime,
                         "kind": kind,
                         "run_mode": request.run_mode,
+                        "prepared_sandbox": request.prepared_sandbox,
                         "command": request.command,
                         "env": request.env,
                         "cwd": request.cwd,

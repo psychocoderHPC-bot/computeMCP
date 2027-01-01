@@ -284,14 +284,28 @@ drives the public HTTP API and asserts:
   the clean container, and runs a two-rank `mpirun` smoke test there. Host
   module trees are not auto-bound; only module-derived environment plus
   binaries/libraries present in the image, workspace or data mounts are used;
-- Apptainer fakeroot writable-sandbox lock serialization: one lock-holding
-  headless job plus two concurrently submitted same-client headless jobs all
-  return exit code 0 without exiting 75, log wait/acquire evidence, and record
-  non-overlapping start/end events in the shared workspace;
+- Apptainer fakeroot writable-sandbox lock serialization on one node: one
+  lock-holding headless job plus two concurrently submitted same-client
+  headless jobs all return exit code 0 without exiting 75, log wait/acquire
+  evidence, and record non-overlapping start/end events in the shared
+  workspace. The live stack runs one host; node-local `flock` behavior needs a
+  multi-node site check (same-key writers on different nodes are not excluded
+  on a filesystem where `flock` does not coordinate nodes);
+- prepared-sandbox reader reuse: after a writer prepare job installs into the
+  persistent writable sandbox, two concurrent `prepared_sandbox: true` readers
+  overlap, write rootfs probe files that are discarded and invisible to each
+  other and to the host sandbox, keep the sandbox tree unchanged, log no lock
+  wait/acquire and no exit 75, fail a 128 MiB rootfs write with ENOSPC (not
+  EROFS), remove their markers, and report `writable_concurrency: null`,
+  `queue_behavior: parallel` with `active_writers == 0`. Gateway admission
+  refuses reader/writer conflicts in both directions with 409 `sandbox_busy`,
+  and host-created `<sandbox>.writer`/`<sandbox>.readers/<job_id>` markers
+  block the opposite role with exit 75;
 - preview and usage writer reporting across runtimes: Apptainer fakeroot
   reports `writable_concurrency = 1` and `queue_behavior = serialized`,
-  Docker/Podman and Apptainer clean root mode report `null`/`parallel`, and
-  active/queued writer counts become non-zero while a lock-holding job runs;
+  Docker/Podman, Apptainer clean root mode and `prepared_sandbox` readers
+  report `null`/`parallel`, and active/queued writer counts become non-zero
+  while a lock-holding job runs;
 - structured `slurm_audit` log records (allowing global target-null
   pre-resolution denial records and target-bound records for both `live` and
   `direct`) and absence of bearer tokens in logs;
@@ -348,8 +362,9 @@ root-mode coverage where the provisioned environment supports it):
 | Restart | Restart the real gateway with approved grants and queued/running jobs; discover the same handles, preserve the same frozen selection with no duplicate `sbatch`; reattach the existing container without adding mounts. |
 | CLI/MCP parity | Invoke actual `computeMCP-gatewayctl` repeatable `--data-handle` flags and MCP stdio tools; compare preview/start metadata and observed filesystem behavior; exercise both private/shared start kinds, both dry-run paths and preset-alias private start. |
 | Apptainer sandbox quarantine | Apptainer only: write non-empty residue into the persistent writable fakeroot sandbox destination with a no-data headless job, then run an approved rw data job at that path; assert success, rw mountinfo, host sentinel and initial data, `q-*` quarantine directory under the sandbox parent with 0600 `manifest.json` and preserved payload content/inode/mode/mtime, structured `destination_quarantined` warning in logs, and cleanup. |
-| Writable-sandbox lock serialization | Apptainer fakeroot only: one lock-holding headless job plus two concurrently submitted same-client headless jobs all finish with exit code 0 (no exit 75), at least one log records waiting and acquiring the writable-sandbox lock, and shared-workspace start/end events are non-overlapping. |
-| Writer counts and preview/usage | All runtimes: private/shared previews and status/preview usage report `writable_concurrency = 1` and `queue_behavior = serialized` for Apptainer fakeroot and `null`/`parallel` for Docker, Podman and Apptainer clean root mode; while an Apptainer job holds the lock, `active_writers >= 1` and `queued_writers >= 1` are reported for target and cpu queue. |
+| Writable-sandbox lock serialization | Apptainer fakeroot only, single host: one lock-holding headless job plus two concurrently submitted same-client headless jobs finish with exit code 0 (no exit 75), at least one log records waiting and acquiring the writable-sandbox lock, and shared-workspace start/end events are non-overlapping. Node-local `flock` behavior across compute nodes needs a multi-node site check. |
+| Prepared-sandbox readers | Apptainer fakeroot only: a writer prepare job installs into the persistent writable sandbox, two concurrent `prepared_sandbox: true` readers overlap with discarded per-job rootfs writes, unchanged sandbox tree, no lock wait and no exit 75, ENOSPC (not EROFS) for a 128 MiB rootfs write, `writable_concurrency = null`/`queue_behavior = parallel` with `active_writers == 0`, 409 `sandbox_busy` in both admission directions, and marker refusals with exit 75 plus cleanup. |
+| Writer counts and preview/usage | All runtimes: private/shared previews and status/preview usage report `writable_concurrency = 1` and `queue_behavior = serialized` for Apptainer fakeroot and `null`/`parallel` for Docker, Podman, Apptainer clean root mode and `prepared_sandbox` readers; while an Apptainer job holds the lock, `active_writers >= 1` and `queued_writers >= 1` are reported for target and cpu queue, while readers are excluded from writer counts. |
 
 Approval-time creation of one missing source directory (`DATA_CREATE_SOURCE`,
 `data_source_create_v1`) is covered by the offline helper and gateway HTTP

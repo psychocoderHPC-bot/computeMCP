@@ -762,12 +762,20 @@ for running jobs, and capability `build_manifest_v2` gates new builds. The
 shipped bundle enforces manifest/clean-SIF verification, protected templates,
 per-client writable copies and lifetime write locks, including the
 writable-sandbox lock acquired by login prepare and configure before generation,
-build, configure and home writes, bounded managed wait/queue serialization
-(deferred login writable/home configure for every Apptainer fakeroot job,
-timeout exit 75) and a detached lock holder that retains the descriptor for
-direct container starts until stop/exit; clean root mode stays parallel and
-additive `writable_concurrency`/active/queued writer fields report effective
-fakeroot capacity without changing max_jobs, protected fakeroot host
+build, configure and home writes, bounded managed wait/queue serialization on
+one compute node (deferred login writable/home configure for every Apptainer
+fakeroot job, timeout exit 75) and a detached lock holder that retains the
+descriptor for direct container starts until stop/exit; the writable-sandbox
+lock is an OS `flock` on `<WRITABLE_SANDBOX>.lock` whose exclusion holds per
+compute node and does not exclude same-key writers on different nodes where
+`flock` does not coordinate nodes (measured on rosi GPFS); clean root mode
+stays parallel, and private Apptainer fakeroot jobs with `prepared_sandbox:
+true` run lock-free read-only off the prepared persistent writable sandbox
+with a per-job tmpfs overlay (`--writable-tmpfs`, no `--writable`, overlay
+probe fail-closed), guarded by gateway admission (`sandbox_busy` 409) plus the
+`<sandbox>.writer` and `<sandbox>.readers/<job_id>` markers (exit 75); additive
+`writable_concurrency`/active/queued writer fields report effective fakeroot
+capacity without changing max_jobs and read `null`/`parallel` for readers, protected fakeroot host
 identity outside writable layers (bound read-only at `/computemcp-identity`,
 fail-closed if unsafe), login/compute hook separation with explicit module
 initialization preflight and once-per-process attach/shell application,

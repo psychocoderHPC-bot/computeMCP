@@ -3,16 +3,9 @@
 #
 # SPDX-License-Identifier: ISC
 #
-# computeMCP Slurm batch job.
-#
-# Runs inside the allocation on the compute node.  It starts the container via
-# computemcp-container.sh (on the first node) and then keeps the allocation
-# alive.  The container configuration comes from the per-job settings file whose
-# path the provisioning helper passes as the first positional argument (with
-# COMPUTEMCP_SRUN_SETTINGS_FILE as an environment fallback).  The settings file
-# also carries COMPUTEMCP_SRUN_ARGS for the relay's ``--connect`` job steps; the
-# relay reads them via COMPUTEMCP_CPU_BIND from the environment the login node
-# exported, so this batch script does not parse them.
+# computeMCP Slurm batch job: starts the container on the compute node via
+# computemcp-container.sh and keeps the allocation alive.  Settings come from
+# the per-job settings file passed as the first positional argument.
 set -euo pipefail
 umask 077
 
@@ -100,6 +93,7 @@ PYRESULT
     HEADLESS_CHILD_PID=""
     HEADLESS_SIGNAL_RC=""
     HEADLESS_STARTED=0
+    HEADLESS_STOP_FAILED=0
     headless_signal() {
         local SIGNAL_NUM="$1"
         trap '' TERM INT
@@ -174,26 +168,18 @@ mkdir -p "$STATE"
 exec 8>"$STATE/job-run.lock"
 flock -n 8 || { echo 'Another job is already using this state directory.' >&2; exit 1; }
 
-# Fence per-attempt runtime publication to THIS allocation attempt.  Slurm
-# requeue/preemption re-runs this batch script on the same per-job state
-# directory; a ready node or container port/endpoint left by the previous
-# (dead) attempt must never make observe/attach report the old node or dial
-# the old port after the new attempt starts.  Run this before the compute
-# provision hook so no stale publication survives while the hook runs.
+# Fence runtime publication to this attempt (Slurm requeue/preemption reuses
+# the per-job state directory); run before the compute provision hook.
 rm -f "$STATE/ready" "$STATE/container.port" "$STATE/container.endpoint"
 for _STALE_FILE in "$STATE"/ready.* "$STATE"/container.port.tmp.* \
-    "$STATE"/container.endpoint.tmp.*; do
+    "$STATE"/container.endpoint.tmp.* "$STATE"/.terminal.json.tmp-*; do
     [ -e "$_STALE_FILE" ] || continue
     rm -f -- "$_STALE_FILE"
 done
 unset _STALE_FILE
 
-# Apply the provision hook again on the compute node: a login-node ``module
-# load`` / ``source`` does not propagate into the allocation.  For canonical
-# queue-local environments the compute hook is the separate, independently
-# resolved COMPUTEMCP_COMPUTE_PROVISION_ENV; legacy targets keep the original
-# COMPUTEMCP_PROVISION_ENV behavior.  Absent/empty is a strict no-op;
-# set -euo pipefail aborts on any failing line.
+# Re-apply the compute provision hook; a login-node module load does not
+# propagate into the allocation.  Empty is a strict no-op.
 if [ -n "${COMPUTEMCP_DEPLOYMENT_ID:-}" ]; then
     COMPUTE_HOOK="${COMPUTEMCP_COMPUTE_PROVISION_ENV:-}"
 else
@@ -217,24 +203,98 @@ fi
 READY="$STATE/ready"
 STARTED=0
 HEADLESS_STARTED=0
+# Write $COMPUTEMCP_STATE_DIR/terminal.json atomically (0600, no symlink).
+write_terminal_evidence() {
+    [ "${COMPUTEMCP_JOB_ID:-default}" != default ] || return 0
+    [ "${COMPUTEMCP_CONTAINER_RUNTIME:-apptainer}" = apptainer ] || return 0
+    [ "${COMPUTEMCP_ROOT_MODE:-fakeroot}" != clean ] || return 0
+    [ -n "${STATE:-}" ] || return 0
+    python3 - "$STATE" "$COMPUTEMCP_JOB_ID" "computemcp-job:cleanup" <<'PYTERMINAL'
+import json, os, stat, sys, time
+state, job, source = sys.argv[1:4]
+try:
+    st = os.lstat(state)
+except OSError:
+    raise SystemExit(0)
+if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+    raise SystemExit(1)
+target = os.path.join(state, "terminal.json")
+try:
+    tst = os.lstat(target)
+except FileNotFoundError:
+    pass
+except OSError:
+    raise SystemExit(1)
+else:
+    if stat.S_ISLNK(tst.st_mode) or not stat.S_ISREG(tst.st_mode):
+        raise SystemExit(1)
+data = (json.dumps({"job_id": job, "terminal": True, "state": "terminal",
+    "source": source, "written_at": int(time.time())},
+    sort_keys=True, separators=(",", ":")) + "\n").encode()
+tmp = "%s/.terminal.json.tmp-%d" % (state, os.getpid())
+try:
+    os.unlink(tmp)
+except OSError:
+    pass
+fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+try:
+    try:
+        os.fchmod(fd, 0o600)
+        written = 0
+        while written < len(data):
+            n = os.write(fd, data[written:])
+            if n <= 0:
+                raise OSError("short write")
+            written += n
+        if written != len(data):
+            raise OSError("short write")
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, target)
+finally:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+try:
+    dfd = os.open(state, os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+except OSError:
+    pass
+PYTERMINAL
+}
 cleanup() {
-    rm -f "$READY" "$STATE/ready".* "$STATE/container.port" \
-        "$STATE/container.endpoint" 2>/dev/null || true
+    local STOP_RC=0
+    rm -f "$READY" "$STATE/ready".* 2>/dev/null || true
+    if [ "$STARTED" = 1 ]; then
+        bash "$CONTAINER_SCRIPT" stop || STOP_RC=$?
+    elif [ "${HEADLESS_STARTED:-0}" = 1 ]; then
+        bash "$CONTAINER_SCRIPT" stop >/dev/null 2>&1 || STOP_RC=$?
+        if [ "${COMPUTEMCP_CONTAINER_RUNTIME:-apptainer}" != apptainer ]; then
+            rm -f "$STATE/headless.cid" 2>/dev/null || true
+        fi
+    fi
     if [ -n "${HEADLESS_HEARTBEAT_PID:-}" ]; then
         kill "$HEADLESS_HEARTBEAT_PID" 2>/dev/null || true
         wait "$HEADLESS_HEARTBEAT_PID" 2>/dev/null || true
         HEADLESS_HEARTBEAT_PID=""
     fi
-    if [ "$STARTED" = 1 ]; then
-        bash "$CONTAINER_SCRIPT" stop || true
-    elif [ "${HEADLESS_STARTED:-0}" = 1 ]; then
-        bash "$CONTAINER_SCRIPT" stop >/dev/null 2>&1 || true
-        if [ "${COMPUTEMCP_CONTAINER_RUNTIME:-apptainer}" != apptainer ]; then
-            rm -f "$STATE/headless.cid" 2>/dev/null || true
+    if [ "$STOP_RC" = 0 ] && [ "${HEADLESS_STOP_FAILED:-0}" != 1 ]; then
+        write_terminal_evidence || true
+        if [ "${COMPUTEMCP_SANDBOX_MARKER_HELD:-0}" = 1 ]; then
+            if [ "${COMPUTEMCP_PREPARED_SANDBOX:-0}" = 1 ]; then
+                bash "$CONTAINER_SCRIPT" sandbox-marker reader-release >/dev/null 2>&1 || true
+            else
+                bash "$CONTAINER_SCRIPT" sandbox-marker writer-release >/dev/null 2>&1 || true
+            fi
         fi
+        rm -f "$STATE/container.port" "$STATE/container.endpoint" \
+            "$STATE/container.port.tmp".* "$STATE/container.endpoint.tmp".* 2>/dev/null || true
     fi
-    rm -f "$STATE/container.port" "$STATE/container.endpoint" \
-        "$STATE/container.port.tmp".* "$STATE/container.endpoint.tmp".*
 }
 cleanup_and_result() {
     local RC=$?
@@ -274,9 +334,8 @@ else
     unset COMPUTEMCP_DATA_PLAN_FILE
 fi
 
-# Apptainer fakeroot writers serialize on the selected writable sandbox;
-# clean modes and Docker/Podman have no persistent sandbox and need no lock.
-if [ -n "${COMPUTEMCP_DEPLOYMENT_ID:-}" ] && [ "${COMPUTEMCP_ROOT_MODE:-fakeroot}" != clean ] && [ "${COMPUTEMCP_CONTAINER_RUNTIME:-apptainer}" = apptainer ]; then
+# Apptainer fakeroot writers serialize on the selected writable sandbox.
+if [ -n "${COMPUTEMCP_DEPLOYMENT_ID:-}" ] && [ "${COMPUTEMCP_ROOT_MODE:-fakeroot}" != clean ] && [ "${COMPUTEMCP_CONTAINER_RUNTIME:-apptainer}" = apptainer ] && [ "${COMPUTEMCP_PREPARED_SANDBOX:-0}" != 1 ]; then
     WRITABLE_SANDBOX="${COMPUTEMCP_WRITABLE_SANDBOX_DIR:?COMPUTEMCP_WRITABLE_SANDBOX_DIR is required}"
     WRITABLE_LOCK="${WRITABLE_SANDBOX}.lock"
     python3 - "$WRITABLE_LOCK" <<'PYLOCK'
@@ -370,13 +429,18 @@ PYLOCKWAIT
         NOW="$(current_ms)"
         printf 'Acquired writable sandbox lock for %s after %d.%03ds.\n' "$WRITABLE_SANDBOX" "$(((NOW-WAIT_START)/1000))" "$(((NOW-WAIT_START)%1000))" >&2
     fi
+    bash "$CONTAINER_SCRIPT" sandbox-marker writer-acquire >/dev/null
+    export COMPUTEMCP_SANDBOX_MARKER_HELD=1
     export COMPUTEMCP_WRITABLE_LOCK_HELD=1
 fi
+# Prepared-sandbox readers take a shared-storage reader marker, no flock.
+if [ -n "${COMPUTEMCP_DEPLOYMENT_ID:-}" ] && [ "${COMPUTEMCP_ROOT_MODE:-fakeroot}" != clean ] && [ "${COMPUTEMCP_CONTAINER_RUNTIME:-apptainer}" = apptainer ] && [ "${COMPUTEMCP_PREPARED_SANDBOX:-0}" = 1 ]; then
+    WRITABLE_SANDBOX="${COMPUTEMCP_WRITABLE_SANDBOX_DIR:?COMPUTEMCP_WRITABLE_SANDBOX_DIR is required}"
+    bash "$CONTAINER_SCRIPT" sandbox-marker reader-acquire >/dev/null
+    export COMPUTEMCP_SANDBOX_MARKER_HELD=1
+fi
 
-# True when this node already has the runtime artifact a compute-node build
-# would create.  Apptainer tracks its sandbox template directory; Docker
-# and Podman containers never create COMPUTEMCP_SANDBOX_DIR, so ask the runtime
-# for the same derived name container.sh uses.
+# True when the runtime artifact a compute-node build would create exists.
 docker_container_exists() {
     local NAME JOB_ID SYSTEM SUFFIX REMOTE_UID
     JOB_ID="${COMPUTEMCP_JOB_ID:-default}"
@@ -402,16 +466,9 @@ print("-" + hashlib.sha256(sys.argv[1].encode("utf-8")).hexdigest()[:12])' "$COM
 }
 
 COMPUTE_RUNTIME_CONFIGURED=0
-# Compute-node build.  When the gateway configures ``build-location = compute``
-# (an architecture-mismatched partition, e.g. an ARM partition whose login nodes
-# are x86-64), the login node skipped the build and this batch script -- which
-# runs ON the first allocated node -- builds and configures the sandbox here, so
-# the sandbox matches the compute architecture.  build_location = login (the
-# default) is a strict no-op: the existing container is started below.  The
-# settings file already exported COMPUTEMCP_SSH_PUBLIC_KEY (or the provision
-# helper's resolve_ssh_key fallback ran on the login node), so configure installs
-# the key.  The sandbox path falls back the same way as the other scripts.
-if [ "${COMPUTEMCP_RUN_MODE:-}" != headless ] && [ "${COMPUTEMCP_BUILD_LOCATION:-login}" = compute ] && [ "${COMPUTEMCP_ROOT_MODE:-fakeroot}" != clean ]; then
+# build-location = compute builds/configures the sandbox on this first
+# allocated node; login (default) is a no-op here.
+if [ "${COMPUTEMCP_RUN_MODE:-}" != headless ] && [ "${COMPUTEMCP_BUILD_LOCATION:-login}" = compute ] && [ "${COMPUTEMCP_ROOT_MODE:-fakeroot}" != clean ] && [ "${COMPUTEMCP_PREPARED_SANDBOX:-0}" != 1 ]; then
     if [ "${COMPUTEMCP_CONTAINER_RUNTIME:-apptainer}" != apptainer ]; then
         if ! docker_container_exists; then
             echo "Container missing; building and creating it on the compute node (build-location = compute)." >&2
@@ -444,6 +501,7 @@ if [ "${COMPUTEMCP_RUN_MODE:-}" != headless ] \
     && [ "${COMPUTE_RUNTIME_CONFIGURED:-0}" != 1 ] \
     && [ "${COMPUTEMCP_CONTAINER_RUNTIME:-apptainer}" = apptainer ] \
     && [ "${COMPUTEMCP_ROOT_MODE:-fakeroot}" != clean ] \
+    && [ "${COMPUTEMCP_PREPARED_SANDBOX:-0}" != 1 ] \
     && [ -n "${COMPUTEMCP_DEPLOYMENT_ID:-}" ] \
     && [ -n "${COMPUTEMCP_WRITABLE_SANDBOX_DIR:-}" ] \
     && { [ -f "$STATE/writable-deferred" ] || [ -n "${COMPUTEMCP_DATA_PLAN_FILE:-}" ] || [ ! -d "$COMPUTEMCP_WRITABLE_SANDBOX_DIR" ]; }; then
@@ -571,7 +629,7 @@ PYHEARTBEAT
             HEADLESS_CHILD_PID=""
             HEADLESS_STARTED=0
             if [ "${COMPUTEMCP_CONTAINER_RUNTIME:-apptainer}" = apptainer ] && [ "${COMPUTEMCP_ROOT_MODE:-fakeroot}" != clean ]; then
-                bash "$CONTAINER_SCRIPT" stop >/dev/null 2>&1 || true
+                bash "$CONTAINER_SCRIPT" stop >/dev/null 2>&1 || HEADLESS_STOP_FAILED=1
             fi
         fi
         if [ -n "${HEADLESS_HEARTBEAT_PID:-}" ]; then
@@ -588,31 +646,14 @@ PYHEARTBEAT
     exit "$HEADLESS_RC"
 fi
 
-# Start the container DIRECTLY on this batch node.  It must NOT run inside an
-# ``srun`` job step: under fakeroot/root-mapped Apptainer the instance's
-# lifetime is tied to the step, so when the step command exits the scheduler
-# tears down the step cgroup and kills the instance ("no instance found" moments
-# later, even though ``instance start`` reported success).  The batch process
-# keeps the allocation alive, so the instance it starts here survives.  The
-# settings file was already sourced above, so this shell owns the full
-# COMPUTEMCP_* environment regardless of the user's --export policy.  SRUN_ARGS
-# apply only to the relay's internal ``--connect`` steps, not to starting the
-# instance, so they are not passed here.
-# Mark the start as attempted BEFORE invoking container.sh: a post-start
-# failure (banner/endpoint publication) can leave a running Docker container
-# or Apptainer instance behind even though the script exits non-zero.  Cleanup
-# must stop that runtime object instead of leaking it with the allocation.
+# Start the container directly on this batch node (not inside an srun step:
+# the instance lifetime is tied to the step).  Mark the attempt before
+# invoking container.sh so cleanup stops a runtime left by a post-start failure.
 STARTED=1
 bash "$CONTAINER_SCRIPT" start
 
-# The container script picks the actual reachable port at start time and
-# publishes it in the per-job state directory.  Apptainer publishes the node
-# loopback port; Docker publishes the concrete EPHEMERAL HOST port its
-# ``127.0.0.1::<container-port>`` mapping was assigned, because that host port
-# (not the in-container port) is what a process on the compute node can dial.
-# Wait for the banner on THAT port, never on the raw request value: the Slurm
-# default request is 0 (\"pick an ephemeral port\"), which is not a readiness
-# value and must be rejected rather than waited on.
+# Wait for the banner on the published port, never on the raw request value
+# (Slurm default 0 means "pick an ephemeral port").
 ACTUAL_CONTAINER_PORT=""
 if [ -s "$STATE/container.port" ]; then
     ACTUAL_CONTAINER_PORT="$(head -n 1 "$STATE/container.port" || true)"

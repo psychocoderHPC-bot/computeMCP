@@ -266,6 +266,18 @@ case "$ROOT_MODE" in
         ;;
 esac
 CLEAN_IMAGE="${COMPUTEMCP_CLEAN_IMAGE:-}"
+PREPARED_SANDBOX="${COMPUTEMCP_PREPARED_SANDBOX:-0}"
+case "$PREPARED_SANDBOX" in
+    0|1) ;;
+    *)
+        echo "Invalid COMPUTEMCP_PREPARED_SANDBOX: $PREPARED_SANDBOX (expected 0 or 1)." >&2
+        exit 2
+        ;;
+esac
+if [ "$PREPARED_SANDBOX" = 1 ] && { [ "$RUNTIME" != apptainer ] || [ "$ROOT_MODE" != fakeroot ]; }; then
+    echo 'prepared_sandbox requires Apptainer fakeroot root mode, not clean or Docker/Podman.' >&2
+    exit 2
+fi
 
 CONTAINER_PORT="${COMPUTEMCP_CONTAINER_PORT:-}"
 if [ "$HAVE_SLURM" != 1 ] && [ -z "$CONTAINER_PORT" ]; then
@@ -994,6 +1006,9 @@ export COMPUTEMCP_SSH_WAIT_SECONDS="$SSH_WAIT_SECONDS"
 export COMPUTEMCP_SSH_USER="${COMPUTEMCP_SSH_USER:-ubuntu}"
 export COMPUTEMCP_CONTAINER_NAME="$NAME"
 export COMPUTEMCP_ROOT_MODE="$ROOT_MODE"
+if [ "$PREPARED_SANDBOX" = 1 ]; then
+    export COMPUTEMCP_PREPARED_SANDBOX=1
+fi
 export COMPUTEMCP_CLEAN_IMAGE="$CLEAN_IMAGE"
 export COMPUTEMCP_JOB_KIND="$JOB_KIND"
 export COMPUTEMCP_CLIENT_ID="$CLIENT_ID"
@@ -1932,6 +1947,13 @@ ensure_container() {
             return 0
         fi
         [ -n "$IMAGE" ] || { echo 'COMPUTEMCP_IMAGE is required.' >&2; exit 1; }
+        if [ "$PREPARED_SANDBOX" = 1 ]; then
+            # A reader only verifies an already-prepared sandbox; the
+            # prepare-run dispatch collapses to the verify-only path and never
+            # builds or configures on the login or compute node.
+            COMPUTEMCP_SKIP_SSH_KEY=1 bash "$CONTAINER_SCRIPT" prepare-run
+            return 0
+        fi
         if [ "$COMPUTE_BUILD" = 1 ] && container_missing; then
             echo "Runtime artifact missing; it will be prepared on the compute node (build-location = compute)." >&2
             return 0
@@ -1946,6 +1968,11 @@ ensure_container() {
         return 0
     fi
     [ -n "$IMAGE" ] || { echo 'COMPUTEMCP_IMAGE is required.' >&2; exit 1; }
+    if [ "$PREPARED_SANDBOX" = 1 ]; then
+        echo "Verifying the prepared Apptainer sandbox on the login node." >&2
+        bash "$CONTAINER_SCRIPT" configure
+        return 0
+    fi
     if [ "$COMPUTE_BUILD" = 1 ]; then
         if container_missing; then
             echo "Sandbox missing; it will be built on the compute node (build-location = compute)." >&2
@@ -2075,6 +2102,7 @@ PYWAIT
         if [ -n "$WRITABLE_LOCK_WAIT" ]; then
             printf 'export COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS=%q\n' "$WRITABLE_LOCK_WAIT"
         fi
+        [ "$PREPARED_SANDBOX" = 0 ] || printf 'export COMPUTEMCP_PREPARED_SANDBOX=%q\n' "$PREPARED_SANDBOX"
         if [ "$V2_ENV" = 1 ]; then
             printf 'export COMPUTEMCP_QUEUE=%q\n' "$QUEUE"
             printf 'export COMPUTEMCP_ENVIRONMENT=%q\n' "$ENVIRONMENT"

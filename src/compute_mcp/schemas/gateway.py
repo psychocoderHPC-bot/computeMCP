@@ -371,6 +371,7 @@ class TargetSbatchRequest(_ManagedOverridesBase):
     walltime: str | None = None
     request_id: NonEmptyStr | None = None
     run_mode: Literal["interactive", "headless"] | None = None
+    prepared_sandbox: bool | None = None
     command: str | list[str] | None = None
     env: dict[str, str] | None = None
     cwd: str | None = None
@@ -384,6 +385,7 @@ class PreviewRequest(_ManagedOverridesBase):
     walltime: str | None = None
     kind: Literal["private", "shared"] = "private"
     run_mode: Literal["interactive", "headless"] | None = None
+    prepared_sandbox: bool | None = None
     command: str | list[str] | None = None
     env: dict[str, str] | None = None
     cwd: str | None = None
@@ -392,7 +394,18 @@ class PreviewRequest(_ManagedOverridesBase):
     @model_validator(mode="after")
     def _validate_shared_run_fields(self) -> Self:
         if self.kind == "shared":
-            for name in ("run_mode", "command", "env", "cwd", "workspace"):
+            if self.prepared_sandbox:
+                raise ValueError(
+                    "prepared_sandbox is only permitted for private jobs"
+                )
+            for name in (
+                "run_mode",
+                "prepared_sandbox",
+                "command",
+                "env",
+                "cwd",
+                "workspace",
+            ):
                 if name in self.model_fields_set:
                     raise ValueError(
                         "run/workspace fields are not permitted for shared jobs"

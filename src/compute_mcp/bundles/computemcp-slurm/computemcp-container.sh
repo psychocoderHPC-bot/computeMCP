@@ -6,7 +6,7 @@
 #
 # computeMCP container runtime dispatcher.
 #
-# Actions: build | configure | prepare-run | update | start | stop | shell | fingerprint | endpoint | run | data-gate
+# Actions: build | configure | prepare-run | update | start | stop | shell | fingerprint | endpoint | run | data-gate | sandbox-marker
 #
 # The runtime is selected by COMPUTEMCP_CONTAINER_RUNTIME (apptainer|docker|podman).
 # Every path, name and resource comes from the COMPUTEMCP_* environment that
@@ -44,9 +44,9 @@ export PATH
 ACTION="${1:-start}"
 
 case "$ACTION" in
-    build|configure|prepare-run|update|start|stop|shell|fingerprint|endpoint|run|data-gate) ;;
+    build|configure|prepare-run|update|start|stop|shell|fingerprint|endpoint|run|data-gate|sandbox-marker) ;;
     *)
-        echo "Usage: bash $0 [build|configure|prepare-run|update|start|stop|shell|fingerprint|endpoint|run|data-gate]" >&2
+        echo "Usage: bash $0 [build|configure|prepare-run|update|start|stop|shell|fingerprint|endpoint|run|data-gate|sandbox-marker]" >&2
         exit 2
         ;;
 esac
@@ -844,6 +844,21 @@ VERIFY_RECORDS=()
 DATA_VERIFY_SH=""
 RUN_MODE="${COMPUTEMCP_RUN_MODE:-}"
 LOCK_WAIT_SECONDS="${COMPUTEMCP_LOCK_WAIT_SECONDS:-10}"
+# Prepared-sandbox reader: reuse the existing persistent Apptainer fakeroot
+# sandbox read-only with a per-job --writable-tmpfs overlay.  Opt-in per job;
+# absent/0 takes no new start branch and keeps the plan digest unchanged.
+PREPARED_SANDBOX="${COMPUTEMCP_PREPARED_SANDBOX:-0}"
+case "$PREPARED_SANDBOX" in
+    0|1) ;;
+    *)
+        echo "Invalid COMPUTEMCP_PREPARED_SANDBOX: $PREPARED_SANDBOX (expected 0 or 1)." >&2
+        exit 2
+        ;;
+esac
+if [ "$PREPARED_SANDBOX" = 1 ] && { [ "$RUNTIME" != apptainer ] || [ "$ROOT_MODE" != fakeroot ]; }; then
+    echo 'prepared_sandbox requires Apptainer fakeroot root mode, not clean or Docker/Podman.' >&2
+    exit 2
+fi
 
 # Configured limits of a Docker or Podman container: empty is not configured,
 # 0 no limit.  The swap limit is the total of memory and swap.
@@ -6621,6 +6636,50 @@ apptainer_run() {
                 ${RESOLV_BIND[@]+"${RESOLV_BIND[@]}"} \
                 ${GPU_ARGS[@]+"${GPU_ARGS[@]}"} \
                 "$BASE" "${APPTAINER_EXEC_CMD[@]}"
+        elif [ "$PREPARED_SANDBOX" = 1 ]; then
+            if [ "$JOB_ID" = default ]; then
+                echo 'prepared_sandbox requires a managed job identity; direct runs are not supported.' >&2
+                exit 2
+            fi
+            if [ "${COMPUTEMCP_SANDBOX_MARKER_HELD:-0}" != 1 ]; then
+                echo 'prepared_sandbox headless run requires a managed job reader marker.' >&2
+                exit 2
+            fi
+            [ -d "$WRITABLE_SANDBOX" ] && [ ! -L "$WRITABLE_SANDBOX" ] || { echo 'Missing writable sandbox.' >&2; exit 1; }
+            [ -e "$IMAGE_DIR/manifest.json" ] || { echo 'Deployment manifest missing.' >&2; exit 1; }
+            v2_verify_manifest || exit 1
+            check_sandbox_arch "$WRITABLE_SANDBOX"
+            verify_no_writable_host_key "$WRITABLE_SANDBOX" || exit 1
+            check_sandbox_runtime_contract "$WRITABLE_SANDBOX" || exit 1
+            if declare -F load_data_mounts >/dev/null 2>&1; then
+                load_data_mounts
+            fi
+            load_run_spec
+            build_apptainer_user_cmd_env
+            apptainer_headless_pwd_and_cmd "$RUN_CWD"
+            local PROBE_SCRIPT
+            PROBE_SCRIPT="$(v2_assert_prepared_overlay)"
+            APPTAINER_EXEC_CMD=(
+                /bin/sh -c "${PROBE_SCRIPT}"' && exec "$@"'
+                computemcp-overlay-probe
+                "${APPTAINER_EXEC_CMD[@]}"
+            )
+            local RUNTIME_DIR_READER="$STATE/runtime"
+            mkdir -p "$RUNTIME_DIR_READER/run" "$RUNTIME_DIR_READER/tmp"
+            cd /
+            exec 5>&- 6>&- 7>&- 8>&-
+            exec apptainer exec --fakeroot --containall --cleanenv \
+                --no-mount "home,cwd,hostfs,bind-paths" --writable-tmpfs \
+                "${APPTAINER_PWD_ARGS[@]}" \
+                --bind "$HOST_HOME:/root" \
+                --bind "$HOST_HOME:/home/$SSH_USER" \
+                --bind "$RUNTIME_DIR_READER/run:/run" \
+                --bind "$RUNTIME_DIR_READER/tmp:/tmp" \
+                ${WS_BIND[@]+"${WS_BIND[@]}"} \
+                ${DATA_START_BIND[@]+"${DATA_START_BIND[@]}"} \
+                ${RESOLV_BIND[@]+"${RESOLV_BIND[@]}"} \
+                ${GPU_ARGS[@]+"${GPU_ARGS[@]}"} \
+                "$WRITABLE_SANDBOX" "${APPTAINER_EXEC_CMD[@]}"
         else
             [ -d "$SANDBOX" ] && [ ! -L "$SANDBOX" ] || { echo 'Missing sandbox template.' >&2; exit 1; }
             [ -d "$WRITABLE_SANDBOX" ] && [ ! -L "$WRITABLE_SANDBOX" ] || { echo 'Missing writable sandbox.' >&2; exit 1; }
@@ -6847,6 +6906,8 @@ apptainer_start() {
     if [ "$V2_ENV" = 1 ]; then
         if [ "$ROOT_MODE" = clean ]; then
             v2_clean_start
+        elif [ "$PREPARED_SANDBOX" = 1 ]; then
+            v2_prepared_start
         else
             v2_fakeroot_start
         fi
@@ -6992,11 +7053,13 @@ clean_start() {
 }
 
 apptainer_stop() {
-    # Absence is harmless; failure to list or stop must preserve endpoint state.
+    # Absence is harmless; failure to list or stop must preserve endpoint state
+    # and keep the sandbox marker held until the container is stopped and
+    # cleaned up.
     local INSTANCES CLEANUP_ROOT="" CLEANUP_RC=0
     local STOP_HOLD_FILE="$STATE/writable-lock.stop-hold"
     local STOP_HOLD_ACTIVE=0
-    if [ "${ROOT_MODE:-fakeroot}" != clean ]; then
+    if [ "${ROOT_MODE:-fakeroot}" != clean ] && [ "${PREPARED_SANDBOX:-0}" != 1 ]; then
         if [ -n "${WRITABLE_SANDBOX:-}" ]; then
             CLEANUP_ROOT="$WRITABLE_SANDBOX"
         else
@@ -7065,6 +7128,16 @@ PYSTOPHOLD
     fi
     if [ "$STOP_HOLD_ACTIVE" = 1 ]; then
         rm -f -- "$STOP_HOLD_FILE" || true
+    fi
+    if [ "$CLEANUP_RC" = 0 ]; then
+        v2_write_terminal_evidence || true
+        if [ "${PREPARED_SANDBOX:-0}" = 1 ]; then
+            if [ "${COMPUTEMCP_SANDBOX_MARKER_HELD:-0}" != 1 ]; then
+                v2_sandbox_marker reader-release || true
+            fi
+        elif [ "${ROOT_MODE:-fakeroot}" != clean ] && [ "${WRITABLE_SANDBOX:-}" != "" ]; then
+            v2_sandbox_marker writer-release || true
+        fi
     fi
     stop_writable_lock_holder || true
     return "$CLEANUP_RC"
@@ -8721,9 +8794,471 @@ v2_lock_generation() {
     fi
 }
 
+# Shared-storage reader/writer marker backstop next to the writable sandbox.
+# The gateway admission check is authoritative; this marker stops a direct
+# helper or a raced submission on a shared filesystem from crossing a writer
+# and a reader.  writer-acquire creates <sandbox>.writer with O_CREAT|O_EXCL
+# and then scans <sandbox>.readers; reader-acquire creates its own marker and
+# then checks <sandbox>.writer.  If both run concurrently at least one scan
+# observes the other's already-created entry, so both can never proceed.
+# Conflicts fail fast with exit 75.  Stale writer markers are never pruned
+# automatically; a stale reader marker is pruned by a writer only when the
+# owning job's state directory carries a regular non-symlink terminal.json.
+# The jobs directory is derived from this job's per-job COMPUTEMCP_STATE_DIR
+# (<storage>/<system>/state/jobs/<job_id>) when it has the canonical managed
+# layout, with <COMPUTEMCP_STORAGE_ROOT>/<COMPUTEMCP_SYSTEM>/state/jobs as the
+# fallback: <jobs>/<reader_job_id>/terminal.json is the exact path written by
+# the job shell cleanup/stop and mirrored by the gateway JobStore and OBSERVE.
+v2_sandbox_marker() {
+    local SUBCOMMAND="${1:-}"
+    case "$SUBCOMMAND" in
+        writer-acquire|writer-release|reader-acquire|reader-release) ;;
+        *)
+            echo "Usage: bash $0 sandbox-marker [writer-acquire|writer-release|reader-acquire|reader-release]" >&2
+            exit 2
+            ;;
+    esac
+    [ -n "${WRITABLE_SANDBOX:-}" ] || {
+        echo 'COMPUTEMCP_WRITABLE_SANDBOX_DIR is required for sandbox-marker.' >&2
+        exit 2
+    }
+    python3 - "$SUBCOMMAND" "$WRITABLE_SANDBOX" "$JOB_ID" "$STORAGE_ROOT" \
+        "$SYSTEM" "$$" "$STATE" <<'PYMARKER'
+import json
+import os
+import re
+import stat
+import sys
+import time
+
+(
+    subcommand,
+    sandbox,
+    job_id,
+    storage_root,
+    system,
+    owner_pid,
+    state_dir,
+) = sys.argv[1:8]
+host = os.uname().nodename
+JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+PATH_RE = re.compile(r"^/[A-Za-z0-9._/@+=-]*\Z")
+# Gateway-mirrored terminal records can be much larger than the shell marker:
+# scheduler evidence is bounded at 2048 characters, records may carry
+# scheduler id lists, and the mirror is pretty-printed JSON.
+TERMINAL_EVIDENCE_MAX_BYTES = 65536
+BUSY = "Prepared sandbox %s is busy: readers are active or a writer marker is present."
+
+
+def die(message, code=75):
+    sys.stderr.write(message + "\n")
+    raise SystemExit(code)
+
+
+def validate_sandbox_path(path):
+    if (
+        not path
+        or len(path) > 1024
+        or not path.startswith("/")
+        or path.endswith("/")
+        or "//" in path
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in path)
+        or not PATH_RE.fullmatch(path)
+    ):
+        die("invalid writable sandbox marker path")
+    parts = path.split("/")[1:]
+    if any(part in ("", ".", "..") for part in parts):
+        die("invalid writable sandbox marker path")
+
+
+def ensure_parent_dir(path):
+    current = "/"
+    for part in path.split("/")[1:-1]:
+        current = os.path.join(current, part)
+        try:
+            st = os.lstat(current)
+        except FileNotFoundError:
+            try:
+                os.mkdir(current, 0o700)
+            except OSError as exc:
+                die("cannot create writable sandbox parent directory %s: %s" % (current, exc))
+            continue
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            die("refusing unsafe writable sandbox path component: %s" % current)
+    try:
+        os.chmod(current, 0o700)
+    except OSError:
+        pass
+
+
+def validate_sandbox_dir(path):
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        die("cannot inspect writable sandbox %s: %s" % (path, exc))
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        die("invalid writable sandbox path: %s" % path)
+
+
+def marker_content():
+    return "job_id=%s\npid=%s\nhost=%s\nat=%d\n" % (
+        job_id,
+        owner_pid,
+        host,
+        int(time.time()),
+    )
+
+
+def write_marker(path, content):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, content.encode("utf-8"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def read_marker_fields(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 4096:
+            return None
+        raw = os.read(fd, 4097).decode("utf-8", "replace")
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    fields = {}
+    for line in raw.splitlines():
+        if "=" in line:
+            key, value = line.split("=", 1)
+            fields[key] = value
+    return fields
+
+
+def terminal_evidence_valid(path, name):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return False
+    try:
+        st = os.fstat(fd)
+        if (
+            not stat.S_ISREG(st.st_mode)
+            or st.st_size <= 0
+            or st.st_size > TERMINAL_EVIDENCE_MAX_BYTES
+        ):
+            return False
+        raw = os.read(fd, TERMINAL_EVIDENCE_MAX_BYTES + 1)
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+    if not raw or len(raw) > TERMINAL_EVIDENCE_MAX_BYTES:
+        return False
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return False
+    return (
+        isinstance(doc, dict)
+        and doc.get("job_id") == name
+        and (doc.get("terminal") is True or doc.get("state") == "terminal")
+    )
+
+
+def prune_stale_readers(readers_dir):
+    try:
+        st = os.lstat(readers_dir)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        die("refusing unsafe reader marker directory: %s" % readers_dir)
+    try:
+        names = os.listdir(readers_dir)
+    except OSError as exc:
+        die("cannot list reader marker directory %s: %s" % (readers_dir, exc))
+    jobs_dir = None
+    if (
+        isinstance(state_dir, str)
+        and state_dir.startswith("/")
+        and "//" not in state_dir
+        and not state_dir.endswith("/")
+    ):
+        parts = state_dir.split("/")
+        if (
+            len(parts) >= 5
+            and parts[-2] == "jobs"
+            and parts[-3] == "state"
+            and all(parts[1:])
+        ):
+            jobs_dir = "/".join(parts[:-1])
+    if jobs_dir is None:
+        jobs_dir = os.path.join(storage_root, system, "state", "jobs")
+    for name in names:
+        # direct-<pid>-<host> markers have no owning job state directory and
+        # are never auto-pruned; unknown jobs are treated as live.
+        if name.startswith("direct-") or not JOB_ID_RE.fullmatch(name):
+            continue
+        marker = os.path.join(readers_dir, name)
+        try:
+            marker_st = os.lstat(marker)
+        except OSError:
+            continue
+        if stat.S_ISLNK(marker_st.st_mode) or not stat.S_ISREG(marker_st.st_mode):
+            continue
+        job_state = os.path.join(jobs_dir, name)
+        try:
+            state_st = os.lstat(job_state)
+        except OSError:
+            continue
+        if stat.S_ISLNK(state_st.st_mode) or not stat.S_ISDIR(state_st.st_mode):
+            continue
+        if terminal_evidence_valid(os.path.join(job_state, "terminal.json"), name):
+            try:
+                os.unlink(marker)
+            except OSError:
+                pass
+
+
+validate_sandbox_path(sandbox)
+if job_id == "default" and subcommand in ("reader-acquire", "reader-release"):
+    die(
+        "prepared_sandbox requires a managed job identity; "
+        "direct reader markers are not supported.",
+        2,
+    )
+writer_path = sandbox + ".writer"
+readers_dir = sandbox + ".readers"
+
+if subcommand == "writer-acquire":
+    ensure_parent_dir(sandbox)
+    validate_sandbox_dir(sandbox)
+    prune_stale_readers(readers_dir)
+    try:
+        write_marker(writer_path, marker_content())
+    except FileExistsError:
+        die(BUSY % sandbox)
+    except OSError as exc:
+        die("cannot create writer marker %s: %s" % (writer_path, exc))
+    try:
+        readers_exist = os.path.lexists(readers_dir)
+    except OSError:
+        readers_exist = True
+    if readers_exist:
+        try:
+            readers_st = os.lstat(readers_dir)
+        except OSError:
+            readers_st = None
+        active = True
+        if readers_st is not None and stat.S_ISDIR(readers_st.st_mode) and not stat.S_ISLNK(readers_st.st_mode):
+            try:
+                active = bool(os.listdir(readers_dir))
+            except OSError:
+                active = True
+        if active:
+            try:
+                os.unlink(writer_path)
+            except OSError:
+                pass
+            die(BUSY % sandbox)
+    raise SystemExit(0)
+
+if subcommand == "writer-release":
+    try:
+        st = os.lstat(writer_path)
+    except FileNotFoundError:
+        raise SystemExit(0)
+    except OSError:
+        raise SystemExit(0)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise SystemExit(0)
+    fields = read_marker_fields(writer_path)
+    if fields is None:
+        raise SystemExit(0)
+    # Each helper invocation is a separate process, so the recorded pid is
+    # diagnostic; ownership is matched by job id and host.
+    if fields.get("job_id") == job_id and fields.get("host") == host:
+        try:
+            os.unlink(writer_path)
+        except OSError:
+            pass
+    raise SystemExit(0)
+
+if subcommand == "reader-acquire":
+    try:
+        sandbox_st = os.lstat(sandbox)
+    except FileNotFoundError:
+        die("Missing writable sandbox; prepare it with a writer job first.", 1)
+    except OSError as exc:
+        die("cannot inspect writable sandbox %s: %s" % (sandbox, exc), 1)
+    if stat.S_ISLNK(sandbox_st.st_mode) or not stat.S_ISDIR(sandbox_st.st_mode):
+        die("invalid writable sandbox path: %s" % sandbox, 1)
+    try:
+        readers_st = os.lstat(readers_dir)
+    except FileNotFoundError:
+        try:
+            os.mkdir(readers_dir, 0o700)
+        except FileExistsError:
+            pass
+        except OSError as exc:
+            die("cannot create reader marker directory %s: %s" % (readers_dir, exc))
+        try:
+            readers_st = os.lstat(readers_dir)
+        except OSError as exc:
+            die("cannot inspect reader marker directory %s: %s" % (readers_dir, exc))
+    except OSError as exc:
+        die("cannot inspect reader marker directory %s: %s" % (readers_dir, exc))
+    if stat.S_ISLNK(readers_st.st_mode) or not stat.S_ISDIR(readers_st.st_mode):
+        die("refusing unsafe reader marker directory: %s" % readers_dir)
+    try:
+        os.chmod(readers_dir, 0o700)
+    except OSError:
+        pass
+    name = job_id
+    if not name or "/" in name or name in (".", "..") or any(ord(ch) < 0x20 for ch in name):
+        die("invalid reader marker name")
+    marker = os.path.join(readers_dir, name)
+    try:
+        write_marker(marker, marker_content())
+    except FileExistsError:
+        die("Prepared sandbox reader marker %s already exists." % marker)
+    except OSError as exc:
+        die("cannot create reader marker %s: %s" % (marker, exc))
+    if os.path.lexists(writer_path):
+        try:
+            os.unlink(marker)
+        except OSError:
+            pass
+        die("Prepared sandbox %s is being written; refusing a reader." % sandbox)
+    raise SystemExit(0)
+
+# reader-release
+name = job_id
+if name and "/" not in name and name not in (".", ".."):
+    marker = os.path.join(readers_dir, name)
+    try:
+        st = os.lstat(marker)
+    except OSError:
+        st = None
+    if st is not None and stat.S_ISREG(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+        try:
+            os.unlink(marker)
+        except OSError:
+            pass
+try:
+    os.rmdir(readers_dir)
+except OSError:
+    pass
+PYMARKER
+}
+
+# Persist this job's terminal evidence as $COMPUTEMCP_STATE_DIR/terminal.json
+# so stale reader markers can be pruned even when the gateway cannot see the
+# shared storage.  Atomic 0600 temp + rename, refusing symlinks; skipped for
+# the default direct-helper job id.  The file name matches the gateway
+# JobStore mirror and the ops helper OBSERVE writer.
+v2_write_terminal_evidence() {
+    local SOURCE="${1:-computemcp-container:stop}"
+    [ "${JOB_ID:-default}" != default ] || return 0
+    [ "${RUNTIME:-apptainer}" = apptainer ] || return 0
+    [ "${ROOT_MODE:-fakeroot}" != clean ] || return 0
+    [ -n "${STATE:-}" ] || return 0
+    python3 - "$STATE" "$JOB_ID" "$SOURCE" <<'PYTERMINAL'
+import json
+import os
+import stat
+import sys
+import time
+
+state_dir, job_id, source = sys.argv[1:4]
+try:
+    st = os.lstat(state_dir)
+except OSError:
+    raise SystemExit(0)
+if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+    raise SystemExit(1)
+target = os.path.join(state_dir, "terminal.json")
+try:
+    target_st = os.lstat(target)
+except FileNotFoundError:
+    target_st = None
+except OSError as exc:
+    sys.stderr.write("cannot inspect terminal marker: %s\n" % exc)
+    raise SystemExit(1)
+if target_st is not None and (
+    stat.S_ISLNK(target_st.st_mode) or not stat.S_ISREG(target_st.st_mode)
+):
+    sys.stderr.write("refusing non-regular terminal marker: %s\n" % target)
+    raise SystemExit(1)
+document = {
+    "job_id": job_id,
+    "terminal": True,
+    "state": "terminal",
+    "source": source,
+    "written_at": int(time.time()),
+}
+data = (
+    json.dumps(document, sort_keys=True, separators=(",", ":")) + "\n"
+).encode("utf-8")
+tmp = os.path.join(state_dir, ".terminal.json.tmp-%d" % os.getpid())
+try:
+    os.unlink(tmp)
+except OSError:
+    pass
+fd = os.open(
+    tmp,
+    os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+    0o600,
+)
+try:
+    try:
+        os.fchmod(fd, 0o600)
+        written = 0
+        while written < len(data):
+            n = os.write(fd, data[written:])
+            if n <= 0:
+                raise OSError("short write")
+            written += n
+        if written != len(data):
+            raise OSError("short write")
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, target)
+finally:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+try:
+    dfd = os.open(state_dir, os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+except OSError:
+    pass
+PYTERMINAL
+}
+
 v2_lock_writable() {
     if [ "${COMPUTEMCP_WRITABLE_LOCK_HELD:-}" = 1 ]; then
         return 0
+    fi
+    if [ "${COMPUTEMCP_SANDBOX_MARKER_HELD:-0}" != 1 ]; then
+        v2_sandbox_marker writer-acquire
+        COMPUTEMCP_SANDBOX_MARKER_HELD=1
+        export COMPUTEMCP_SANDBOX_MARKER_HELD
+        V2_WRITER_MARKER_ACQUIRED=1
+        trap 'v2_sandbox_marker writer-release || true; unset COMPUTEMCP_SANDBOX_MARKER_HELD' EXIT
     fi
     local PARENT="${WRITABLE_SANDBOX%/*}"
     ensure_safe_dir "$PARENT" 700 || exit 2
@@ -8735,6 +9270,13 @@ v2_lock_writable() {
 }
 
 v2_lock_writable_start() {
+    if [ "${COMPUTEMCP_SANDBOX_MARKER_HELD:-0}" != 1 ]; then
+        v2_sandbox_marker writer-acquire
+        COMPUTEMCP_SANDBOX_MARKER_HELD=1
+        export COMPUTEMCP_SANDBOX_MARKER_HELD
+        V2_WRITER_MARKER_ACQUIRED=1
+        trap 'v2_sandbox_marker writer-release || true; unset COMPUTEMCP_SANDBOX_MARKER_HELD' EXIT
+    fi
     local PARENT="${WRITABLE_SANDBOX%/*}"
     ensure_safe_dir "$PARENT" 700 || exit 2
     exec 6>"$WRITABLE_SANDBOX.lock"
@@ -9316,6 +9858,37 @@ finally:
 PYDEFER
 }
 
+# Verify-only reader prepare (configure/update/prepare-run with
+# COMPUTEMCP_PREPARED_SANDBOX=1).  It never builds, copies, chmods or
+# configures the sandbox; the only host write is the per-client home key
+# installation that every login prepare performs.
+v2_verify_prepared_sandbox() {
+    [ -n "$IMAGE" ] || { echo 'COMPUTEMCP_IMAGE is required.' >&2; exit 1; }
+    [ -d "$WRITABLE_SANDBOX" ] && [ ! -L "$WRITABLE_SANDBOX" ] || {
+        echo "Missing writable sandbox; prepare it with a writer job first." >&2
+        exit 1
+    }
+    [ -e "$IMAGE_DIR/manifest.json" ] || {
+        echo "Deployment manifest missing for $IMAGE_DIR." >&2
+        exit 1
+    }
+    v2_verify_manifest || exit 1
+    check_sandbox_arch "$WRITABLE_SANDBOX"
+    verify_no_writable_host_key "$WRITABLE_SANDBOX" || exit 1
+    check_sandbox_runtime_contract "$WRITABLE_SANDBOX" || exit 1
+    test -x "$WRITABLE_SANDBOX/usr/local/bin/computemcp-$SSH_USER-shell" || {
+        echo "Run configure once before starting this existing sandbox." >&2
+        exit 1
+    }
+    test -s "$WRITABLE_SANDBOX/.singularity.d/startscript" || {
+        echo "Prepared sandbox is not configured (missing startscript); run a writer configure job." >&2
+        exit 1
+    }
+    ensure_safe_dir "$HOST_HOME" 700 || exit 2
+    install_authorized_key || exit 1
+    return 0
+}
+
 v2_fakeroot_prepare() {
     local MODE="$1"
     [ -n "$IMAGE" ] || { echo 'COMPUTEMCP_IMAGE is required.' >&2; exit 1; }
@@ -9461,6 +10034,12 @@ v2_fakeroot_prepare() {
     SANDBOX="$WRITABLE_SANDBOX" apptainer_configure
     chmod 700 "$HOST_HOME"
     rm -f -- "$STATE/writable-deferred" 2>/dev/null || true
+    if [ "${V2_WRITER_MARKER_ACQUIRED:-0}" = 1 ]; then
+        trap - EXIT
+        v2_sandbox_marker writer-release || true
+        unset V2_WRITER_MARKER_ACQUIRED
+        unset COMPUTEMCP_SANDBOX_MARKER_HELD
+    fi
 }
 
 v2_clean_verify_account() {
@@ -9750,6 +10329,151 @@ v2_fakeroot_start() {
     }
     printf '%s\n' "127.0.0.1:$CONTAINER_PORT" > "$STATE/container.endpoint"
     echo "Container ready on $(hostname -s), port $CONTAINER_PORT." >&2
+    # The direct-start writer marker now belongs to the running instance and
+    # is released by `stop`; do not remove it on this successful exit.
+    trap - EXIT
+}
+
+# Fail-closed overlay probe.  Prints the POSIX shell script executed INSIDE a
+# started reader container: Apptainer silently downgrades --writable-tmpfs to a
+# read-only rootfs when the sandbox lower filesystem is incompatible (GPFS and
+# friends without fuse-overlayfs), so the reader must prove that `/` is an
+# overlay mount and that a rootfs write+unlink succeeds before any user code
+# runs.  The mountinfo fstype is the discriminator; statfs cannot distinguish a
+# FUSE overlay on every kernel.  Inputs come from environment variables for
+# tests only (defaults are the in-container paths), so production wrapper
+# invocations can pass the real user command through untouched.  The probe
+# body runs in a subshell so its positional-parameter parsing never clobbers
+# the caller's `$@` user argv before `exec "$@"`.
+v2_assert_prepared_overlay() {
+    cat <<'PROBE'
+(
+mountinfo="${COMPUTEMCP_OVERLAY_MOUNTINFO:-/proc/self/mountinfo}"
+probe_root="${COMPUTEMCP_OVERLAY_PROBE_ROOT:-/}"
+root_fstype=""
+while IFS= read -r line; do
+    set -f
+    # shellcheck disable=SC2086
+    set -- $line
+    set +f
+    [ "${5:-}" = "/" ] || continue
+    while [ "$#" -gt 0 ] && [ "$1" != "-" ]; do
+        shift
+    done
+    if [ "$#" -gt 1 ]; then
+        root_fstype="$2"
+    fi
+    break
+done < "$mountinfo"
+case "$root_fstype" in
+    *overlay*) ;;
+    *)
+        printf 'prepared_sandbox requires a writable tmpfs overlay: root filesystem is %s, not overlay\n' "${root_fstype:-unknown}" >&2
+        exit 1
+        ;;
+esac
+if [ "$probe_root" = "/" ]; then
+    probe_file="/.computemcp-overlay-probe.$$"
+else
+    probe_file="${probe_root%/}/.computemcp-overlay-probe.$$"
+fi
+if ! err="$( ( : > "$probe_file" ) 2>&1 )"; then
+    printf 'prepared_sandbox requires a writable tmpfs overlay: root filesystem write failed: %s\n' "$err" >&2
+    exit 1
+fi
+if ! err="$( rm -f -- "$probe_file" 2>&1 )"; then
+    printf 'prepared_sandbox requires a writable tmpfs overlay: root filesystem write failed: %s\n' "$err" >&2
+    exit 1
+fi
+)
+PROBE
+}
+
+v2_prepared_start() {
+    command -v apptainer >/dev/null || { echo 'apptainer not found.' >&2; exit 1; }
+    [ -e "$IMAGE_DIR/manifest.json" ] || {
+        echo "Deployment manifest missing for $IMAGE_DIR." >&2
+        exit 1
+    }
+    v2_verify_manifest || {
+        echo "Deployment manifest mismatch for $IMAGE_DIR; refusing to start." >&2
+        exit 1
+    }
+    [ -d "$WRITABLE_SANDBOX" ] && [ ! -L "$WRITABLE_SANDBOX" ] || {
+        echo "Missing writable sandbox; configure first." >&2
+        exit 1
+    }
+    check_sandbox_runtime_contract "$WRITABLE_SANDBOX" || exit 1
+    test -x "$WRITABLE_SANDBOX/usr/local/bin/computemcp-$SSH_USER-shell" || {
+        echo "Run configure once before starting this existing sandbox." >&2
+        exit 1
+    }
+    test -s "$HOST_HOME/.ssh/authorized_keys" || {
+        echo "Missing authorized_keys; run configure first." >&2
+        exit 1
+    }
+    if [ "$JOB_ID" = default ]; then
+        echo 'prepared_sandbox requires a managed job identity; direct starts are not supported.' >&2
+        exit 2
+    fi
+    if [ "${COMPUTEMCP_SANDBOX_MARKER_HELD:-0}" != 1 ]; then
+        v2_sandbox_marker reader-acquire
+        trap 'v2_write_terminal_evidence computemcp-container:start-failed || true; v2_sandbox_marker reader-release || true' EXIT
+    fi
+    if instance_exists; then
+        echo "STOP: $NAME is already running on this node." >&2
+        exit 1
+    fi
+    check_requested_arch
+    select_container_port
+    setup_gpu_args
+    check_port_free
+    export_vendor_visibility_env
+    check_sandbox_arch "$WRITABLE_SANDBOX"
+    local RUNTIME_DIR="$STATE/runtime"
+    mkdir -p "$RUNTIME_DIR/run" "$RUNTIME_DIR/tmp"
+    local HOST_IDENTITY_DIR="$IMAGE_DIR/identity"
+    verify_protected_host_key "$HOST_IDENTITY_DIR" || exit 1
+    verify_no_writable_host_key "$WRITABLE_SANDBOX" || exit 1
+    publish_runtime_port "$RUNTIME_DIR"
+    local COMMON=(--fakeroot --containall --writable-tmpfs --no-mount "home,cwd,hostfs,bind-paths")
+    local RESOLV_BIND=()
+    if [ -r /etc/resolv.conf ]; then
+        RESOLV_BIND=(--bind /etc/resolv.conf:/etc/resolv.conf:ro)
+    fi
+    workspace_start_mounts
+    load_data_mounts
+    local PROBE_SCRIPT
+    PROBE_SCRIPT="$(v2_assert_prepared_overlay)"
+    exec 5>&- 7>&-
+    cd /
+    if ! apptainer instance start "${COMMON[@]}" \
+        --bind "$HOST_HOME:/root" \
+        --bind "$HOST_HOME:/home/$SSH_USER" \
+        --bind "$HOST_IDENTITY_DIR:/computemcp-identity:ro" \
+        --bind "$RUNTIME_DIR:/computemcp-runtime" \
+        --bind "$RUNTIME_DIR/run:/run" \
+        --bind "$RUNTIME_DIR/tmp:/tmp" \
+        ${WORKSPACE_START_BIND[@]+"${WORKSPACE_START_BIND[@]}"} \
+        ${DATA_START_BIND[@]+"${DATA_START_BIND[@]}"} \
+        ${RESOLV_BIND[@]+"${RESOLV_BIND[@]}"} \
+        ${GPU_ARGS[@]+"${GPU_ARGS[@]}"} "$WRITABLE_SANDBOX" "$NAME" 6>&-; then
+        exit 1
+    fi
+    if ! apptainer exec --userns --cleanenv "instance://$NAME" \
+        /bin/sh -c "$PROBE_SCRIPT" computemcp-overlay-probe; then
+        apptainer instance stop "$NAME" >/dev/null 2>&1 || true
+        exit 1
+    fi
+    verify_apptainer_instance_data_mounts "$NAME" ""
+    wait_for_banner 127.0.0.1 "$CONTAINER_PORT" || {
+        echo 'Apptainer SSH endpoint did not become ready.' >&2
+        apptainer instance stop "$NAME" >/dev/null 2>&1 || true
+        exit 1
+    }
+    printf '%s\n' "127.0.0.1:$CONTAINER_PORT" > "$STATE/container.endpoint"
+    echo "Container ready on $(hostname -s), port $CONTAINER_PORT." >&2
+    trap - EXIT
 }
 
 v2_validate_docker_manifest() {
@@ -9819,7 +10543,11 @@ case "$RUNTIME" in
                 if [ "$ROOT_MODE" = clean ]; then
                     clean_configure
                 elif [ "$V2_ENV" = 1 ]; then
-                    v2_fakeroot_prepare configure
+                    if [ "$PREPARED_SANDBOX" = 1 ]; then
+                        v2_verify_prepared_sandbox
+                    else
+                        v2_fakeroot_prepare configure
+                    fi
                 else
                     [ -d "$SANDBOX" ] || { echo "Missing sandbox; use build first." >&2; exit 1; }
                     verify_protected_host_key "$(host_identity_dir)" || exit 1
@@ -9831,7 +10559,11 @@ case "$RUNTIME" in
                 if [ "$ROOT_MODE" = clean ]; then
                     clean_configure
                 elif [ "$V2_ENV" = 1 ]; then
-                    v2_fakeroot_prepare configure
+                    if [ "$PREPARED_SANDBOX" = 1 ]; then
+                        v2_verify_prepared_sandbox
+                    else
+                        v2_fakeroot_prepare configure
+                    fi
                 else
                     [ -d "$SANDBOX" ] || { echo "Missing sandbox; use build first." >&2; exit 1; }
                     verify_protected_host_key "$(host_identity_dir)" || exit 1
@@ -9848,7 +10580,9 @@ case "$RUNTIME" in
                         clean_configure
                     fi
                 elif [ "$V2_ENV" = 1 ]; then
-                    if [ ! -e "$IMAGE_DIR" ] && [ ! -L "$IMAGE_DIR" ]; then
+                    if [ "$PREPARED_SANDBOX" = 1 ]; then
+                        v2_verify_prepared_sandbox
+                    elif [ ! -e "$IMAGE_DIR" ] && [ ! -L "$IMAGE_DIR" ]; then
                         v2_fakeroot_prepare build
                     else
                         v2_fakeroot_prepare configure
@@ -9863,6 +10597,7 @@ case "$RUNTIME" in
             start)      apptainer_start ;;
             run)        apptainer_run ;;
             stop)       apptainer_stop ;;
+            sandbox-marker) v2_sandbox_marker "${2:-}" ;;
             shell)      apptainer_shell ;;
             fingerprint) apptainer_fingerprint ;;
             endpoint)

@@ -85,5 +85,6 @@
   "job_artifacts_v1": true,
   "placement_overrides_v1": true,
   "data_source_create_v1": true,
-  "test_only_placement_verify_v1": true
+  "test_only_placement_verify_v1": true,
+  "prepared_sandbox_v1": true
 }

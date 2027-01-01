@@ -14,6 +14,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import shlex
 import shutil
 import signal
 import subprocess
@@ -237,6 +238,26 @@ def test_release_container_host_key_outside_writable_sandbox_and_fail_closed(
         assert "-r /computemcp-identity/dropbear_ed25519_host_key" in startscript
     finally:
         _kill_banner(settings_file.parent)
+        # The writer marker persists until `stop`; release it before the
+        # fail-closed host-key checks below.
+        released = subprocess.run(
+            [
+                "bash",
+                "-c",
+                (
+                    f"source {shlex.quote(str(settings_file))}; "
+                    "exec bash "
+                    f"{shlex.quote(str(BUNDLE_DIR / 'computemcp-container.sh'))} "
+                    "sandbox-marker writer-release"
+                ),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=env,
+            cwd=tmp_path,
+        )
+        assert released.returncode == 0, released.stderr
 
     # A host key inside the writable sandbox fails closed at start.
     writable_key.parent.mkdir(parents=True, exist_ok=True)

@@ -32,6 +32,7 @@ from pydantic import (
     Field,
     JsonValue,
     RootModel,
+    StrictBool,
     Tag,
     model_validator,
 )
@@ -1034,6 +1035,13 @@ class PrivateJobStartRequest(ClosedRequest):
         default=None,
         description="Run mode: interactive or headless.",
     )
+    prepared_sandbox: StrictBool | None = Field(
+        default=None,
+        description=(
+            "Reuse the prepared fakeroot sandbox read-only with a per-job "
+            "tmpfs overlay; private Apptainer jobs only."
+        ),
+    )
     command: str | list[str] | None = Field(
         default=None,
         description="Headless command as a shell string or argv list.",
@@ -1208,6 +1216,12 @@ class JobStartRequest(RootModel[JobStartPayload]):
         return None
 
     @property
+    def prepared_sandbox(self) -> bool | None:
+        if isinstance(self.root, PrivateJobStartRequest):
+            return self.root.prepared_sandbox
+        return None
+
+    @property
     def command(self) -> str | list[str] | None:
         if isinstance(self.root, PrivateJobStartRequest):
             return self.root.command
@@ -1273,6 +1287,13 @@ class PrivateJobPreviewRequest(ClosedRequest):
     run_mode: Literal["interactive", "headless"] | None = Field(
         default=None,
         description="Run mode: interactive or headless.",
+    )
+    prepared_sandbox: StrictBool | None = Field(
+        default=None,
+        description=(
+            "Reuse the prepared fakeroot sandbox read-only with a per-job "
+            "tmpfs overlay; private Apptainer jobs only."
+        ),
     )
     command: str | list[str] | None = Field(
         default=None,
@@ -1417,6 +1438,12 @@ class JobPreviewRequest(RootModel[JobPreviewPayload]):
     def run_mode(self) -> Literal["interactive", "headless"] | None:
         if isinstance(self.root, PrivateJobPreviewRequest):
             return self.root.run_mode
+        return None
+
+    @property
+    def prepared_sandbox(self) -> bool | None:
+        if isinstance(self.root, PrivateJobPreviewRequest):
+            return self.root.prepared_sandbox
         return None
 
     @property

@@ -141,6 +141,7 @@ jobs:
             tests/test_config_reload_offline.py \
             tests/test_config_v2.py \
             tests/test_data_plan.py \
+            tests/test_prepared_sandbox_policy.py \
             tests/test_presets.py \
             tests/test_presets_config_v2.py \
             tests/test_presets_gateway_v2.py \
@@ -208,6 +209,8 @@ jobs:
             tests/test_jobs_recovery.py \
             tests/test_jobs_v2.py \
             tests/test_mcp_server.py \
+            tests/test_prepared_sandbox_admission.py \
+            tests/test_prepared_sandbox_surface.py \
             tests/test_queue_limits_v2.py \
             tests/test_quota_concurrency.py \
             tests/test_quota_config.py \
@@ -283,7 +286,8 @@ jobs:
             tests/test_tunnel.py \
             tests/test_vault_signer.py \
             tests/test_wizard_live_matrix_offline.py \
-            tests/test_wizard_target_usability.py
+            tests/test_wizard_target_usability.py \
+            tests_live/test_prepared_sandbox.py
 
   integration:
     name: Integration tests (Python ${{ matrix.python-version }})

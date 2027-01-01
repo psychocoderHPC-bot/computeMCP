@@ -1386,6 +1386,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="root filesystem mode for the private job",
     )
     p.add_argument(
+        "--prepared-sandbox", action="store_true", default=None,
+        help="reuse the prepared fakeroot sandbox read-only with a per-job "
+        "tmpfs overlay (private Apptainer jobs only)",
+    )
+    p.add_argument(
         "--clean-home", default=None, metavar="PATH",
         help="home subdirectory used as HOME (relative to the client home)",
     )
@@ -2390,6 +2395,7 @@ async def _run(args: argparse.Namespace) -> int:
                         queue=args.queue,
                         environment=getattr(args, "environment", None),
                         walltime=args.walltime,
+                        prepared_sandbox=args.prepared_sandbox,
                         data_handles=data_handles,
                     )
                 else:
@@ -2398,6 +2404,7 @@ async def _run(args: argparse.Namespace) -> int:
                         args.request_id, queue=args.queue,
                         environment=getattr(args, "environment", None),
                         walltime=args.walltime,
+                        prepared_sandbox=args.prepared_sandbox,
                         data_handles=data_handles,
                     )
             except InterfaceError as exc:
@@ -2857,6 +2864,7 @@ def _submit_body(
     queue: str | None = None,
     environment: str | None = None,
     walltime: str | None = None,
+    prepared_sandbox: bool | None = None,
     data_handles: object = None,
 ) -> dict | None:
     """Build the job-submit request body, omitting every unset field.
@@ -2867,6 +2875,7 @@ def _submit_body(
     body = _build_job_plan_body(
         overrides=overrides,
         root_mode=root_mode,
+        prepared_sandbox=prepared_sandbox,
         clean_home=clean_home,
         queue=queue,
         environment=environment,
@@ -2889,6 +2898,7 @@ def _preview_body(
     environment: str | None = None,
     walltime: str | None = None,
     kind: str | None = None,
+    prepared_sandbox: bool | None = None,
     data_handles: object = None,
 ) -> dict | None:
     """Build a dry-run preview body without submit-only authentication data.
@@ -2902,6 +2912,7 @@ def _preview_body(
     return _build_job_plan_body(
         overrides=overrides,
         root_mode=root_mode,
+        prepared_sandbox=prepared_sandbox,
         clean_home=clean_home,
         queue=queue,
         environment=environment,

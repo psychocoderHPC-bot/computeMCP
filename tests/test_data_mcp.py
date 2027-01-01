@@ -675,6 +675,7 @@ def _recording_plan_builder() -> tuple[object, list[dict[str, object]]]:
         *,
         overrides: object = None,
         root_mode: str | None = None,
+        prepared_sandbox: bool | None = None,
         clean_home: str | None = None,
         queue: str | None = None,
         environment: str | None = None,
@@ -694,6 +695,7 @@ def _recording_plan_builder() -> tuple[object, list[dict[str, object]]]:
             {
                 "overrides": overrides,
                 "root_mode": root_mode,
+                "prepared_sandbox": prepared_sandbox,
                 "clean_home": clean_home,
                 "queue": queue,
                 "environment": environment,
@@ -713,6 +715,7 @@ def _recording_plan_builder() -> tuple[object, list[dict[str, object]]]:
         body: dict[str, object] = {}
         for key in (
             "root_mode",
+            "prepared_sandbox",
             "clean_home",
             "queue",
             "environment",
@@ -725,6 +728,7 @@ def _recording_plan_builder() -> tuple[object, list[dict[str, object]]]:
         ):
             value = {
                 "root_mode": root_mode,
+                "prepared_sandbox": prepared_sandbox,
                 "clean_home": clean_home,
                 "queue": queue,
                 "environment": environment,
