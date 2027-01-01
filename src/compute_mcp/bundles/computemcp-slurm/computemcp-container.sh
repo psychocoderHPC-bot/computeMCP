@@ -9182,11 +9182,12 @@ PYMARKER
 # the default direct-helper job id.  The file name matches the gateway
 # JobStore mirror and the ops helper OBSERVE writer.
 v2_write_terminal_evidence() {
+    local SOURCE="${1:-computemcp-container:stop}"
     [ "${JOB_ID:-default}" != default ] || return 0
     [ "${RUNTIME:-apptainer}" = apptainer ] || return 0
     [ "${ROOT_MODE:-fakeroot}" != clean ] || return 0
     [ -n "${STATE:-}" ] || return 0
-    python3 - "$STATE" "$JOB_ID" "computemcp-container:stop" <<'PYTERMINAL'
+    python3 - "$STATE" "$JOB_ID" "$SOURCE" <<'PYTERMINAL'
 import json
 import os
 import stat
@@ -10349,12 +10350,16 @@ v2_fakeroot_start() {
 # friends without fuse-overlayfs), so the reader must prove that `/` is an
 # overlay mount and that a rootfs write+unlink succeeds before any user code
 # runs.  The mountinfo fstype is the discriminator; statfs cannot distinguish a
-# FUSE overlay on every kernel.  The optional positional arguments are for
-# tests only; production invocations pass none.
+# FUSE overlay on every kernel.  Inputs come from environment variables for
+# tests only (defaults are the in-container paths), so production wrapper
+# invocations can pass the real user command through untouched.  The probe
+# body runs in a subshell so its positional-parameter parsing never clobbers
+# the caller's `$@` user argv before `exec "$@"`.
 v2_assert_prepared_overlay() {
     cat <<'PROBE'
-mountinfo="${1:-/proc/self/mountinfo}"
-probe_root="${2:-/}"
+(
+mountinfo="${COMPUTEMCP_OVERLAY_MOUNTINFO:-/proc/self/mountinfo}"
+probe_root="${COMPUTEMCP_OVERLAY_PROBE_ROOT:-/}"
 root_fstype=""
 while IFS= read -r line; do
     set -f
@@ -10390,6 +10395,7 @@ if ! err="$( rm -f -- "$probe_file" 2>&1 )"; then
     printf 'prepared_sandbox requires a writable tmpfs overlay: root filesystem write failed: %s\n' "$err" >&2
     exit 1
 fi
+)
 PROBE
 }
 
@@ -10418,7 +10424,7 @@ v2_prepared_start() {
     }
     if [ "${COMPUTEMCP_SANDBOX_MARKER_HELD:-0}" != 1 ]; then
         v2_sandbox_marker reader-acquire
-        trap 'v2_sandbox_marker reader-release || true' EXIT
+        trap 'v2_sandbox_marker reader-release || true; v2_write_terminal_evidence computemcp-container:start-failed || true' EXIT
     fi
     if instance_exists; then
         echo "STOP: $NAME is already running on this node." >&2

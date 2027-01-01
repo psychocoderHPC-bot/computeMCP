@@ -12,6 +12,7 @@ Synthetic fixtures only; no scheduler or network is touched.
 from __future__ import annotations
 
 import copy
+import threading
 from pathlib import Path
 
 import pytest
@@ -372,6 +373,61 @@ def test_reader_and_writer_block_each_other(tmp_path):
     assert len(writer_store.scan()) == 1
 
 
+def test_concurrent_reader_and_writer_admission_serializes(tmp_path):
+    _cfg, snapshot = snapshot_for(v2_raw())
+    rounds = 8
+    for round_index in range(rounds):
+        state_root = tmp_path / f"concurrent-{round_index}"
+        barrier = threading.Barrier(2)
+        results: dict[str, object] = {}
+        errors: list[BaseException] = []
+
+        def submit(name: str, prepared: bool) -> None:
+            try:
+                req = request("A", request_id=f"{name}-{round_index}")
+                plan = resolve_effective_plan(snapshot, req, mode="submit")
+                if prepared:
+                    object.__setattr__(plan, "prepared_sandbox", True)
+                store = JobStore(state_root)
+                barrier.wait(timeout=10)
+                results[name] = store.reserve_intent(
+                    snapshot, req, plan, now=1000.0 + round_index
+                )
+            except BaseException as exc:  # noqa: BLE001 - surfaced below
+                errors.append(exc)
+
+        threads = [
+            threading.Thread(target=submit, args=("reader", True)),
+            threading.Thread(target=submit, args=("writer", False)),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        assert not errors, errors
+        assert not any(thread.is_alive() for thread in threads)
+        assert set(results) == {"reader", "writer"}
+        reserved = [
+            admission
+            for admission in results.values()
+            if admission.status == jobs.ADMISSION_RESERVED
+        ]
+        denied = [
+            admission
+            for admission in results.values()
+            if admission.status == jobs.ADMISSION_DENIED
+        ]
+        assert len(reserved) == 1, results
+        assert len(denied) == 1, results
+        assert denied[0].code == "sandbox_busy"
+        records = JobStore(state_root).scan()
+        assert len(records) == 1
+        assert records[0].request_id == reserved[0].record.request_id
+        assert records[0].prepared_sandbox is (
+            results["reader"].status == jobs.ADMISSION_RESERVED
+        )
+
+
 def test_terminal_record_does_not_block(tmp_path):
     _cfg, snapshot = snapshot_for(v2_raw())
 
@@ -451,6 +507,28 @@ def test_different_sandbox_keys_do_not_block(tmp_path):
         now=1002.0,
     )
     assert other_queue.status == "reserved"
+
+    # Different environment on the same queue: different sandbox directory.
+    env_store = JobStore(tmp_path / "environment-state")
+    env_writer = _reserve(
+        env_store,
+        snapshot,
+        queue="q1",
+        environment="dev",
+        request_id="writer-env-dev",
+        now=1003.0,
+    )
+    assert env_writer.status == "reserved"
+    env_reader = _reserve(
+        env_store,
+        snapshot,
+        queue="q1",
+        environment="bench",
+        request_id="reader-env-bench",
+        prepared=True,
+        now=1004.0,
+    )
+    assert env_reader.status == "reserved"
 
 
 def test_different_generation_and_unknown_generation_grouping(tmp_path):
@@ -623,7 +701,8 @@ def test_save_terminal_mirrors_shared_storage_marker_when_visible(tmp_path):
     store.record_terminal(job_id, "done", now=2000.0)
     marker = cluster_state_dir / "terminal.json"
     assert marker.is_file()
-    assert marker.stat().st_mode & 0o077 == 0
+    assert (marker.stat().st_mode & 0o777) == 0o600
+    assert list(cluster_state_dir.glob(".terminal.json.tmp*")) == []
     assert job_id in marker.read_text(encoding="utf-8")
     # The mirror never creates a sandbox writer marker.
     assert not (cluster_state_dir / ".writer").exists()
@@ -644,9 +723,30 @@ def test_save_terminal_mirrors_shared_storage_marker_when_visible(tmp_path):
     store.record_terminal(other_id, "done", now=2002.0)
     assert not missing_dir.exists()
 
+    # A symlinked terminal.json mirror target is a no-op.
+    linked = _reserve(store, snapshot, request_id="writer-2", now=2003.0)
+    assert linked.status == "reserved"
+    linked_id = linked.record.job_id
+    linked_record = store.load_record(linked_id)
+    linked_dir = tmp_path / "cluster" / "live" / "state" / "jobs" / linked_id
+    linked_dir.mkdir(parents=True, mode=0o700)
+    outside = tmp_path / "outside-terminal.json"
+    outside.write_text("untouched\n", encoding="utf-8")
+    (linked_dir / "terminal.json").symlink_to(outside)
+    linked_record.settings = {
+        "COMPUTEMCP_JOB_ID": linked_id,
+        "COMPUTEMCP_STATE_DIR": str(linked_dir),
+    }
+    linked_record.settings_path = str(linked_dir / "srun-live.settings")
+    store.save_record(linked_record)
+    store.record_terminal(linked_id, "done", now=2004.0)
+    assert (linked_dir / "terminal.json").is_symlink()
+    assert outside.read_text(encoding="utf-8") == "untouched\n"
+    assert list(linked_dir.glob(".terminal.json.tmp*")) == []
+
 
 def test_ops_prepared_sandbox_setting_validation_and_exit_mapping(
-    monkeypatch,
+    tmp_path, monkeypatch
 ):
     import importlib.util
 
@@ -667,30 +767,71 @@ def test_ops_prepared_sandbox_setting_validation_and_exit_mapping(
 
     assert "COMPUTEMCP_PREPARED_SANDBOX" in module.MANAGED_SETTINGS_KEYS
     job_id = "job-1"
-    state_dir = "/tmp/site/state/jobs/job-1"
-    settings_path = state_dir + "/srun-site.settings"
+    system = "site"
+    storage_root = tmp_path / "storage"
+    deployment_id = "site/queues/q1/environments/dev"
+    environment_dir = storage_root / deployment_id
+    generation = "a" * 16
+    image_dir = environment_dir / "images" / generation
+    home_base = tmp_path / "homes" / deployment_id
+    state_dir = storage_root / system / "state" / "jobs" / job_id
+    settings_path = state_dir / "srun-site.settings"
     base = {
-        "COMPUTEMCP_SYSTEM": "site",
-        "COMPUTEMCP_STORAGE_ROOT": "/tmp",
-        "COMPUTEMCP_STATE_DIR": state_dir,
+        "COMPUTEMCP_SYSTEM": system,
+        "COMPUTEMCP_STORAGE_ROOT": str(storage_root),
+        "COMPUTEMCP_STATE_DIR": str(state_dir),
         "COMPUTEMCP_JOB_ID": job_id,
         "COMPUTEMCP_JOB_KIND": "private",
         "COMPUTEMCP_CLIENT_ID": "agent",
+        "COMPUTEMCP_QUEUE": "q1",
+        "COMPUTEMCP_ENVIRONMENT": "dev",
+        "COMPUTEMCP_DEPLOYMENT_ID": deployment_id,
+        "COMPUTEMCP_RECIPE_BUILD_REVISION": "sha256:" + generation,
+        "COMPUTEMCP_ENVIRONMENT_DIR": str(environment_dir),
+        "COMPUTEMCP_IMAGE_DIR": str(image_dir),
+        "COMPUTEMCP_SANDBOX_DIR": str(image_dir / "sandbox"),
+        "COMPUTEMCP_WRITABLE_SANDBOX_DIR": str(
+            environment_dir
+            / "writable"
+            / generation
+            / "agents"
+            / "agent"
+            / "sandbox"
+        ),
+        "COMPUTEMCP_HOME_BASE": str(home_base),
         "COMPUTEMCP_ROOT_MODE": "fakeroot",
         "COMPUTEMCP_CONTAINER_RUNTIME": "apptainer",
+        "COMPUTEMCP_IMAGE": "docker://ubuntu:22.04",
+        "COMPUTEMCP_SSH_USER": "ubuntu",
     }
-    monkeypatch.setattr(module, "_validate_v2_settings", lambda settings: None)
     accepted = module._validate_managed_settings(
         {**base, "COMPUTEMCP_PREPARED_SANDBOX": "1"},
         managed_job_id=job_id,
-        settings_path=settings_path,
+        settings_path=str(settings_path),
     )
     assert accepted["COMPUTEMCP_PREPARED_SANDBOX"] == "1"
     with pytest.raises(module.RequestRejected) as excinfo:
         module._validate_managed_settings(
             {**base, "COMPUTEMCP_PREPARED_SANDBOX": "2"},
             managed_job_id=job_id,
-            settings_path=settings_path,
+            settings_path=str(settings_path),
+        )
+    assert excinfo.value.code == "invalid_settings"
+
+    # The shipped helper's own allowlist rejects the reader key when absent.
+    allowed_without_key = frozenset(
+        key
+        for key in module.MANAGED_SETTINGS_KEYS
+        if key != "COMPUTEMCP_PREPARED_SANDBOX"
+    )
+    monkeypatch.setattr(
+        module, "MANAGED_SETTINGS_KEYS", allowed_without_key
+    )
+    with pytest.raises(module.RequestRejected) as excinfo:
+        module._validate_managed_settings(
+            {**base, "COMPUTEMCP_PREPARED_SANDBOX": "1"},
+            managed_job_id=job_id,
+            settings_path=str(settings_path),
         )
     assert excinfo.value.code == "invalid_settings"
 

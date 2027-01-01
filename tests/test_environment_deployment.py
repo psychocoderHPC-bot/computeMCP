@@ -118,6 +118,7 @@ def _make_tools(
     tmp_path: Path,
     *,
     exec_fail: bool = False,
+    exec_fail_userns_instance: bool = False,
     build_fail: bool = False,
     configure_fail: bool = False,
     instance_list_fail: bool = False,
@@ -167,6 +168,7 @@ def _make_tools(
                 exit 0 ;;
               exec)
                 if [ "{1 if exec_fail else 0}" = 1 ]; then exit 1; fi
+                if [ "{1 if exec_fail_userns_instance else 0}" = 1 ] && [[ "$*" == *--userns* ]] && [[ "$*" == *instance://* ]]; then exit 1; fi
                 if [[ "$*" == *computemcp-inspect* ]]; then exit 0; fi
                 if [ "{1 if verify_fail else 0}" = 1 ] && [[ "$*" == *computemcp-verify-mounts* ]]; then
                   echo "data mount rejected [mount_not_active]: test verification failure" >&2
@@ -3400,9 +3402,137 @@ def test_prepared_sandbox_reader_interactive_argv_marker_and_no_sandbox_write(
     terminal = reader_state / "terminal.json"
     assert terminal.is_file() and not terminal.is_symlink()
     assert (terminal.stat().st_mode & 0o777) == 0o600
+    assert list(reader_state.glob(".terminal.json.tmp*")) == []
     terminal_payload = json.loads(terminal.read_text(encoding="utf-8"))
     assert terminal_payload["job_id"] == "reader-int"
     assert terminal_payload["terminal"] is True
+    assert _tree_fingerprint(writable) == before
+
+
+def test_prepared_sandbox_reader_interactive_probe_failure_cleans_marker(
+    tmp_path,
+):
+    path, config, target = _load(tmp_path)
+    plan = _plan(config, queue="q1")
+    writer_root = tmp_path / "probe-fail-writer-tools"
+    writer_root.mkdir()
+    writer_tools = _make_tools(writer_root)
+    writer_env, _settings, _ = _env_for(
+        target, plan, tmp_path, writer_tools, job_id="probe-fail-writer"
+    )
+    writer_prep = _prepare(writer_env, tmp_path, "probe-fail-writer")
+    assert writer_prep.returncode == 0, writer_prep.stderr
+    layout = environment_deployment_layout(
+        target, "q1", "dev", principal="alpaka"
+    )
+    writable = Path(layout.private_sandbox)
+    before = _tree_fingerprint(writable)
+
+    fail_root = tmp_path / "probe-fail-reader-tools"
+    fail_root.mkdir()
+    fail_tools = _make_tools(fail_root, exec_fail_userns_instance=True)
+    prep_env, _settings, _ = _env_for(
+        target,
+        plan,
+        tmp_path,
+        writer_tools,
+        job_id="probe-fail-reader",
+        extra={"COMPUTEMCP_PREPARED_SANDBOX": "1"},
+    )
+    reader_prep = _prepare(prep_env, tmp_path, "probe-fail-reader")
+    assert reader_prep.returncode == 0, reader_prep.stderr
+    settings_file = _settings_path_from(reader_prep)
+    reader_env, _settings, reader_state = _env_for(
+        target,
+        plan,
+        tmp_path,
+        fail_tools,
+        job_id="probe-fail-reader",
+        extra={"COMPUTEMCP_PREPARED_SANDBOX": "1"},
+    )
+
+    started = _start_container(settings_file, reader_env, tmp_path)
+    assert started.returncode == 1, (started.returncode, started.stderr)
+    log_text = _runtime_log_text(fail_tools["log"])
+    assert "instance start" in log_text
+    assert "exec --userns --cleanenv instance://" in log_text
+    assert "instance stop" in log_text
+    readers_dir = Path(str(writable) + ".readers")
+    assert not (readers_dir / "probe-fail-reader").exists()
+    assert not readers_dir.exists()
+    terminal = reader_state / "terminal.json"
+    assert terminal.is_file() and not terminal.is_symlink()
+    assert (terminal.stat().st_mode & 0o777) == 0o600
+    assert list(reader_state.glob(".terminal.json.tmp*")) == []
+    payload = json.loads(terminal.read_text(encoding="utf-8"))
+    assert payload["job_id"] == "probe-fail-reader"
+    assert payload["terminal"] is True
+    assert payload["source"] == "computemcp-container:start-failed"
+    _kill_banner(reader_state)
+    assert _tree_fingerprint(writable) == before
+
+
+def test_prepared_sandbox_reader_interactive_data_mount_skips_prep_and_cleanup(
+    tmp_path,
+):
+    path, config, target = _load(tmp_path)
+    plan = _plan(config, queue="q1")
+    tools = _make_tools(tmp_path)
+    writer_env, _settings, _ = _env_for(
+        target, plan, tmp_path, tools, job_id="dm-writer"
+    )
+    writer_prep = _prepare(writer_env, tmp_path, "dm-writer")
+    assert writer_prep.returncode == 0, writer_prep.stderr
+    layout = environment_deployment_layout(
+        target, "q1", "dev", principal="alpaka"
+    )
+    writable = Path(layout.private_sandbox)
+    source = tmp_path / "dm-source"
+    source.mkdir()
+    plan_path = _write_runtime_data_plan(tmp_path, source)
+    destination = "/mnt/computemcp/data"
+    # A malformed tracking sidecar would fail both destination preparation
+    # and cleanup; the reader must skip both and leave it untouched.
+    sidecar = Path(str(writable) + ".data-mount-dirs.json")
+    sidecar.write_text("not-json\n", encoding="utf-8")
+    sidecar.chmod(0o600)
+    before = _tree_fingerprint(writable)
+
+    reader_env, _settings, reader_state = _env_for(
+        target,
+        plan,
+        tmp_path,
+        tools,
+        job_id="dm-reader",
+        extra={"COMPUTEMCP_PREPARED_SANDBOX": "1"},
+    )
+    reader_prep = _prepare(reader_env, tmp_path, "dm-reader")
+    assert reader_prep.returncode == 0, reader_prep.stderr
+    settings_file = _settings_path_from(reader_prep)
+    started = _start_container(
+        settings_file,
+        reader_env,
+        tmp_path,
+        overrides={"COMPUTEMCP_DATA_PLAN_FILE": str(plan_path)},
+    )
+    try:
+        assert started.returncode == 0, started.stderr
+        log_text = _runtime_log_text(tools["log"])
+        start_line = [
+            line for line in log_text.splitlines() if "instance start" in line
+        ][-1]
+        assert f"--bind {source}:{destination}:ro" in start_line, start_line
+        assert not (writable / destination.lstrip("/")).exists()
+        assert sidecar.read_text(encoding="utf-8") == "not-json\n"
+        assert not list(reader_state.glob("data-mount-dirs.active.*"))
+        stopped = _stop_container(settings_file, reader_env, tmp_path)
+    finally:
+        _kill_banner(reader_state)
+    assert stopped.returncode == 0, stopped.stderr
+    assert not (writable / destination.lstrip("/")).exists()
+    assert sidecar.read_text(encoding="utf-8") == "not-json\n"
+    assert not list(reader_state.glob("data-mount-dirs.active.*"))
+    assert (reader_state / "terminal.json").is_file()
     assert _tree_fingerprint(writable) == before
 
 
@@ -3495,19 +3625,34 @@ def test_prepared_sandbox_reader_headless_argv_and_marker_requirement(tmp_path):
     assert _tree_fingerprint(writable) == before
 
 
+def _run_overlay_probe(
+    probe: str, mountinfo: Path, probe_root: Path | None = None
+):
+    env = dict(os.environ)
+    env["COMPUTEMCP_OVERLAY_MOUNTINFO"] = str(mountinfo)
+    if probe_root is None:
+        env.pop("COMPUTEMCP_OVERLAY_PROBE_ROOT", None)
+    else:
+        env["COMPUTEMCP_OVERLAY_PROBE_ROOT"] = str(probe_root)
+    return subprocess.run(
+        ["/bin/sh", "-c", probe, "computemcp-overlay-probe"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env=env,
+    )
+
+
 def test_prepared_sandbox_overlay_probe_fail_closed(tmp_path):
     probe = _prepared_overlay_probe_script()
     assert "computemcp-overlay-probe.$$" in probe
+    assert "COMPUTEMCP_OVERLAY_MOUNTINFO" in probe
+    assert "COMPUTEMCP_OVERLAY_PROBE_ROOT" in probe
     non_overlay = tmp_path / "mountinfo-ext4"
     non_overlay.write_text(
         "36 35 0:1 / / rw,relatime - ext4 /dev/root rw\n", encoding="utf-8"
     )
-    failed = subprocess.run(
-        ["/bin/sh", "-c", probe, "computemcp-overlay-probe", str(non_overlay)],
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
+    failed = _run_overlay_probe(probe, non_overlay)
     assert failed.returncode == 1, failed.stderr
     assert (
         "prepared_sandbox requires a writable tmpfs overlay: "
@@ -3521,19 +3666,7 @@ def test_prepared_sandbox_overlay_probe_fail_closed(tmp_path):
         "36 35 0:1 / / rw,relatime shared:1 - overlay overlay rw\n",
         encoding="utf-8",
     )
-    ok = subprocess.run(
-        [
-            "/bin/sh",
-            "-c",
-            probe,
-            "computemcp-overlay-probe",
-            str(overlay),
-            str(overlay_root),
-        ],
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
+    ok = _run_overlay_probe(probe, overlay, overlay_root)
     assert ok.returncode == 0, ok.stderr
     assert list(overlay_root.iterdir()) == []
 
@@ -3542,40 +3675,140 @@ def test_prepared_sandbox_overlay_probe_fail_closed(tmp_path):
         "36 35 0:1 / / rw,relatime - fuse-overlayfs overlay rw\n",
         encoding="utf-8",
     )
-    fuse_ok = subprocess.run(
-        [
-            "/bin/sh",
-            "-c",
-            probe,
-            "computemcp-overlay-probe",
-            str(fuse),
-            str(overlay_root),
-        ],
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
+    fuse_ok = _run_overlay_probe(probe, fuse, overlay_root)
     assert fuse_ok.returncode == 0, fuse_ok.stderr
 
     missing_root = tmp_path / "missing-probe-root"
-    write_failed = subprocess.run(
-        [
-            "/bin/sh",
-            "-c",
-            probe,
-            "computemcp-overlay-probe",
-            str(overlay),
-            str(missing_root),
-        ],
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
+    write_failed = _run_overlay_probe(probe, overlay, missing_root)
     assert write_failed.returncode == 1, write_failed.stderr
     assert (
         "prepared_sandbox requires a writable tmpfs overlay: "
         "root filesystem write failed:" in write_failed.stderr
     ), write_failed.stderr
+
+
+def test_prepared_sandbox_headless_overlay_probe_wrapper_passes_user_argv(
+    tmp_path,
+):
+    """The constructed headless wrapper keeps the user argv intact.
+
+    The probe runs first inside the reader container; environment variables
+    supply the test mountinfo/root while the real user command follows as
+    positional arguments (`$@`) until `exec "$@"`.
+    """
+    path, config, target = _load(tmp_path)
+    plan = _plan(config, queue="q1")
+    tools = _make_tools(tmp_path)
+    writer_env, _settings, _ = _env_for(
+        target, plan, tmp_path, tools, job_id="probe-src-writer"
+    )
+    writer_prep = _prepare(writer_env, tmp_path, "probe-src-writer")
+    assert writer_prep.returncode == 0, writer_prep.stderr
+
+    reader_env, settings, reader_state = _env_for(
+        target,
+        plan,
+        tmp_path,
+        tools,
+        job_id="probe-src-reader",
+        extra={"COMPUTEMCP_PREPARED_SANDBOX": "1"},
+    )
+    reader_prep = _prepare(reader_env, tmp_path, "probe-src-reader")
+    assert reader_prep.returncode == 0, reader_prep.stderr
+    settings_file = _settings_path_from(reader_prep)
+    sentinel = tmp_path / "probe-src-user-ran"
+    run_command = f"printf 'USER_RAN\\n'; : > {sentinel}"
+    (reader_state / "run.argv").write_bytes(
+        b"/bin/sh\x00-c\x00" + run_command.encode("utf-8") + b"\x00"
+    )
+    (reader_state / "run.env").write_bytes(b"")
+    (reader_state / "run.cwd").write_text(
+        f"/home/{settings['COMPUTEMCP_SSH_USER']}\n", encoding="utf-8"
+    )
+
+    log = tools["log"]
+    _write_tool(
+        tools["bindir"] / "apptainer",
+        textwrap.dedent(
+            f"""\
+            #!/usr/bin/env bash
+            set -euo pipefail
+            printf 'apptainer %s\\n' "$*" >> {log}
+            case "${{1:-}}" in
+              --version) echo "apptainer version 1.3.3"; exit 0 ;;
+              exec)
+                args=("$@")
+                is_wrapper=0
+                for ((i = 1; i < ${{#args[@]}}; i++)); do
+                  if [ "${{args[$i]}}" = "computemcp-overlay-probe" ]; then
+                    is_wrapper=1
+                    break
+                  fi
+                done
+                if [ "$is_wrapper" != 1 ]; then
+                  exit 0
+                fi
+                for ((i = 1; i < ${{#args[@]}}; i++)); do
+                  if [ "${{args[$i]}}" = "/bin/sh" ]; then
+                    exec "${{args[@]:$i}}"
+                  fi
+                done
+                exit 1 ;;
+              *) exit 0 ;;
+            esac
+            """
+        ),
+    )
+
+    overlay_root = tmp_path / "wrapper-probe-root"
+    overlay_root.mkdir()
+    overlay = tmp_path / "wrapper-mountinfo-overlay"
+    overlay.write_text(
+        "36 35 0:1 / / rw,relatime shared:1 - overlay overlay rw\n",
+        encoding="utf-8",
+    )
+    non_overlay = tmp_path / "wrapper-mountinfo-ext4"
+    non_overlay.write_text(
+        "36 35 0:1 / / rw,relatime - ext4 /dev/root rw\n", encoding="utf-8"
+    )
+
+    def run_headless(mountinfo: Path):
+        env = dict(reader_env)
+        env["COMPUTEMCP_OVERLAY_MOUNTINFO"] = str(mountinfo)
+        env["COMPUTEMCP_OVERLAY_PROBE_ROOT"] = str(overlay_root)
+        exports = (
+            "export COMPUTEMCP_RUN_MODE=headless; "
+            "export COMPUTEMCP_SANDBOX_MARKER_HELD=1; "
+        )
+        return subprocess.run(
+            [
+                "bash",
+                "-c",
+                f"source {shlex.quote(str(settings_file))}; {exports}"
+                f"exec bash {shlex.quote(str(CONTAINER))} run",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env=env,
+            cwd=tmp_path,
+        )
+
+    ok = run_headless(overlay)
+    assert ok.returncode == 0, (ok.returncode, ok.stdout, ok.stderr)
+    assert "USER_RAN" in ok.stdout, (ok.stdout, ok.stderr)
+    assert sentinel.is_file()
+    assert list(overlay_root.iterdir()) == []
+
+    sentinel.unlink()
+    refused = run_headless(non_overlay)
+    assert refused.returncode == 1, (refused.returncode, refused.stderr)
+    assert (
+        "prepared_sandbox requires a writable tmpfs overlay: "
+        "root filesystem is ext4, not overlay" in refused.stderr
+    ), refused.stderr
+    assert not sentinel.exists(), refused.stdout
+    assert "USER_RAN" not in refused.stdout
 
 
 def test_prepared_sandbox_marker_protocol_both_directions_and_pruning(tmp_path):
@@ -3709,6 +3942,43 @@ def test_prepared_sandbox_marker_protocol_both_directions_and_pruning(tmp_path):
     stale_reader = _sandbox_marker(env_reader, tmp_path, "reader-acquire")
     assert stale_reader.returncode == 75, stale_reader.stderr
     assert "is being written; refusing a reader." in stale_reader.stderr
+
+
+def test_prepared_sandbox_marker_refuses_symlink_reader_marker_directory(
+    tmp_path,
+):
+    writable = tmp_path / "writable-symlink" / "sandbox"
+    writable.mkdir(parents=True)
+    readers_dir = Path(str(writable) + ".readers")
+    target_dir = tmp_path / "symlink-target"
+    target_dir.mkdir()
+    readers_dir.symlink_to(target_dir, target_is_directory=True)
+    reader_env = _marker_env(tmp_path, writable, "symlink-reader", "sr1")
+    writer_env = _marker_env(tmp_path, writable, "symlink-writer", "sr2")
+
+    for env, subcommand in (
+        (reader_env, "reader-acquire"),
+        (writer_env, "writer-acquire"),
+    ):
+        refused = _sandbox_marker(env, tmp_path, subcommand)
+        assert refused.returncode == 75, (subcommand, refused.stderr)
+        assert (
+            "refusing unsafe reader marker directory: "
+            f"{readers_dir}" in refused.stderr
+        ), (subcommand, refused.stderr)
+    assert list(target_dir.iterdir()) == []
+    assert not Path(str(writable) + ".writer").exists()
+    assert not Path(str(writable) + ".writer").is_symlink()
+
+    readers_dir.unlink()
+    writer_target = tmp_path / "writer-symlink-target"
+    writer_target.mkdir()
+    writer_path = Path(str(writable) + ".writer")
+    writer_path.symlink_to(writer_target / "marker")
+    writer_refused = _sandbox_marker(writer_env, tmp_path, "writer-acquire")
+    assert writer_refused.returncode == 75, writer_refused.stderr
+    assert list(writer_target.iterdir()) == []
+    assert writer_path.is_symlink()
 
 
 def test_prepared_sandbox_direct_reader_marker_name_and_release(tmp_path):

@@ -413,6 +413,155 @@ async def test_gateway_admission_sandbox_busy_maps_409(
 
 
 @pytest.mark.asyncio
+async def test_gateway_real_reservation_then_conflicting_sbatch_returns_409(
+    tmp_path,
+) -> None:
+    env = await open_gateway(tmp_path)
+    client = await http_client(env.gw, env.gw.create_app())
+    try:
+        writer = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers=auth("tok-alpaka"),
+            json={
+                "queue": "q-v100",
+                "environment": "development",
+                "request_id": "real-writer",
+            },
+        )
+        assert writer.status == 200, await writer.text()
+        writer_body = await writer.json()
+        assert "prepared_sandbox" not in writer_body
+        denied = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers=auth("tok-alpaka"),
+            json={
+                "queue": "q-v100",
+                "environment": "development",
+                "request_id": "real-reader",
+                "prepared_sandbox": True,
+            },
+        )
+        assert denied.status == 409, await denied.text()
+        denied_body = await denied.json()
+        assert denied_body["code"] == "sandbox_busy"
+        assert len(env.transport.submits) == 1
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+    reader_env = await open_gateway(
+        tmp_path, state_name="state-reader-first"
+    )
+    reader_client = await http_client(
+        reader_env.gw, reader_env.gw.create_app()
+    )
+    try:
+        reader = await reader_client.post(
+            "/v1/targets/rosi/sbatch",
+            headers=auth("tok-alpaka"),
+            json={
+                "queue": "q-v100",
+                "environment": "development",
+                "request_id": "real-reader-first",
+                "prepared_sandbox": True,
+            },
+        )
+        assert reader.status == 200, await reader.text()
+        reader_body = await reader.json()
+        assert reader_body["prepared_sandbox"] is True
+        denied_writer = await reader_client.post(
+            "/v1/targets/rosi/sbatch",
+            headers=auth("tok-alpaka"),
+            json={
+                "queue": "q-v100",
+                "environment": "development",
+                "request_id": "real-writer-after-reader",
+            },
+        )
+        assert denied_writer.status == 409, await denied_writer.text()
+        assert (await denied_writer.json())["code"] == "sandbox_busy"
+        assert len(reader_env.transport.submits) == 1
+    finally:
+        await reader_client.close()
+        await reader_env.gw.stop()
+
+
+@pytest.mark.asyncio
+async def test_mcp_job_tools_forward_prepared_sandbox(monkeypatch) -> None:
+    from compute_mcp import mcp_server
+
+    class RecordingClient:
+        def __init__(self) -> None:
+            self.response: dict[str, object] = {
+                "job_id": "J1",
+                "state": "pending",
+            }
+            self.calls: list[tuple[object, ...]] = []
+
+        async def request(
+            self, method, path, *, json=None, params=None, timeout=None
+        ):
+            self.calls.append((method, path, json, params, timeout))
+            return self.response
+
+        async def job_request(
+            self, method, path, *, json=None, params=None, timeout=None
+        ):
+            return await self.request(
+                method, path, json=json, params=params, timeout=timeout
+            )
+
+    client = RecordingClient()
+    server = mcp_server.build_server(client)
+    recorded: list[dict[str, object]] = []
+    real_builder = mcp_server.build_plan_body
+
+    def recording_build_plan_body(*args, **kwargs):
+        recorded.append(dict(kwargs))
+        return real_builder(*args, **kwargs)
+
+    monkeypatch.setattr(
+        mcp_server, "build_plan_body", recording_build_plan_body
+    )
+
+    await server.call_tool(
+        "computeMCP_job_start",
+        {"target": "rosi", "kind": "private", "prepared_sandbox": True},
+    )
+    method, path, body, _, _ = client.calls[-1]
+    assert (method, path) == ("POST", "/v1/targets/rosi/sbatch")
+    assert recorded[-1]["prepared_sandbox"] is True
+    assert body == {"prepared_sandbox": True}
+
+    client.response = {"target": "rosi", "planned": {"plan": {}}}
+    await server.call_tool(
+        "computeMCP_job_preview",
+        {"target": "rosi", "kind": "private", "prepared_sandbox": True},
+    )
+    method, path, body, _, _ = client.calls[-1]
+    assert (method, path) == ("POST", "/v1/targets/rosi/preview")
+    assert recorded[-1]["prepared_sandbox"] is True
+    assert body == {"prepared_sandbox": True}
+
+    for tool in ("computeMCP_job_start", "computeMCP_job_preview"):
+        calls_before = len(client.calls)
+        recorded_before = len(recorded)
+        with pytest.raises(Exception) as excinfo:
+            await server.call_tool(
+                tool,
+                {
+                    "target": "rosi",
+                    "kind": "shared",
+                    "prepared_sandbox": True,
+                },
+            )
+        text = str(excinfo.value)
+        assert "invalid_request" in text and "prepared_sandbox" in text, text
+        assert len(client.calls) == calls_before
+        assert len(recorded) == recorded_before
+
+
+@pytest.mark.asyncio
 async def test_managed_plan_input_normalizes_prepared_sandbox(
     tmp_path, monkeypatch
 ) -> None:
