@@ -230,6 +230,11 @@ blocks readers and writers until an operator removes it; the helper never
 prunes `.writer` automatically. A leftover `<WRITABLE_SANDBOX>.readers/<job_id>`
 blocks writers unless the job state directory carries `terminal.json`, in which
 case the next writer prunes it; a marker for an unknown job is treated as live.
+The terminal evidence path is `<storage-root>/<system>/state/jobs/<job_id>/terminal.json`
+(`$COMPUTEMCP_STATE_DIR/terminal.json` of the job): the managed job shell writes
+it atomically on cleanup or container stop and the gateway mirrors terminal
+records there when the directory is visible on the gateway host; pruning
+requires a regular non-symlink file at that path.
 After confirming the owning job is terminal, inspect and remove stale markers as
 the compute account:
 

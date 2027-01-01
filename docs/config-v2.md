@@ -1897,7 +1897,11 @@ change the allocation charge.
   `.writer` blocks readers and writers until an operator removes it; a
   leftover `.readers/<id>` blocks writers unless the job state directory
   carries `terminal.json`, in which case the next writer prunes it; an unknown
-  reader job is treated as live. Readers never prune.
+  reader job is treated as live. Terminal evidence is
+  `<storage-root>/<system>/state/jobs/<id>/terminal.json` (the job's
+  `$COMPUTEMCP_STATE_DIR/terminal.json`), written atomically by managed job
+  cleanup or container stop and mirrored by the gateway when visible. Readers
+  never prune.
 - `INSPECT` runs `sinfo -a` and `squeue --all` so hidden partitions and states
   stay visible; `sinfo` partition filters are applied client-side because Slurm
   rejects `-a` combined with `-p`. A configured `cluster_id` scopes `sacct`

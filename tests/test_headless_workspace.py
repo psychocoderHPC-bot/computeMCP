@@ -1684,8 +1684,9 @@ def _fake_headless_bundle(tmp_path):
     container.write_text(
         "#!/usr/bin/env bash\n"
         "set -euo pipefail\n"
-        "printf '%s %s\\n' \"$1\" \"${DBUS_SESSION_BUS_ADDRESS-}\" >> \"$FAKE_CONTAINER_LOG\"\n"
+        "if [ \"$1\" != sandbox-marker ]; then printf '%s %s\\n' \"$1\" \"${DBUS_SESSION_BUS_ADDRESS-}\" >> \"$FAKE_CONTAINER_LOG\"; fi\n"
         "case \"$1\" in\n"
+        "  sandbox-marker) exit 0 ;;\n"
         "  prepare-run) exit 0 ;;\n"
         "  run) exit 0 ;;\n"
         "  stop) exit 0 ;;\n"

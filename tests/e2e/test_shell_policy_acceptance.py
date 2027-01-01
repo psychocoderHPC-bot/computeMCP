@@ -145,7 +145,10 @@ def test_prepare_configure_lock_contention_and_direct_start_holder_lifetime(
             second_start.returncode,
             second_start.stderr,
         )
-        assert "already in use" in second_start.stderr
+        assert (
+            "is busy: readers are active or a writer marker is present."
+            in second_start.stderr
+        )
 
         banner_pid = int((state_dir / "runtime" / "banner.pid").read_text())
         os.kill(banner_pid, signal.SIGTERM)

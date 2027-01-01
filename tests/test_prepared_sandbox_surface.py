@@ -262,20 +262,9 @@ def test_public_job_reports_prepared_sandbox_only_when_true() -> None:
 
 @pytest.mark.asyncio
 async def test_preview_prepared_sandbox_echo_and_parallel_reporting(
-    tmp_path, monkeypatch
+    tmp_path,
 ) -> None:
     env = await open_gateway(tmp_path)
-    original = env.gw._managed_plan_resolved
-
-    def fake_resolved(*args, **kwargs):
-        kwargs.pop("prepared_sandbox", None)
-        plan, request, effective, snapshot, resolution = original(
-            *args, **kwargs
-        )
-        object.__setattr__(plan, "prepared_sandbox", True)
-        return plan, request, effective, snapshot, resolution
-
-    monkeypatch.setattr(env.gw, "_managed_plan_resolved", fake_resolved)
     client = await http_client(env.gw, env.gw.create_app())
     try:
         resp = await client.post(
@@ -495,6 +484,17 @@ async def test_managed_settings_emit_prepared_sandbox_only_for_readers(
                 mode="preview",
             )
         )
+        reader_plan, _request, _effective, _snapshot, _resolution = (
+            env.gw._managed_plan_resolved(
+                "rosi",
+                alpaka,
+                kind="private",
+                queue="q-v100",
+                environment="development",
+                mode="preview",
+                prepared_sandbox=True,
+            )
+        )
         target = env.gw.config.targets["rosi"]
         record = SimpleNamespace(
             job_id="job-" + "2" * 32,
@@ -514,13 +514,11 @@ async def test_managed_settings_emit_prepared_sandbox_only_for_readers(
         )
         assert "COMPUTEMCP_PREPARED_SANDBOX" not in writer_settings
 
-        object.__setattr__(plan, "prepared_sandbox", True)
         reader_settings = env.gw._build_managed_settings(
-            target, record, plan
+            target, record, reader_plan
         )
         assert reader_settings["COMPUTEMCP_PREPARED_SANDBOX"] == "1"
 
-        object.__setattr__(plan, "prepared_sandbox", False)
         record.prepared_sandbox = True
         record_settings = env.gw._build_managed_settings(
             target, record, plan

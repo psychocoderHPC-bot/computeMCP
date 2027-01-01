@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import subprocess
 from pathlib import Path
@@ -302,6 +303,25 @@ def test_release_real_shell_manifest_v2_host_key_interrupted_module(
     started = D._start_container(settings_file, env_a, root)
     assert started.returncode == 0, started.stderr
     D._kill_banner(settings_file.parent)
+    # The writer marker persists until `stop`; release it before the
+    # fail-closed host-key checks below.
+    released = subprocess.run(
+        [
+            "bash",
+            "-c",
+            (
+                f"source {shlex.quote(str(settings_file))}; "
+                "exec bash "
+                f"{shlex.quote(str(D.CONTAINER))} sandbox-marker writer-release"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env=env_a,
+        cwd=root,
+    )
+    assert released.returncode == 0, released.stderr
     start_line = [
         line
         for line in Path(tools["log"]).read_text(encoding="utf-8").splitlines()
