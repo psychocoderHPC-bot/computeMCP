@@ -25,6 +25,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import textwrap
@@ -4594,6 +4595,7 @@ def test_prepared_sandbox_invalid_env_rejected_by_helper_and_provision(tmp_path)
     env["COMPUTEMCP_PREPARED_SANDBOX"] = "1"
     env["COMPUTEMCP_ROOT_MODE"] = "clean"
     env["COMPUTEMCP_CLEAN_IMAGE"] = str(tmp_path / "base.sif")
+    env["COMPUTEMCP_IMAGE_DIGEST"] = "sha256:" + "0" * 64
     bad_clean = _sandbox_marker(env, tmp_path, "writer-release")
     assert bad_clean.returncode == 2, (bad_clean.returncode, bad_clean.stderr)
     assert "prepared_sandbox requires Apptainer fakeroot root mode" in bad_clean.stderr
@@ -5422,6 +5424,29 @@ def test_derived_clean_stamp_failure_keeps_writer_marker(tmp_path):
     assert failed.returncode == 1, (failed.stdout, failed.stderr)
     writer = Path(str(layout.source_shared_sandbox) + ".writer")
     assert writer.exists(), failed.stderr
+    hold = Path(env["COMPUTEMCP_STATE_DIR"]) / "writer-marker-hold"
+    assert hold.is_file(), failed.stderr
+
+    # When an outer job holds the marker (managed deferred configure exports
+    # COMPUTEMCP_SANDBOX_MARKER_HELD=1), a failing stamp write records the hold
+    # flag so job.sh skips writer-release and the marker survives.
+    hold.unlink()
+    held_env = dict(env)
+    held_env["COMPUTEMCP_SANDBOX_MARKER_HELD"] = "1"
+    externally_held = subprocess.run(
+        ["bash", str(CONTAINER), "configure"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=held_env,
+        cwd=tmp_path,
+    )
+    assert externally_held.returncode == 1, (
+        externally_held.returncode,
+        externally_held.stderr,
+    )
+    assert writer.exists(), externally_held.stderr
+    assert hold.is_file(), externally_held.stderr
 
     # The stop path also keeps the writer marker when its stamp write fails,
     # after the instance stop has succeeded.
@@ -5764,6 +5789,57 @@ def test_operator_clean_top_gate_requires_image_digest(tmp_path):
         target, "q1", "bench", principal="alpaka"
     )
     assert not Path(layout.image_dir).exists()
+
+
+def test_operator_clean_enforces_sif_ownership_and_mode_rules(tmp_path):
+    path, config, target = _load(tmp_path)
+    plan = _plan(config, queue="q1", environment="bench")
+    tools = _make_tools(tmp_path)
+    env, settings, _ = _env_for(
+        target, plan, tmp_path, tools, job_id="operator-mode"
+    )
+    layout = environment_deployment_layout(
+        target, "q1", "bench", principal="alpaka"
+    )
+    source = Path(settings["COMPUTEMCP_CLEAN_IMAGE"])
+    base = Path(layout.clean_image_target)
+
+    # Unsafe source mode is rejected at configure with the same SIF helper.
+    original_source_mode = stat.S_IMODE(source.stat().st_mode)
+    try:
+        os.chmod(source, 0o666)
+        rejected_source = _prepare(env, tmp_path, "operator-mode")
+        assert rejected_source.returncode == 1, (
+            rejected_source.returncode,
+            rejected_source.stderr,
+        )
+        assert "unsafe group/other write mode bits" in rejected_source.stderr
+        assert not base.exists()
+    finally:
+        os.chmod(source, original_source_mode)
+
+    prepared = _prepare(env, tmp_path, "operator-mode")
+    assert prepared.returncode == 0, prepared.stderr
+    settings_file = _settings_path_from(prepared)
+
+    # Unsafe materialized base is rejected by start and daemonless run.
+    os.chmod(base, 0o664)
+    try:
+        started = _start_container(settings_file, env, tmp_path)
+        assert started.returncode == 1, (started.returncode, started.stderr)
+        assert "unsafe group/other write mode bits" in started.stderr
+        ran = subprocess.run(
+            ["bash", str(CONTAINER), "run"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env=dict(env, COMPUTEMCP_RUN_MODE="headless"),
+            cwd=tmp_path,
+        )
+        assert ran.returncode != 0
+        assert "unsafe group/other write mode bits" in ran.stderr
+    finally:
+        os.chmod(base, 0o444)
 
 
 def test_derived_clean_rejects_symlink_and_unsafe_source_or_stamp(tmp_path):

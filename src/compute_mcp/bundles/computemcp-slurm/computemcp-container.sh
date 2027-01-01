@@ -844,12 +844,14 @@ if [ "$ROOT_MODE" = clean ]; then
             echo 'derived clean root mode requires a queue environment.' >&2
             exit 2
         fi
+        if [ -z "$CLEAN_SOURCE" ]; then
+            CLEAN_SOURCE=operator
+        fi
         [ -n "$CLEAN_IMAGE" ] || {
             echo 'COMPUTEMCP_CLEAN_IMAGE is required for clean root mode.' >&2
             exit 2
         }
-        if [ "$CLEAN_SOURCE" = operator ] &&
-            ! [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+        if ! [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
             echo 'operator clean root mode requires COMPUTEMCP_IMAGE_DIGEST (sha256:<64 hex>).' >&2
             exit 2
         fi
@@ -2443,7 +2445,7 @@ clean_configure() {
         return 0
     fi
     command -v apptainer >/dev/null
-    [ -r "$CLEAN_IMAGE" ] || { echo "Clean image missing/unreadable: $CLEAN_IMAGE" >&2; exit 1; }
+    v2_clean_base_digest "$CLEAN_IMAGE" "clean image" >/dev/null || exit 1
     record_clean_digest
     install_authorized_key
     echo "Configured clean base $CLEAN_IMAGE; digest recorded." >&2
@@ -7502,7 +7504,7 @@ apptainer_start() {
 
 clean_start() {
     command -v apptainer >/dev/null
-    [ -r "$CLEAN_IMAGE" ] || { echo "Clean image missing/unreadable: $CLEAN_IMAGE" >&2; exit 1; }
+    v2_clean_base_digest "$CLEAN_IMAGE" "clean image" >/dev/null || exit 1
     test -s "$HOST_HOME/.ssh/authorized_keys" || {
         echo "Missing authorized_keys; run configure first." >&2
         exit 1
@@ -9034,24 +9036,6 @@ with open(sys.argv[1], "rb") as handle:
 print(digest.hexdigest())
 PYHASH
     fi
-}
-
-v2_verify_source_regular() {
-    python3 - "$1" "$2" <<'PYSRC'
-import os
-import stat
-import sys
-
-path, label = sys.argv[1], sys.argv[2]
-try:
-    st = os.lstat(path)
-except OSError:
-    raise SystemExit("%s missing/unreadable: %s" % (label, path))
-if os.path.islink(path) or not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
-    raise SystemExit("%s must be a regular non-symlink file: %s" % (label, path))
-if not os.access(path, os.R_OK):
-    raise SystemExit("%s is not readable: %s" % (label, path))
-PYSRC
 }
 
 v2_write_derived_manifest() {
@@ -10644,6 +10628,41 @@ v2_ensure_manifest() {
     fi
 }
 
+write_writer_marker_hold() {
+    python3 - "$STATE" "$STATE/writer-marker-hold" <<'PYHOLD'
+import os
+import stat
+import sys
+
+state, path = sys.argv[1:3]
+try:
+    st = os.lstat(state)
+except OSError as exc:
+    raise SystemExit("cannot inspect job state directory for writer marker hold: %s" % exc)
+if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+    raise SystemExit("writer marker hold state path is not a real directory")
+if st.st_uid != os.getuid():
+    raise SystemExit("writer marker hold state directory is not owned by the container user")
+try:
+    current = os.lstat(path)
+except FileNotFoundError:
+    current = None
+except OSError as exc:
+    raise SystemExit("cannot inspect writer marker hold: %s" % exc)
+if current is not None and (stat.S_ISLNK(current.st_mode) or not stat.S_ISREG(current.st_mode)):
+    raise SystemExit("writer marker hold is not a regular non-symlink file")
+try:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+except OSError as exc:
+    raise SystemExit("cannot write writer marker hold: %s" % exc)
+try:
+    os.fchmod(fd, 0o600)
+    os.fsync(fd)
+finally:
+    os.close(fd)
+PYHOLD
+}
+
 write_writable_deferred_marker() {
     python3 - "$STATE" "$STATE/writable-deferred" <<'PYDEFER'
 import os
@@ -10860,6 +10879,9 @@ v2_fakeroot_prepare() {
     if [ "${JOB_KIND:-shared}" = shared ]; then
         if ! v2_clean_stamp_write "$WRITABLE_SANDBOX"; then
             echo "Failed to record the clean source stamp for $WRITABLE_SANDBOX; keeping the writer marker." >&2
+            if ! write_writer_marker_hold; then
+                echo "Failed to record the writer marker hold flag for $WRITABLE_SANDBOX." >&2
+            fi
             if [ "${V2_WRITER_MARKER_ACQUIRED:-0}" = 1 ]; then
                 trap - EXIT
                 unset V2_WRITER_MARKER_ACQUIRED
@@ -11409,27 +11431,28 @@ PYDERIVEDINFO
 }
 
 v2_clean_base_digest() {
-    python3 - "$1" <<'PYBASEDIGEST'
+    python3 - "$1" "${2:-materialized clean base}" <<'PYBASEDIGEST'
 import hashlib
 import os
 import stat
 import sys
 
-path = sys.argv[1]
+path, label = sys.argv[1], sys.argv[2]
+sentence = label[:1].upper() + label[1:]
 try:
     st = os.lstat(path)
 except OSError:
-    sys.stderr.write("Missing materialized clean base: %s\n" % path)
+    sys.stderr.write("Missing %s: %s\n" % (label, path))
     raise SystemExit(1)
 if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
-    sys.stderr.write("Materialized clean base is not a regular non-symlink file: %s\n" % path)
+    sys.stderr.write("%s is not a regular non-symlink file: %s\n" % (sentence, path))
     raise SystemExit(1)
 if st.st_mode & (stat.S_ISUID | stat.S_ISGID):
-    sys.stderr.write("Materialized clean base has unsafe setuid/setgid mode bits: %s\n" % path)
+    sys.stderr.write("%s has unsafe setuid/setgid mode bits: %s\n" % (sentence, path))
     raise SystemExit(1)
 if st.st_mode & 0o022:
     sys.stderr.write(
-        "Materialized clean base has unsafe group/other write mode bits: %s\n" % path
+        "%s has unsafe group/other write mode bits: %s\n" % (sentence, path)
     )
     raise SystemExit(1)
 if st.st_uid == 0:
@@ -11437,13 +11460,13 @@ if st.st_uid == 0:
         fd = os.open(path, os.O_RDONLY)
     except OSError:
         sys.stderr.write(
-            "Materialized clean base is not readable by the operator account: %s\n" % path
+            "%s is not readable by the operator account: %s\n" % (sentence, path)
         )
         raise SystemExit(1)
     os.close(fd)
 elif st.st_uid != os.getuid():
     sys.stderr.write(
-        "Materialized clean base is not owned by the operator account or root: %s\n" % path
+        "%s is not owned by the operator account or root: %s\n" % (sentence, path)
     )
     raise SystemExit(1)
 digest = hashlib.sha256()
@@ -11523,7 +11546,7 @@ v2_clean_verify_snapshot() {
     else
         local EXPECTED ACTUAL
         EXPECTED="${IMAGE_DIGEST#sha256:}"
-        ACTUAL="$(file_sha256_hex "$BASE")"
+        ACTUAL="$(v2_clean_base_digest "$BASE")"
         if [ "$ACTUAL" != "$EXPECTED" ]; then
             echo "Clean base digest mismatch for $BASE: expected $EXPECTED, got $ACTUAL." >&2
             exit 1
@@ -11700,14 +11723,14 @@ v2_clean_configure() {
         echo "A canonical clean deployment requires COMPUTEMCP_IMAGE_DIGEST (sha256:<64 hex>)." >&2
         exit 1
     }
-    v2_verify_source_regular "$CLEAN_IMAGE" "clean image" || exit 1
+    local SOURCE_DIGEST
+    SOURCE_DIGEST="$(v2_clean_base_digest "$CLEAN_IMAGE" "clean image")" || exit 1
     # Take the shared generation lock before creating the host home so a
     # refused clean configure leaves a fresh home/clean_home tree untouched.
     v2_lock_generation
     ensure_safe_dir "$HOST_HOME" 700 || exit 2
-    local EXPECTED SOURCE_DIGEST BASE GENERATION
+    local EXPECTED BASE GENERATION
     EXPECTED="${IMAGE_DIGEST#sha256:}"
-    SOURCE_DIGEST="$(file_sha256_hex "$CLEAN_IMAGE")"
     if [ "$SOURCE_DIGEST" != "$EXPECTED" ]; then
         echo "Clean image digest mismatch for $CLEAN_IMAGE: expected $EXPECTED, got $SOURCE_DIGEST. Refusing to use a different base than the pinned digest." >&2
         exit 1
@@ -11728,7 +11751,7 @@ v2_clean_configure() {
             exit 1
         }
         local BASE_DIGEST
-        BASE_DIGEST="$(file_sha256_hex "$BASE")"
+        BASE_DIGEST="$(v2_clean_base_digest "$BASE")"
         if [ "$BASE_DIGEST" != "$EXPECTED" ]; then
             echo "Materialized clean base digest mismatch for $BASE: expected $EXPECTED, got $BASE_DIGEST." >&2
             exit 1

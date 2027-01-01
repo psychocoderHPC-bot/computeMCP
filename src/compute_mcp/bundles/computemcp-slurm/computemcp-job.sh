@@ -171,6 +171,7 @@ flock -n 8 || { echo 'Another job is already using this state directory.' >&2; e
 # Fence runtime publication to this attempt (Slurm requeue/preemption reuses
 # the per-job state directory); run before the compute provision hook.
 rm -f "$STATE/ready" "$STATE/container.port" "$STATE/container.endpoint"
+rm -f "$STATE/writer-marker-hold"
 for _STALE_FILE in "$STATE"/ready.* "$STATE"/container.port.tmp.* \
     "$STATE"/container.endpoint.tmp.* "$STATE"/.terminal.json.tmp-*; do
     [ -e "$_STALE_FILE" ] || continue
@@ -288,6 +289,11 @@ cleanup() {
         if [ "${COMPUTEMCP_SANDBOX_MARKER_HELD:-0}" = 1 ]; then
             if [ "${COMPUTEMCP_PREPARED_SANDBOX:-0}" = 1 ]; then
                 bash "$CONTAINER_SCRIPT" sandbox-marker reader-release >/dev/null 2>&1 || true
+            elif [ -e "$STATE/writer-marker-hold" ] || [ -L "$STATE/writer-marker-hold" ]; then
+                # The deferred configure/build failed before the clean-source
+                # stamp could be recorded; keep the writer marker so a later
+                # derived prepare refuses the stale stamp/sandbox.
+                :
             else
                 bash "$CONTAINER_SCRIPT" sandbox-marker writer-release >/dev/null 2>&1 || true
             fi

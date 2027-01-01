@@ -380,6 +380,33 @@ def test_render_config_gives_limits_only_without_slurm(tmp_path, runtime):
     assert limits == {"live": None, "live_direct": None, "direct": 2048}
 
 
+def test_render_config_apptainer_host_key_off_includes_derived_environment(
+    tmp_path,
+):
+    from compute_mcp.config import load_config
+
+    command, config_file = _render_live_config(
+        tmp_path, host_key_mode="off", runtime="apptainer"
+    )
+    rendered = subprocess.run(
+        command, check=False, capture_output=True, text=True, timeout=30
+    )
+    assert rendered.returncode == 0, rendered.stderr
+    loaded = load_config(config_file)
+    environments = loaded.policy_snapshot.targets["live"].queues[
+        "cpu"
+    ].environments
+    assert "ubuntu-derived" in environments
+    derived = environments["ubuntu-derived"]
+    assert derived.root_mode == "clean"
+    assert derived.clean_image is None
+    assert derived.image_digest is None
+    assert derived.host_key_sha256 is None
+    assert derived.image == "docker://ubuntu:24.04"
+    assert derived.build_location == "login"
+    assert environments["ubuntu"].root_mode == "fakeroot"
+
+
 def test_render_config_pins_live_direct_environment_only_when_secured(tmp_path):
     import tomllib
 

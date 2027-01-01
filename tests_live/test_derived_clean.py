@@ -467,6 +467,10 @@ async def test_derived_clean_workflow(
     cleanup_paths: list[Path] = []
     tampered_base: Path | None = None
     tampered_backup: Path | None = None
+    source_image_dir: Path | None = None
+    source_shared: Path | None = None
+    clean_image_dir: Path | None = None
+    images_dir: Path | None = None
     workspace_host = ctx.homes / LIVE / "workspaces" / "shared"
     run_id = uuid.uuid4().hex
 
@@ -784,4 +788,28 @@ async def test_derived_clean_workflow(
                     tampered_backup.rename(tampered_base)
         for path in reversed(cleanup_paths):
             _remove_path(path)
+        if source_shared is not None:
+            for name in ("derived-marker", "derived-marker-2"):
+                _remove_path(source_shared / "opt" / name)
+            opt_dir = source_shared / "opt"
+            template_opt = (
+                source_image_dir / "sandbox" / "opt"
+                if source_image_dir is not None
+                else None
+            )
+            if opt_dir.is_dir() and (
+                template_opt is None or not template_opt.exists()
+            ):
+                with contextlib.suppress(OSError):
+                    opt_dir.rmdir()
+        # Removing the marker files changes the shared-sandbox content after
+        # the last stamp was written; drop the derived generation and any
+        # staging so no manifest/base stays semantically stale.
+        if clean_image_dir is not None:
+            with contextlib.suppress(OSError):
+                shutil.rmtree(clean_image_dir)
+        if images_dir is not None:
+            for staging in images_dir.glob(".staging-*"):
+                with contextlib.suppress(OSError):
+                    shutil.rmtree(staging)
 
