@@ -3897,7 +3897,23 @@ def test_prepared_sandbox_marker_protocol_both_directions_and_pruning(tmp_path):
     assert stale.exists()
     (job_state / "terminal.json").unlink()
 
+    # An empty or contentless terminal file is not terminal evidence.
+    (job_state / "terminal.json").write_text("", encoding="utf-8")
+    empty_terminal = _sandbox_marker(live_env, tmp_path, "writer-acquire")
+    assert empty_terminal.returncode == 75, empty_terminal.stderr
+    assert stale.exists()
+    (job_state / "terminal.json").write_text("  \n", encoding="utf-8")
+    blank_terminal = _sandbox_marker(live_env, tmp_path, "writer-acquire")
+    assert blank_terminal.returncode == 75, blank_terminal.stderr
+    assert stale.exists()
     (job_state / "terminal.json").write_text("{}\n", encoding="utf-8")
+    contentless_terminal = _sandbox_marker(live_env, tmp_path, "writer-acquire")
+    assert contentless_terminal.returncode == 75, contentless_terminal.stderr
+    assert stale.exists()
+    (job_state / "terminal.json").write_text(
+        '{"job_id":"terminal-job","terminal":true,"state":"terminal"}\n',
+        encoding="utf-8",
+    )
     pruned = _sandbox_marker(live_env, tmp_path, "writer-acquire")
     assert pruned.returncode == 0, pruned.stderr
     assert not stale.exists()
@@ -3913,7 +3929,10 @@ def test_prepared_sandbox_marker_protocol_both_directions_and_pruning(tmp_path):
     canonical_state.mkdir(parents=True)
     sibling_dir = canonical_state.parent / "sibling-reader"
     sibling_dir.mkdir()
-    (sibling_dir / "terminal.json").write_text("{}\n", encoding="utf-8")
+    (sibling_dir / "terminal.json").write_text(
+        '{"job_id":"sibling-reader","terminal":true,"state":"terminal"}\n',
+        encoding="utf-8",
+    )
     sibling_marker = readers_dir / "sibling-reader"
     readers_dir.mkdir(mode=0o700, exist_ok=True)
     sibling_marker.write_text("job_id=sibling-reader\n", encoding="utf-8")
@@ -3935,7 +3954,10 @@ def test_prepared_sandbox_marker_protocol_both_directions_and_pruning(tmp_path):
     )
     dead_state = storage_root / system / "state" / "jobs" / "dead-job"
     dead_state.mkdir(parents=True)
-    (dead_state / "terminal.json").write_text("{}\n", encoding="utf-8")
+    (dead_state / "terminal.json").write_text(
+        '{"job_id":"dead-job","terminal":true,"state":"terminal"}\n',
+        encoding="utf-8",
+    )
     refused = _sandbox_marker(env_one, tmp_path, "writer-acquire")
     assert refused.returncode == 75, refused.stderr
     assert stale_writer.is_file()
@@ -3981,25 +4003,296 @@ def test_prepared_sandbox_marker_refuses_symlink_reader_marker_directory(
     assert writer_path.is_symlink()
 
 
-def test_prepared_sandbox_direct_reader_marker_name_and_release(tmp_path):
+def test_prepared_sandbox_reader_acquire_refuses_missing_sandbox_without_dirs(
+    tmp_path,
+):
+    writable = tmp_path / "missing-parent" / "sandbox"
+    env = _marker_env(tmp_path, writable, "missing-reader", "missing")
+    refused = _sandbox_marker(env, tmp_path, "reader-acquire")
+    assert refused.returncode == 1, refused.stderr
+    assert (
+        "Missing writable sandbox; prepare it with a writer job first."
+        in refused.stderr
+    ), refused.stderr
+    assert not writable.exists()
+    assert not writable.parent.exists()
+    assert not Path(str(writable) + ".readers").exists()
+
+
+def test_prepared_sandbox_direct_reader_invocations_refuse_and_isolate_state(
+    tmp_path,
+):
     writable = tmp_path / "writable-direct" / "sandbox"
     writable.mkdir(parents=True)
-    env = _marker_env(tmp_path, writable, "default", "direct")
-    acquired = _sandbox_marker(env, tmp_path, "reader-acquire")
-    assert acquired.returncode == 0, acquired.stderr
     readers_dir = Path(str(writable) + ".readers")
-    names = sorted(p.name for p in readers_dir.iterdir())
-    assert len(names) == 1, names
-    assert names[0].startswith("direct-"), names
-    assert env["COMPUTEMCP_STATE_DIR"] in str(
-        Path(env["COMPUTEMCP_STATE_DIR"]) / "sandbox-marker.reader"
-    )
-    state_file = Path(env["COMPUTEMCP_STATE_DIR"]) / "sandbox-marker.reader"
-    assert state_file.read_text(encoding="utf-8").strip() == names[0]
-    released = _sandbox_marker(env, tmp_path, "reader-release")
-    assert released.returncode == 0
+    # Two direct/legacy invocations share the target-level state directory.
+    env_a = _marker_env(tmp_path, writable, "default", "target-state")
+    env_b = _marker_env(tmp_path, writable, "default", "target-state")
+    shared_state = Path(env_a["COMPUTEMCP_STATE_DIR"])
+    for env in (env_a, env_b):
+        acquired = _sandbox_marker(env, tmp_path, "reader-acquire")
+        assert acquired.returncode == 2, (acquired.returncode, acquired.stderr)
+        assert (
+            "prepared_sandbox requires a managed job identity"
+            in acquired.stderr
+        ), acquired.stderr
     assert not readers_dir.exists()
-    assert not state_file.exists()
+    assert not (shared_state / "sandbox-marker.reader").exists()
+    # Neither release can see or delete an existing legacy direct marker.
+    readers_dir.mkdir(mode=0o700)
+    sentinel = readers_dir / "direct-999-otherhost"
+    sentinel.write_text("job_id=default\n", encoding="utf-8")
+    for env in (env_a, env_b):
+        released = _sandbox_marker(env, tmp_path, "reader-release")
+        assert released.returncode == 2, (released.returncode, released.stderr)
+        assert (
+            "prepared_sandbox requires a managed job identity"
+            in released.stderr
+        ), released.stderr
+    assert sentinel.is_file()
+    assert not (shared_state / "sandbox-marker.reader").exists()
+
+
+def test_prepared_sandbox_direct_start_without_managed_job_id_refused(tmp_path):
+    path, config, target = _load(tmp_path)
+    plan = _plan(config, queue="q1")
+    tools = _make_tools(tmp_path)
+    writer_env, _settings, _ = _env_for(
+        target, plan, tmp_path, tools, job_id="direct-refuse-writer"
+    )
+    writer_prep = _prepare(writer_env, tmp_path, "direct-refuse-writer")
+    assert writer_prep.returncode == 0, writer_prep.stderr
+    layout = environment_deployment_layout(
+        target, "q1", "dev", principal="alpaka"
+    )
+    writable = Path(layout.private_sandbox)
+    reader_env, settings, _reader_state = _env_for(
+        target,
+        plan,
+        tmp_path,
+        tools,
+        job_id="direct-refuse-reader",
+        extra={"COMPUTEMCP_PREPARED_SANDBOX": "1"},
+    )
+    reader_prep = _prepare(reader_env, tmp_path, "direct-refuse-reader")
+    assert reader_prep.returncode == 0, reader_prep.stderr
+    settings_file = _settings_path_from(reader_prep)
+    target_state = (
+        Path(settings["COMPUTEMCP_STORAGE_ROOT"])
+        / settings["COMPUTEMCP_SYSTEM"]
+        / "state"
+    )
+    started = _start_container(
+        settings_file,
+        reader_env,
+        tmp_path,
+        overrides={
+            "COMPUTEMCP_JOB_ID": "default",
+            "COMPUTEMCP_STATE_DIR": str(target_state),
+        },
+    )
+    assert started.returncode == 2, (started.returncode, started.stderr)
+    assert (
+        "prepared_sandbox requires a managed job identity"
+        in started.stderr
+    ), started.stderr
+    assert not Path(str(writable) + ".readers").exists()
+    assert not (target_state / "sandbox-marker.reader").exists()
+
+
+def _stop_order_env(tmp_path):
+    writable = tmp_path / "stop-order-writable" / "sandbox"
+    writable.mkdir(parents=True)
+    readers_dir = Path(str(writable) + ".readers")
+    readers_dir.mkdir(mode=0o700)
+    marker = readers_dir / "reader-stop"
+    marker.write_text("job_id=reader-stop\n", encoding="utf-8")
+    state = tmp_path / "stop-order-state"
+    state.mkdir(mode=0o700)
+    terminal = state / "terminal.json"
+    log = tmp_path / "stop-order.log"
+    bindir = tmp_path / "stop-order-bin"
+    bindir.mkdir()
+    _write_tool(
+        bindir / "apptainer",
+        f"""#!/usr/bin/env bash
+set -euo pipefail
+case "$*" in
+  'instance list')
+    printf 'INSTANCE NAME PID IP IMAGE\\n'
+    printf 'computemcp-stop-order 123 local image\\n' ;;
+  'instance stop computemcp-stop-order')
+    printf 'stop|terminal=%s|marker=%s\\n' "$([ -f {terminal} ] && echo yes || echo no)" "$([ -f {marker} ] && echo yes || echo no)" >> {log}
+    exit "${{TEST_STOP_RC:-0}}" ;;
+  *) exit 99 ;;
+esac
+""",
+    )
+    env = _marker_env(tmp_path, writable, "reader-stop", "stop-order")
+    env["COMPUTEMCP_STATE_DIR"] = str(state)
+    env["COMPUTEMCP_PREPARED_SANDBOX"] = "1"
+    env["COMPUTEMCP_CONTAINER_NAME"] = "computemcp-stop-order"
+    env["PATH"] = str(bindir) + os.pathsep + os.environ.get("PATH", "")
+    return env, terminal, marker, readers_dir, log
+
+
+def test_prepared_sandbox_container_stop_orders_terminal_before_marker_release(
+    tmp_path,
+):
+    env, terminal, marker, readers_dir, log = _stop_order_env(tmp_path)
+    env["TEST_STOP_RC"] = "0"
+    stopped = subprocess.run(
+        ["bash", str(CONTAINER), "stop"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=env,
+        cwd=tmp_path,
+    )
+    assert stopped.returncode == 0, stopped.stderr
+    assert log.read_text(encoding="utf-8").strip() == (
+        "stop|terminal=no|marker=yes"
+    )
+    assert terminal.is_file() and not terminal.is_symlink()
+    assert (terminal.stat().st_mode & 0o777) == 0o600
+    assert list(terminal.parent.glob(".terminal.json.tmp*")) == []
+    payload = json.loads(terminal.read_text(encoding="utf-8"))
+    assert payload["job_id"] == "reader-stop"
+    assert payload["terminal"] is True
+    assert not marker.exists()
+    assert not readers_dir.exists()
+
+
+def test_prepared_sandbox_container_stop_failure_keeps_marker(tmp_path):
+    env, terminal, marker, readers_dir, log = _stop_order_env(tmp_path)
+    env["TEST_STOP_RC"] = "23"
+    stopped = subprocess.run(
+        ["bash", str(CONTAINER), "stop"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=env,
+        cwd=tmp_path,
+    )
+    assert stopped.returncode == 23, stopped.stderr
+    assert log.read_text(encoding="utf-8").strip() == (
+        "stop|terminal=no|marker=yes"
+    )
+    assert not terminal.exists()
+    assert marker.is_file()
+    assert readers_dir.is_dir()
+
+
+def _run_fake_prepared_interactive_job(tmp_path, stop_rc):
+    bundle = tmp_path / f"fake-job-bundle-{stop_rc}"
+    bundle.mkdir()
+    action_log = tmp_path / f"job-actions-{stop_rc}.log"
+    writable = tmp_path / f"job-writable-{stop_rc}" / "sandbox"
+    writable.mkdir(parents=True)
+    fake_container = bundle / "computemcp-container.sh"
+    fake_container.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        "marker=\"${COMPUTEMCP_WRITABLE_SANDBOX_DIR}.readers/${COMPUTEMCP_JOB_ID}\"\n"
+        "terminal=\"${COMPUTEMCP_STATE_DIR}/terminal.json\"\n"
+        f"log={shlex.quote(str(action_log))}\n"
+        "record() {\n"
+        "  local t=no m=no\n"
+        "  [ -f \"$terminal\" ] && t=yes\n"
+        "  [ -f \"$marker\" ] && m=yes\n"
+        "  printf '%s|terminal=%s|marker=%s\\n' \"$1\" \"$t\" \"$m\" >> \"$log\"\n"
+        "}\n"
+        "case \"${1:-}\" in\n"
+        "  sandbox-marker)\n"
+        "    case \"${2:-}\" in\n"
+        "      reader-acquire)\n"
+        "        mkdir -p \"${COMPUTEMCP_WRITABLE_SANDBOX_DIR}.readers\"\n"
+        "        printf 'job_id=%s\\n' \"$COMPUTEMCP_JOB_ID\" > \"$marker\"\n"
+        "        record reader-acquire ;;\n"
+        "      reader-release)\n"
+        "        record reader-release\n"
+        "        rm -f \"$marker\"\n"
+        "        rmdir \"${COMPUTEMCP_WRITABLE_SANDBOX_DIR}.readers\" 2>/dev/null || true ;;\n"
+        "      *) exit 9 ;;\n"
+        "    esac ;;\n"
+        "  start) record start; exit 1 ;;\n"
+        f"  stop) record stop; exit {stop_rc} ;;\n"
+        "  *) exit 2 ;;\n"
+        "esac\n",
+        encoding="utf-8",
+    )
+    fake_container.chmod(0o755)
+    state = tmp_path / f"job-state-{stop_rc}"
+    state.mkdir(mode=0o700)
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith(("COMPUTEMCP_", "SLURM_"))
+    }
+    env.update(
+        {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(tmp_path),
+            "USER": "agent",
+            "LOGNAME": "agent",
+            "SLURM_JOB_ID": "9999",
+            "COMPUTEMCP_STATE_DIR": str(state),
+            "COMPUTEMCP_BUNDLE_DIR": str(bundle),
+            "COMPUTEMCP_JOB_ID": "reader-order",
+            "COMPUTEMCP_SYSTEM": "site",
+            "COMPUTEMCP_CONTAINER_RUNTIME": "apptainer",
+            "COMPUTEMCP_DEPLOYMENT_ID": "site/queues/q1/environments/dev",
+            "COMPUTEMCP_ROOT_MODE": "fakeroot",
+            "COMPUTEMCP_WRITABLE_SANDBOX_DIR": str(writable),
+            "COMPUTEMCP_PREPARED_SANDBOX": "1",
+        }
+    )
+    result = subprocess.run(
+        ["bash", str(JOB)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=env,
+        cwd=tmp_path,
+    )
+    lines = action_log.read_text(encoding="utf-8").splitlines()
+    marker = Path(str(writable) + ".readers") / "reader-order"
+    return result, lines, state / "terminal.json", marker
+
+
+def test_prepared_sandbox_job_interactive_orders_stop_terminal_release(tmp_path):
+    result, lines, terminal, marker = _run_fake_prepared_interactive_job(
+        tmp_path, 0
+    )
+    assert result.returncode == 1, (result.returncode, result.stderr)
+    assert lines == [
+        "reader-acquire|terminal=no|marker=yes",
+        "start|terminal=no|marker=yes",
+        "stop|terminal=no|marker=yes",
+        "reader-release|terminal=yes|marker=yes",
+    ], lines
+    assert terminal.is_file() and not terminal.is_symlink()
+    assert (terminal.stat().st_mode & 0o777) == 0o600
+    assert list(terminal.parent.glob(".terminal.json.tmp*")) == []
+    payload = json.loads(terminal.read_text(encoding="utf-8"))
+    assert payload["job_id"] == "reader-order"
+    assert payload["terminal"] is True
+    assert payload["source"] == "computemcp-job:cleanup"
+    assert not marker.exists()
+
+
+def test_prepared_sandbox_job_interactive_failed_stop_keeps_marker(tmp_path):
+    result, lines, terminal, marker = _run_fake_prepared_interactive_job(
+        tmp_path, 1
+    )
+    assert result.returncode == 1, (result.returncode, result.stderr)
+    assert lines == [
+        "reader-acquire|terminal=no|marker=yes",
+        "start|terminal=no|marker=yes",
+        "stop|terminal=no|marker=yes",
+    ], lines
+    assert not terminal.exists()
+    assert marker.is_file()
 
 
 def test_prepared_sandbox_invalid_env_rejected_by_helper_and_provision(tmp_path):

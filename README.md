@@ -843,9 +843,10 @@ Rules:
   exists.`). Markers fail closed: a leftover `.writer` blocks readers and
   writers until an operator removes it; a leftover `.readers/<id>` blocks
   writers unless the job state directory carries `terminal.json`, in which
-  case the next writer prunes it. A direct helper invocation with no job id
-  uses `direct-<pid>-<hostname>`. See
-  [docs/troubleshooting.md](docs/troubleshooting.md) for cleanup.
+  case the next writer prunes it. A direct/legacy reader invocation with no
+  managed job identity (default job id) is refused with exit 2; reader markers
+  require a per-job id. See [docs/troubleshooting.md](docs/troubleshooting.md)
+  for cleanup.
 - The writable-sandbox lock is an OS `flock` on `<WRITABLE_SANDBOX>.lock`
   whose exclusion holds per compute node; same-key writers on different nodes
   are not excluded on a filesystem where `flock` does not coordinate nodes

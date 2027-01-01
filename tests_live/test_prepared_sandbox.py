@@ -200,8 +200,8 @@ def _job_body(
         "cwd": "/computemcp/workspace",
         "workspace": {"scope": "shared", "mode": "rw"},
     }
-    # Absent flag keeps the default writer path byte-compatible; present True
-    # marks a read-only reader.
+    # Absent flag takes the default writer path with the same plan digest;
+    # present True marks a read-only reader.
     if prepared_sandbox:
         body["prepared_sandbox"] = True
     if data_handles is not None:

@@ -468,8 +468,8 @@ reader still occupies one private job slot. On GPFS the tmpfs overlay needs
 `fuse-overlayfs` on the compute node; with Apptainer's 64 MiB `sessiondir max
 size` default, rootfs writes beyond that limit fail with `No space left on
 device` (a site configuration may raise the limit). A job without the flag
-keeps today's behaviour: `writable_concurrency: 1`,
-`queue_behavior: serialized`.
+takes the existing writer path (no new start branch) and keeps the same plan
+digest: `writable_concurrency: 1`, `queue_behavior: serialized`.
 
 Field names: MCP argument `prepared_sandbox: true`; HTTP preview/sbatch body
 key `"prepared_sandbox": true` on private jobs; CLI
@@ -508,7 +508,8 @@ cross-node guard; gate parallel work on `active_writers` and the
 `prepared_sandbox` admission rule. A stale `<sandbox>.writer` marker blocks
 readers and writers until an operator removes it; a stale
 `<sandbox>.readers/<job_id>` marker is pruned by the next writer only when that
-job's state directory has `terminal.json`.
+job's state directory has non-empty `terminal.json` evidence matching the job
+id. Direct reader starts without a managed job identity exit 2.
 
 Refusals and recovery:
 

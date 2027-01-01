@@ -846,7 +846,7 @@ RUN_MODE="${COMPUTEMCP_RUN_MODE:-}"
 LOCK_WAIT_SECONDS="${COMPUTEMCP_LOCK_WAIT_SECONDS:-10}"
 # Prepared-sandbox reader: reuse the existing persistent Apptainer fakeroot
 # sandbox read-only with a per-job --writable-tmpfs overlay.  Opt-in per job;
-# absent/0 keeps the writer path byte-identical.
+# absent/0 takes no new start branch and keeps the plan digest unchanged.
 PREPARED_SANDBOX="${COMPUTEMCP_PREPARED_SANDBOX:-0}"
 case "$PREPARED_SANDBOX" in
     0|1) ;;
@@ -6637,6 +6637,10 @@ apptainer_run() {
                 ${GPU_ARGS[@]+"${GPU_ARGS[@]}"} \
                 "$BASE" "${APPTAINER_EXEC_CMD[@]}"
         elif [ "$PREPARED_SANDBOX" = 1 ]; then
+            if [ "$JOB_ID" = default ]; then
+                echo 'prepared_sandbox requires a managed job identity; direct runs are not supported.' >&2
+                exit 2
+            fi
             if [ "${COMPUTEMCP_SANDBOX_MARKER_HELD:-0}" != 1 ]; then
                 echo 'prepared_sandbox headless run requires a managed job reader marker.' >&2
                 exit 2
@@ -7049,8 +7053,9 @@ clean_start() {
 }
 
 apptainer_stop() {
-    # Absence is harmless; failure to list or stop must preserve endpoint state.
-    v2_write_terminal_evidence || true
+    # Absence is harmless; failure to list or stop must preserve endpoint state
+    # and keep the sandbox marker held until the container is stopped and
+    # cleaned up.
     local INSTANCES CLEANUP_ROOT="" CLEANUP_RC=0
     local STOP_HOLD_FILE="$STATE/writable-lock.stop-hold"
     local STOP_HOLD_ACTIVE=0
@@ -7124,12 +7129,15 @@ PYSTOPHOLD
     if [ "$STOP_HOLD_ACTIVE" = 1 ]; then
         rm -f -- "$STOP_HOLD_FILE" || true
     fi
-    if [ "${PREPARED_SANDBOX:-0}" = 1 ]; then
-        if [ "${COMPUTEMCP_SANDBOX_MARKER_HELD:-0}" != 1 ]; then
-            v2_sandbox_marker reader-release || true
+    if [ "$CLEANUP_RC" = 0 ]; then
+        v2_write_terminal_evidence || true
+        if [ "${PREPARED_SANDBOX:-0}" = 1 ]; then
+            if [ "${COMPUTEMCP_SANDBOX_MARKER_HELD:-0}" != 1 ]; then
+                v2_sandbox_marker reader-release || true
+            fi
+        elif [ "${ROOT_MODE:-fakeroot}" != clean ] && [ "${WRITABLE_SANDBOX:-}" != "" ]; then
+            v2_sandbox_marker writer-release || true
         fi
-    elif [ "${ROOT_MODE:-fakeroot}" != clean ] && [ "${WRITABLE_SANDBOX:-}" != "" ]; then
-        v2_sandbox_marker writer-release || true
     fi
     stop_writable_lock_holder || true
     return "$CLEANUP_RC"
@@ -8816,6 +8824,7 @@ v2_sandbox_marker() {
     }
     python3 - "$SUBCOMMAND" "$WRITABLE_SANDBOX" "$JOB_ID" "$STORAGE_ROOT" \
         "$SYSTEM" "$$" "$STATE" <<'PYMARKER'
+import json
 import os
 import re
 import stat
@@ -8930,6 +8939,31 @@ def read_marker_fields(path):
     return fields
 
 
+def terminal_evidence_valid(path, name):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > 4096:
+            return False
+        raw = os.read(fd, 4097)
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return False
+    return (
+        isinstance(doc, dict)
+        and doc.get("job_id") == name
+        and (doc.get("terminal") is True or doc.get("state") == "terminal")
+    )
+
+
 def prune_stale_readers(readers_dir):
     try:
         st = os.lstat(readers_dir)
@@ -8977,78 +9011,20 @@ def prune_stale_readers(readers_dir):
             continue
         if stat.S_ISLNK(state_st.st_mode) or not stat.S_ISDIR(state_st.st_mode):
             continue
-        terminal = os.path.join(job_state, "terminal.json")
-        try:
-            terminal_st = os.lstat(terminal)
-        except OSError:
-            continue
-        if stat.S_ISREG(terminal_st.st_mode):
+        if terminal_evidence_valid(os.path.join(job_state, "terminal.json"), name):
             try:
                 os.unlink(marker)
             except OSError:
                 pass
 
 
-def reader_marker_name():
-    if job_id == "default":
-        return "direct-%s-%s" % (owner_pid, host)
-    return job_id
-
-
-def write_reader_state(marker_name):
-    if job_id != "default":
-        return True
-    path = os.path.join(state_dir, "sandbox-marker.reader")
-    tmp = "%s.tmp.%d" % (path, os.getpid())
-    try:
-        os.makedirs(state_dir, mode=0o700, exist_ok=True)
-        try:
-            os.unlink(tmp)
-        except FileNotFoundError:
-            pass
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        try:
-            os.fchmod(fd, 0o600)
-            os.write(fd, (marker_name + "\n").encode("utf-8"))
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        os.replace(tmp, path)
-    except OSError:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        return False
-    return True
-
-
-def read_reader_state():
-    path = os.path.join(state_dir, "sandbox-marker.reader")
-    try:
-        st = os.lstat(path)
-    except OSError:
-        return None
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size > 1024:
-        return None
-    try:
-        with open(path, "r", encoding="utf-8") as handle:
-            name = handle.read(1025).strip()
-    except OSError:
-        return None
-    if not name or "/" in name or name in (".", ".."):
-        return None
-    return name
-
-
-def remove_reader_state():
-    try:
-        os.unlink(os.path.join(state_dir, "sandbox-marker.reader"))
-    except OSError:
-        pass
-
-
 validate_sandbox_path(sandbox)
+if job_id == "default" and subcommand in ("reader-acquire", "reader-release"):
+    die(
+        "prepared_sandbox requires a managed job identity; "
+        "direct reader markers are not supported.",
+        2,
+    )
 writer_path = sandbox + ".writer"
 readers_dir = sandbox + ".readers"
 
@@ -9107,8 +9083,14 @@ if subcommand == "writer-release":
     raise SystemExit(0)
 
 if subcommand == "reader-acquire":
-    ensure_parent_dir(sandbox)
-    validate_sandbox_dir(sandbox)
+    try:
+        sandbox_st = os.lstat(sandbox)
+    except FileNotFoundError:
+        die("Missing writable sandbox; prepare it with a writer job first.", 1)
+    except OSError as exc:
+        die("cannot inspect writable sandbox %s: %s" % (sandbox, exc), 1)
+    if stat.S_ISLNK(sandbox_st.st_mode) or not stat.S_ISDIR(sandbox_st.st_mode):
+        die("invalid writable sandbox path: %s" % sandbox, 1)
     try:
         readers_st = os.lstat(readers_dir)
     except FileNotFoundError:
@@ -9130,7 +9112,7 @@ if subcommand == "reader-acquire":
         os.chmod(readers_dir, 0o700)
     except OSError:
         pass
-    name = reader_marker_name()
+    name = job_id
     if not name or "/" in name or name in (".", "..") or any(ord(ch) < 0x20 for ch in name):
         die("invalid reader marker name")
     marker = os.path.join(readers_dir, name)
@@ -9146,16 +9128,10 @@ if subcommand == "reader-acquire":
         except OSError:
             pass
         die("Prepared sandbox %s is being written; refusing a reader." % sandbox)
-    if not write_reader_state(name):
-        try:
-            os.unlink(marker)
-        except OSError:
-            pass
-        die("cannot record reader marker state in %s" % state_dir)
     raise SystemExit(0)
 
 # reader-release
-name = job_id if job_id != "default" else read_reader_state()
+name = job_id
 if name and "/" not in name and name not in (".", ".."):
     marker = os.path.join(readers_dir, name)
     try:
@@ -9167,8 +9143,6 @@ if name and "/" not in name and name not in (".", ".."):
             os.unlink(marker)
         except OSError:
             pass
-if job_id == "default":
-    remove_reader_state()
 try:
     os.rmdir(readers_dir)
 except OSError:
@@ -10422,9 +10396,13 @@ v2_prepared_start() {
         echo "Missing authorized_keys; run configure first." >&2
         exit 1
     }
+    if [ "$JOB_ID" = default ]; then
+        echo 'prepared_sandbox requires a managed job identity; direct starts are not supported.' >&2
+        exit 2
+    fi
     if [ "${COMPUTEMCP_SANDBOX_MARKER_HELD:-0}" != 1 ]; then
         v2_sandbox_marker reader-acquire
-        trap 'v2_sandbox_marker reader-release || true; v2_write_terminal_evidence computemcp-container:start-failed || true' EXIT
+        trap 'v2_write_terminal_evidence computemcp-container:start-failed || true; v2_sandbox_marker reader-release || true' EXIT
     fi
     if instance_exists; then
         echo "STOP: $NAME is already running on this node." >&2

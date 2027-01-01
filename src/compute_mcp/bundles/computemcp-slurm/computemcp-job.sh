@@ -93,6 +93,7 @@ PYRESULT
     HEADLESS_CHILD_PID=""
     HEADLESS_SIGNAL_RC=""
     HEADLESS_STARTED=0
+    HEADLESS_STOP_FAILED=0
     headless_signal() {
         local SIGNAL_NUM="$1"
         trap '' TERM INT
@@ -240,20 +241,35 @@ try:
     os.fchmod(fd, 0o600)
     os.write(fd, data)
     os.fsync(fd)
-finally:
+except BaseException:
+    os.close(fd)
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+else:
     os.close(fd)
 os.replace(tmp, target)
+try:
+    dfd = os.open(state, os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+except OSError:
+    pass
 PYTERMINAL
 }
 cleanup() {
-    write_terminal_evidence || true
-    rm -f "$READY" "$STATE/ready".* "$STATE/container.port" \
-        "$STATE/container.endpoint" 2>/dev/null || true
-    if [ "${COMPUTEMCP_SANDBOX_MARKER_HELD:-0}" = 1 ]; then
-        if [ "${COMPUTEMCP_PREPARED_SANDBOX:-0}" = 1 ]; then
-            bash "$CONTAINER_SCRIPT" sandbox-marker reader-release >/dev/null 2>&1 || true
-        else
-            bash "$CONTAINER_SCRIPT" sandbox-marker writer-release >/dev/null 2>&1 || true
+    local STOP_RC=0
+    rm -f "$READY" "$STATE/ready".* 2>/dev/null || true
+    if [ "$STARTED" = 1 ]; then
+        bash "$CONTAINER_SCRIPT" stop || STOP_RC=$?
+    elif [ "${HEADLESS_STARTED:-0}" = 1 ]; then
+        bash "$CONTAINER_SCRIPT" stop >/dev/null 2>&1 || STOP_RC=$?
+        if [ "${COMPUTEMCP_CONTAINER_RUNTIME:-apptainer}" != apptainer ]; then
+            rm -f "$STATE/headless.cid" 2>/dev/null || true
         fi
     fi
     if [ -n "${HEADLESS_HEARTBEAT_PID:-}" ]; then
@@ -261,16 +277,18 @@ cleanup() {
         wait "$HEADLESS_HEARTBEAT_PID" 2>/dev/null || true
         HEADLESS_HEARTBEAT_PID=""
     fi
-    if [ "$STARTED" = 1 ]; then
-        bash "$CONTAINER_SCRIPT" stop || true
-    elif [ "${HEADLESS_STARTED:-0}" = 1 ]; then
-        bash "$CONTAINER_SCRIPT" stop >/dev/null 2>&1 || true
-        if [ "${COMPUTEMCP_CONTAINER_RUNTIME:-apptainer}" != apptainer ]; then
-            rm -f "$STATE/headless.cid" 2>/dev/null || true
+    if [ "$STOP_RC" = 0 ] && [ "${HEADLESS_STOP_FAILED:-0}" != 1 ]; then
+        write_terminal_evidence || true
+        if [ "${COMPUTEMCP_SANDBOX_MARKER_HELD:-0}" = 1 ]; then
+            if [ "${COMPUTEMCP_PREPARED_SANDBOX:-0}" = 1 ]; then
+                bash "$CONTAINER_SCRIPT" sandbox-marker reader-release >/dev/null 2>&1 || true
+            else
+                bash "$CONTAINER_SCRIPT" sandbox-marker writer-release >/dev/null 2>&1 || true
+            fi
         fi
+        rm -f "$STATE/container.port" "$STATE/container.endpoint" \
+            "$STATE/container.port.tmp".* "$STATE/container.endpoint.tmp".* 2>/dev/null || true
     fi
-    rm -f "$STATE/container.port" "$STATE/container.endpoint" \
-        "$STATE/container.port.tmp".* "$STATE/container.endpoint.tmp".*
 }
 cleanup_and_result() {
     local RC=$?
@@ -605,7 +623,7 @@ PYHEARTBEAT
             HEADLESS_CHILD_PID=""
             HEADLESS_STARTED=0
             if [ "${COMPUTEMCP_CONTAINER_RUNTIME:-apptainer}" = apptainer ] && [ "${COMPUTEMCP_ROOT_MODE:-fakeroot}" != clean ]; then
-                bash "$CONTAINER_SCRIPT" stop >/dev/null 2>&1 || true
+                bash "$CONTAINER_SCRIPT" stop >/dev/null 2>&1 || HEADLESS_STOP_FAILED=1
             fi
         fi
         if [ -n "${HEADLESS_HEARTBEAT_PID:-}" ]; then

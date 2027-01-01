@@ -1643,9 +1643,11 @@ alias job to a direct target. Parser v8 requires a bundle
 redeploy and old v3 helper output fails closed. Schema-7 placement-override
 jobs fail closed on older readers: drain or finish them before downgrading.
 `prepared_sandbox: true` readers require `COMPUTEMCP_PREPARED_SANDBOX` settings
-support: an older deployed bundle rejects the reader settings file with
-`invalid_settings`/`settings_mismatch` instead of downgrading to `--writable`,
-so deploy the new bundle before admitting readers and drain or finish readers
+support: the manifest capability `prepared_sandbox_v1` is manifest-only and not
+enforced as a gateway capability gate, so a mixed-version submit relies on an
+older deployed bundle rejecting the reader settings file with
+`invalid_settings`/`settings_mismatch` instead of downgrading to `--writable`;
+deploy the new bundle before admitting readers and drain or finish readers
 before downgrading.
 Queue placement overrides are available by default when the `placement` table
 is absent (`mode = "allow"`); `mode = "allowlist"` keeps legacy restrictive
@@ -2340,7 +2342,8 @@ shield:
   (`prepared_sandbox requires a writable tmpfs overlay: <detail>`, exit 1), and
   are guarded by gateway admission (`sandbox_busy` 409) plus the shared-storage
   `<sandbox>.writer` and `<sandbox>.readers/<job_id>` markers (exit 75, fail
-  closed on stale entries). `clean` is not a
+  closed on stale entries; direct reader starts without a managed job identity
+  exit 2). `clean` is not a
   strictly read-only filesystem, runs concurrently without a persistent
   writable sandbox, and never downgrades fakeroot or builds a writable sandbox;
   preview/usage expose additive `writable_concurrency` (1 for Apptainer

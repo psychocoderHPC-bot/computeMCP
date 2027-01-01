@@ -1287,9 +1287,10 @@ sanitized/redacted. `container.host_home` and target `clean_home` are part of
 the frozen deployment identity and attach/dial rules: rotation forces a new
 shared plan and old identities lacking those fields fail closed.
 `prepared_sandbox` is a per-job field and not part of the frozen deployment
-identity; plan and intent digests include `prepared_sandbox` only when true,
-so plans without the flag keep stable digests and jobs store and echo the flag
-(additive record field, no schema version bump).
+identity; the default path takes no new start branch and plan and intent
+digests include `prepared_sandbox` only when true, so plans without the flag
+keep stable digests and jobs store and echo the flag (additive record field, no
+schema version bump).
 
 Each canonical managed job builds one job-specific dial target from its
 verified frozen deployment identity: the frozen `container_user` and container
@@ -1900,8 +1901,12 @@ change the allocation charge.
   reader job is treated as live. Terminal evidence is
   `<storage-root>/<system>/state/jobs/<id>/terminal.json` (the job's
   `$COMPUTEMCP_STATE_DIR/terminal.json`), written atomically by managed job
-  cleanup or container stop and mirrored by the gateway when visible. Readers
-  never prune.
+  cleanup or container stop and mirrored by the gateway when visible; pruning
+  requires a non-empty regular non-symlink JSON file whose `job_id` matches the
+  marker and records terminal state. Readers never prune. Direct reader starts
+  and markers without a managed job identity (default job id) are refused with
+  exit 2. Marker release happens only after the container is stopped and
+  cleaned up; a failed stop keeps the marker.
 - `INSPECT` runs `sinfo -a` and `squeue --all` so hidden partitions and states
   stay visible; `sinfo` partition filters are applied client-side because Slurm
   rejects `-a` combined with `-p`. A configured `cluster_id` scopes `sacct`
@@ -2218,8 +2223,10 @@ Capabilities (`slurm_capabilities` / `GET /targets/{target}/slurm-capabilities`)
 keep `version = 1` and add `capability_version = 2`, `queue_environments`,
 `config_versions = [2]` and `environment_support` (from the helper/manifest).
 The deployed bundle manifest declares the optional capability
-`prepared_sandbox_v1` without changing `bundle_revision` 8; an old deployed
-bundle rejects a reader's `COMPUTEMCP_PREPARED_SANDBOX` settings file with
+`prepared_sandbox_v1` without changing `bundle_revision` 8; it is manifest-only
+and is not propagated into gateway capability checks, so a mixed-version submit
+relies on the old deployed bundle rejecting a reader's
+`COMPUTEMCP_PREPARED_SANDBOX` settings file with
 `invalid_settings`/`settings_mismatch` instead of downgrading to `--writable`.
 Per visible queue, `environments` lists permitted names with resolved default
 resources/architecture, plus `default_environment`, `max_jobs`,

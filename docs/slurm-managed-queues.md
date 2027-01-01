@@ -1794,7 +1794,11 @@ may overlap each other. Shared-storage markers `<WRITABLE_SANDBOX>.writer`
 `<WRITABLE_SANDBOX>.readers/<JOB_ID>` (0600 under a `0700` directory) fail
 fast with exit 75 and fail closed on stale entries; a leftover `.writer` is
 removed only by an operator, and a leftover reader marker is pruned by the
-next writer only when the job state directory carries `terminal.json`.
+next writer only when the job state directory carries non-empty terminal
+evidence in `terminal.json` (a regular non-symlink JSON file whose `job_id`
+matches and records terminal state). Direct reader starts or markers without a
+managed job identity exit 2; marker release follows container stop and cleanup,
+and a failed stop keeps the marker.
 
 The additive request fields are available on private managed
 `computeMCP_job_preview`, `computeMCP_job_start` and HTTP `/preview`/`/sbatch`:
