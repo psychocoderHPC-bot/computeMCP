@@ -136,6 +136,7 @@ EXPECTED_RECORD_KEYS: frozenset[str] = frozenset(
         "workspace_scope",
         "workspace_mode",
         "workspace_dir",
+        "prepared_sandbox",
         "data_handles",
         "data_mounts",
         "data_audience",
