@@ -7670,8 +7670,18 @@ PYSTOPHOLD
             if [ "${V2_ENV:-0}" = 1 ] && [ "${JOB_KIND:-shared}" = shared ]; then
                 if ! v2_clean_stamp_write "$WRITABLE_SANDBOX"; then
                     echo "Failed to record the clean source stamp after stopping $WRITABLE_SANDBOX; keeping the writer marker." >&2
+                    if ! write_writer_marker_hold; then
+                        echo "Failed to record the writer marker hold flag for $WRITABLE_SANDBOX." >&2
+                    fi
                     return 1
                 fi
+            fi
+            # The sandbox is stopped and freshly stamped: a surviving hold flag
+            # must not outlive the stop path.  If it cannot be cleared safely,
+            # keep the writer marker held.
+            if ! clear_writer_marker_hold; then
+                echo "Failed to clear the writer marker hold flag for $WRITABLE_SANDBOX; keeping the writer marker." >&2
+                return 1
             fi
             v2_sandbox_marker writer-release || true
         fi
@@ -10643,14 +10653,19 @@ if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
     raise SystemExit("writer marker hold state path is not a real directory")
 if st.st_uid != os.getuid():
     raise SystemExit("writer marker hold state directory is not owned by the container user")
+if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+    raise SystemExit("writer marker hold state directory is group or other writable")
 try:
     current = os.lstat(path)
 except FileNotFoundError:
     current = None
 except OSError as exc:
     raise SystemExit("cannot inspect writer marker hold: %s" % exc)
-if current is not None and (stat.S_ISLNK(current.st_mode) or not stat.S_ISREG(current.st_mode)):
-    raise SystemExit("writer marker hold is not a regular non-symlink file")
+if current is not None:
+    if stat.S_ISLNK(current.st_mode) or not stat.S_ISREG(current.st_mode):
+        raise SystemExit("writer marker hold is not a regular non-symlink file")
+    if current.st_uid != os.getuid():
+        raise SystemExit("writer marker hold is not owned by the container user")
 try:
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
 except OSError as exc:
@@ -10660,7 +10675,69 @@ try:
     os.fsync(fd)
 finally:
     os.close(fd)
+try:
+    dfd = os.open(state, os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+except OSError:
+    pass
 PYHOLD
+}
+
+clear_writer_marker_hold() {
+    python3 - "$STATE" "$STATE/writer-marker-hold" <<'PYCLEARHOLD'
+import os
+import stat
+import sys
+
+state, path = sys.argv[1:3]
+try:
+    st = os.lstat(state)
+except FileNotFoundError:
+    raise SystemExit(0)
+except OSError as exc:
+    raise SystemExit("cannot inspect job state directory for writer marker hold: %s" % exc)
+if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+    raise SystemExit("writer marker hold state path is not a real directory")
+if st.st_uid != os.getuid():
+    raise SystemExit("writer marker hold state directory is not owned by the container user")
+try:
+    current = os.lstat(path)
+except FileNotFoundError:
+    raise SystemExit(0)
+except OSError as exc:
+    raise SystemExit("cannot inspect writer marker hold: %s" % exc)
+if stat.S_ISLNK(current.st_mode) or not stat.S_ISREG(current.st_mode):
+    raise SystemExit("writer marker hold is not a regular non-symlink file")
+if current.st_uid != os.getuid():
+    raise SystemExit("writer marker hold is not owned by the container user")
+try:
+    os.unlink(path)
+except OSError as exc:
+    raise SystemExit("cannot remove writer marker hold: %s" % exc)
+try:
+    dfd = os.open(state, os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+except OSError:
+    pass
+PYCLEARHOLD
+}
+
+# Keep the writer marker when this helper owns it and a failure makes the
+# shared sandbox untrustworthy.  Clearing the EXIT trap stops the automatic
+# release; exit 76 tells a managing job.sh that the marker must stay held even
+# when the hold flag could not be verified.
+v2_keep_owned_writer_marker() {
+    if [ "${V2_WRITER_MARKER_ACQUIRED:-0}" = 1 ]; then
+        trap - EXIT
+        unset V2_WRITER_MARKER_ACQUIRED
+        unset COMPUTEMCP_SANDBOX_MARKER_HELD
+    fi
 }
 
 write_writable_deferred_marker() {
@@ -10849,6 +10926,26 @@ v2_fakeroot_prepare() {
         write_writable_deferred_marker || exit 1
         return 0
     fi
+    # Fail closed: holding the writer marker is the default while the shared
+    # writable sandbox is created, configured and stamped.  Record the hold
+    # flag BEFORE any writable-sandbox mutation so a failure, crash or kill
+    # from the configure/stamp attempt onward leaves the flag in place and
+    # job.sh cleanup keeps the marker instead of releasing it against a
+    # possibly modified sandbox.  A successful configure+stamp clears it.
+    if [ "${JOB_KIND:-shared}" = shared ]; then
+        if ! write_writer_marker_hold; then
+            echo "Failed to record the writer marker hold flag for $WRITABLE_SANDBOX; keeping the writer marker." >&2
+            v2_keep_owned_writer_marker
+            exit 76
+        fi
+        # The flag now makes holding the default for every failure below.  A
+        # helper that acquired the marker itself must not auto-release it from
+        # the EXIT trap when configure or stamping fails; the success path
+        # clears the flag and releases explicitly.
+        if [ "${V2_WRITER_MARKER_ACQUIRED:-0}" = 1 ]; then
+            trap - EXIT
+        fi
+    fi
     local WRITABLE_PARENT="${WRITABLE_SANDBOX%/*}"
     ensure_safe_dir "$WRITABLE_PARENT" 700 || exit 2
     if [ -e "$WRITABLE_SANDBOX" ] || [ -L "$WRITABLE_SANDBOX" ]; then
@@ -10873,21 +10970,24 @@ v2_fakeroot_prepare() {
     chmod 700 "$WRITABLE_SANDBOX"
     SANDBOX="$WRITABLE_SANDBOX" apptainer_configure
     # A configured shared writer sandbox becomes a derivable clean source only
-    # after this stamp is durable.  Readers/prepared jobs never write it.  On
-    # failure keep the writer marker held (clear the release trap before the
-    # nonzero exit) so a later derived prepare cannot reuse a stale stamp.
+    # after this stamp is durable.  Readers/prepared jobs never write it.  The
+    # hold flag was recorded before configure; on failure keep the writer
+    # marker held so a later derived prepare cannot reuse a stale stamp.
     if [ "${JOB_KIND:-shared}" = shared ]; then
         if ! v2_clean_stamp_write "$WRITABLE_SANDBOX"; then
             echo "Failed to record the clean source stamp for $WRITABLE_SANDBOX; keeping the writer marker." >&2
+            local HOLD_RC=1
             if ! write_writer_marker_hold; then
                 echo "Failed to record the writer marker hold flag for $WRITABLE_SANDBOX." >&2
+                HOLD_RC=76
             fi
-            if [ "${V2_WRITER_MARKER_ACQUIRED:-0}" = 1 ]; then
-                trap - EXIT
-                unset V2_WRITER_MARKER_ACQUIRED
-                unset COMPUTEMCP_SANDBOX_MARKER_HELD
-            fi
-            exit 1
+            v2_keep_owned_writer_marker
+            exit "$HOLD_RC"
+        fi
+        if ! clear_writer_marker_hold; then
+            echo "Failed to clear the writer marker hold flag for $WRITABLE_SANDBOX; keeping the writer marker." >&2
+            v2_keep_owned_writer_marker
+            exit 76
         fi
     fi
     chmod 700 "$HOST_HOME"

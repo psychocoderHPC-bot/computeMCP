@@ -4858,6 +4858,10 @@ def _prepare_source_fakeroot_shared(tmp_path, target, derived_plan, derived_sett
     src_writable = Path(env["COMPUTEMCP_WRITABLE_SANDBOX_DIR"])
     assert src_writable.is_dir()
     assert Path(layout.source_stamp).is_file()
+    hold = Path(env["COMPUTEMCP_STATE_DIR"]) / "writer-marker-hold"
+    assert not hold.exists() and not hold.is_symlink(), (
+        "writer marker hold flag must be cleared after successful configure+stamp"
+    )
     return layout, source_rev, src_writable
 
 
@@ -5450,6 +5454,7 @@ def test_derived_clean_stamp_failure_keeps_writer_marker(tmp_path):
 
     # The stop path also keeps the writer marker when its stamp write fails,
     # after the instance stop has succeeded.
+    hold.unlink()
     stop_log = tmp_path / "stamp-stop.log"
     stop_bin = tmp_path / "stamp-stop-bin"
     stop_bin.mkdir()
@@ -5482,6 +5487,7 @@ esac
     assert stopped.returncode == 1, (stopped.returncode, stopped.stderr)
     assert stop_log.read_text(encoding="utf-8").splitlines() == ["stop"]
     assert writer.exists()
+    assert hold.is_file(), stopped.stderr
 
     derived_env, _, _ = _env_for(
         target,
@@ -5496,6 +5502,176 @@ esac
     assert refused.returncode == 1, (refused.returncode, refused.stderr)
     assert not Path(layout.image_dir).exists()
     assert not list(Path(layout.environment_dir, "images").glob(".staging-*"))
+
+    # A successful stop writes the stamp, clears the hold flag and releases the
+    # writer marker so a later job is not blocked.
+    shutil.rmtree(stamp_path)
+    recovered = subprocess.run(
+        ["bash", str(CONTAINER), "stop"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=stop_env,
+        cwd=tmp_path,
+    )
+    assert recovered.returncode == 0, (recovered.returncode, recovered.stderr)
+    assert stop_log.read_text(encoding="utf-8").splitlines() == ["stop", "stop"]
+    assert not writer.exists(), recovered.stderr
+    assert not hold.exists() and not hold.is_symlink(), recovered.stderr
+
+
+def test_derived_clean_writer_marker_hold_precedes_configure(tmp_path):
+    path, config, target = _derived_config(tmp_path)
+    derived_plan = _plan(config, queue="q1", environment="bench")
+    tools = _make_tools(tmp_path)
+    derived_settings = environment_settings_for_plan(
+        target, derived_plan, principal="alpaka", kind="private"
+    )
+    env, layout, _ = _source_fakeroot_env(
+        tmp_path, target, derived_plan, derived_settings, tools, "src-guard"
+    )
+    prepared = _prepare(env, tmp_path, "src-guard")
+    assert prepared.returncode == 0, (prepared.stdout, prepared.stderr)
+    hold = Path(env["COMPUTEMCP_STATE_DIR"]) / "writer-marker-hold"
+    writer = Path(str(layout.source_shared_sandbox) + ".writer")
+    assert not hold.exists() and not writer.exists()
+
+    # Make apptainer_configure fail at its first check (missing sudo shim) so
+    # the failure lands at the start of the configure attempt.  The hold flag
+    # must already have been recorded before that failure.
+    guard_bundle = tmp_path / "guard-bundle"
+    shutil.copytree(BUNDLE_DIR, guard_bundle)
+    (guard_bundle / "computemcp-sudo.sh").unlink()
+    failed = subprocess.run(
+        ["bash", str(guard_bundle / "computemcp-container.sh"), "configure"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=env,
+        cwd=tmp_path,
+    )
+    assert failed.returncode == 1, (failed.returncode, failed.stderr)
+    assert "Missing sudo shim template" in failed.stderr, failed.stderr
+    assert hold.is_file(), failed.stderr
+    assert writer.exists(), failed.stderr
+
+
+def test_derived_clean_writer_marker_hold_rejects_unsafe_state_dir(tmp_path):
+    root = tmp_path / "unsafe-state"
+    path, config, target = _derived_config(root)
+    derived_plan = _plan(config, queue="q1", environment="bench")
+    tools = _make_tools(root)
+    derived_settings = environment_settings_for_plan(
+        target, derived_plan, principal="alpaka", kind="private"
+    )
+    env, layout, _ = _source_fakeroot_env(
+        root, target, derived_plan, derived_settings, tools, "src-mode"
+    )
+    prepared = _prepare(env, root, "src-mode")
+    assert prepared.returncode == 0, (prepared.stdout, prepared.stderr)
+    state_dir = Path(env["COMPUTEMCP_STATE_DIR"])
+    hold = state_dir / "writer-marker-hold"
+    writer = Path(str(layout.source_shared_sandbox) + ".writer")
+    assert not hold.exists() and not writer.exists()
+    os.chmod(state_dir, 0o775)
+    failed = subprocess.run(
+        ["bash", str(CONTAINER), "configure"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=env,
+        cwd=root,
+    )
+    assert failed.returncode == 76, (failed.returncode, failed.stderr)
+    assert "group or other writable" in failed.stderr, failed.stderr
+    assert not hold.exists() and not hold.is_symlink(), failed.stderr
+    assert writer.exists(), "unsafe hold state must fail closed and keep the marker"
+
+
+def test_deferred_configure_stamp_failure_job_cleanup_keeps_writer_marker(tmp_path):
+    path, config, target = _derived_config(tmp_path)
+    derived_plan = _plan(config, queue="q1", environment="bench")
+    tools = _make_tools(tmp_path)
+    derived_settings = environment_settings_for_plan(
+        target, derived_plan, principal="alpaka", kind="private"
+    )
+    layout, source_rev, _ = _prepare_source_fakeroot_shared(
+        tmp_path,
+        target,
+        derived_plan,
+        derived_settings,
+        tools,
+        "src-combined",
+    )
+    source_gen = source_rev.split(":", 1)[1]
+    stamp_path = Path(layout.source_stamp)
+    stamp_path.unlink()
+    stamp_path.mkdir()
+    env, _, state = _env_for(
+        target,
+        derived_plan,
+        tmp_path,
+        tools,
+        job_id="job-combined",
+        kind="shared",
+    )
+    env.update(
+        {
+            "COMPUTEMCP_BUNDLE_DIR": str(BUNDLE_DIR),
+            "COMPUTEMCP_STATE_DIR": str(state),
+            "COMPUTEMCP_JOB_ID": "job-combined",
+            "COMPUTEMCP_CONTAINER_RUNTIME": "apptainer",
+            "COMPUTEMCP_CONTAINER_PORT": "0",
+            "COMPUTEMCP_SSH_WAIT_SECONDS": "5",
+            "COMPUTEMCP_ROOT_MODE": "fakeroot",
+            "COMPUTEMCP_IMAGE": "docker://ubuntu:24.04",
+            "COMPUTEMCP_RECIPE_BUILD_REVISION": source_rev,
+            "COMPUTEMCP_IMAGE_DIR": (
+                f"{layout.environment_dir}/images/{source_gen}"
+            ),
+            "COMPUTEMCP_SANDBOX_DIR": (
+                f"{layout.environment_dir}/images/{source_gen}/sandbox"
+            ),
+            "COMPUTEMCP_WRITABLE_SANDBOX_DIR": str(
+                layout.source_shared_sandbox
+            ),
+            "COMPUTEMCP_CLEAN_SOURCE": "",
+            "COMPUTEMCP_DERIVED_SOURCE_REVISION": "",
+            "COMPUTEMCP_CLEAN_IMAGE": "",
+            "COMPUTEMCP_IMAGE_DIGEST": "",
+            "COMPUTEMCP_JOB_KIND": "shared",
+            "COMPUTEMCP_CLIENT_ID": "",
+            "COMPUTEMCP_BUILD_LOCATION": "login",
+        }
+    )
+    state.mkdir(parents=True, exist_ok=True)
+    os.chmod(state, 0o700)
+    (state / "writable-deferred").write_text("", encoding="utf-8")
+    settings = tmp_path / "combined-job.settings"
+    exports = [
+        f"export {key}={shlex.quote(value)}"
+        for key, value in sorted(env.items())
+        if (key.startswith("COMPUTEMCP_") or key in ("PATH", "HOME", "USER", "LOGNAME"))
+        and isinstance(value, str)
+    ]
+    settings.write_text("\n".join(exports) + "\n", encoding="utf-8")
+    writer = Path(str(layout.source_shared_sandbox) + ".writer")
+    hold = state / "writer-marker-hold"
+    assert not writer.exists() and not hold.exists()
+    # Real job.sh drives real container.sh configure (fake apptainer shim);
+    # the stamp write fails and job.sh's real cleanup must keep the marker.
+    result = subprocess.run(
+        ["/bin/bash", str(JOB), str(settings)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env={"SLURM_JOB_ID": "9101", "PATH": env["PATH"]},
+        cwd=tmp_path,
+    )
+    assert result.returncode == 1, (result.returncode, result.stdout, result.stderr)
+    assert "Failed to record the clean source stamp" in result.stderr, result.stderr
+    assert writer.is_file(), result.stderr
+    assert hold.is_file(), result.stderr
 
 
 def test_derived_clean_headless_run_verifies_snapshot_without_building(tmp_path):
@@ -5626,7 +5802,9 @@ def test_shared_fakeroot_stamp_ordered_around_configure_and_stop(tmp_path):
     assert not writer.exists()
     template = Path(layout.source_image_dir) / "sandbox"
 
-    # A configure failure before the writable stamp step leaves no stamp.
+    # A configure failure before the writable stamp step leaves no stamp and
+    # fails closed: the hold flag records the attempt and keeps the writer
+    # marker held so a derived prepare cannot reuse a stale stamp.
     stamp.unlink()
     shutil.rmtree(shared)
     fakeroot_bin = template / "usr/bin/fakeroot"
@@ -5638,9 +5816,17 @@ def test_shared_fakeroot_stamp_ordered_around_configure_and_stop(tmp_path):
         configure_failed.stderr,
     )
     assert not stamp.exists()
+    hold = Path(env["COMPUTEMCP_STATE_DIR"]) / "writer-marker-hold"
+    assert hold.is_file(), configure_failed.stderr
+    assert writer.exists(), configure_failed.stderr
     fakeroot_bin.write_bytes(saved_fakeroot)
     os.chmod(fakeroot_bin, 0o755)
     shutil.rmtree(shared)
+    # Operator recovery after a deliberate failed configure: drop the hold
+    # flag and release this job's marker before a fresh configure attempt.
+    hold.unlink()
+    released = _sandbox_marker(env, root, "writer-release")
+    assert released.returncode == 0, released.stderr
 
     # A successful configure writes the stamp and releases the writer marker.
     configured = _prepare(env, root, "src-order")

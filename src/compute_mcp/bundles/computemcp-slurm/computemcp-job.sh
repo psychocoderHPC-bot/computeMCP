@@ -45,6 +45,80 @@ STATE="${COMPUTEMCP_STATE_DIR:?COMPUTEMCP_STATE_DIR is required}"
 CONTAINER_PORT="${COMPUTEMCP_CONTAINER_PORT:-0}"
 SSH_WAIT_SECONDS="${COMPUTEMCP_SSH_WAIT_SECONDS:-120}"
 
+# Set when a helper reports (exit 76) that the writer marker must stay held even
+# though its hold flag could not be verified.  Fail closed on the cleanup path.
+WRITER_MARKER_FORCE_HOLD=0
+
+# True (exit 0) when $STATE/writer-marker-hold exists or cannot be inspected.
+# A symlink, non-regular path, foreign-owned regular file or state-directory
+# inspection failure all mean hold; only a provably absent flag allows release.
+writer_marker_hold_active() {
+    python3 - "$STATE" "$STATE/writer-marker-hold" <<'PYHOLDCHECK'
+import os
+import stat
+import sys
+
+state, path = sys.argv[1:3]
+try:
+    st = os.lstat(state)
+except OSError:
+    raise SystemExit(0)
+if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+    raise SystemExit(0)
+if st.st_uid != os.getuid():
+    raise SystemExit(0)
+try:
+    current = os.lstat(path)
+except FileNotFoundError:
+    raise SystemExit(1)
+except OSError:
+    raise SystemExit(0)
+if stat.S_ISLNK(current.st_mode) or not stat.S_ISREG(current.st_mode):
+    raise SystemExit(0)
+if current.st_uid != os.getuid():
+    raise SystemExit(0)
+raise SystemExit(0)
+PYHOLDCHECK
+}
+
+# Clear a stale hold flag from a prior attempt in this job state directory.
+# Only a regular non-symlink file owned by this user is removed; anything else
+# stays in place and fails the attempt closed.
+clear_stale_writer_marker_hold() {
+    python3 - "$STATE" "$STATE/writer-marker-hold" <<'PYSTALECLEAR'
+import os
+import stat
+import sys
+
+state, path = sys.argv[1:3]
+try:
+    st = os.lstat(state)
+except FileNotFoundError:
+    raise SystemExit(0)
+except OSError:
+    raise SystemExit(1)
+if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+    raise SystemExit(1)
+if st.st_uid != os.getuid():
+    raise SystemExit(1)
+try:
+    current = os.lstat(path)
+except FileNotFoundError:
+    raise SystemExit(0)
+except OSError:
+    raise SystemExit(1)
+if stat.S_ISLNK(current.st_mode) or not stat.S_ISREG(current.st_mode):
+    raise SystemExit(1)
+if current.st_uid != os.getuid():
+    raise SystemExit(1)
+try:
+    os.unlink(path)
+except OSError:
+    raise SystemExit(1)
+raise SystemExit(0)
+PYSTALECLEAR
+}
+
 if [ "${COMPUTEMCP_RUN_MODE:-}" = headless ]; then
     mkdir -p "$STATE"
     HEADLESS_RESULT_WRITTEN=0
@@ -134,6 +208,18 @@ CONTAINER_SCRIPT="$SCRIPT_DIR/computemcp-container.sh"
     exit 1
 }
 
+# Run a container helper action that may mutate the shared writable sandbox.
+# Exit 76 means the helper could not record a verified marker hold flag and
+# the marker must not be released by this job's cleanup.
+run_marker_guarded_container() {
+    local RC=0
+    bash "$CONTAINER_SCRIPT" "$@" || RC=$?
+    if [ "$RC" -eq 76 ]; then
+        WRITER_MARKER_FORCE_HOLD=1
+    fi
+    return "$RC"
+}
+
 # A restrictive export policy can strip HOME/USER/LOGNAME.  Recover the
 # account identity BEFORE the compute hook: module/Lmod initialization and
 # hook lines commonly read $HOME/$USER under ``set -u``, and the container
@@ -171,7 +257,10 @@ flock -n 8 || { echo 'Another job is already using this state directory.' >&2; e
 # Fence runtime publication to this attempt (Slurm requeue/preemption reuses
 # the per-job state directory); run before the compute provision hook.
 rm -f "$STATE/ready" "$STATE/container.port" "$STATE/container.endpoint"
-rm -f "$STATE/writer-marker-hold"
+if ! clear_stale_writer_marker_hold; then
+    echo "Refusing to clear unsafe writer marker hold flag at $STATE/writer-marker-hold." >&2
+    exit 1
+fi
 for _STALE_FILE in "$STATE"/ready.* "$STATE"/container.port.tmp.* \
     "$STATE"/container.endpoint.tmp.* "$STATE"/.terminal.json.tmp-*; do
     [ -e "$_STALE_FILE" ] || continue
@@ -289,10 +378,10 @@ cleanup() {
         if [ "${COMPUTEMCP_SANDBOX_MARKER_HELD:-0}" = 1 ]; then
             if [ "${COMPUTEMCP_PREPARED_SANDBOX:-0}" = 1 ]; then
                 bash "$CONTAINER_SCRIPT" sandbox-marker reader-release >/dev/null 2>&1 || true
-            elif [ -e "$STATE/writer-marker-hold" ] || [ -L "$STATE/writer-marker-hold" ]; then
-                # The deferred configure/build failed before the clean-source
-                # stamp could be recorded; keep the writer marker so a later
-                # derived prepare refuses the stale stamp/sandbox.
+            elif [ "${WRITER_MARKER_FORCE_HOLD:-0}" = 1 ] || writer_marker_hold_active; then
+                # The deferred configure/build failed or its hold flag could
+                # not be verified; keep the writer marker so a later derived
+                # prepare refuses the stale stamp/sandbox.
                 :
             else
                 bash "$CONTAINER_SCRIPT" sandbox-marker writer-release >/dev/null 2>&1 || true
@@ -478,7 +567,7 @@ if [ "${COMPUTEMCP_RUN_MODE:-}" != headless ] && [ "${COMPUTEMCP_BUILD_LOCATION:
     if [ "${COMPUTEMCP_CONTAINER_RUNTIME:-apptainer}" != apptainer ]; then
         if ! docker_container_exists; then
             echo "Container missing; building and creating it on the compute node (build-location = compute)." >&2
-            bash "$CONTAINER_SCRIPT" build
+            run_marker_guarded_container build
             COMPUTE_RUNTIME_CONFIGURED=1
         fi
     else
@@ -491,11 +580,11 @@ if [ "${COMPUTEMCP_RUN_MODE:-}" != headless ] && [ "${COMPUTEMCP_BUILD_LOCATION:
             # ``build`` runs the runtime build and the immediate configure (the
             # container script's build action ends in configure for both runtimes),
             # so the SSH key from the settings file is installed here too.
-            bash "$CONTAINER_SCRIPT" build
+            run_marker_guarded_container build
             COMPUTE_RUNTIME_CONFIGURED=1
         elif [ -n "${COMPUTEMCP_DEPLOYMENT_ID:-}" ] && [ -n "${COMPUTEMCP_WRITABLE_SANDBOX_DIR:-}" ] && [ ! -d "${COMPUTEMCP_WRITABLE_SANDBOX_DIR}" ]; then
             echo "Writable sandbox missing; creating it from the protected template on the compute node." >&2
-            bash "$CONTAINER_SCRIPT" configure
+            run_marker_guarded_container configure
             COMPUTE_RUNTIME_CONFIGURED=1
         fi
     fi
@@ -512,7 +601,7 @@ if [ "${COMPUTEMCP_RUN_MODE:-}" != headless ] \
     && [ -n "${COMPUTEMCP_WRITABLE_SANDBOX_DIR:-}" ] \
     && { [ -f "$STATE/writable-deferred" ] || [ -n "${COMPUTEMCP_DATA_PLAN_FILE:-}" ] || [ ! -d "$COMPUTEMCP_WRITABLE_SANDBOX_DIR" ]; }; then
     echo "Preparing Apptainer writable sandbox and home on the compute node under the writable-sandbox lock." >&2
-    bash "$CONTAINER_SCRIPT" configure
+    run_marker_guarded_container configure
 fi
 
 # Headless one-shot execution: no sshd, no relay, no ready marker.  The
@@ -599,6 +688,9 @@ PYRUN
     wait "$HEADLESS_CHILD_PID"
     HEADLESS_RC=$?
     HEADLESS_CHILD_PID=""
+    if [ "$HEADLESS_RC" -eq 76 ]; then
+        WRITER_MARKER_FORCE_HOLD=1
+    fi
     if [ -z "$HEADLESS_SIGNAL_RC" ] && [ "$HEADLESS_RC" -eq 0 ]; then
         if [ "${COMPUTEMCP_CONTAINER_RUNTIME:-apptainer}" != apptainer ]; then
             if ! printf '%010d\n' "$(date +%s)" > "$STATE/headless-heartbeat"; then

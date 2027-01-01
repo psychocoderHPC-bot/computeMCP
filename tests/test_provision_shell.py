@@ -5091,11 +5091,14 @@ def test_job_sh_keeps_writer_marker_when_stamp_write_fails_during_configure(
         "      *) exit 9 ;;\n"
         "    esac ;;\n"
         "  configure)\n"
+        # New container.sh records the hold flag BEFORE configure/stamp; the
+        # simulated stamp failure must not be the step that creates it.
         "    python3 - \"$COMPUTEMCP_STATE_DIR/writer-marker-hold\" <<'PYH'\n"
         "import os, sys\n"
-        "fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)\n"
+        "fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)\n"
         "os.close(fd)\n"
         "PYH\n"
+        "    [ -f \"$COMPUTEMCP_STATE_DIR/writer-marker-hold\" ] || exit 9\n"
         "    exit 1 ;;\n"
         "  *) exit 2 ;;\n"
         "esac\n",
@@ -5154,7 +5157,18 @@ def test_job_sh_releases_writer_marker_after_normal_configure_and_stop(tmp_path)
         "      *) exit 9 ;;\n"
         "    esac ;;\n"
         f"  start) printf '%s\\n' '{port}' > \"$COMPUTEMCP_STATE_DIR/container.port\" ; exit 0 ;;\n"
-        "  configure) exit 0 ;;\n"
+        "  configure)\n"
+        "    python3 - \"$COMPUTEMCP_STATE_DIR/writer-marker-hold\" <<'PYH'\n"
+        "import os, sys\n"
+        "fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)\n"
+        "os.close(fd)\n"
+        "PYH\n"
+        "    [ -f \"$COMPUTEMCP_STATE_DIR/writer-marker-hold\" ] || exit 9\n"
+        "    python3 - \"$COMPUTEMCP_STATE_DIR/writer-marker-hold\" <<'PYC'\n"
+        "import os, sys\n"
+        "os.unlink(sys.argv[1])\n"
+        "PYC\n"
+        "    exit 0 ;;\n"
         "  stop) exit 0 ;;\n"
         "  *) exit 2 ;;\n"
         "esac\n",
@@ -5196,6 +5210,9 @@ def test_job_sh_releases_writer_marker_after_normal_configure_and_stop(tmp_path)
                 proc.poll(),
                 proc.stderr.read(2000) if proc.poll() is not None else "",
             )
+            assert not (state / "writer-marker-hold").exists(), (
+                "hold flag must be cleared after successful configure"
+            )
             os.kill(proc.pid, signal.SIGTERM)
             proc.wait(timeout=10)
         finally:
@@ -5213,6 +5230,196 @@ def test_job_sh_releases_writer_marker_after_normal_configure_and_stop(tmp_path)
     assert "writer-release" in actions, actions
     assert not marker.exists(), marker
     assert not (state / "writer-marker-hold").exists()
+    assert _lock_is_free(Path(str(writable) + ".lock"))
+
+
+def test_job_sh_keeps_writer_marker_when_configure_helper_is_killed(tmp_path):
+    # Simulate the helper crashing (SIGKILL) after it already recorded the hold
+    # flag before configure and before its stamp-write failure.  The old design
+    # had no flag at this point; the new design must keep the marker.
+    port = _free_port()
+    log = tmp_path / "container.log"
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    _write_stub(
+        bundle / "computemcp-container.sh",
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f"printf '%s\\n' \"$*\" >> '{log}'\n"
+        "case \"$1\" in\n"
+        "  sandbox-marker)\n"
+        "    case \"$2\" in\n"
+        "      writer-acquire)\n"
+        "        printf 'held\\n' > \"${COMPUTEMCP_WRITABLE_SANDBOX_DIR}.writer\" ; exit 0 ;;\n"
+        "      writer-release)\n"
+        "        rm -f \"${COMPUTEMCP_WRITABLE_SANDBOX_DIR}.writer\" ; exit 0 ;;\n"
+        "      *) exit 9 ;;\n"
+        "    esac ;;\n"
+        "  configure)\n"
+        "    python3 - \"$COMPUTEMCP_STATE_DIR/writer-marker-hold\" <<'PYH'\n"
+        "import os, sys\n"
+        "fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)\n"
+        "os.close(fd)\n"
+        "PYH\n"
+        "    [ -f \"$COMPUTEMCP_STATE_DIR/writer-marker-hold\" ] || exit 9\n"
+        "    kill -KILL $$ ;;\n"
+        "  *) exit 2 ;;\n"
+        "esac\n",
+    )
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "writable-deferred").write_text("", encoding="utf-8")
+    writable = tmp_path / "writable" / "sandbox"
+    writable.mkdir(parents=True)
+    marker = Path(str(writable) + ".writer")
+    settings = _writable_job_settings(
+        tmp_path,
+        state=state,
+        bundle=bundle,
+        writable=writable,
+        port=port,
+    )
+    result = subprocess.run(
+        ["/bin/bash", str(JOB), str(settings)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env={"SLURM_JOB_ID": "1013", "PATH": "/usr/bin:/bin"},
+        cwd=tmp_path,
+    )
+    assert result.returncode == 137, (result.returncode, result.stdout, result.stderr)
+    actions = [
+        line.split()[1] if line.startswith("sandbox-marker ") else line.split()[0]
+        for line in log.read_text(encoding="utf-8").splitlines()
+    ]
+    assert "configure" in actions, actions
+    assert "writer-release" not in actions, actions
+    assert marker.is_file(), "writer marker must stay held after helper crash"
+    assert (state / "writer-marker-hold").is_file()
+    assert _lock_is_free(Path(str(writable) + ".lock"))
+
+
+def test_job_sh_keeps_writer_marker_when_hold_flag_write_fails(tmp_path):
+    # A helper that cannot record the hold flag exits with the dedicated
+    # fail-closed status (76); job.sh must keep the marker even though no flag
+    # file exists.
+    port = _free_port()
+    log = tmp_path / "container.log"
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    _write_stub(
+        bundle / "computemcp-container.sh",
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f"printf '%s\\n' \"$*\" >> '{log}'\n"
+        "case \"$1\" in\n"
+        "  sandbox-marker)\n"
+        "    case \"$2\" in\n"
+        "      writer-acquire)\n"
+        "        printf 'held\\n' > \"${COMPUTEMCP_WRITABLE_SANDBOX_DIR}.writer\" ; exit 0 ;;\n"
+        "      writer-release)\n"
+        "        rm -f \"${COMPUTEMCP_WRITABLE_SANDBOX_DIR}.writer\" ; exit 0 ;;\n"
+        "      *) exit 9 ;;\n"
+        "    esac ;;\n"
+        "  configure) exit 76 ;;\n"
+        "  *) exit 2 ;;\n"
+        "esac\n",
+    )
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "writable-deferred").write_text("", encoding="utf-8")
+    writable = tmp_path / "writable" / "sandbox"
+    writable.mkdir(parents=True)
+    marker = Path(str(writable) + ".writer")
+    settings = _writable_job_settings(
+        tmp_path,
+        state=state,
+        bundle=bundle,
+        writable=writable,
+        port=port,
+    )
+    result = subprocess.run(
+        ["/bin/bash", str(JOB), str(settings)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env={"SLURM_JOB_ID": "1014", "PATH": "/usr/bin:/bin"},
+        cwd=tmp_path,
+    )
+    assert result.returncode == 76, (result.returncode, result.stdout, result.stderr)
+    actions = [
+        line.split()[1] if line.startswith("sandbox-marker ") else line.split()[0]
+        for line in log.read_text(encoding="utf-8").splitlines()
+    ]
+    assert "writer-release" not in actions, actions
+    assert marker.is_file(), "failed flag write must not release the writer marker"
+    assert not (state / "writer-marker-hold").exists()
+    assert _lock_is_free(Path(str(writable) + ".lock"))
+
+
+@pytest.mark.parametrize("kind", ("directory", "symlink"))
+def test_job_sh_keeps_writer_marker_for_non_regular_hold_flag(tmp_path, kind):
+    port = _free_port()
+    log = tmp_path / "container.log"
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    if kind == "directory":
+        make_flag = "mkdir \"$COMPUTEMCP_STATE_DIR/writer-marker-hold\"\n"
+    else:
+        make_flag = "ln -s /nonexistent \"$COMPUTEMCP_STATE_DIR/writer-marker-hold\"\n"
+    _write_stub(
+        bundle / "computemcp-container.sh",
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f"printf '%s\\n' \"$*\" >> '{log}'\n"
+        "case \"$1\" in\n"
+        "  sandbox-marker)\n"
+        "    case \"$2\" in\n"
+        "      writer-acquire)\n"
+        "        printf 'held\\n' > \"${COMPUTEMCP_WRITABLE_SANDBOX_DIR}.writer\" ; exit 0 ;;\n"
+        "      writer-release)\n"
+        "        rm -f \"${COMPUTEMCP_WRITABLE_SANDBOX_DIR}.writer\" ; exit 0 ;;\n"
+        "      *) exit 9 ;;\n"
+        "    esac ;;\n"
+        "  configure)\n"
+        f"    {make_flag}"
+        "    exit 1 ;;\n"
+        "  *) exit 2 ;;\n"
+        "esac\n",
+    )
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "writable-deferred").write_text("", encoding="utf-8")
+    writable = tmp_path / "writable" / "sandbox"
+    writable.mkdir(parents=True)
+    marker = Path(str(writable) + ".writer")
+    settings = _writable_job_settings(
+        tmp_path,
+        state=state,
+        bundle=bundle,
+        writable=writable,
+        port=port,
+    )
+    result = subprocess.run(
+        ["/bin/bash", str(JOB), str(settings)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env={"SLURM_JOB_ID": f"1015-{kind}", "PATH": "/usr/bin:/bin"},
+        cwd=tmp_path,
+    )
+    assert result.returncode == 1, (result.returncode, result.stdout, result.stderr)
+    actions = [
+        line.split()[1] if line.startswith("sandbox-marker ") else line.split()[0]
+        for line in log.read_text(encoding="utf-8").splitlines()
+    ]
+    assert "writer-release" not in actions, actions
+    assert marker.is_file(), f"{kind} hold flag must keep the marker"
+    flag = state / "writer-marker-hold"
+    if kind == "symlink":
+        assert flag.is_symlink()
+    else:
+        assert flag.is_dir()
     assert _lock_is_free(Path(str(writable) + ".lock"))
 
 
