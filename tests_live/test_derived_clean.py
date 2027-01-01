@@ -653,7 +653,12 @@ async def test_derived_clean_workflow(
             assert code == 0, (pair[index], code, stdout, stderr)
             assert f"marker={marker_token}" in stdout, (stdout, stderr)
             assert f"derived-parallel:{tokens[index]}" in stdout, (stdout, stderr)
-            assert terminal.get("root_mode") == "clean", terminal
+            assert terminal.get("environment") == DERIVED_ENV, terminal
+            assert (
+                terminal.get("deployment_id")
+                == f"live/queues/cpu/environments/{DERIVED_ENV}"
+            ), terminal
+            assert terminal.get("run_mode") == "headless", terminal
             assert outputs[index].is_file(), outputs[index]
             text = outputs[index].read_text(encoding="utf-8")
             assert f"marker={marker_token}\n" in text, text
