@@ -306,6 +306,7 @@ _POLICY_BODY_KEYS = (
     "default_preset",
     "bindings",
     "run_mode",
+    "prepared_sandbox",
     "command",
     "env",
     "cwd",
@@ -388,6 +389,7 @@ POLICY_STATUS_CODES = {
     "managed_binding_mismatch": 409,
     "conflict": 409,
     "headless_no_endpoint": 409,
+    "sandbox_busy": 409,
     "stale_policy": 409,
     "stale_draft": 409,
     "draft_expired": 409,
@@ -2575,6 +2577,8 @@ def _public_job(
     run_mode = getattr(record, "run_mode", None)
     if run_mode == "headless":
         data["run_mode"] = "headless"
+    if getattr(record, "prepared_sandbox", False):
+        data["prepared_sandbox"] = True
     if getattr(record, "workspace_scope", None) is not None:
         data["workspace"] = {
             "scope": getattr(record, "workspace_scope", None),
@@ -3568,6 +3572,7 @@ class Gateway:
         supplied_fields: frozenset[str] | None = None,
         raw_supplied: Mapping[str, object] | None = None,
         run_mode: str | None = None,
+        prepared_sandbox: bool | None = None,
         command: object = None,
         env: Mapping[str, str] | None = None,
         cwd: str | None = None,
@@ -3638,6 +3643,22 @@ class Gateway:
                 else None
             )
         extra = self._preset_plan_extra_kwargs(supplied_fields, raw_supplied)
+        if prepared_sandbox is None or prepared_sandbox is False:
+            # Absent/null/false all mean a plain writer; omit the field so
+            # PlanInput keeps its boolean default instead of receiving None.
+            pass
+        elif prepared_sandbox is True:
+            plan_fields = getattr(PlanInput, "__dataclass_fields__", {})
+            if "prepared_sandbox" not in plan_fields:
+                raise PolicyError(
+                    "plan_invalid",
+                    "prepared_sandbox is not supported by the policy engine",
+                )
+            extra = {**extra, "prepared_sandbox": True}
+        else:
+            raise PolicyError(
+                "invalid_request", "prepared_sandbox must be a boolean"
+            )
         return PlanInput(
             principal=principal,
             target=name,
@@ -3690,6 +3711,7 @@ class Gateway:
         supplied_fields: frozenset[str] | None = None,
         raw_supplied: Mapping[str, object] | None = None,
         run_mode: str | None = None,
+        prepared_sandbox: bool | None = None,
         command: object = None,
         env: Mapping[str, str] | None = None,
         cwd: str | None = None,
@@ -3725,6 +3747,7 @@ class Gateway:
             supplied_fields=supplied_fields,
             raw_supplied=raw_supplied,
             run_mode=run_mode,
+            prepared_sandbox=prepared_sandbox,
             command=command,
             env=env,
             cwd=cwd,
@@ -3827,6 +3850,7 @@ class Gateway:
         supplied_fields: frozenset[str] | None = None,
         raw_supplied: Mapping[str, object] | None = None,
         run_mode: str | None = None,
+        prepared_sandbox: bool | None = None,
         command: object = None,
         env: Mapping[str, str] | None = None,
         cwd: str | None = None,
@@ -3852,6 +3876,7 @@ class Gateway:
                 supplied_fields=supplied_fields,
                 raw_supplied=raw_supplied,
                 run_mode=run_mode,
+                prepared_sandbox=prepared_sandbox,
                 command=command,
                 env=env,
                 cwd=cwd,
@@ -4917,6 +4942,10 @@ class Gateway:
             settings["COMPUTEMCP_RUN_PAYLOAD"] = base64.b64encode(
                 encoded
             ).decode("ascii")
+        if getattr(plan, "prepared_sandbox", False) or getattr(
+            record, "prepared_sandbox", False
+        ):
+            settings["COMPUTEMCP_PREPARED_SANDBOX"] = "1"
         for key, value in settings.items():
             if "\x00" in key or "\x00" in value or "\r" in value:
                 raise PolicyError(
@@ -5137,6 +5166,15 @@ class Gateway:
             return None
         if record_data_handles and record_data_plan is None:
             return None
+        record_prepared_sandbox = bool(
+            getattr(record, "prepared_sandbox", False)
+        )
+        reconstruct_extra: dict[str, object] = {}
+        if record_prepared_sandbox:
+            plan_fields = getattr(PlanInput, "__dataclass_fields__", {})
+            if "prepared_sandbox" not in plan_fields:
+                return None
+            reconstruct_extra["prepared_sandbox"] = True
         for overrides in override_variants:
             request = PlanInput(
                 principal=record.owner_client_id,
@@ -5167,6 +5205,7 @@ class Gateway:
                     list(record_data_handles) if record_data_handles else None
                 ),
                 data_plan=record_data_plan,
+                **reconstruct_extra,
             )
             try:
                 candidate, _effective_request = self._resolve_plan_for_selector(
@@ -5202,6 +5241,8 @@ class Gateway:
                 != getattr(record, "workspace_scope", None)
                 or getattr(candidate, "workspace_mode", None)
                 != getattr(record, "workspace_mode", None)
+                or bool(getattr(candidate, "prepared_sandbox", False))
+                != bool(getattr(record, "prepared_sandbox", False))
                 or getattr(candidate, "workspace_dir", None)
                 != getattr(record, "workspace_dir", None)
                 or tuple(getattr(candidate, "data_handles", ()) or ())
@@ -9286,6 +9327,7 @@ class Gateway:
         supplied_fields: frozenset[str] | None = None,
         raw_supplied: Mapping[str, object] | None = None,
         run_mode: str | None = None,
+        prepared_sandbox: bool | None = None,
         command: object = None,
         env: Mapping[str, str] | None = None,
         cwd: str | None = None,
@@ -9328,6 +9370,7 @@ class Gateway:
                 supplied_fields=supplied_fields,
                 raw_supplied=raw_supplied,
                 run_mode=run_mode,
+                prepared_sandbox=prepared_sandbox,
                 command=command,
                 env=env,
                 cwd=cwd,
@@ -9386,9 +9429,13 @@ class Gateway:
                 }
             )
         effective_root = plan.root_mode or target.root_mode
-        preview_writable_concurrency = writable_concurrency_for_plan(
-            snapshot, plan
-        )
+        preview_writable_concurrency: int | None
+        if getattr(plan, "prepared_sandbox", False):
+            preview_writable_concurrency = None
+        else:
+            preview_writable_concurrency = writable_concurrency_for_plan(
+                snapshot, plan
+            )
         if kind == "shared":
             home = None
         else:
@@ -9552,6 +9599,8 @@ class Gateway:
                 "mode": "rw",
                 "mount_path": "/computemcp/workspace",
             }
+        if getattr(plan, "prepared_sandbox", False):
+            result["prepared_sandbox"] = True
         result.update(
             {
                 "environment": plan.environment,
@@ -9587,6 +9636,7 @@ class Gateway:
         supplied_fields: frozenset[str] | None = None,
         raw_supplied: Mapping[str, object] | None = None,
         run_mode: str | None = None,
+        prepared_sandbox: bool | None = None,
         command: object = None,
         env: Mapping[str, str] | None = None,
         cwd: str | None = None,
@@ -9620,6 +9670,7 @@ class Gateway:
                 supplied_fields=supplied_fields,
                 raw_supplied=raw_supplied,
                 run_mode=run_mode,
+                prepared_sandbox=prepared_sandbox,
                 command=command,
                 env=env,
                 cwd=cwd,
@@ -9644,6 +9695,7 @@ class Gateway:
                 supplied_fields=supplied_fields,
                 raw_supplied=raw_supplied,
                 run_mode=run_mode,
+                prepared_sandbox=prepared_sandbox,
                 command=command,
                 env=env,
                 cwd=cwd,
@@ -9664,6 +9716,7 @@ class Gateway:
             ("environment", environment),
             ("walltime", walltime),
             ("run_mode", run_mode),
+            ("prepared_sandbox", prepared_sandbox),
             ("command", command),
             ("env", env),
             ("cwd", cwd),
@@ -12452,6 +12505,7 @@ class Gateway:
         supplied_fields: frozenset[str] | None = None,
         raw_supplied: Mapping[str, object] | None = None,
         run_mode: str | None = None,
+        prepared_sandbox: bool | None = None,
         command: object = None,
         env: Mapping[str, str] | None = None,
         cwd: str | None = None,
@@ -12517,6 +12571,7 @@ class Gateway:
                 supplied_fields=supplied_fields,
                 raw_supplied=raw_supplied,
                 run_mode=run_mode,
+                prepared_sandbox=prepared_sandbox,
                 command=command,
                 env=env,
                 cwd=cwd,
@@ -12623,6 +12678,7 @@ class Gateway:
         supplied_fields: frozenset[str] | None = None,
         raw_supplied: Mapping[str, object] | None = None,
         run_mode: str | None = None,
+        prepared_sandbox: bool | None = None,
         command: object = None,
         env: Mapping[str, str] | None = None,
         cwd: str | None = None,
@@ -12652,6 +12708,7 @@ class Gateway:
                 supplied_fields=supplied_fields,
                 raw_supplied=raw_supplied,
                 run_mode=run_mode,
+                prepared_sandbox=prepared_sandbox,
                 command=command,
                 env=env,
                 cwd=cwd,
@@ -12685,6 +12742,7 @@ class Gateway:
             supplied_fields=supplied_fields,
             raw_supplied=raw_supplied,
             run_mode=run_mode,
+            prepared_sandbox=prepared_sandbox,
             command=command,
             env=env,
             cwd=cwd,
@@ -14332,7 +14390,9 @@ class Gateway:
         return value
 
     @staticmethod
-    def _parse_run_body(body: Mapping[str, Any]) -> dict[str, Any]:
+    def _parse_run_body(
+        body: Mapping[str, Any], *, kind: str = "private"
+    ) -> dict[str, Any]:
         """Validate the additive headless/workspace wire fields.
 
         Policy still performs canonical validation and authorization; this
@@ -14340,6 +14400,7 @@ class Gateway:
         """
         result: dict[str, Any] = {
             "run_mode": None,
+            "prepared_sandbox": None,
             "command": None,
             "env": None,
             "cwd": None,
@@ -14357,6 +14418,18 @@ class Gateway:
                     "run_mode must be 'interactive' or 'headless'",
                 )
             result["run_mode"] = value
+        if "prepared_sandbox" in body:
+            value = body.get("prepared_sandbox")
+            if value is not None and not isinstance(value, bool):
+                raise PolicyError(
+                    "invalid_request", "prepared_sandbox must be a boolean"
+                )
+            if value is True and kind == "shared":
+                raise PolicyError(
+                    "invalid_request",
+                    "prepared_sandbox is only permitted for private jobs",
+                )
+            result["prepared_sandbox"] = value
         if "command" in body:
             value = body.get("command")
             if value is not None and not isinstance(value, (str, list)):
@@ -14554,6 +14627,7 @@ class Gateway:
                     "clean_home",
                     "kind",
                     "run_mode",
+                    "prepared_sandbox",
                     "command",
                     "env",
                     "cwd",
@@ -14602,6 +14676,11 @@ class Gateway:
                 raise PolicyError(
                     "invalid_request", "kind must be 'private' or 'shared'"
                 )
+            if kind == "shared" and "prepared_sandbox" in body:
+                raise PolicyError(
+                    "invalid_request",
+                    "prepared_sandbox is only permitted for private jobs",
+                )
             if kind == "shared" and any(
                 key in body
                 for key in ("run_mode", "command", "env", "cwd", "workspace")
@@ -14610,7 +14689,7 @@ class Gateway:
                     "invalid_request",
                     "run/workspace fields are not permitted for shared jobs",
                 )
-            run_fields = self._parse_run_body(body)
+            run_fields = self._parse_run_body(body, kind=kind)
             workspace_capable: bool | None = True
             if kind == "shared":
                 physical_name = (
@@ -14756,6 +14835,11 @@ class Gateway:
                     "'factor' is not accepted on target-shared; run "
                     "target-open first to establish a connection",
                 )
+            if "prepared_sandbox" in body:
+                raise PolicyError(
+                    "invalid_request",
+                    "prepared_sandbox is only permitted for private jobs",
+                )
             _require_allowed_fields(
                 body,
                 {
@@ -14885,6 +14969,7 @@ class Gateway:
                     "clean_home",
                     "request_id",
                     "run_mode",
+                    "prepared_sandbox",
                     "command",
                     "env",
                     "cwd",

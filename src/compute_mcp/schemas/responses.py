@@ -85,6 +85,7 @@ GATEWAY_ERROR_CODES: frozenset[str] = frozenset(
         "managed_binding_mismatch",
         "conflict",
         "headless_no_endpoint",
+        "sandbox_busy",
         "stale_policy",
         "stale_draft",
         "draft_expired",

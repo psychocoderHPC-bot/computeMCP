@@ -564,6 +564,7 @@ def build_plan_body(
     *,
     overrides: object = None,
     root_mode: str | None = None,
+    prepared_sandbox: bool | None = None,
     clean_home: str | None = None,
     queue: str | None = None,
     environment: str | None = None,
@@ -621,6 +622,10 @@ def build_plan_body(
         body["root_mode"] = root_mode
     elif was_supplied("root_mode"):
         body["root_mode"] = None
+    if prepared_sandbox is not None:
+        if not isinstance(prepared_sandbox, bool):
+            raise _invalid("prepared_sandbox must be a boolean")
+        body["prepared_sandbox"] = prepared_sandbox
     if clean_home is not None:
         _nonempty_str(clean_home, "clean_home")
         body["clean_home"] = clean_home
