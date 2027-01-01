@@ -66,10 +66,11 @@ semantic versioning.
   data-enabled managed interactive starts also spawn that holder with a
   duplicate of the allocation's writable-sandbox lock). Tracked
   destinations are re-asserted host-side immediately before the bind
-  set is mounted for both v2 and legacy headless Apptainer runs (never inside
-  the container verifier), and a `mount_verify_unavailable` destination `stat`
-  failure now reports its errno class, destination state, parent
-  presence/listing and raw `stat` error instead of a single conflated message.
+  set is mounted for both v2 and legacy headless Apptainer writer runs
+  (never inside the container verifier), and a `mount_verify_unavailable`
+  destination `stat` failure now reports its errno class, destination state,
+  parent presence/listing and raw `stat` error instead of a single conflated
+  message.
 - Apptainer headless jobs now keep working GPU runtime paths under
   `--cleanenv` (which clears the host environment while preserving the
   image/definition environment): the in-container command launcher is a fixed
