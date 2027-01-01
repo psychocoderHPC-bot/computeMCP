@@ -2718,7 +2718,32 @@ each data destination is verified active in the runtime namespace: exact
 destination `stat -Lc '%d:%i'` equal to the validated host source directory;
 failures (`mount_not_active`, `mount_access_mismatch`,
 `mount_verify_unavailable`, `headless_cwd_unavailable`) stop the instance/container
-or fail the headless job before ready or user execution. Data-enabled headless
+or fail the headless job before ready or user execution; a
+`mount_verify_unavailable` destination `stat` failure names its errno class
+(`enoent`, `eacces`, `enotdir`, `estale` or `other`), the destination state,
+the parent directory presence/listing and the raw `stat` error. Tracked empty
+Apptainer destinations are created and re-asserted on the host before the
+bind set is mounted for both v2 and legacy headless runs (never inside the
+container verifier); `prepared_sandbox: true` readers are exempt and bind
+only destinations that already exist, never creating or re-asserting them.
+Cleanup prunes them quiescent with respect to the
+writable-sandbox lock: it reuses or takes the lock, so no job can be
+between destination preparation and its bind, and even while another job
+holds that lock it still releases provably dead owners (a same-host
+marker whose recorded process is gone) and prunes their now-empty
+destinations, while owners whose death cannot be proven on
+the cleaning host (missing owner state, unreadable process metadata, missing
+/proc, or a free cross-node holder lock observed under a busy sandbox lock)
+fail closed and keep their empty destination tracked for a later retry; a
+free cross-node holder lock observed while cleanup itself holds the sandbox
+lock is treated as dead. Own references are released only once instance
+teardown is proven: the stop returned 0, or a readable instance list proves
+absence for a direct-interactive start whose recorded writable-lock holder
+PID is live; headless exec stays fail-closed because an absent instance does
+not prove the exec process ended, and an unreadable list or a missing/failing
+awk leaves teardown unproven, so a failed or unverified stop fails closed and
+keeps the detached lock holder alive as the live marker anchor so a later
+cleanup cannot prune a possibly mounted destination. Data-enabled headless
 Apptainer runs use `--pwd /` and verify before entering the requested cwd;
 Docker headless wrappers verify a read-only `/run/computemcp-mount-spec` mount
 before `cd`/exec.

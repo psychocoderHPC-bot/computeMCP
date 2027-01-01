@@ -565,11 +565,13 @@ directory's device/inode. Missing/duplicate mountpoints, sandbox-local inode
 mismatches, access-mode mismatches, unreadable mountinfo/stat, or a missing
 headless working directory fail closed (`mount_not_active`,
 `mount_access_mismatch`, `mount_verify_unavailable`,
-`headless_cwd_unavailable`) before ready or user execution; data-enabled
-headless Apptainer runs start with `--pwd /` and verify before changing to the
-requested cwd. Docker headless runs receive a bounded 0600 verification spec
-mount at `/run/computemcp-mount-spec` and check it in the wrapper before `cd`
-or `exec`.
+`headless_cwd_unavailable`) before ready or user execution; a
+`mount_verify_unavailable` destination `stat` failure reports its errno class,
+destination state, parent presence/listing and bounded raw `stat` error.
+Data-enabled headless Apptainer runs start with `--pwd /` and verify before
+changing to the requested cwd. Docker headless runs receive a bounded 0600
+verification spec mount at `/run/computemcp-mount-spec` and check it in the
+wrapper before `cd` or `exec`.
 
 **Source checks on the compute node.** After gateway approval canonicalizes
 a target root symlink and stores the canonical path, every source must exist,
@@ -653,24 +655,58 @@ equality, so valid tracking state remains usable across NFS or different
 login/compute nodes. Entry-count and byte bounds are enforced before any
 directory is created, and any tracking failure rolls back all directories
 created by that prepare. Cleanup on `stop`, after a headless run, and before
-the next start/run releases only the invoking job's references, prunes
-references of dead jobs, and removes a tracked directory only when no
+the next start/run releases references of provably dead jobs (including the
+invoking job's own once its runtime teardown is proven: the instance stop
+returned 0, or a readable instance list proves absence for a
+direct-interactive start whose recorded holder is live; headless exec stays
+fail-closed, and an unreadable list or a missing/failing awk leaves teardown
+unproven, so a failed or unverified stop fails closed) and removes a tracked directory only when no
 reference remains and the directory is still empty; pre-existing directories,
-non-empty directories, files and symlinks are never removed or followed. A job
-is live while its allocation holds the state `job-run.lock` or while its
-per-owner liveness marker `<state>/data-mount-dirs.active.<token>` identifies
-a live owner (created by prepare and removed by cleanup). The marker records
-the job, sandbox path, host identity, owner PID and process start time; a
-matching host identity checks that exact process, and on another host the
-matching `<state>/data-mount-dirs.active.<token>.lock` held by the job or its
-detached holder is probed as the cross-node held lock. The marker lock is
+non-empty directories, files and symlinks are never removed or followed.
+Cleanup prunes them quiescent with respect to the writable-sandbox lock
+(reused from fd 6/7 or taken without waiting after validating the lock path
+and opening it without truncation), so no job can be between destination
+preparation and its bind, and even while another job holds that lock it
+still releases provably dead owners (a same-host marker whose recorded
+process is gone) and prunes their now-empty directories, while owners whose
+death cannot be proven on the cleaning host (missing owner state, unreadable process
+metadata, missing /proc, or a free cross-node holder lock observed under a
+busy sandbox lock) keep their reference and tracked empty directory for a
+later retry; a free cross-node holder lock observed while cleanup itself holds
+the sandbox lock is treated as dead. Both v2 and legacy headless Apptainer
+writer runs re-assert tracked destinations host-side under the lock
+immediately before the bind set is mounted, never inside the container
+verifier; `prepared_sandbox: true` readers bind only existing destinations
+and never create or re-assert them. A job is
+live while its allocation holds the state
+`job-run.lock` or while its per-owner liveness marker
+`<state>/data-mount-dirs.active.<token>` identifies a live owner (created by
+prepare and removed by cleanup). The marker records the job, sandbox path,
+host identity, owner PID and process start time; a matching host identity
+checks that exact process, and on another host the matching
+`<state>/data-mount-dirs.active.<token>.lock` held by the job or its detached
+holder is probed as the cross-node held lock. The marker lock is
 acquired before prepare can expose references: direct/detached starts spawn
 the detached holder before prepare and before instance start, the holder
 creates and locks the marker lock, inherits the writable-sandbox lock for v2
-direct starts (legacy starts have no writable-sandbox lock), is recorded as
-the marker owner PID, and keeps the lock for the container lifetime; prepare
+direct starts (legacy starts have no writable-sandbox lock) or a duplicate of
+the managed allocation's writable-sandbox lock descriptor for data-enabled
+managed interactive starts, is recorded as the marker owner PID, and keeps the
+lock for the container lifetime; prepare
 refuses to write tracking state if an existing marker lock
-is not held, and startup/banner/prepare failure paths stop the holder. Headless
+is not held; prepare-failure paths stop the holder before any runtime was
+started (pre-start, no teardown proof needed), while startup/banner failure
+paths stop the holder only after runtime teardown is proven. An unproven stop keeps the holder alive as the
+marker's live anchor (its PID and held marker lock stay live, and the
+writable-sandbox lock stays held) until the holder's own instance/runtime
+observation proves the runtime gone; a later cleanup therefore classifies the
+owner as live and never prunes a destination the possibly-live instance may
+still have mounted. If the instance list stays unreadable, the kept holder
+holds the writable-sandbox lock indefinitely; later managed jobs wait
+`COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS` and then exit 75, and the operator
+recovers by running `stop` once the runtime is observable or by sending
+SIGTERM to the holder PID recorded in `state/writable-lock.holder.pid`.
+Headless
 runs start a marker-lock holder anchored to the invoking run process before
 prepare and hold that lock until the run process exits; managed allocations
 already hold the state `job-run.lock` from before prepare. This closes the
@@ -680,13 +716,17 @@ acquired, startup fails closed before creation or reference publication.
 Lock-versus-marker precedence is explicit: an actively held `job-run.lock`
 proves liveness even when the marker is absent; an existing but unlocked
 `job-run.lock` left behind by an earlier managed job never marks a job dead
-when its marker still proves a live owner. Missing, dead-process, reused-PID
-or unlocked stale markers and job locks identify stale entries, which are
-pruned at the next start/run or stop. A live job's mountpoint is preserved
-across concurrent and sequential headless reuse of the same writable sandbox.
+when its marker still proves a live owner. Dead-process, reused-PID or
+unlocked stale markers and job locks identify stale entries, which are pruned
+at the next start/run or stop once the cleanup is quiescent; the invoking
+job's `job-run.lock` is never probed (its own parent holds it while stop runs),
+and its marker is removed only when it is dead. A live job's mountpoint is
+preserved across concurrent and sequential headless reuse of the same writable
+sandbox.
 Invalid, tampered or symlinked tracking state, tracking-lock files, owner job
 locks or liveness markers (including their lock files) fail closed without
-modifying tracked directories or the tracking file.
+modifying tracked directories or the tracking file; marker-lock validation
+runs before the same-host process check in both prepare and cleanup.
 
 **Upgrading from v1 tracking state.** Tracking files written by the previous
 ownerless format have `version: 1` and no per-job owner references. Because
@@ -897,6 +937,11 @@ the frozen identity keys are mandatory and there is no legacy layout fallback.
   shows the container ended, or when `stop` signals it.  If the runtime is not
   observable the holder stays alive until `stop` (fail closed rather than
   releasing the lock while an instance may still be mutating the sandbox).
+  When the instance list stays unreadable the kept holder holds the
+  writable-sandbox lock indefinitely; later managed jobs wait
+  `COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS` then exit 75, and the operator
+  recovers by `stop` once the runtime is observable or by SIGTERM to the
+  holder PID.
   Architecture checks compare the selected sandbox and requested
   `COMPUTEMCP_ARCHITECTURE` with the node.
 * **clean** requires the operator-prepared `COMPUTEMCP_CLEAN_IMAGE` plus a
