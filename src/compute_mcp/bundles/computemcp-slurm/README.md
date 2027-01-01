@@ -663,19 +663,21 @@ fail-closed, and an unreadable list or a missing/failing awk leaves teardown
 unproven, so a failed or unverified stop fails closed) and removes a tracked directory only when no
 reference remains and the directory is still empty; pre-existing directories,
 non-empty directories, files and symlinks are never removed or followed.
-Cleanup prunes only while it holds the writable-sandbox lock (reused from
-fd 6/7 or taken without waiting after validating the lock path and opening it
-without truncation), so no job can be between destination
-preparation and its bind. When another job holds that lock, cleanup still
-releases provably dead owners (a same-host marker whose recorded process is
-gone) and prunes their now-empty directories, while owners whose death cannot
-be proven on the cleaning host (missing owner state, unreadable process
+Cleanup prunes them quiescent with respect to the writable-sandbox lock
+(reused from fd 6/7 or taken without waiting after validating the lock path
+and opening it without truncation), so no job can be between destination
+preparation and its bind, and even while another job holds that lock it
+still releases provably dead owners (a same-host marker whose recorded
+process is gone) and prunes their now-empty directories, while owners whose
+death cannot be proven on the cleaning host (missing owner state, unreadable process
 metadata, missing /proc, or a free cross-node holder lock observed under a
 busy sandbox lock) keep their reference and tracked empty directory for a
 later retry; a free cross-node holder lock observed while cleanup itself holds
 the sandbox lock is treated as dead. Both v2 and legacy headless Apptainer
-runs re-assert tracked destinations host-side under the lock immediately
-before the bind set is mounted, never inside the container verifier. A job is
+writer runs re-assert tracked destinations host-side under the lock
+immediately before the bind set is mounted, never inside the container
+verifier; `prepared_sandbox: true` readers bind only existing destinations
+and never create or re-assert them. A job is
 live while its allocation holds the state
 `job-run.lock` or while its per-owner liveness marker
 `<state>/data-mount-dirs.active.<token>` identifies a live owner (created by

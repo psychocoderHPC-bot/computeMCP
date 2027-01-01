@@ -2724,11 +2724,14 @@ or fail the headless job before ready or user execution; a
 the parent directory presence/listing and the raw `stat` error. Tracked empty
 Apptainer destinations are created and re-asserted on the host before the
 bind set is mounted for both v2 and legacy headless runs (never inside the
-container verifier) and are pruned only while cleanup holds the
-writable-sandbox lock, so no job can be between destination preparation and
-its bind. When another job holds that lock, cleanup still releases provably
-dead owners (a same-host marker whose recorded process is gone) and prunes
-their now-empty destinations, while owners whose death cannot be proven on
+container verifier); `prepared_sandbox: true` readers are exempt and bind
+only destinations that already exist, never creating or re-asserting them.
+Cleanup prunes them quiescent with respect to the
+writable-sandbox lock: it reuses or takes the lock, so no job can be
+between destination preparation and its bind, and even while another job
+holds that lock it still releases provably dead owners (a same-host
+marker whose recorded process is gone) and prunes their now-empty
+destinations, while owners whose death cannot be proven on
 the cleaning host (missing owner state, unreadable process metadata, missing
 /proc, or a free cross-node holder lock observed under a busy sandbox lock)
 fail closed and keep their empty destination tracked for a later retry; a
