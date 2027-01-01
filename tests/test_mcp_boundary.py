@@ -70,6 +70,7 @@ class _PlanBodyCall(NamedTuple):
     request_id: str | None
     kind: str | None
     run_mode: str | None
+    prepared_sandbox: bool | None
     command: object
     env: object
     cwd: str | None
@@ -265,6 +266,7 @@ _CALL_CASES: tuple[tuple[str, dict[str, object], _CallRecord], ...] = (
             "queue": "long",
             "environment": "development",
             "walltime": "01:00:00",
+            "prepared_sandbox": True,
         },
         _CallRecord(
             "POST",
@@ -272,6 +274,7 @@ _CALL_CASES: tuple[tuple[str, dict[str, object], _CallRecord], ...] = (
             {
                 "set": {"gpus-per-node": 2},
                 "root_mode": "clean",
+                "prepared_sandbox": True,
                 "clean_home": "bench",
                 "queue": "long",
                 "environment": "development",
@@ -705,6 +708,7 @@ _SCHEMA_CONTRACT: dict[str, tuple[frozenset[str], frozenset[str]]] = {
                 "environment",
                 "walltime",
                 "run_mode",
+                "prepared_sandbox",
                 "command",
                 "env",
                 "cwd",
@@ -725,6 +729,7 @@ _SCHEMA_CONTRACT: dict[str, tuple[frozenset[str], frozenset[str]]] = {
                 "root_mode",
                 "clean_home",
                 "run_mode",
+                "prepared_sandbox",
                 "command",
                 "env",
                 "cwd",
@@ -1380,6 +1385,7 @@ def _install_builder_recorders(
         request_id: str | None = None,
         kind: str | None = None,
         run_mode: str | None = None,
+        prepared_sandbox: bool | None = None,
         command: object = None,
         env: object = None,
         cwd: str | None = None,
@@ -1398,6 +1404,7 @@ def _install_builder_recorders(
                 request_id=request_id,
                 kind=kind,
                 run_mode=run_mode,
+                prepared_sandbox=prepared_sandbox,
                 command=command,
                 env=env,
                 cwd=cwd,
@@ -1416,6 +1423,7 @@ def _install_builder_recorders(
             request_id=request_id,
             kind=kind,
             run_mode=run_mode,
+            prepared_sandbox=prepared_sandbox,
             command=command,
             env=env,
             cwd=cwd,
@@ -1632,6 +1640,7 @@ async def test_builders_receive_model_validated_values(
             "clean_home": "bench",
             "queue": "long",
             "run_mode": "headless",
+            "prepared_sandbox": True,
             "command": ["bash", "-c", "true"],
             "env": {"A": "1"},
             "cwd": "/work",
@@ -1651,6 +1660,7 @@ async def test_builders_receive_model_validated_values(
             request_id=None,
             kind=None,
             run_mode="headless",
+            prepared_sandbox=True,
             command=["bash", "-c", "true"],
             env={"A": "1"},
             cwd="/work",
@@ -1662,6 +1672,7 @@ async def test_builders_receive_model_validated_values(
                     "clean_home",
                     "queue",
                     "run_mode",
+                    "prepared_sandbox",
                     "command",
                     "env",
                     "cwd",
@@ -1702,6 +1713,7 @@ async def test_builders_receive_model_validated_values(
             request_id=None,
             kind="private",
             run_mode=None,
+            prepared_sandbox=None,
             command=None,
             env=None,
             cwd=None,
