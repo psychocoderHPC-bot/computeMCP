@@ -283,7 +283,8 @@ jobs:
             tests/test_tunnel.py \
             tests/test_vault_signer.py \
             tests/test_wizard_live_matrix_offline.py \
-            tests/test_wizard_target_usability.py
+            tests/test_wizard_target_usability.py \
+            tests_live/test_prepared_sandbox.py
 
   integration:
     name: Integration tests (Python ${{ matrix.python-version }})
