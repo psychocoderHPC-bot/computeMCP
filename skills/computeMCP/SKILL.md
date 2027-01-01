@@ -363,8 +363,13 @@ than preventing external writers.
   or `fakeroot`) only as allowed; `clean_home` is a non-empty relative
   subdirectory of your private home (a leading `/` is stripped; `..` and
   symlink escapes are rejected) and overrides the target default. Persistent
-  writable Apptainer jobs can serialize on the same sandbox lock even with free
-  slots. `writable_concurrency` and `queue_behavior` are in preview and
+  writable Apptainer jobs take the writable-sandbox `flock`, which serializes
+  writers on the same compute node only; same-key writers on different nodes
+  ran concurrently on rosi GPFS, so never treat the lock as a cross-node guard.
+  For parallel jobs from one prepared sandbox use `prepared_sandbox: true`
+  readers (see Prepare once, then run parallel readers). `root_mode="clean"`
+  requires operator `clean-image` and `image-digest` and is not the agent route
+  to parallelism. `writable_concurrency` and `queue_behavior` are in preview and
   `budgets`; `active_writers` and `queued_writers` only in `usage` (nested in
   preview); none are in `slurm_capabilities`.
 - **Private interactive** (default): no `command`, `env` or `cwd` in the
@@ -424,6 +429,115 @@ than preventing external writers.
   tool to request
   `shared-use`/`shared-create` grants, so report needed grants to the
   operator. exec and connect never create a shared job.
+
+### Prepare once, then run parallel readers
+
+Private Apptainer fakeroot jobs can reuse one prepared writable sandbox for
+parallel read-only jobs. `prepared_sandbox` is a per-job boolean; no config
+change is involved.
+
+| Situation | Use | Check before and after |
+| --- | --- | --- |
+| Install or edit inside the persistent sandbox | one private Apptainer fakeroot job, `root_mode="fakeroot"` (interactive or `run_mode="headless"`) as the prepare job | preview `writable_concurrency: 1`, `queue_behavior: serialized`; wait for terminal state |
+| N parallel jobs from one prepared sandbox | N private Apptainer fakeroot jobs with `prepared_sandbox: true` | prepare job terminal; `active_writers` and `queued_writers` 0; reader preview `writable_concurrency: null`, `queue_behavior: parallel` |
+| Environment has operator `clean-image` and `image-digest` | `root_mode="clean"` only when an operator configured those keys | keys are operator-only; an agent never adds them; not the route for parallel agent work |
+| One job needs several GPUs or one allocation | one private job with `overrides={"gpus-per-node": N}` | multi-node results carry `multi_node_scope` |
+
+Steps:
+
+1. Prepare: run one private Apptainer fakeroot job (interactive or headless)
+   that creates, configures and installs into the persistent writable sandbox.
+   That job is the writer and holds the writable-sandbox lock.
+2. Confirm the prepare job is terminal and check the preconditions below.
+3. Fan out: submit N private Apptainer fakeroot jobs with
+   `prepared_sandbox: true` and the normal fields for the same target, queue
+   and environment. Each is a reader; preview first and expect
+   `writable_concurrency: null` and `queue_behavior: parallel`.
+4. Write results you keep under an approved `rw` data mount,
+   `/computemcp/workspace` or the private home (`$HOST_HOME`). Rootfs writes
+   land in a disposable per-job tmpfs overlay and are discarded when the job
+   ends; never leave results in the sandbox or in the rootfs.
+5. Retrieve results and stop readers with `computeMCP_job_stop` when done.
+
+Readers require an Apptainer fakeroot environment and a private job; `clean`,
+Docker and Podman are rejected. A reader starts read-only off the existing
+persistent writable sandbox with `--fakeroot --containall --writable-tmpfs` and
+no `--writable`. It skips the writable-sandbox lock and takes a verify-only
+path that skips build, configure, update and data-destination preparation. A
+reader still occupies one private job slot. On GPFS the tmpfs overlay needs
+`fuse-overlayfs` on the compute node; with Apptainer's 64 MiB `sessiondir max
+size` default, rootfs writes beyond that limit fail with `No space left on
+device` (a site configuration may raise the limit). A job without the flag
+keeps today's behaviour: `writable_concurrency: 1`,
+`queue_behavior: serialized`.
+
+Field names: MCP argument `prepared_sandbox: true`; HTTP preview/sbatch body
+key `"prepared_sandbox": true` on private jobs; CLI
+`target-sbatch --prepared-sandbox`. The per-job settings key
+`COMPUTEMCP_PREPARED_SANDBOX=1` is frozen by the gateway; an agent never sets
+settings. `root_mode` stays `fakeroot` for readers.
+
+Check before starting any reader:
+
+- The prepare job is terminal.
+- `active_writers` and `queued_writers` are 0 for the sandbox key in `usage`
+  (nested in preview).
+- `computeMCP_job_list` shows no other non-terminal Apptainer fakeroot job on
+  the same sandbox key: same target, queue, environment, generation and client.
+- Each reader writes kept results only to an approved `rw` data mount, the
+  workspace or the private home (`$HOST_HOME`).
+
+Reporting: a reader preview reports `writable_concurrency: null` and
+`queue_behavior: parallel`; plain fakeroot stays `1` and `serialized`. The
+`usage` block nested in the preview keeps the environment's writer view
+(`writable_concurrency: 1` for Apptainer fakeroot, no `queue_behavior`) with
+`active_writers` and `queued_writers` at 0. Preview and the job record echo
+`prepared_sandbox: true` only when set. Parallel readers are admitted while
+other readers are non-terminal.
+
+Guard and limits: gateway admission refuses a reader while a same-key writer is
+non-terminal and refuses a writer while a same-key reader is non-terminal. The
+shared-storage backstop uses `<sandbox>.writer` and
+`<sandbox>.readers/<job_id>` markers; a marker conflict exits 75. The
+writable-sandbox lock is an OS `flock` on `<WRITABLE_SANDBOX>.lock`; exclusion
+holds per compute node, and same-key writers on different nodes are not
+excluded where `flock` does not coordinate nodes (measured on rosi GPFS: three
+same-key pairs ran concurrently). Readers take no lock; gateway admission and
+the shared-storage markers are the guard. Never rely on the lock as a
+cross-node guard; gate parallel work on `active_writers` and the
+`prepared_sandbox` admission rule. A stale `<sandbox>.writer` marker blocks
+readers and writers until an operator removes it; a stale
+`<sandbox>.readers/<job_id>` marker is pruned by the next writer only when that
+job's state directory has `terminal.json`.
+
+Refusals and recovery:
+
+- 409 `sandbox_busy`: admission refused because a same-key writer is
+  non-terminal (reader submission) or a same-key reader is non-terminal (writer
+  submission). No job record is created. Wait for the conflicting job to reach
+  terminal state, confirm with `job_status` or `job_list`, then submit again.
+- Helper exit 75 on the marker backstop: `<sandbox>.writer` or
+  `<sandbox>.readers/<job_id>` exists. Confirm the owning job is terminal; ask
+  the operator to remove a stale writer marker, then retry. Never remove shared
+  storage markers from inside a job.
+- 400 `invalid_request`: `prepared_sandbox is only permitted for private jobs`
+  (shared job) or `prepared_sandbox must be a boolean` (non-boolean value). Use
+  a private job and a JSON boolean.
+- 422 `plan_invalid`: `prepared_sandbox requires Apptainer fakeroot root mode`
+  when the runtime is not Apptainer or `root_mode` is `clean`. The helper prints
+  the same refusal and exits 2. Use an Apptainer fakeroot target, queue and
+  environment; never add `clean-image` or `image-digest`.
+- Helper exit 1 with `prepared_sandbox requires a writable tmpfs overlay:
+  <detail>`: the per-job tmpfs overlay was not active or a rootfs write failed.
+  The job fails closed; report the error to the operator and do not retry with
+  `--writable`.
+- Helper exit 1 when no prepared sandbox exists (`Missing writable sandbox;
+  prepare it with a writer job first.`, `Missing writable sandbox; configure
+  first.` or headless `Missing writable sandbox.`): run a prepare job first.
+
+`root_mode="clean"` is not the user route to parallel jobs. It works only where
+an operator configured `clean-image` and `image-digest`; an agent never adds
+them. Use `prepared_sandbox: true` readers instead.
 
 ### Preview, submit once, then wait
 
@@ -684,8 +798,8 @@ instead of acting.
 
 | Tool | When to use it and what to check |
 | --- | --- |
-| `computeMCP_job_preview(target, kind?, queue?, environment?, walltime?, overrides?, root_mode?, clean_home?, run_mode?, command?, env?, cwd?, workspace?, data_handles?)` | Offline private (default) or shared plan; reports `quota_available` (`state_corrupt` means unavailable, not zero usage), reserves nothing. `run_mode` is `interactive` or `headless`. Check resources, quota and mounts; reuse settings and explicit `data_handles` at start. |
-| `computeMCP_job_start(target, kind?, overrides?, root_mode?, clean_home?, request_id?, queue?, environment?, walltime?, run_mode?, command?, env?, cwd?, workspace?, data_handles?)` | On an open route, submit private work (default) with a stable `request_id`, or get/create the pinned `kind="shared"` job. Private `run_mode="headless"` requires `command`; interactive jobs reject it. Save `job_id` even if pending. |
+| `computeMCP_job_preview(target, kind?, queue?, environment?, walltime?, overrides?, root_mode?, clean_home?, run_mode?, prepared_sandbox?, command?, env?, cwd?, workspace?, data_handles?)` | Offline private (default) or shared plan; reports `quota_available` (`state_corrupt` means unavailable, not zero usage), reserves nothing. `run_mode` is `interactive` or `headless`. Check resources, quota and mounts; reuse settings and explicit `data_handles` at start. A `prepared_sandbox: true` private fakeroot plan reports `writable_concurrency: null` and `queue_behavior: parallel`; plain fakeroot reports `1` and `serialized`. |
+| `computeMCP_job_start(target, kind?, overrides?, root_mode?, clean_home?, request_id?, queue?, environment?, walltime?, run_mode?, prepared_sandbox?, command?, env?, cwd?, workspace?, data_handles?)` | On an open route, submit private work (default) with a stable `request_id`, or get/create the pinned `kind="shared"` job. Private `run_mode="headless"` requires `command`; interactive jobs reject it. Save `job_id` even if pending. `prepared_sandbox: true` starts a read-only reader off a prepared writable sandbox; see Prepare once, then run parallel readers. |
 | `computeMCP_job_list(target?)` | Find your private jobs and visible shared jobs, optionally by target. Check here after a lost submission response before retrying. |
 | `computeMCP_job_status(job_id)` | Inspect `state`, `scheduler_state`, `terminal_reason`, `slurm_job_id` and readiness; scheduler-observed terminal states use `terminal_reason` `scheduler_<state>` (e.g. `scheduler_failed`, `scheduler_completed`, `scheduler_cancelled`). Scheduler execution alone does not mean an interactive endpoint is ready. |
 | `computeMCP_job_wait(job_id, timeout?)` | Wait for ready or terminal (headless: terminal only). Timeout 0..86400 s (default 30) leaves the job intact. Check state and wait again if needed. |
@@ -761,6 +875,9 @@ instead of acting.
   Versionless configs and config version 1 fail load. Clean start:
   no migration tool. Queue-local environments define recipes and defaults.
   Never supply image settings, pins, `build-revision` or hooks.
+  `prepared_sandbox` is a per-job field and needs no config change; an operator
+  `clean-image`/`image-digest` pair is still required for `root_mode="clean"`,
+  and an agent never adds it.
   Multi-line compute hooks
   (`COMPUTEMCP_COMPUTE_PROVISION_ENV`) are separate from login hooks; module
   initialization (e.g. `/etc/profile.d/modules.sh`) is operator policy.
