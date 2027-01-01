@@ -1752,21 +1752,68 @@ the same client and environment, waiting with a bounded interruptible deadline
 (`SLURM_JOB_END_TIME` minus margin and/or
 `COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS`, default 3600 s, maximum 86400 s;
 empty/0 uses the default and unparseable Slurm end time is ignored) so
-concurrent managed submissions run serially instead of failing fast (deadline
-expiry exits 75). The setting is allowlisted/validated in managed settings and
+concurrent managed submissions serialize while they contend on the same
+compute node instead of failing fast (deadline expiry exits 75). The lock is an
+OS `flock` on `<WRITABLE_SANDBOX>.lock`; its exclusion holds per compute node
+and same-key writers on different nodes are not excluded where `flock` does
+not coordinate nodes (measured on rosi GPFS: three same-key pairs ran
+concurrently). The setting is allowlisted/validated in managed settings and
 emitted by `write_settings`. Login prepare for every managed Apptainer fakeroot
 job defers writable/home configuration to the compute node via the per-job
 `writable-deferred` marker. Docker and Podman runs (interactive and headless)
 have no persistent Apptainer writable sandbox, skip that lock, and may run
 concurrently. Clean root mode uses disposable tmpfs writes, has no persistent
 writable sandbox, and can run concurrently; preview/usage report additive
-`writable_concurrency` (1 for Apptainer fakeroot, null otherwise) and
-active/queued writer counts without changing max-jobs admission.
+`writable_concurrency` (1 for Apptainer fakeroot, null for clean, non-Apptainer
+and `prepared_sandbox` readers) and active/queued writer counts without
+changing max-jobs admission.
+
+A private Apptainer fakeroot job with `prepared_sandbox: true` is a reader: it
+starts the existing persistent writable sandbox read-only with `--fakeroot
+--containall --writable-tmpfs` and no `--writable`, writes the root filesystem
+into a per-job tmpfs upper layer discarded at job exit (`/run` and `/tmp` are
+per-job binds), never builds, configures or mutates the sandbox, takes no
+sandbox `flock`, skips data-destination cleanup and preparation, reports
+`writable_concurrency: null` and `queue_behavior: parallel`, is excluded from
+`active_writers`/`queued_writers`, and still occupies one private job slot.
+Put durable results on an approved `rw` data mount, the workspace or
+`$HOST_HOME`. The overlay is verified fail-closed inside the container: `/` in
+`/proc/self/mountinfo` must have a fstype containing `overlay` (kernel overlay
+or `fuse-overlayfs`) and a rootfs probe file must create and unlink; otherwise
+the job exits 1 with `prepared_sandbox requires a writable tmpfs overlay:
+<detail>` (Apptainer silently disables `--writable-tmpfs` on GPFS/Lustre/PanFS/
+DPC lowers, and GPFS needs `fuse-overlayfs` on the compute-node `PATH`). The
+tmpfs upper layer is bounded by Apptainer's `sessiondir max size` default of
+64 MiB, so larger rootfs writes fail with `No space left on device`. Gateway
+admission is the authoritative cross-node guard: a reader is refused with 409
+`sandbox_busy` while any non-terminal writer shares its sandbox key (target,
+kind, principal or `None`, queue, environment, generation), and a writer is
+refused with the same code while any non-terminal reader shares it; readers
+may overlap each other. Shared-storage markers `<WRITABLE_SANDBOX>.writer`
+(0600, `O_CREAT|O_EXCL|O_NOFOLLOW`) and
+`<WRITABLE_SANDBOX>.readers/<JOB_ID>` (0600 under a `0700` directory) fail
+fast with exit 75 and fail closed on stale entries; a leftover `.writer` is
+removed only by an operator, and a leftover reader marker is pruned by the
+next writer only when the job state directory carries `terminal.json`.
 
 The additive request fields are available on private managed
 `computeMCP_job_preview`, `computeMCP_job_start` and HTTP `/preview`/`/sbatch`:
 
 - `run_mode`: `"interactive"` (the default) or `"headless"`.
+- `prepared_sandbox`: boolean, private Apptainer fakeroot jobs only (CLI
+  `--prepared-sandbox` on `target-sbatch`). Starts a lock-free read-only reader
+  off the existing persistent writable sandbox (see above). Shared jobs reject
+  `prepared_sandbox`: the private-only MCP request models reject it locally,
+  and HTTP `/shared` and shared preview return 400 `invalid_request`
+  (`prepared_sandbox is only permitted for private jobs`). A non-boolean value
+  fails local MCP validation (`StrictBool`) and returns 400 `invalid_request`
+  (`prepared_sandbox must be a boolean`) on HTTP and CLI; `root_mode = "clean"`
+  and non-Apptainer runtimes reject it with 422 `plan_invalid`
+  (`prepared_sandbox requires Apptainer fakeroot root mode`); admission
+  conflicts return 409 `sandbox_busy`. Preview and the job record echo
+  `prepared_sandbox: true` only when set; a reader preview reports
+  `writable_concurrency: null` and `queue_behavior: parallel` and needs bundle
+  manifest capability `prepared_sandbox_v1`.
 - `command`: a string (run as `/bin/bash --noprofile --norc -c`) or a non-empty
   argv list whose entries are non-empty. The executable path is resolved inside
   the image or the mounted workspace/home. There is no command registry and no
@@ -2999,7 +3046,7 @@ New commands and flags:
 | `target-draft SOURCE` | `--partition P` (required), `--name N` (required), `--set K=V` (repeatable), `--walltime`, `--account`, `--qos`, `--use-site-account`, `--use-site-qos`, `--previous DRAFT_ID`, and v2 `--environment` | Calls `POST /v1/targets/{source}/drafts`. Association sides are mutually exclusive. Prints artifacts or JSON. |
 | `target-sbatch-test TARGET` | draft form `--draft-id ID --revision REV`; queue form `--queue Q`, v2 `--environment E`, `--walltime`, `--set K=V`; `--timeout` | Calls the dedicated `/sbatch-test` route. Exit code 0 only when `status == "passed"`; other completed results print structured JSON and exit 1. Mixed selectors exit 2 locally. |
 | `target-shared TARGET` | `--environment E`, `--set`, `--root-mode`, `--clean-home`, `--dry-run`; pins the fixed shared queue/default environment | `--dry-run` sends `kind = "shared"` on managed targets. No `--preset` flag. |
-| `target-sbatch TARGET` | adds `--queue Q`, v2 `--environment E`, `--walltime` to existing `--set`, `--root-mode`, `--clean-home`, `--request-id`, `--dry-run`, `--timeout`; a granted v2 preset alias is accepted for private preview/submit; there is no `--preset` flag | `--dry-run` still calls only `/preview` and is strictly offline. `--set gpus-per-node=0` is structurally valid for CPU-only presets; the gateway decides preset lock equality and range bounds. Repeated or conflicting `--set` keys are rejected locally. Managed submission uses `/sbatch` and requires an open route. |
+| `target-sbatch TARGET` | adds `--queue Q`, v2 `--environment E`, `--walltime` to existing `--set`, `--root-mode`, `--clean-home`, `--prepared-sandbox`, `--request-id`, `--dry-run`, `--timeout`; a granted v2 preset alias is accepted for private preview/submit; there is no `--preset` flag and `target-shared` has no `--prepared-sandbox` | `--dry-run` still calls only `/preview` and is strictly offline. `--set gpus-per-node=0` is structurally valid for CPU-only presets; the gateway decides preset lock equality and range bounds. Repeated or conflicting `--set` keys are rejected locally. Managed submission uses `/sbatch` and requires an open route. |
 | `job-diagnose JOB_ID` | `--environment E` | Calls `POST /v1/jobs/{job_id}/diagnose` for an owned managed job; `--environment` matches readable schema-3, 4, 5, 6 or 7 records. Schema-4 alias diagnosis requires current direct visibility or an active preset grant; revoked/no-grant callers receive the hidden 404. An operator/admin with `admin = true` (full target/queue/environment access across configured targets) may diagnose a revoked owner's job. |
 | `draft-export DRAFT_ID` | `--revision`, `--owner`, `--state-dir`, `--output-dir` | Local operator export of full artifacts from the draft store; no gateway call. |
 | `installer-preview CONFIG` | `--fragment FILE`, `--target NAME`, `--include-entry`, `--expected-revision`, `--expected-digest`, `--redacted` | Local read-only preview using the real loader. |
@@ -3028,8 +3075,8 @@ exit 2, and bootstrap prints the shorthand `--access-target` approval command (c
 | Tool | Signature / behavior |
 |---|---|
 | `computeMCP_slurm` | `computeMCP_slurm(target, operation, queue=None, job_id=None, partition=None, cursor=None, environment=None)`. Read-only closed operation enum: `partitions`, `jobs`, `accounting`, `diagnose`, `discover_partitions`, `own_associations`, `nodes` (`nodes` is enabled by default when `slurm.inspect.operations` is omitted and requires an explicit authorized `queue` alias; an explicit operations list omitting `nodes` opts out). Operation-specific filters are validated locally and at the gateway; v2 `environment` narrows visible inventory/accounting. |
-| `computeMCP_job_preview` | `computeMCP_job_preview(target, kind="private", queue=None, walltime=None, overrides=None, root_mode=None, clean_home=None, environment=None, run_mode=None, command=None, env=None, cwd=None, workspace=None, data_handles=None)`. Sanitized preview, reserves nothing, opens nothing and probes no filesystem; validates explicit sorted `data_handles` (<= 32; null/empty = none) for both kinds and projects `data_mounts` with availability `unchecked`. Private preview accepts the additive headless/workspace fields and returns top-level `run_mode` and `workspace` metadata. `target` may be a physical target, a queue/local target, or a granted v2 preset alias for private preview; additive `selector`/`physical_target`/`preset`/`preset_locks`/digests/`budgets` and `queue_limits` pass through. |
-| `computeMCP_job_start` | `computeMCP_job_start(target, kind="private", overrides=None, root_mode=None, clean_home=None, request_id=None, queue=None, walltime=None, environment=None, run_mode=None, command=None, env=None, cwd=None, workspace=None, data_handles=None)`. Private starts accept the additive headless/workspace fields and data handles; shared starts reject headless/workspace fields but accept `data_handles` under audience/exact-selection rules. A granted preset alias is accepted for private submit only; explicit supplied `null` values are forwarded to lock validation rather than dropped. There is no separate `preset` argument. `kind="shared"` rejects `queue` and `walltime` locally (`invalid_request`) because the shared plan is pinned; the HTTP `/shared` route rejects those fields with 400 as well. |
+| `computeMCP_job_preview` | `computeMCP_job_preview(target, kind="private", queue=None, environment=None, walltime=None, overrides=None, root_mode=None, clean_home=None, run_mode=None, prepared_sandbox=None, command=None, env=None, cwd=None, workspace=None, data_handles=None)`. Sanitized preview, reserves nothing, opens nothing and probes no filesystem; validates explicit sorted `data_handles` (<= 32; null/empty = none) for both kinds and projects `data_mounts` with availability `unchecked`. Private preview accepts the additive headless/workspace and `prepared_sandbox` fields and returns top-level `run_mode`, `workspace` and (only when set) `prepared_sandbox: true` metadata; a reader preview reports `writable_concurrency: null` and `queue_behavior: parallel`. `prepared_sandbox` is a `StrictBool | None` field of the private preview model only: a shared preview supplying it is rejected locally, and a non-boolean value fails local validation. `target` may be a physical target, a queue/local target, or a granted v2 preset alias for private preview; additive `selector`/`physical_target`/`preset`/`preset_locks`/digests/`budgets` and `queue_limits` pass through. |
+| `computeMCP_job_start` | `computeMCP_job_start(target, kind="private", overrides=None, root_mode=None, clean_home=None, request_id=None, queue=None, environment=None, walltime=None, run_mode=None, prepared_sandbox=None, command=None, env=None, cwd=None, workspace=None, data_handles=None)`. Private starts accept the additive headless/workspace fields, data handles and `prepared_sandbox`; `prepared_sandbox` is a `StrictBool | None` field of the private start model only, so shared starts supplying it (or a non-boolean value) fail local validation, while shared starts reject headless/workspace fields (`invalid_request`) and accept `data_handles` under audience/exact-selection rules. A reader submission is refused with 409 `sandbox_busy` while a same-key writer is non-terminal; the public job record echoes `prepared_sandbox: true` only when set. A granted preset alias is accepted for private submit only; explicit supplied `null` values are forwarded to lock validation rather than dropped. There is no separate `preset` argument. `kind="shared"` rejects `queue` and `walltime` locally (`invalid_request`) because the shared plan is pinned; the HTTP `/shared` route rejects those fields with 400 as well. |
 | `computeMCP_target_draft` | `computeMCP_target_draft(source_target, partition, name, overrides=None, walltime=None, association=None, previous=None, environment=None)`. Offline draft with redacted artifacts and incomplete markers; v2 pending trust omits the host pin. |
 | `computeMCP_job_test` | `computeMCP_job_test(target, draft_id=None, revision=None, queue=None, walltime=None, overrides=None, environment=None)`. Dedicated TEST_ONLY route; exactly one selector form (draft form rejects environment); queue overrides accept queue-gated placement `constraint`/`exclude`/`nodelist`; never creates a job. |
 | `computeMCP_job_diagnose` | `computeMCP_job_diagnose(job_id, environment=None)`. Owned job projection; no cancellation or resubmission. |
@@ -3067,7 +3114,7 @@ New or extended endpoints, relative to `/v1`:
 | `GET /health` | Unauthenticated health check returning `{"status":"ok","version":...}`. |
 | `GET /targets/{target}/slurm-capabilities` | Client-visible capability set; `GET /targets/{target}` also carries additive `slurm_capabilities`. A missing capability forbids optional flags and is not permission to retry without them. Config v2 adds `capability_version=2`, `queue_environments`, `config_versions=[2]`, `environment_support` and permitted queue environment metadata. |
 | `POST /targets/{target}/slurm` | Closed inspection operation body `{operation, queue?, job_id?, partition?, cursor?, environment?}`; returns the sanitized page. |
-| `POST /targets/{target}/preview` and `/sbatch`, `/shared` | Existing bodies remain valid; optional `queue`, v2 `environment`, optional `walltime`, and on private preview/sbatch the additive `run_mode`, `command`, `env`, `cwd` and `workspace` fields; preview returns sanitized effective plan and quota plus top-level `run_mode` and `workspace`. Managed targets use the shared resolver and atomic admission; canonical shared pins its fixed queue/default environment and `/shared` rejects `queue`/`walltime` fields with 400 `invalid_request`. |
+| `POST /targets/{target}/preview` and `/sbatch`, `/shared` | Existing bodies remain valid; optional `queue`, v2 `environment`, optional `walltime`, and on private preview/sbatch the additive `run_mode`, `prepared_sandbox`, `command`, `env`, `cwd` and `workspace` fields (`TargetSbatchRequest` and `PreviewRequest` gain `prepared_sandbox: bool | None = None` after `run_mode`; `TargetSharedRequest` does not); preview returns sanitized effective plan and quota plus top-level `run_mode`, `workspace` and (only when set) `prepared_sandbox: true`. Managed targets use the shared resolver and atomic admission; canonical shared pins its fixed queue/default environment and `/shared` rejects `queue`/`walltime` fields with 400 `invalid_request` and rejects `prepared_sandbox` with 400 `invalid_request` (`prepared_sandbox is only permitted for private jobs`); shared preview rejects the key the same way. A non-boolean `prepared_sandbox` returns 400 `invalid_request` (`prepared_sandbox must be a boolean`); clean root mode or a non-Apptainer runtime returns 422 `plan_invalid` (`prepared_sandbox requires Apptainer fakeroot root mode`); a same-key writer/reader admission conflict returns 409 `sandbox_busy` with no job record and no scheduler call. A reader preview reports `writable_concurrency: null` and `queue_behavior: parallel`. |
 | `POST /targets/{source}/drafts` | Closed body `{partition, name, overrides?, walltime?, association?, association_confirmed?, previous?, environment?}`; returns the immutable draft revision. `association_confirmed = true` is admin-only (403 `operation_denied` for non-admins) and requires an explicit association. |
 | `GET /targets/{target}/drafts/{draft_id}` | Fetch an owned immutable draft revision (optional `revision` query). |
 | `POST /targets/{target}/drafts/{draft_id}/revoke` | Revoke an owned draft revision. |
@@ -3160,6 +3207,7 @@ Error mapping for new interfaces:
 | Closed route or unsupported operation | 409 `route_closed` for canonical shared/private submit without an open route; `route_not_connected`/`operator_action_required` for closed direct/mux route versus missing manifest/tools/deploy layout; `unsupported`/`unsupported_capability`/`unsupported_protocol` fail closed with no numeric fallback. |
 | Config v2 alias grant, environment/target cap, old canonical history, installer ACL fragment | 409 `preset_quota_exceeded`/`environment_quota_exceeded`/`unsupported_history`; 400 `acl_not_in_fragment`; no side effect. |
 | Admission exceeds a pool, partition or client resource limit | 409 `pool_quota_exceeded`, `partition_quota_exceeded` or `client_quota_exceeded`; no scheduler call and no charge. Wait for active jobs to drain/stop or ask the operator to raise the configured limit. |
+| Writer/reader admission conflict for the same sandbox key | 409 `sandbox_busy` (`admission denied: sandbox_busy`); no job record, no scheduler call and no charge. A `prepared_sandbox: true` reader is refused while a non-terminal writer shares the sandbox key (target, kind, principal or `None`, queue, environment, generation), and a writer (ordinary fakeroot job, `prepare`, `configure`, `update`) is refused while a non-terminal reader shares it. Readers may overlap each other. Wait for the conflicting job to reach terminal or stop your own job. |
 | Dispatch authorization for a record that is no longer a reserved intent (or is already terminal) | 409 `already_dispatched` (or `job_terminal`); no second submission and no resubmit; idempotent request-id replay returns the original record. |
 | Plan resource vector is invalid or unpriced | 422 `invalid_resources`; no admission. |
 | Durable intent/settings write fails (for example disk full) | 503 `state_write_failed`; fail closed with no persisted charge or leftover job directory; retry after fixing storage. |
@@ -3591,15 +3639,28 @@ a denied managed request.
   configure or home writes (honoring an inherited held-lock descriptor);
   managed Apptainer fakeroot jobs defer login-side writable/home mutation
   (`writable-deferred` marker) and wait with a bounded interruptible deadline
-  on the compute node so concurrent managed jobs serialize (timeout exits 75),
-  while manual/direct contention still exits 75 and leaves files unchanged.
-  Clean root mode and non-Apptainer runtimes have no persistent writable
-  sandbox and run concurrently. Additive usage/preview `writable_concurrency`
-  and active/queued writer fields report serialization without lowering
-  max_jobs. A direct v2 container start holds the writable lock through a
-  detached lock holder that inherits the open descriptor for the container
-  lifetime and exits when the instance ends or `stop` runs. Clean mode uses the
-  operator-prepared immutable SIF identity. Module hooks run in minimal
+  on the compute node so concurrent managed jobs serialize while they contend
+  on the same compute node (timeout exits 75), while manual/direct contention
+  still exits 75 and leaves files unchanged. The writable-sandbox lock is an OS
+  `flock` on `<WRITABLE_SANDBOX>.lock`; its exclusion holds per compute node
+  and same-key writers on different nodes are not excluded where `flock` does
+  not coordinate nodes (measured on rosi GPFS). `prepared_sandbox: true`
+  readers take no lock, start read-only off the prepared sandbox with a
+  per-job tmpfs overlay (`--writable-tmpfs`, no `--writable`), verify the
+  overlay fail-closed (exit 1 with `prepared_sandbox requires a writable tmpfs
+  overlay: <detail>` when `/` is not `overlay`/`fuse-overlayfs` or a rootfs
+  probe write fails; GPFS needs `fuse-overlayfs`), and are guarded by gateway
+  admission (`sandbox_busy` 409) plus the shared-storage `<sandbox>.writer`
+  and `<sandbox>.readers/<job_id>` markers (exit 75, fail closed on stale
+  entries). Clean root mode and non-Apptainer runtimes have no persistent
+  writable sandbox and run concurrently. Additive usage/preview
+  `writable_concurrency` (1 for Apptainer fakeroot, null for clean,
+  non-Apptainer and readers) and active/queued writer fields report fakeroot
+  capacity without lowering max_jobs; readers are excluded from writer counts
+  and still occupy one private job slot. A direct v2 container start holds the
+  writable lock through a detached lock holder that inherits the open
+  descriptor for the container lifetime and exits when the instance ends or
+  `stop` runs. Clean mode uses the operator-prepared immutable SIF identity. Module hooks run in minimal
   non-interactive Bash; login hooks apply once at helper startup before
   Slurm/prerequisite detection and for `attach`/`shell`, and a bare `module`
   without explicit trusted initialization fails closed before prerequisite
@@ -4126,9 +4187,20 @@ Operator-only site checklist, separate from automated tests:
   as well as at helper startup: protected per-job settings under the
   shared state root, container ensure/configure before `sbatch` (including the
   writable-sandbox lock acquired before generation, build, configure and home
-  writes so a concurrent writer exits 75), `--export=NONE`
+  writes so a concurrent same-node writer exits 75; confirm the `flock` scope
+  across compute nodes because same-key writers on different nodes are not
+  excluded where `flock` does not coordinate nodes), `--export=NONE`
   transport through the bound batch script, relay start/reuse, and detach
-  without cancellation. Confirm container exec, PTY and file access work on the
+  without cancellation. Verify `prepared_sandbox` on the site filesystem: an
+  overlay-capable sandbox lower (`overlay`/`fuse-overlayfs` at `/` inside the
+  container; `fuse-overlayfs` on the compute-node `PATH` for GPFS), two
+  concurrent readers overlapping with discarded per-job rootfs writes, outputs
+  on an approved `rw` data mount/workspace/`$HOST_HOME`,
+  `writable_concurrency: null`/`queue_behavior: parallel` with
+  `active_writers == 0`, gateway 409 `sandbox_busy` in both directions,
+  `O_CREAT|O_EXCL` visibility of `<sandbox>.writer`/`<sandbox>.readers/<job_id>`
+  across two nodes with exit 75 on the opposite role, and ENOSPC for rootfs
+  writes beyond the 64 MiB `sessiondir max size` default. Confirm container exec, PTY and file access work on the
   attached job and that revocation leaves operator detach/cancel available.
   Verify the managed binding checks and failure behavior on this scheduler:
   mismatch/duplicate/recycled-row evidence retains quota and invokes zero
@@ -4371,8 +4443,8 @@ migration tool. The full schema and examples are in
 | Stubs | empty/subset `{partition, test}` queue tables; two distinct empty entries (target partition registration vs client discovery grant); no implicit defaults, allocation, env, shared or submission; promotion grants no rights. |
 | Environment selection | explicit local env or configured default (sole local env may be implicit); missing/unauthorized default fails closed with no fallback. |
 | Shared | pinned `shared-queue` default environment, `shared-use` + named environment grant for attach, `shared-create` + positive target/queue allowances for creation with `shared-create = true` validated at load; preview and `/shared` compare the frozen deployment identity digest including `container.host_home` and target `clean_home`, and compare persisted login/compute provision-env hooks against recomputed current values, so pin/`home_base`/`storage-root`/`host_home`/`clean_home` or hook rotation reports `settings_conflict`/`shared_profile_conflict` and creates a new plan after the old job terminates; prior identities lacking the new fields fail closed; no overrides/root/home/env switching. |
-| Deployment paths | `D = S/<target>/queues/<queue>/environments/<environment>` holds `{images/<generation>,identity,writable/<generation>}`; homes default to the disjoint sibling `<storage-root>-homes/<target>/queues/<queue>/environments/<environment>` (direct shell fallback `<storage-root>-homes/<deployment_id>`) or `<home_base>/<target>/queues/<queue>/environments/<environment>` when `home_base` is set, with per-client directories; a bare storage root `/`, `$HOME` or `~` is rejected at config load (the policy fallback also rejects root `/` without explicit `home_base`); runtime helpers validate explicit state against homes/deploy/environment/image/writable and reject state containing storage-root; fakeroot host identity in protected `images/<generation>/identity/dropbear_ed25519_host_key` (`0700`/`0600`, bound `:ro` at `/computemcp-identity`), or for Docker `images/<generation>/identity/ssh_host_ed25519_key` (`0700`/`0600`, bound `:ro` at `/run/computemcp-identity` and staged root-owned for sshd); login prepare/configure take the writable-sandbox lock before any generation/build/configure/home write. |
-| Container account/root | local > recipe > target > `COMPUTEMCP_SSH_USER` > `ubuntu`; frozen per-job `container_user`+pin dial for direct/mux with no target-default fallback; `fakeroot` private persistent writable copy with protected host identity and fail-closed boundary; `clean` operator SIF + sha256 with `--fakeroot --containall --writable-tmpfs`; no downgrade; manifest v2 + `build-revision` + selected-stage setup/helper/source identity drive generations; module hooks need explicit trusted init. |
+| Deployment paths | `D = S/<target>/queues/<queue>/environments/<environment>` holds `{images/<generation>,identity,writable/<generation>}`; a sandbox carries shared-storage markers `<sandbox>.writer` and `<sandbox>.readers/<job_id>`; homes default to the disjoint sibling `<storage-root>-homes/<target>/queues/<queue>/environments/<environment>` (direct shell fallback `<storage-root>-homes/<deployment_id>`) or `<home_base>/<target>/queues/<queue>/environments/<environment>` when `home_base` is set, with per-client directories; a bare storage root `/`, `$HOME` or `~` is rejected at config load (the policy fallback also rejects root `/` without explicit `home_base`); runtime helpers validate explicit state against homes/deploy/environment/image/writable and reject state containing storage-root; fakeroot host identity in protected `images/<generation>/identity/dropbear_ed25519_host_key` (`0700`/`0600`, bound `:ro` at `/computemcp-identity`), or for Docker `images/<generation>/identity/ssh_host_ed25519_key` (`0700`/`0600`, bound `:ro` at `/run/computemcp-identity` and staged root-owned for sshd); login prepare/configure take the writable-sandbox lock before any generation/build/configure/home write. |
+| Container account/root | local > recipe > target > `COMPUTEMCP_SSH_USER` > `ubuntu`; frozen per-job `container_user`+pin dial for direct/mux with no target-default fallback; `fakeroot` private persistent writable copy with protected host identity and fail-closed boundary, plus lock-free `prepared_sandbox: true` readers (`--writable-tmpfs`, no `--writable`, overlay probe fail-closed, gateway `sandbox_busy` admission and `<sandbox>.writer`/`<sandbox>.readers/<job_id>` markers, `writable_concurrency: null`/`queue_behavior: parallel`); `clean` operator SIF + sha256 with `--fakeroot --containall --writable-tmpfs`; no downgrade; manifest v2 + `build-revision` + selected-stage setup/helper/source identity drive generations; `prepared_sandbox_v1` manifest capability; module hooks need explicit trusted init. |
 | Host trust | queue-local env pin only; target `host_key_check` defaults to `off` and newly admitted pinless jobs freeze that opt-out in their deployment identity while an explicit env pin always wins; explicit `on`/`accept-new` missing pins fail closed; accept-new writes only the declaring `Q.environments.E` table; operator enrollment via gateway API; config enrollment alone does not bind an existing pinless job, and the operator-only atomic one-time `Gateway.adopt_pending_job_host_key` (no HTTP/CLI/MCP) binds that exact pending deployment; adoption and per-job dial/attach require configured route-cluster match (`cluster_mismatch` otherwise); pending-trust drafts omit pin/hooks/secrets; later policy reloads never relax existing frozen jobs. |
 | Native host access | explicit `native_access = true` required for containerless non-Slurm targets; conflicts with container/bundle/provision_command; rejected for Slurm; connect warns; managed Slurm with runnable queues requires container/image and rejects `native_access`; a pure discovery-only minimal stub may omit the container only with an explicit bundle deploy-dir for helper inspection; wizard keeps container defaults and opts in explicitly when declined. |
 | Selectors and CLI | granted preset alias works in the existing `target` selector for private preview/submit; no `--preset` flag, MCP `preset` argument or raw preset markers; `--environment` exists on sbatch/shared/sbatch-test/draft/slurm-inspect/job-diagnose and MCP six tools and shim views. |
