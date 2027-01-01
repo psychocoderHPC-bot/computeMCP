@@ -379,8 +379,6 @@ else:
         raise SystemExit("invalid writable sandbox lock path component: %s" % final)
 os.chmod(parent, 0o700)
 PYLOCK
-    bash "$CONTAINER_SCRIPT" sandbox-marker writer-acquire >/dev/null
-    export COMPUTEMCP_SANDBOX_MARKER_HELD=1
     exec 7>"$WRITABLE_LOCK"
     current_ms() {
         local N
@@ -431,6 +429,8 @@ PYLOCKWAIT
         NOW="$(current_ms)"
         printf 'Acquired writable sandbox lock for %s after %d.%03ds.\n' "$WRITABLE_SANDBOX" "$(((NOW-WAIT_START)/1000))" "$(((NOW-WAIT_START)%1000))" >&2
     fi
+    bash "$CONTAINER_SCRIPT" sandbox-marker writer-acquire >/dev/null
+    export COMPUTEMCP_SANDBOX_MARKER_HELD=1
     export COMPUTEMCP_WRITABLE_LOCK_HELD=1
 fi
 # Prepared-sandbox readers take a shared-storage reader marker, no flock.
