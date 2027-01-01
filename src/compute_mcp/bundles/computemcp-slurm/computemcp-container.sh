@@ -10831,6 +10831,27 @@ v2_fakeroot_prepare() {
     else
         v2_lock_writable
         v2_lock_generation
+        # Fail closed: holding the writer marker is the default while the shared
+        # writable sandbox is cleaned, created, configured and stamped.  Record
+        # the hold flag BEFORE any writable-sandbox mutation (including the
+        # tracked mountpoint cleanup below) so a failure, crash or kill from
+        # this point onward leaves the flag in place and job.sh cleanup keeps
+        # the marker instead of releasing it against a possibly modified
+        # sandbox.  A successful configure+stamp clears it.
+        if [ "${JOB_KIND:-shared}" = shared ]; then
+            if ! write_writer_marker_hold; then
+                echo "Failed to record the writer marker hold flag for $WRITABLE_SANDBOX; keeping the writer marker." >&2
+                v2_keep_owned_writer_marker
+                exit 76
+            fi
+            # The flag now makes holding the default for every failure below.  A
+            # helper that acquired the marker itself must not auto-release it from
+            # the EXIT trap when cleanup, configure or stamping fails; the success
+            # path clears the flag and releases explicitly.
+            if [ "${V2_WRITER_MARKER_ACQUIRED:-0}" = 1 ]; then
+                trap - EXIT
+            fi
+        fi
         ensure_safe_dir "$HOST_HOME" 700 || exit 2
         # Under the writable-sandbox lock, clean tracked mountpoint dirs left
         # by a failed/crashed prior job before configuring this job.
@@ -10925,26 +10946,6 @@ v2_fakeroot_prepare() {
         # sandbox lock (and after the data activation gate for data jobs).
         write_writable_deferred_marker || exit 1
         return 0
-    fi
-    # Fail closed: holding the writer marker is the default while the shared
-    # writable sandbox is created, configured and stamped.  Record the hold
-    # flag BEFORE any writable-sandbox mutation so a failure, crash or kill
-    # from the configure/stamp attempt onward leaves the flag in place and
-    # job.sh cleanup keeps the marker instead of releasing it against a
-    # possibly modified sandbox.  A successful configure+stamp clears it.
-    if [ "${JOB_KIND:-shared}" = shared ]; then
-        if ! write_writer_marker_hold; then
-            echo "Failed to record the writer marker hold flag for $WRITABLE_SANDBOX; keeping the writer marker." >&2
-            v2_keep_owned_writer_marker
-            exit 76
-        fi
-        # The flag now makes holding the default for every failure below.  A
-        # helper that acquired the marker itself must not auto-release it from
-        # the EXIT trap when configure or stamping fails; the success path
-        # clears the flag and releases explicitly.
-        if [ "${V2_WRITER_MARKER_ACQUIRED:-0}" = 1 ]; then
-            trap - EXIT
-        fi
     fi
     local WRITABLE_PARENT="${WRITABLE_SANDBOX%/*}"
     ensure_safe_dir "$WRITABLE_PARENT" 700 || exit 2

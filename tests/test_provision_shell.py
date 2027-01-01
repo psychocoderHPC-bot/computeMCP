@@ -4644,6 +4644,62 @@ def _writable_job_settings(
     return settings
 
 
+def _hold_gate_stub_bundle(tmp_path, log, configure_exit=1):
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    _write_stub(
+        bundle / "computemcp-container.sh",
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f"printf '%s\\n' \"$*\" >> {shlex.quote(str(log))}\n"
+        "case \"$1\" in\n"
+        "  sandbox-marker)\n"
+        "    case \"$2\" in\n"
+        "      writer-acquire)\n"
+        "        printf 'held\\n' > \"${COMPUTEMCP_WRITABLE_SANDBOX_DIR}.writer\" ; exit 0 ;;\n"
+        "      writer-release)\n"
+        "        rm -f \"${COMPUTEMCP_WRITABLE_SANDBOX_DIR}.writer\" ; exit 0 ;;\n"
+        "      *) exit 9 ;;\n"
+        "    esac ;;\n"
+        "  configure)\n"
+        "    [ ! -e \"$COMPUTEMCP_STATE_DIR/writer-marker-hold\" ] || exit 9\n"
+        f"    exit {configure_exit} ;;\n"
+        "  *) exit 2 ;;\n"
+        "esac\n",
+    )
+    return bundle
+
+
+def _write_lstat_uid_shim(case_root, target_path, *, name, delta=12345):
+    shim_dir = case_root / name
+    shim_dir.mkdir()
+    (shim_dir / "sitecustomize.py").write_text(
+        "import os\n"
+        f"_TARGET = {str(target_path)!r}\n"
+        f"_DELTA = {delta!r}\n"
+        "_real_lstat = os.lstat\n"
+        "def _lstat(path, *args, **kwargs):\n"
+        "    st = _real_lstat(path, *args, **kwargs)\n"
+        "    try:\n"
+        "        if os.fspath(path) == _TARGET:\n"
+        "            return os.stat_result(\n"
+        "                (st.st_mode, st.st_ino, st.st_dev, st.st_nlink,\n"
+        "                 st.st_uid + _DELTA, st.st_gid, st.st_size,\n"
+        "                 st.st_atime, st.st_mtime, st.st_ctime)\n"
+        "            )\n"
+        "    except Exception:\n"
+        "        pass\n"
+        "    return st\n"
+        "os.lstat = _lstat\n",
+        encoding="utf-8",
+    )
+    pythonpath = str(shim_dir)
+    inherited = os.environ.get("PYTHONPATH")
+    if inherited:
+        pythonpath += os.pathsep + inherited
+    return pythonpath
+
+
 def _lock_is_free(path: Path) -> bool:
     with path.open("a+") as lock:
         try:
@@ -5421,6 +5477,139 @@ def test_job_sh_keeps_writer_marker_for_non_regular_hold_flag(tmp_path, kind):
     else:
         assert flag.is_dir()
     assert _lock_is_free(Path(str(writable) + ".lock"))
+
+
+def test_job_sh_clears_owned_stale_hold_flag_before_configure(tmp_path):
+    port = _free_port()
+    log = tmp_path / "container.log"
+    bundle = _hold_gate_stub_bundle(tmp_path, log)
+    state = tmp_path / "state"
+    state.mkdir()
+    flag = state / "writer-marker-hold"
+    flag.write_text("", encoding="utf-8")
+    os.chmod(flag, 0o600)
+    (state / "writable-deferred").write_text("", encoding="utf-8")
+    writable = tmp_path / "writable" / "sandbox"
+    writable.mkdir(parents=True)
+    marker = Path(str(writable) + ".writer")
+    settings = _writable_job_settings(
+        tmp_path,
+        state=state,
+        bundle=bundle,
+        writable=writable,
+        port=port,
+    )
+    result = subprocess.run(
+        ["/bin/bash", str(JOB), str(settings)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env={"SLURM_JOB_ID": "1016", "PATH": "/usr/bin:/bin"},
+        cwd=tmp_path,
+    )
+    assert result.returncode == 1, (result.returncode, result.stdout, result.stderr)
+    assert not flag.exists(), result.stderr
+    assert not marker.exists()
+    actions = [
+        line.split()[1] if line.startswith("sandbox-marker ") else line.split()[0]
+        for line in log.read_text(encoding="utf-8").splitlines()
+    ]
+    assert "writer-acquire" in actions, actions
+    assert "configure" in actions, actions
+    assert "writer-release" in actions, actions
+
+
+@pytest.mark.parametrize(
+    "case",
+    (
+        "foreign-flag",
+        "foreign-state",
+        "symlink-state",
+        "non-directory-state",
+        "directory-flag",
+        "symlink-flag",
+    ),
+)
+def test_job_sh_refuses_unsafe_stale_hold_flag_or_state(tmp_path, case):
+    port = _free_port()
+    log = tmp_path / "container.log"
+    bundle = _hold_gate_stub_bundle(tmp_path, log)
+    state = tmp_path / "state"
+    state.mkdir()
+    flag = state / "writer-marker-hold"
+    extra = ()
+    expected_flag = None
+    if case == "foreign-flag":
+        flag.write_text("", encoding="utf-8")
+        os.chmod(flag, 0o600)
+        extra = (
+            "export PYTHONPATH="
+            + shlex.quote(
+                _write_lstat_uid_shim(tmp_path, flag, name="flag-shim")
+            ),
+        )
+        expected_flag = "file"
+    elif case == "foreign-state":
+        extra = (
+            "export PYTHONPATH="
+            + shlex.quote(
+                _write_lstat_uid_shim(tmp_path, state, name="state-shim")
+            ),
+        )
+    elif case == "symlink-state":
+        real_state = tmp_path / "state-real"
+        real_state.mkdir()
+        flag_real = real_state / "writer-marker-hold"
+        flag_real.write_text("", encoding="utf-8")
+        os.chmod(flag_real, 0o600)
+        state.rmdir()
+        state.symlink_to(real_state, target_is_directory=True)
+        expected_flag = "real-file"
+    elif case == "non-directory-state":
+        state.rmdir()
+        state.write_text("not a directory\n", encoding="utf-8")
+    elif case == "directory-flag":
+        flag.mkdir()
+        expected_flag = "directory"
+    else:
+        flag.symlink_to("/nonexistent")
+        expected_flag = "symlink"
+    writable = tmp_path / "writable" / "sandbox"
+    writable.mkdir(parents=True)
+    marker = Path(str(writable) + ".writer")
+    settings = _writable_job_settings(
+        tmp_path,
+        state=state,
+        bundle=bundle,
+        writable=writable,
+        port=port,
+        extra=extra,
+    )
+    result = subprocess.run(
+        ["/bin/bash", str(JOB), str(settings)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env={"SLURM_JOB_ID": f"1017-{case}", "PATH": "/usr/bin:/bin"},
+        cwd=tmp_path,
+    )
+    assert result.returncode == 1, (result.returncode, result.stdout, result.stderr)
+    assert not log.exists(), result.stderr
+    assert not marker.exists()
+    if case == "non-directory-state":
+        assert state.read_text(encoding="utf-8") == "not a directory\n"
+        return
+    assert "Refusing to clear unsafe writer marker hold flag" in result.stderr, (
+        result.stderr
+    )
+    if expected_flag == "file":
+        assert flag.is_file()
+    elif expected_flag == "real-file":
+        assert (tmp_path / "state-real" / "writer-marker-hold").is_file()
+    elif expected_flag == "directory":
+        assert flag.is_dir()
+    elif expected_flag == "symlink":
+        assert flag.is_symlink()
 
 
 def test_job_sh_wait_cancel_releases_without_start(tmp_path):

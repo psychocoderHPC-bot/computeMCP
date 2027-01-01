@@ -4865,6 +4865,36 @@ def _prepare_source_fakeroot_shared(tmp_path, target, derived_plan, derived_sett
     return layout, source_rev, src_writable
 
 
+def _write_lstat_uid_shim(case_root, target_path, *, name, delta=12345):
+    shim_dir = case_root / name
+    shim_dir.mkdir()
+    (shim_dir / "sitecustomize.py").write_text(
+        "import os\n"
+        f"_TARGET = {str(target_path)!r}\n"
+        f"_DELTA = {delta!r}\n"
+        "_real_lstat = os.lstat\n"
+        "def _lstat(path, *args, **kwargs):\n"
+        "    st = _real_lstat(path, *args, **kwargs)\n"
+        "    try:\n"
+        "        if os.fspath(path) == _TARGET:\n"
+        "            return os.stat_result(\n"
+        "                (st.st_mode, st.st_ino, st.st_dev, st.st_nlink,\n"
+        "                 st.st_uid + _DELTA, st.st_gid, st.st_size,\n"
+        "                 st.st_atime, st.st_mtime, st.st_ctime)\n"
+        "            )\n"
+        "    except Exception:\n"
+        "        pass\n"
+        "    return st\n"
+        "os.lstat = _lstat\n",
+        encoding="utf-8",
+    )
+    pythonpath = str(shim_dir)
+    inherited = os.environ.get("PYTHONPATH")
+    if inherited:
+        pythonpath += os.pathsep + inherited
+    return pythonpath
+
+
 def _build_count(tools):
     return len(_build_lines(tools))
 
@@ -5588,6 +5618,226 @@ def test_derived_clean_writer_marker_hold_rejects_unsafe_state_dir(tmp_path):
     assert writer.exists(), "unsafe hold state must fail closed and keep the marker"
 
 
+@pytest.mark.parametrize(
+    "case",
+    ("foreign-flag", "foreign-state", "symlink-state", "non-directory-state"),
+)
+def test_derived_clean_writer_marker_hold_rejects_unsafe_state_paths(
+    tmp_path, case
+):
+    root = tmp_path / case
+    path, config, target = _derived_config(root)
+    derived_plan = _plan(config, queue="q1", environment="bench")
+    tools = _make_tools(root)
+    derived_settings = environment_settings_for_plan(
+        target, derived_plan, principal="alpaka", kind="private"
+    )
+    env, layout, _ = _source_fakeroot_env(
+        root, target, derived_plan, derived_settings, tools, f"src-{case}"
+    )
+    prepared = _prepare(env, root, f"src-{case}")
+    assert prepared.returncode == 0, (prepared.stdout, prepared.stderr)
+    state_dir = Path(env["COMPUTEMCP_STATE_DIR"])
+    hold = state_dir / "writer-marker-hold"
+    writer = Path(str(layout.source_shared_sandbox) + ".writer")
+    assert not hold.exists() and not writer.exists()
+    if case == "foreign-flag":
+        hold.write_text("", encoding="utf-8")
+        os.chmod(hold, 0o600)
+        env["PYTHONPATH"] = _write_lstat_uid_shim(
+            root, hold, name="flag-owner-shim"
+        )
+    elif case == "foreign-state":
+        env["PYTHONPATH"] = _write_lstat_uid_shim(
+            root, state_dir, name="state-owner-shim"
+        )
+    elif case == "symlink-state":
+        real_state = state_dir.with_name(state_dir.name + ".real")
+        state_dir.rename(real_state)
+        state_dir.symlink_to(real_state, target_is_directory=True)
+    else:
+        real_state = state_dir.with_name(state_dir.name + ".real")
+        state_dir.rename(real_state)
+        state_dir.write_text("not a directory\n", encoding="utf-8")
+    failed = subprocess.run(
+        ["bash", str(CONTAINER), "configure"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=env,
+        cwd=root,
+    )
+    if case == "non-directory-state":
+        # The helper rejects a non-directory state path at its early state
+        # directory creation before acquiring the writer marker.
+        assert failed.returncode != 0, (failed.returncode, failed.stderr)
+        assert "File exists" in failed.stderr, failed.stderr
+        assert not writer.exists()
+        return
+    assert failed.returncode == 76, (failed.returncode, failed.stderr)
+    assert "Failed to record the writer marker hold flag" in failed.stderr, (
+        failed.stderr
+    )
+    assert writer.exists(), f"{case} must fail closed and keep the marker"
+    if case == "foreign-flag":
+        assert hold.is_file()
+    else:
+        assert not hold.exists() and not hold.is_symlink()
+
+
+def test_derived_clean_writer_marker_hold_clear_failure_exits_76(tmp_path):
+    root = tmp_path / "clear-fail"
+    path, config, target = _derived_config(root)
+    derived_plan = _plan(config, queue="q1", environment="bench")
+    tools = _make_tools(root)
+    derived_settings = environment_settings_for_plan(
+        target, derived_plan, principal="alpaka", kind="private"
+    )
+    env, layout, _ = _source_fakeroot_env(
+        root, target, derived_plan, derived_settings, tools, "src-clear"
+    )
+    prepared = _prepare(env, root, "src-clear")
+    assert prepared.returncode == 0, (prepared.stdout, prepared.stderr)
+    state_dir = Path(env["COMPUTEMCP_STATE_DIR"])
+    hold = state_dir / "writer-marker-hold"
+    writer = Path(str(layout.source_shared_sandbox) + ".writer")
+    assert not hold.exists() and not writer.exists()
+    # The flag is created during configure, then the clear step sees a
+    # foreign-owned flag and must keep the marker and exit 76.
+    env["PYTHONPATH"] = _write_lstat_uid_shim(
+        root, hold, name="clear-owner-shim"
+    )
+    failed = subprocess.run(
+        ["bash", str(CONTAINER), "configure"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=env,
+        cwd=root,
+    )
+    assert failed.returncode == 76, (failed.returncode, failed.stderr)
+    assert "Failed to clear the writer marker hold flag" in failed.stderr, (
+        failed.stderr
+    )
+    assert hold.is_file(), failed.stderr
+    assert writer.exists(), "failed flag clear must keep the writer marker"
+
+
+def test_derived_clean_mount_cleanup_failure_keeps_writer_marker(tmp_path):
+    root = tmp_path / "cleanup-fail"
+    path, config, target = _derived_config(root)
+    derived_plan = _plan(config, queue="q1", environment="bench")
+    tools = _make_tools(root)
+    derived_settings = environment_settings_for_plan(
+        target, derived_plan, principal="alpaka", kind="private"
+    )
+    env, layout, _ = _source_fakeroot_env(
+        root, target, derived_plan, derived_settings, tools, "src-cleanup"
+    )
+    prepared = _prepare(env, root, "src-cleanup")
+    assert prepared.returncode == 0, (prepared.stdout, prepared.stderr)
+    state_dir = Path(env["COMPUTEMCP_STATE_DIR"])
+    hold = state_dir / "writer-marker-hold"
+    writer = Path(str(layout.source_shared_sandbox) + ".writer")
+    sidecar = Path(str(layout.source_shared_sandbox) + ".data-mount-dirs.json")
+    sidecar.mkdir()
+    failed = subprocess.run(
+        ["bash", str(CONTAINER), "configure"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=env,
+        cwd=root,
+    )
+    assert failed.returncode == 2, (failed.returncode, failed.stderr)
+    assert "data mount cleanup failed" in failed.stderr, failed.stderr
+    assert hold.is_file(), failed.stderr
+    assert writer.exists(), "cleanup failure must keep the writer marker"
+
+
+def test_derived_clean_direct_helper_sigkill_leaves_flag_and_marker(tmp_path):
+    root = tmp_path / "sigkill"
+    path, config, target = _derived_config(root)
+    derived_plan = _plan(config, queue="q1", environment="bench")
+    tools = _make_tools(root)
+    derived_settings = environment_settings_for_plan(
+        target, derived_plan, principal="alpaka", kind="private"
+    )
+    env, layout, _ = _source_fakeroot_env(
+        root, target, derived_plan, derived_settings, tools, "src-sigkill"
+    )
+    prepared = _prepare(env, root, "src-sigkill")
+    assert prepared.returncode == 0, (prepared.stdout, prepared.stderr)
+    state_dir = Path(env["COMPUTEMCP_STATE_DIR"])
+    hold = state_dir / "writer-marker-hold"
+    writer = Path(str(layout.source_shared_sandbox) + ".writer")
+    assert not hold.exists() and not writer.exists()
+    ready = root / "configure-ready"
+    shim_dir = root / "block-shim"
+    shim_dir.mkdir()
+    (shim_dir / "sitecustomize.py").write_text(
+        "import os\n"
+        "import sys\n"
+        "import time\n"
+        f"_SANDBOX = {str(layout.source_shared_sandbox)!r}\n"
+        f"_READY = {str(ready)!r}\n"
+        "if (\n"
+        "    len(sys.argv) == 5\n"
+        "    and sys.argv[0] == '-'\n"
+        "    and os.fspath(sys.argv[1]) == _SANDBOX\n"
+        "    and sys.argv[4].endswith('/computemcp-sudo.sh')\n"
+        "):\n"
+        "    with open(_READY, 'w', encoding='utf-8') as handle:\n"
+        "        handle.write('ready\\n')\n"
+        "    time.sleep(60)\n",
+        encoding="utf-8",
+    )
+    pythonpath = str(shim_dir)
+    inherited = os.environ.get("PYTHONPATH")
+    if inherited:
+        pythonpath += os.pathsep + inherited
+    env["PYTHONPATH"] = pythonpath
+    proc = subprocess.Popen(
+        ["bash", str(CONTAINER), "configure"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+        cwd=root,
+        start_new_session=True,
+    )
+    try:
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            if ready.is_file():
+                break
+            if proc.poll() is not None:
+                break
+            time.sleep(0.05)
+        assert ready.is_file(), (
+            proc.poll(),
+            proc.stderr.read() if proc.poll() is not None else "",
+        )
+        assert hold.is_file(), "hold flag must be present before configure"
+        assert writer.exists(), "writer marker must be held during configure"
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait(timeout=10)
+    finally:
+        if proc.poll() is None:
+            with contextlib.suppress(OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=10)
+        with contextlib.suppress(Exception):
+            if proc.stdout is not None:
+                proc.stdout.close()
+            if proc.stderr is not None:
+                proc.stderr.close()
+    assert proc.returncode == -signal.SIGKILL, proc.returncode
+    assert hold.is_file(), "SIGKILL must leave the hold flag in place"
+    assert writer.exists(), "SIGKILL must leave the writer marker held"
+
+
 def test_deferred_configure_stamp_failure_job_cleanup_keeps_writer_marker(tmp_path):
     path, config, target = _derived_config(tmp_path)
     derived_plan = _plan(config, queue="q1", environment="bench")
@@ -5672,6 +5922,91 @@ def test_deferred_configure_stamp_failure_job_cleanup_keeps_writer_marker(tmp_pa
     assert "Failed to record the clean source stamp" in result.stderr, result.stderr
     assert writer.is_file(), result.stderr
     assert hold.is_file(), result.stderr
+
+
+def test_deferred_configure_group_writable_state_keeps_writer_marker(tmp_path):
+    root = tmp_path / "mode-job"
+    path, config, target = _derived_config(root)
+    derived_plan = _plan(config, queue="q1", environment="bench")
+    tools = _make_tools(root)
+    derived_settings = environment_settings_for_plan(
+        target, derived_plan, principal="alpaka", kind="private"
+    )
+    layout, source_rev, _ = _prepare_source_fakeroot_shared(
+        root,
+        target,
+        derived_plan,
+        derived_settings,
+        tools,
+        "src-mode-job",
+    )
+    source_gen = source_rev.split(":", 1)[1]
+    env, _, state = _env_for(
+        target,
+        derived_plan,
+        root,
+        tools,
+        job_id="job-mode",
+        kind="shared",
+    )
+    env.update(
+        {
+            "COMPUTEMCP_BUNDLE_DIR": str(BUNDLE_DIR),
+            "COMPUTEMCP_STATE_DIR": str(state),
+            "COMPUTEMCP_JOB_ID": "job-mode",
+            "COMPUTEMCP_CONTAINER_RUNTIME": "apptainer",
+            "COMPUTEMCP_CONTAINER_PORT": "0",
+            "COMPUTEMCP_SSH_WAIT_SECONDS": "5",
+            "COMPUTEMCP_ROOT_MODE": "fakeroot",
+            "COMPUTEMCP_IMAGE": "docker://ubuntu:24.04",
+            "COMPUTEMCP_RECIPE_BUILD_REVISION": source_rev,
+            "COMPUTEMCP_IMAGE_DIR": (
+                f"{layout.environment_dir}/images/{source_gen}"
+            ),
+            "COMPUTEMCP_SANDBOX_DIR": (
+                f"{layout.environment_dir}/images/{source_gen}/sandbox"
+            ),
+            "COMPUTEMCP_WRITABLE_SANDBOX_DIR": str(
+                layout.source_shared_sandbox
+            ),
+            "COMPUTEMCP_CLEAN_SOURCE": "",
+            "COMPUTEMCP_DERIVED_SOURCE_REVISION": "",
+            "COMPUTEMCP_CLEAN_IMAGE": "",
+            "COMPUTEMCP_IMAGE_DIGEST": "",
+            "COMPUTEMCP_JOB_KIND": "shared",
+            "COMPUTEMCP_CLIENT_ID": "",
+            "COMPUTEMCP_BUILD_LOCATION": "login",
+        }
+    )
+    state.mkdir(parents=True, exist_ok=True)
+    os.chmod(state, 0o775)
+    (state / "writable-deferred").write_text("", encoding="utf-8")
+    settings = root / "mode-job.settings"
+    exports = [
+        f"export {key}={shlex.quote(value)}"
+        for key, value in sorted(env.items())
+        if (key.startswith("COMPUTEMCP_") or key in ("PATH", "HOME", "USER", "LOGNAME"))
+        and isinstance(value, str)
+    ]
+    settings.write_text("\n".join(exports) + "\n", encoding="utf-8")
+    writer = Path(str(layout.source_shared_sandbox) + ".writer")
+    hold = state / "writer-marker-hold"
+    assert not writer.exists() and not hold.exists()
+    # Real job.sh drives real container.sh configure; the helper rejects the
+    # group-writable state directory with exit 76 and job.sh must keep the
+    # writer marker it acquired.
+    result = subprocess.run(
+        ["/bin/bash", str(JOB), str(settings)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env={"SLURM_JOB_ID": "9102", "PATH": env["PATH"]},
+        cwd=root,
+    )
+    assert result.returncode == 76, (result.returncode, result.stdout, result.stderr)
+    assert "group or other writable" in result.stderr, result.stderr
+    assert writer.is_file(), result.stderr
+    assert not hold.exists() and not hold.is_symlink(), result.stderr
 
 
 def test_derived_clean_headless_run_verifies_snapshot_without_building(tmp_path):
