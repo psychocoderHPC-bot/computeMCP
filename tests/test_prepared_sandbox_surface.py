@@ -11,6 +11,7 @@ import pytest
 from pydantic import ValidationError
 
 from compute_mcp import control as control_mod
+from compute_mcp import gateway as gateway_mod
 from compute_mcp import jobs as jobcore
 from compute_mcp import slurm_cli
 from compute_mcp.gateway import (
@@ -180,6 +181,9 @@ def test_control_parser_and_body_helpers_prepared_sandbox() -> None:
 def test_gateway_parse_run_body_prepared_sandbox() -> None:
     parsed = Gateway._parse_run_body({"prepared_sandbox": True})
     assert parsed["prepared_sandbox"] is True
+    assert Gateway._parse_run_body({"prepared_sandbox": False})[
+        "prepared_sandbox"
+    ] is False
     assert Gateway._parse_run_body({"prepared_sandbox": None})[
         "prepared_sandbox"
     ] is None
@@ -416,6 +420,61 @@ async def test_gateway_admission_sandbox_busy_maps_409(
         assert env.transport.submits == []
     finally:
         await client.close()
+        await env.gw.stop()
+
+
+@pytest.mark.asyncio
+async def test_managed_plan_input_normalizes_prepared_sandbox(
+    tmp_path, monkeypatch
+) -> None:
+    env = await open_gateway(tmp_path)
+    try:
+        alpaka = env.gw.auth.authenticate_bearer("Bearer tok-alpaka")
+        captured: list[dict[str, object]] = []
+
+        class _RecordingPlanInput:
+            __dataclass_fields__ = {
+                "principal": object(),
+                "prepared_sandbox": object(),
+            }
+
+            def __init__(self, **kwargs: object) -> None:
+                captured.append(kwargs)
+
+        monkeypatch.setattr(gateway_mod, "PlanInput", _RecordingPlanInput)
+        calls = (
+            ({}, False),
+            ({"prepared_sandbox": None}, False),
+            ({"prepared_sandbox": False}, False),
+            ({"prepared_sandbox": True}, True),
+        )
+        for extra, is_reader in calls:
+            captured.clear()
+            env.gw._managed_plan_input(
+                "rosi",
+                alpaka,
+                kind="private",
+                queue="q-v100",
+                environment="development",
+                **extra,
+            )
+            assert len(captured) == 1
+            if is_reader:
+                assert captured[0]["prepared_sandbox"] is True
+            else:
+                assert "prepared_sandbox" not in captured[0]
+
+        with pytest.raises(PolicyError) as excinfo:
+            env.gw._managed_plan_input(
+                "rosi",
+                alpaka,
+                kind="private",
+                queue="q-v100",
+                environment="development",
+                prepared_sandbox=1,  # type: ignore[arg-type]
+            )
+        assert excinfo.value.code == "invalid_request"
+    finally:
         await env.gw.stop()
 
 

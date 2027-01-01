@@ -3643,7 +3643,11 @@ class Gateway:
                 else None
             )
         extra = self._preset_plan_extra_kwargs(supplied_fields, raw_supplied)
-        if prepared_sandbox:
+        if prepared_sandbox is None or prepared_sandbox is False:
+            # Absent/null/false all mean a plain writer; omit the field so
+            # PlanInput keeps its boolean default instead of receiving None.
+            pass
+        elif prepared_sandbox is True:
             plan_fields = getattr(PlanInput, "__dataclass_fields__", {})
             if "prepared_sandbox" not in plan_fields:
                 raise PolicyError(
@@ -3651,6 +3655,10 @@ class Gateway:
                     "prepared_sandbox is not supported by the policy engine",
                 )
             extra = {**extra, "prepared_sandbox": True}
+        else:
+            raise PolicyError(
+                "invalid_request", "prepared_sandbox must be a boolean"
+            )
         return PlanInput(
             principal=principal,
             target=name,
