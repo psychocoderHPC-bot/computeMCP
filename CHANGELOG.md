@@ -49,6 +49,27 @@ semantic versioning.
 
 ### Fixed
 
+- Apptainer writable-sandbox data-mount cleanup no longer removes a destination
+  directory a live job may have mounted: pruning now runs quiescent with
+  respect to the writable-sandbox lock (reusing an inherited fd 6/7 lock or
+  taking it without waiting), the invoking job's own marker is checked and
+  kept while live, cross-node probes under a busy lock and missing owner state
+  fail closed by leaving the empty destination tracked, and own references are
+  released only after runtime teardown is proven (an instance stop returned 0,
+  or a readable instance list proves absence for a direct-interactive start
+  whose recorded writable-lock holder PID is live; headless exec stays
+  fail-closed because an absent instance does not prove the exec process
+  ended, and an unreadable list or a missing/failing awk leaves teardown
+  unproven; a failed or unverified stop fails closed and keeps the detached
+  writable-lock holder alive as the live marker anchor so a later cleanup
+  cannot invalidate the marker and prune a possibly mounted destination;
+  data-enabled managed interactive starts also spawn that holder with a
+  duplicate of the allocation's writable-sandbox lock). Tracked
+  destinations are re-asserted host-side immediately before the bind
+  set is mounted for both v2 and legacy headless Apptainer runs (never inside
+  the container verifier), and a `mount_verify_unavailable` destination `stat`
+  failure now reports its errno class, destination state, parent
+  presence/listing and raw `stat` error instead of a single conflated message.
 - Apptainer headless jobs now keep working GPU runtime paths under
   `--cleanenv` (which clears the host environment while preserving the
   image/definition environment): the in-container command launcher is a fixed

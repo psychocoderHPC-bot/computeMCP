@@ -2268,8 +2268,51 @@ check_port_free() {
     fi
 }
 
+# Classify the named instance from one instance-list snapshot.  Sets
+# APPTAINER_INSTANCE_STATE to listed, absent or unknown and
+# APPTAINER_INSTANCE_LIST_RC to the list command status.  A list failure, a
+# missing awk or any awk status other than 0 (found) / 1 (not found) yields
+# unknown and a non-zero return, so callers fail closed instead of guessing.
+classify_apptainer_instance() {
+    local TARGET_NAME="$1" LIST_OUTPUT LIST_RC=0 AWK_RC=0
+    APPTAINER_INSTANCE_STATE="unknown"
+    APPTAINER_INSTANCE_LIST_RC=0
+    LIST_OUTPUT="$(apptainer instance list)" || LIST_RC=$?
+    APPTAINER_INSTANCE_LIST_RC="$LIST_RC"
+    [ "$LIST_RC" -eq 0 ] || return 1
+    command -v awk >/dev/null 2>&1 || return 1
+    awk -v NAME="$TARGET_NAME" '$1 == NAME {FOUND=1} END {exit !FOUND}' <<< "$LIST_OUTPUT" ||
+        AWK_RC=$?
+    case "$AWK_RC" in
+        0) APPTAINER_INSTANCE_STATE="listed" ;;
+        1) APPTAINER_INSTANCE_STATE="absent" ;;
+        *) return 1 ;;
+    esac
+    return 0
+}
+
 instance_exists() {
-    apptainer instance list | awk -v NAME="$NAME" '$1 == NAME {FOUND=1} END {exit !FOUND}'
+    # An unclassified instance list fails closed as already running.
+    classify_apptainer_instance "$NAME" || return 0
+    [ "$APPTAINER_INSTANCE_STATE" = listed ]
+}
+
+# Prove the named instance is absent on this node.  An unreadable instance list
+# or a missing/failing awk (anything other than awk's "not found" status 1)
+# fails closed.  Cleanup releases this job's own mount references only with
+# this proof or a stop return of 0.
+apptainer_instance_absent() {
+    classify_apptainer_instance "$1" || return 1
+    [ "$APPTAINER_INSTANCE_STATE" = absent ]
+}
+
+# Stop the named instance and report whether its absence is proven: a stop
+# that returned 0, or a failed stop followed by an instance list without it.
+apptainer_instance_stop_proven() {
+    local STOP_RC=0
+    apptainer instance stop "$1" >/dev/null 2>&1 || STOP_RC=$?
+    [ "$STOP_RC" -eq 0 ] && return 0
+    apptainer_instance_absent "$1"
 }
 
 clean_digest() {
@@ -3219,6 +3262,51 @@ if [ ! -r /proc/self/mountinfo ]; then
     echo 'data mount rejected [mount_verify_unavailable]: /proc/self/mountinfo is unavailable' >&2
     exit 2
 fi
+# Diagnostic helpers run on a minimal image and must never abort the verifier:
+# only shell builtins flatten and truncate the collected text, and directory
+# listing stops after a bounded prefix when find/head or ls/head/dd exist.
+verify_diag_flatten() {
+    VERIFY_DIAG_RESULT=""
+    VERIFY_DIAG_REST="$VERIFY_DIAG_INPUT"
+    while [ -n "$VERIFY_DIAG_REST" ] && [ "${#VERIFY_DIAG_RESULT}" -lt "$VERIFY_DIAG_LIMIT" ]; do
+        case "$VERIFY_DIAG_REST" in
+            *'
+'*)
+                VERIFY_DIAG_LINE="${VERIFY_DIAG_REST%%
+*}"
+                VERIFY_DIAG_REST="${VERIFY_DIAG_REST#*
+}"
+                VERIFY_DIAG_RESULT="${VERIFY_DIAG_RESULT}${VERIFY_DIAG_LINE} "
+                ;;
+            *)
+                VERIFY_DIAG_RESULT="${VERIFY_DIAG_RESULT}${VERIFY_DIAG_REST}"
+                VERIFY_DIAG_REST=""
+                ;;
+        esac
+    done
+    VERIFY_DIAG_RESULT="$(printf "%.${VERIFY_DIAG_LIMIT}s" "$VERIFY_DIAG_RESULT")"
+}
+verify_read_parent_entries() {
+    VERIFY_FAIL_PARENT_ENTRIES=""
+    if [ ! -r "$1" ] || [ ! -x "$1" ]; then
+        return 0
+    fi
+    VERIFY_DIAG_LISTING=""
+    if command -v find >/dev/null 2>&1 && command -v head >/dev/null 2>&1; then
+        VERIFY_DIAG_LISTING="$(
+            (cd "$1" 2>/dev/null && find . -mindepth 1 -maxdepth 1 -print 2>/dev/null) |
+                head -c 512
+        )" || VERIFY_DIAG_LISTING=""
+    elif command -v ls >/dev/null 2>&1 && command -v head >/dev/null 2>&1; then
+        VERIFY_DIAG_LISTING="$(ls -A -- "$1" 2>/dev/null | head -c 512)" || VERIFY_DIAG_LISTING=""
+    elif command -v ls >/dev/null 2>&1 && command -v dd >/dev/null 2>&1; then
+        VERIFY_DIAG_LISTING="$(ls -A -- "$1" 2>/dev/null | dd bs=512 count=1 2>/dev/null)" || VERIFY_DIAG_LISTING=""
+    fi
+    VERIFY_DIAG_INPUT="$VERIFY_DIAG_LISTING"
+    VERIFY_DIAG_LIMIT=512
+    verify_diag_flatten
+    VERIFY_FAIL_PARENT_ENTRIES="$VERIFY_DIAG_RESULT"
+}
 VERIFY_INDEX=0
 while [ "$VERIFY_INDEX" -lt "$VERIFY_COUNT" ]; do
     VERIFY_ACCESS="$1"
@@ -3274,10 +3362,43 @@ while [ "$VERIFY_INDEX" -lt "$VERIFY_COUNT" ]; do
         echo "data mount rejected [mount_access_mismatch]: expected read-write mount for destination: $VERIFY_DEST" >&2
         exit 2
     fi
-    if ! VERIFY_ACTUAL="$(stat -Lc '%d:%i' -- "$VERIFY_DEST" 2>/dev/null)"; then
-        echo "data mount rejected [mount_verify_unavailable]: cannot stat destination: $VERIFY_DEST" >&2
+    VERIFY_STAT_OUT=""
+    if ! VERIFY_STAT_OUT="$(stat -Lc '%d:%i' -- "$VERIFY_DEST" 2>&1)"; then
+        # Name the real failure instead of a single conflated message: the
+        # errno class, the destination state and the parent directory listing
+        # separate a removed bind target (enoent) from a permission problem or
+        # a broken loader.  The parent is inspected only for the diagnostic.
+        VERIFY_FAIL_ERRNO="other"
+        case "$VERIFY_STAT_OUT" in
+            *"No such file or directory"*) VERIFY_FAIL_ERRNO="enoent" ;;
+            *"Permission denied"*) VERIFY_FAIL_ERRNO="eacces" ;;
+            *"Not a directory"*) VERIFY_FAIL_ERRNO="enotdir" ;;
+            *"Stale file handle"*) VERIFY_FAIL_ERRNO="estale" ;;
+        esac
+        VERIFY_FAIL_DEST="missing"
+        if [ -L "$VERIFY_DEST" ]; then
+            VERIFY_FAIL_DEST="symlink"
+        elif [ -e "$VERIFY_DEST" ]; then
+            VERIFY_FAIL_DEST="present"
+        fi
+        VERIFY_FAIL_PARENT="${VERIFY_DEST%/*}"
+        if [ -z "$VERIFY_FAIL_PARENT" ]; then
+            VERIFY_FAIL_PARENT="/"
+        fi
+        VERIFY_FAIL_PARENT_STATE="absent"
+        VERIFY_FAIL_PARENT_ENTRIES=""
+        if [ -d "$VERIFY_FAIL_PARENT" ]; then
+            VERIFY_FAIL_PARENT_STATE="present"
+            verify_read_parent_entries "$VERIFY_FAIL_PARENT"
+        fi
+        VERIFY_DIAG_INPUT="$VERIFY_STAT_OUT"
+        VERIFY_DIAG_LIMIT=256
+        verify_diag_flatten
+        VERIFY_FAIL_STAT_ERROR="$VERIFY_DIAG_RESULT"
+        echo "data mount rejected [mount_verify_unavailable]: cannot stat destination: $VERIFY_DEST (errno=$VERIFY_FAIL_ERRNO dest=$VERIFY_FAIL_DEST parent=$VERIFY_FAIL_PARENT parent_state=$VERIFY_FAIL_PARENT_STATE parent_entries=[$VERIFY_FAIL_PARENT_ENTRIES] mount_matches=$VERIFY_MATCH_COUNT stat_error=$VERIFY_FAIL_STAT_ERROR)" >&2
         exit 2
     fi
+    VERIFY_ACTUAL="$VERIFY_STAT_OUT"
     if [ "$VERIFY_ACTUAL" != "$VERIFY_EXPECTED" ]; then
         echo "data mount rejected [mount_not_active]: destination inode does not match the validated source: $VERIFY_DEST ($VERIFY_ACTUAL != $VERIFY_EXPECTED)" >&2
         exit 2
@@ -3327,11 +3448,20 @@ verify_apptainer_instance_data_mounts() {
         /bin/sh -c "$DATA_VERIFY_SH" computemcp-verify-mounts verify \
         "${#DATA_MOUNT_PATHS[@]}" "${VERIFY_RECORDS[@]}" || VERIFY_RC=$?
     if [ "$VERIFY_RC" -ne 0 ]; then
-        apptainer instance stop "$INSTANCE_NAME" >/dev/null 2>&1 || true
-        if [ -n "$CLEANUP_ROOT" ]; then
-            cleanup_data_mount_destinations "$CLEANUP_ROOT" || true
+        local STOPPED=0
+        if apptainer_instance_stop_proven "$INSTANCE_NAME"; then
+            STOPPED=1
         fi
-        stop_writable_lock_holder || true
+        if [ -n "$CLEANUP_ROOT" ]; then
+            cleanup_data_mount_destinations "$CLEANUP_ROOT" "$STOPPED" || true
+        fi
+        # Keep the holder (and with it the marker PID and marker lock) alive
+        # when teardown is unproven: releasing it would let a later cleanup
+        # classify this owner as dead and prune a destination the possibly
+        # live instance still has mounted.
+        if [ "$STOPPED" = 1 ]; then
+            stop_writable_lock_holder || true
+        fi
         exit 1
     fi
 }
@@ -3373,24 +3503,189 @@ apptainer_headless_pwd_and_cmd() {
 # sandbox.  Tracking uses a sibling container-owned file next to the sandbox
 # (same directory as the writable lock) so it is shared by every job reusing
 # that sandbox and stays invisible inside the container.  Entries carry
-# per-job owner references; cleanup removes only the invoking job's reference
-# or references of dead jobs and a directory only when no reference remains.
-# Job liveness is the held state job-run.lock, or a per-owner liveness marker
-# in the job state directory carrying host/PID/process-start evidence plus a
-# separately held per-owner lock for cross-host probes.  An existing unlocked
+# per-job owner references; cleanup removes only references of jobs that are
+# provably dead and a directory only when no reference remains.  Job liveness
+# is the held state job-run.lock, or a per-owner liveness marker in the job
+# state directory carrying host/PID/process-start evidence plus a separately
+# held per-owner lock for cross-host probes.  An existing unlocked
 # job-run.lock never masks a live marker.  Markers and locks are opened with
-# O_NOFOLLOW and validated (owner, mode, size, strict shape); stale entries
-# left by a failed or crashed job are cleaned before the next start/run and on
-# stop.  Legacy version 1 tracking files are refused with manual remediation.
+# O_NOFOLLOW and validated (owner, mode, size, strict shape).
+#
+# Pruning is only safe while no job can be between destination preparation and
+# its bind/exec window, so cleanup runs quiescent with respect to the
+# writable-sandbox lock: it reuses the lock already held by this process (fd 6
+# from a direct start, fd 7 from computemcp-job.sh) or takes it without
+# waiting.  When another process holds that lock, cleanup still runs but fails
+# closed for every owner whose death it cannot prove on this host, leaving the
+# empty directory tracked for a later retry.  The optional second argument
+# marks the invoking job's own runtime as stopped only when a stop returned 0
+# or a follow-up instance list proved the instance absent; stop/start failure
+# paths pass 0 unless teardown is proven and keep the detached writable-lock
+# holder alive so its PID/marker lock continue to prove the owner live for any
+# later cleanup.  Legacy version 1 tracking files are refused with manual
+# remediation.
 cleanup_data_mount_destinations() {
     local SANDBOX_ROOT="${1:-}"
+    local TOKEN_STOPPED="${2:-0}"
     [ -n "$SANDBOX_ROOT" ] || return 0
+    [ "$TOKEN_STOPPED" = 1 ] || TOKEN_STOPPED=0
     local GENERATION_ID=""
     if [ -n "${IMAGE_DIR:-}" ]; then
         GENERATION_ID="${IMAGE_DIR##*/}"
     fi
+    local CLEANUP_MODE="shared"
+    local CLEANUP_LOCK_FD=""
+    local CLEANUP_PARENT="${SANDBOX_ROOT%/*}"
+    if [ -z "$CLEANUP_PARENT" ]; then
+        CLEANUP_PARENT="/"
+    fi
+    local CLEANUP_LOCK_NAME="${SANDBOX_ROOT##*/}.lock"
+    local CLEANUP_LOCK_PATH
+    if [ "$CLEANUP_PARENT" = "/" ]; then
+        CLEANUP_LOCK_PATH="/$CLEANUP_LOCK_NAME"
+    else
+        CLEANUP_LOCK_PATH="$CLEANUP_PARENT/$CLEANUP_LOCK_NAME"
+    fi
+    local CLEANUP_PARENT_CANON CLEANUP_LOCK_CANON
+    CLEANUP_PARENT_CANON="$(readlink -f -- "$CLEANUP_PARENT" 2>/dev/null || printf '%s' "$CLEANUP_PARENT")"
+    if [ -z "$CLEANUP_PARENT_CANON" ] || [ "$CLEANUP_PARENT_CANON" = "/" ]; then
+        CLEANUP_LOCK_CANON="/$CLEANUP_LOCK_NAME"
+    else
+        CLEANUP_LOCK_CANON="${CLEANUP_PARENT_CANON%/}/$CLEANUP_LOCK_NAME"
+    fi
+    local CLEANUP_FD
+    for CLEANUP_FD in 6 7; do
+        if [ "$(readlink -f "/proc/self/fd/$CLEANUP_FD" 2>/dev/null || true)" = \
+            "$CLEANUP_LOCK_CANON" ] &&
+            flock -n "$CLEANUP_FD" 2>/dev/null; then
+            CLEANUP_MODE="quiescent"
+            break
+        fi
+    done
+    if [ "$CLEANUP_MODE" != quiescent ] && [ -d "$CLEANUP_PARENT" ]; then
+        # Validate the writable-sandbox lock path like computemcp-job.sh does
+        # (absolute, no symlink component, regular lock file owned by the
+        # container user with no group/other bits), then open it append-only
+        # without truncation.  Shell append redirection has no O_NOFOLLOW, so
+        # the opened descriptor is re-validated below: the path is lstat-ed
+        # again (regular, non-symlink) and must resolve to the same dev:inode
+        # as the descriptor, and to the recorded dev:inode when the file
+        # already existed.  A final-component symlink or swap before that
+        # check fails closed to shared mode.  This does not close the TOCTOU
+        # window entirely: a path swap after the post-open check, or a raced
+        # parent-directory component, can still leave fd 9 locking an inode
+        # unrelated to the path later opened by another job.  The shell never
+        # writes to fd 9; flock is advisory, so this only serializes jobs that
+        # cooperate through the same validated file, and cleanup stays safe
+        # only because unproven owners are never pruned.
+        local CLEANUP_LOCK_IDENTITY=""
+        if CLEANUP_LOCK_IDENTITY="$(python3 - "$CLEANUP_LOCK_PATH" <<'PYCLEANLOCK'
+import os
+import re
+import stat
+import sys
+
+lock = sys.argv[1]
+if (
+    not lock.startswith("/")
+    or lock.endswith("/")
+    or "//" in lock
+    or any(ch in lock for ch in "\x00\r\n")
+    or not re.match(r"^/[A-Za-z0-9._/@+=-]*$", lock)
+):
+    raise SystemExit(1)
+parts = lock.split("/")[1:]
+if any(part in ("", ".", "..") for part in parts):
+    raise SystemExit(1)
+current = "/"
+for part in parts[:-1]:
+    current = os.path.join(current, part)
+    if os.path.islink(current):
+        raise SystemExit(1)
+    st = os.lstat(current)
+    if not stat.S_ISDIR(st.st_mode):
+        raise SystemExit(1)
+final = os.path.join(current, parts[-1])
+try:
+    final_stat = os.lstat(final)
+except FileNotFoundError:
+    print("absent")
+else:
+    if stat.S_ISLNK(final_stat.st_mode):
+        raise SystemExit(1)
+    if not stat.S_ISREG(final_stat.st_mode):
+        raise SystemExit(1)
+    if final_stat.st_uid != os.getuid():
+        raise SystemExit(1)
+    if stat.S_IMODE(final_stat.st_mode) & 0o077:
+        raise SystemExit(1)
+    print("%d:%d" % (final_stat.st_dev, final_stat.st_ino))
+PYCLEANLOCK
+        )"; then
+            if [ ! -L "$CLEANUP_LOCK_PATH" ] &&
+                { exec 9>>"$CLEANUP_LOCK_PATH"; } 2>/dev/null; then
+                if python3 - "$CLEANUP_LOCK_PATH" "$CLEANUP_LOCK_IDENTITY" 9 \
+                    <<'PYCLEANLOCKFD'
+import os
+import stat
+import sys
+
+expected_path, expected_identity, fd_text = sys.argv[1:4]
+try:
+    fd = int(fd_text)
+    st = os.fstat(fd)
+except (ValueError, OSError):
+    raise SystemExit(1)
+if (
+    not stat.S_ISREG(st.st_mode)
+    or st.st_uid != os.getuid()
+    or stat.S_IMODE(st.st_mode) & 0o077
+):
+    raise SystemExit(1)
+try:
+    path_st = os.lstat(expected_path)
+except OSError:
+    raise SystemExit(1)
+if stat.S_ISLNK(path_st.st_mode) or not stat.S_ISREG(path_st.st_mode):
+    raise SystemExit(1)
+if path_st.st_dev != st.st_dev or path_st.st_ino != st.st_ino:
+    raise SystemExit(1)
+if expected_identity != "absent":
+    try:
+        want_dev, want_ino = (
+            int(part) for part in expected_identity.split(":", 1)
+        )
+    except (TypeError, ValueError):
+        raise SystemExit(1)
+    if int(st.st_dev) != want_dev or int(st.st_ino) != want_ino:
+        raise SystemExit(1)
+try:
+    actual_path = os.readlink("/proc/self/fd/%d" % fd)
+except OSError:
+    actual_path = ""
+if not actual_path or actual_path.endswith(" (deleted)"):
+    raise SystemExit(1)
+if os.path.realpath(actual_path) != os.path.realpath(expected_path):
+    raise SystemExit(1)
+PYCLEANLOCKFD
+                then
+                    if flock -n 9 2>/dev/null; then
+                        CLEANUP_MODE="quiescent"
+                        CLEANUP_LOCK_FD=9
+                    else
+                        exec 9>&-
+                    fi
+                else
+                    exec 9>&-
+                fi
+            fi
+        fi
+    fi
+    local CLEANUP_RC=0
+    COMPUTEMCP_DATA_CLEANUP_MODE="$CLEANUP_MODE" \
+    COMPUTEMCP_DATA_CLEANUP_TOKEN_STOPPED="$TOKEN_STOPPED" \
     python3 - "$SANDBOX_ROOT" "${SSH_USER:-}" "${DEPLOYMENT_ID:-}" \
-        "$GENERATION_ID" "${JOB_ID:-}" "${STATE:-}" <<'PYDATACLEAN'
+        "$GENERATION_ID" "${JOB_ID:-}" "${STATE:-}" <<'PYDATACLEAN' || CLEANUP_RC=$?
 import errno
 import fcntl
 import hashlib
@@ -3401,6 +3696,14 @@ import stat
 import sys
 
 root, ssh_user, deployment_id, generation, job_id, state_path = sys.argv[1:7]
+CLEANUP_MODE = os.environ.get("COMPUTEMCP_DATA_CLEANUP_MODE", "")
+if CLEANUP_MODE not in ("quiescent", "shared"):
+    # Invoked without the shell wrapper: do not assume the writable-sandbox
+    # lock is held, so cross-node liveness probes fail closed.
+    CLEANUP_MODE = "shared"
+TOKEN_STOPPED = (
+    os.environ.get("COMPUTEMCP_DATA_CLEANUP_TOKEN_STOPPED", "") == "1"
+)
 SIDECAR_SUFFIX = ".data-mount-dirs.json"
 LOCK_SUFFIX = ".data-mount-dirs.lock"
 MARKER_PREFIX = "data-mount-dirs.active."
@@ -3515,9 +3818,31 @@ def process_start_time(pid):
         return None
 
 
-def pid_is_alive(pid, start_time):
+def pid_state(pid, start_time):
+    """Return "live", "dead" or "unknown" for a recorded owner process."""
+    if type(pid) is not int or pid <= 0:
+        return "unknown"
+    try:
+        with open(
+            "/proc/self/stat", "r", encoding="ascii", errors="replace"
+        ) as handle:
+            handle.read(1)
+    except OSError:
+        # Without a usable /proc a missing PID directory proves nothing.
+        return "unknown"
     actual = process_start_time(pid)
-    return actual is not None and actual == start_time
+    if actual is None:
+        try:
+            os.lstat("/proc/%d" % pid)
+        except FileNotFoundError:
+            return "dead"
+        except OSError:
+            return "unknown"
+        return "unknown"
+    if actual != start_time:
+        # The PID was reused by a younger, unrelated process.
+        return "dead"
+    return "live"
 
 
 def validate_marker_doc(doc, job, sandbox):
@@ -3682,31 +4007,37 @@ def probe_marker_lock(state_dir, token):
         os.close(fd)
 
 
-def marker_is_live(doc, lock_live):
-    if doc["host"] == host_identity():
-        return pid_is_alive(doc["pid"], doc["start_time"])
-    return lock_live
+def owner_liveness(token, owner):
+    """Return "live", "dead" or "unknown" for one tracked owner.
 
-
-def owner_is_live(token, owner):
+    "dead" requires definitive evidence: a marker on this host whose recorded
+    process is gone, or a free cross-node holder lock observed while this
+    cleanup holds the writable-sandbox lock (every job that published
+    destinations holds it).  Missing owner state and cross-node probes under a
+    busy lock fail closed as "unknown"; the entry stays tracked.
+    """
     state = owner["state"]
     job = owner["job"]
     try:
         st = os.lstat(state)
     except FileNotFoundError:
-        return False
+        return "unknown"
     except OSError as exc:
         fail("state_invalid", "cannot inspect tracked owner state: %s" % exc)
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
         fail("state_invalid", "tracked owner state is not a real directory")
     marker_doc = read_marker(state, token, job, root)
+    # The invoking job's parent holds job-run.lock while stop runs, so the
+    # lock is never probed for the current token.
     lock_path = os.path.join(state, "job-run.lock")
-    try:
-        lst = os.lstat(lock_path)
-    except FileNotFoundError:
-        lst = None
-    except OSError as exc:
-        fail("state_invalid", "cannot inspect owner job lock: %s" % exc)
+    lst = None
+    if token != current_token:
+        try:
+            lst = os.lstat(lock_path)
+        except FileNotFoundError:
+            lst = None
+        except OSError as exc:
+            fail("state_invalid", "cannot inspect owner job lock: %s" % exc)
     if lst is not None:
         if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
             fail("state_invalid", "owner job lock is not a regular non-symlink file")
@@ -3729,19 +4060,40 @@ def owner_is_live(token, owner):
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                return True
+                return "live"
             except OSError as exc:
                 if exc.errno in (errno.EAGAIN, errno.EACCES):
-                    return True
+                    return "live"
                 fail("state_invalid", "cannot probe owner job lock: %s" % exc)
             else:
                 fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
             os.close(fd)
     if marker_doc is None:
-        return False
+        if token == current_token or CLEANUP_MODE == "quiescent":
+            # prepare writes the marker before it publishes references, so an
+            # in-flight run of this job always has one.
+            return "dead"
+        return "unknown"
+    # Validate and probe the marker lock before the same-host PID fast path:
+    # a tampered, symlinked or too-broad marker lock must fail closed as
+    # state_invalid instead of yielding a liveness verdict.
     lock_live = probe_marker_lock(state, token)
-    return marker_is_live(marker_doc, lock_live)
+    if marker_doc["host"] == host_identity():
+        return pid_state(marker_doc["pid"], marker_doc["start_time"])
+    if lock_live:
+        return "live"
+    if CLEANUP_MODE == "quiescent":
+        return "dead"
+    return "unknown"
+
+
+def current_marker_liveness():
+    if TOKEN_STOPPED:
+        return "dead"
+    return owner_liveness(
+        current_token, {"job": job_id, "state": state_path}
+    )
 
 
 def remove_current_marker(token):
@@ -3898,7 +4250,8 @@ lock_fd = None
 try:
     lock_fd = acquire_tracking_lock(True)
     if lock_fd is None:
-        remove_current_marker(current_token)
+        if current_marker_liveness() == "dead":
+            remove_current_marker(current_token)
         raise SystemExit(0)
     validate_marker_lock_file(state_path, current_token)
     read_marker(state_path, current_token, job_id, root)
@@ -3906,7 +4259,8 @@ try:
         root_stat = os.lstat(root)
     except FileNotFoundError:
         remove_sidecar()
-        remove_current_marker(current_token)
+        if current_marker_liveness() == "dead":
+            remove_current_marker(current_token)
         raise SystemExit(0)
     except OSError as exc:
         fail("data_source_invalid", "sandbox root is inaccessible: %s" % exc)
@@ -3928,7 +4282,8 @@ try:
         try:
             st = os.lstat(sidecar)
         except FileNotFoundError:
-            remove_current_marker(current_token)
+            if current_marker_liveness() == "dead":
+                remove_current_marker(current_token)
             raise SystemExit(0)
         except OSError as exc:
             fail("state_invalid", "cannot inspect tracking file: %s" % exc)
@@ -3943,7 +4298,8 @@ try:
         try:
             fd = os.open(sidecar, os.O_RDONLY | os.O_NOFOLLOW)
         except FileNotFoundError:
-            remove_current_marker(current_token)
+            if current_marker_liveness() == "dead":
+                remove_current_marker(current_token)
             raise SystemExit(0)
         except OSError as exc:
             fail("state_invalid", "cannot open tracking file safely: %s" % exc)
@@ -4099,24 +4455,25 @@ try:
             seen.add(rel)
             kept_candidates.append((rel, entry))
 
-        live_cache = {}
+        # Every owner, including the invoking job, is pruned only when its
+        # liveness proof is definitive.  "live" and "unknown" keep the
+        # reference (and its empty directory) for a later cleanup.
+        current_state = current_marker_liveness()
+        live_cache = {current_token: current_state}
         kept_entries = []
         changed = False
         for rel, entry in kept_candidates:
             remaining = []
             original_owners = entry["owners"]
             for token in original_owners:
-                if token == current_token:
-                    changed = True
-                    continue
                 if token not in live_cache:
-                    live_cache[token] = owner_is_live(
+                    live_cache[token] = owner_liveness(
                         token, validated_owners[token]
                     )
-                if live_cache[token]:
-                    remaining.append(token)
-                else:
+                if live_cache[token] == "dead":
                     changed = True
+                    continue
+                remaining.append(token)
             if remaining:
                 if remaining != original_owners:
                     entry = dict(entry)
@@ -4175,7 +4532,10 @@ try:
                 write_sidecar(kept_entries, validated_owners)
             else:
                 remove_sidecar()
-        remove_current_marker(current_token)
+        # Keep a live or unproven marker: removing it would let a later
+        # cleanup mistake an in-flight run for a dead owner.
+        if current_state == "dead":
+            remove_current_marker(current_token)
     finally:
         if root_fd is not None:
             os.close(root_fd)
@@ -4184,6 +4544,10 @@ finally:
         os.close(lock_fd)
 
 PYDATACLEAN
+    if [ -n "$CLEANUP_LOCK_FD" ]; then
+        exec 9>&-
+    fi
+    return "$CLEANUP_RC"
 }
 
 # Prepare empty mountpoint directories inside a writable Apptainer sandbox.
@@ -4374,9 +4738,31 @@ def process_start_time(pid):
         return None
 
 
-def pid_is_alive(pid, start_time):
+def pid_state(pid, start_time):
+    """Return "live", "dead" or "unknown" for a recorded owner process."""
+    if type(pid) is not int or pid <= 0:
+        return "unknown"
+    try:
+        with open(
+            "/proc/self/stat", "r", encoding="ascii", errors="replace"
+        ) as handle:
+            handle.read(1)
+    except OSError:
+        # Without a usable /proc a missing PID directory proves nothing.
+        return "unknown"
     actual = process_start_time(pid)
-    return actual is not None and actual == start_time
+    if actual is None:
+        try:
+            os.lstat("/proc/%d" % pid)
+        except FileNotFoundError:
+            return "dead"
+        except OSError:
+            return "unknown"
+        return "unknown"
+    if actual != start_time:
+        # The PID was reused by a younger, unrelated process.
+        return "dead"
+    return "live"
 
 
 def validate_marker_doc(doc, job, sandbox):
@@ -4541,19 +4927,15 @@ def probe_marker_lock(state_dir, token):
         os.close(fd)
 
 
-def marker_is_live(doc, lock_live):
-    if doc["host"] == host_identity():
-        return pid_is_alive(doc["pid"], doc["start_time"])
-    return lock_live
-
-
-def owner_is_live(token, owner):
+def owner_liveness(token, owner):
+    """Return "live", "dead" or "unknown"; preparation keeps the reference
+    unless the owner is provably dead."""
     state = owner["state"]
     job = owner["job"]
     try:
         st = os.lstat(state)
     except FileNotFoundError:
-        return False
+        return "unknown"
     except OSError as exc:
         fail("state_invalid", "cannot inspect tracked owner state: %s" % exc)
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
@@ -4588,19 +4970,28 @@ def owner_is_live(token, owner):
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                return True
+                return "live"
             except OSError as exc:
                 if exc.errno in (errno.EAGAIN, errno.EACCES):
-                    return True
+                    return "live"
                 fail("state_invalid", "cannot probe owner job lock: %s" % exc)
             else:
                 fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
             os.close(fd)
     if marker_doc is None:
-        return False
+        # No marker: death is not provable during preparation; keep the
+        # reference so a quiescent cleanup can retry.
+        return "unknown"
+    # Validate and probe the marker lock before the same-host PID fast path:
+    # a tampered, symlinked or too-broad marker lock must fail closed as
+    # state_invalid instead of yielding a liveness verdict.
     lock_live = probe_marker_lock(state, token)
-    return marker_is_live(marker_doc, lock_live)
+    if marker_doc["host"] == host_identity():
+        return pid_state(marker_doc["pid"], marker_doc["start_time"])
+    if lock_live:
+        return "live"
+    return "unknown"
 
 
 def write_marker(token):
@@ -5814,8 +6205,8 @@ try:
                         remaining.append(token)
                         continue
                     if token not in live_cache:
-                        live_cache[token] = owner_is_live(token, owners[token])
-                    if live_cache[token]:
+                        live_cache[token] = owner_liveness(token, owners[token])
+                    if live_cache[token] != "dead":
                         remaining.append(token)
                 if remaining:
                     existing_entries[rel] = {
@@ -6705,6 +7096,13 @@ apptainer_run() {
             build_apptainer_user_cmd_env
             apptainer_headless_pwd_and_cmd "$RUN_CWD"
             cd /
+            # Re-assert the tracked destinations under the writable-sandbox
+            # lock immediately before the binds are mounted: host-side
+            # preparation recreates a destination that vanished and fails
+            # closed on any conflict, never inside the container verifier.
+            if ! prepare_data_mount_destinations "$WRITABLE_SANDBOX"; then
+                exit 1
+            fi
             exec 5>&- 6>&- 7>&- 8>&-
             exec apptainer exec --fakeroot --writable --containall --cleanenv \
                 --no-mount "home,cwd,hostfs,bind-paths" \
@@ -6739,6 +7137,13 @@ apptainer_run() {
         build_apptainer_user_cmd_env
         apptainer_headless_pwd_and_cmd "$RUN_CWD"
         cd /
+        # Re-assert the tracked destinations under the writable-sandbox lock
+        # immediately before the binds are mounted: host-side preparation
+        # recreates a destination that vanished and fails closed on any
+        # conflict, never inside the container verifier.
+        if ! prepare_data_mount_destinations "$SANDBOX"; then
+            exit 1
+        fi
         exec 5>&- 6>&- 7>&- 8>&-
         exec apptainer exec --fakeroot --writable --containall --cleanenv \
             --no-mount "home,cwd,hostfs,bind-paths" \
@@ -6959,7 +7364,11 @@ apptainer_start() {
         exec 6</dev/null
         if ! start_writable_lock_holder instance "$$" "$SANDBOX" 1; then
             echo 'Failed to acquire mountpoint liveness state before preparation.' >&2
-            cleanup_data_mount_destinations "$SANDBOX" || true
+            local STOPPED=0
+            if apptainer_instance_absent "$NAME"; then
+                STOPPED=1
+            fi
+            cleanup_data_mount_destinations "$SANDBOX" "$STOPPED" || true
             exit 1
         fi
     fi
@@ -6982,16 +7391,29 @@ apptainer_start() {
         ${DATA_START_BIND[@]+"${DATA_START_BIND[@]}"} \
         ${RESOLV_BIND[@]+"${RESOLV_BIND[@]}"} \
         ${GPU_ARGS[@]+"${GPU_ARGS[@]}"} "$SANDBOX" "$NAME"; then
-        cleanup_data_mount_destinations "$SANDBOX" || true
-        stop_writable_lock_holder || true
+        local STOPPED=0
+        if apptainer_instance_stop_proven "$NAME"; then
+            STOPPED=1
+        fi
+        cleanup_data_mount_destinations "$SANDBOX" "$STOPPED" || true
+        # An unproven stop keeps the holder alive as the marker's live anchor.
+        if [ "$STOPPED" = 1 ]; then
+            stop_writable_lock_holder || true
+        fi
         exit 1
     fi
     verify_apptainer_instance_data_mounts "$NAME" "$SANDBOX"
     wait_for_banner 127.0.0.1 "$CONTAINER_PORT" || {
         echo 'Apptainer SSH endpoint did not become ready.' >&2
-        apptainer instance stop "$NAME" >/dev/null 2>&1 || true
-        cleanup_data_mount_destinations "$SANDBOX" || true
-        stop_writable_lock_holder || true
+        local STOPPED=0
+        if apptainer_instance_stop_proven "$NAME"; then
+            STOPPED=1
+        fi
+        cleanup_data_mount_destinations "$SANDBOX" "$STOPPED" || true
+        # An unproven stop keeps the holder alive as the marker's live anchor.
+        if [ "$STOPPED" = 1 ]; then
+            stop_writable_lock_holder || true
+        fi
         exit 1
     }
     printf '%s\n' "127.0.0.1:$CONTAINER_PORT" > "$STATE/container.endpoint"
@@ -7045,7 +7467,9 @@ clean_start() {
     verify_apptainer_instance_data_mounts "$NAME" ""
     wait_for_banner 127.0.0.1 "$CONTAINER_PORT" || {
         echo 'Apptainer SSH endpoint did not become ready.' >&2
-        apptainer instance stop "$NAME" >/dev/null 2>&1 || true
+        # Route the clean-start banner failure through the same proven-stop
+        # helper; clean modes have no tracked destination cleanup root.
+        apptainer_instance_stop_proven "$NAME" || true
         exit 1
     }
     printf '%s\n' "127.0.0.1:$CONTAINER_PORT" > "$STATE/container.endpoint"
@@ -7056,7 +7480,7 @@ apptainer_stop() {
     # Absence is harmless; failure to list or stop must preserve endpoint state
     # and keep the sandbox marker held until the container is stopped and
     # cleaned up.
-    local INSTANCES CLEANUP_ROOT="" CLEANUP_RC=0
+    local CLEANUP_ROOT="" CLEANUP_RC=0
     local STOP_HOLD_FILE="$STATE/writable-lock.stop-hold"
     local STOP_HOLD_ACTIVE=0
     if [ "${ROOT_MODE:-fakeroot}" != clean ] && [ "${PREPARED_SANDBOX:-0}" != 1 ]; then
@@ -7104,15 +7528,20 @@ PYSTOPHOLD
         fi
         STOP_HOLD_ACTIVE=1
     fi
-    local LIST_RC=0
-    INSTANCES="$(apptainer instance list)" || LIST_RC=$?
-    if [ "$LIST_RC" -ne 0 ]; then
+    if ! classify_apptainer_instance "$NAME"; then
+        # The instance list could not be classified (list failure, missing or
+        # failing awk).  Preserve endpoint state and keep the holder and its
+        # destination references; fail closed instead of assuming absence.
         if [ "$STOP_HOLD_ACTIVE" = 1 ]; then
             rm -f -- "$STOP_HOLD_FILE" || true
         fi
-        return "$LIST_RC"
+        if [ "${APPTAINER_INSTANCE_LIST_RC:-0}" -ne 0 ]; then
+            return "$APPTAINER_INSTANCE_LIST_RC"
+        fi
+        return 1
     fi
-    if awk -v NAME="$NAME" '$1 == NAME {FOUND=1} END {exit !FOUND}' <<< "$INSTANCES"; then
+    local INSTANCE_STOPPED=0
+    if [ "$APPTAINER_INSTANCE_STATE" = listed ]; then
         local INSTANCE_RC=0
         apptainer instance stop "$NAME" || INSTANCE_RC=$?
         if [ "$INSTANCE_RC" -ne 0 ]; then
@@ -7121,10 +7550,26 @@ PYSTOPHOLD
             fi
             return "$INSTANCE_RC"
         fi
+        INSTANCE_STOPPED=1
+    elif [ "$APPTAINER_INSTANCE_STATE" = absent ] &&
+        [ "${PREPARED_SANDBOX:-0}" != 1 ] &&
+        writable_lock_holder_live; then
+        # A readable instance list without this name, for a direct interactive
+        # start whose recorded writable-lock holder is live, proves the
+        # instance ended.  Readers never take the writer proof.  Headless exec
+        # starts have no writable-lock holder
+        # (or a dead holder PID file cannot prove liveness); they keep the
+        # fail-closed marker liveness check (INSTANCE_STOPPED stays 0) because
+        # an absent instance does not prove the exec process ended.
+        INSTANCE_STOPPED=1
     fi
     rm -f "$STATE/container.endpoint" "$STATE/container.port" || true
     if [ -n "$CLEANUP_ROOT" ]; then
-        cleanup_data_mount_destinations "$CLEANUP_ROOT" || CLEANUP_RC=$?
+        # Release this job's own references only with a proven teardown: a
+        # successful stop, or (for a direct instance holder) a readable
+        # instance list without the instance.  A failed/unverified stop passes
+        # 0 and the marker liveness check keeps them.
+        cleanup_data_mount_destinations "$CLEANUP_ROOT" "$INSTANCE_STOPPED" || CLEANUP_RC=$?
     fi
     if [ "$STOP_HOLD_ACTIVE" = 1 ]; then
         rm -f -- "$STOP_HOLD_FILE" || true
@@ -7135,11 +7580,18 @@ PYSTOPHOLD
             if [ "${COMPUTEMCP_SANDBOX_MARKER_HELD:-0}" != 1 ]; then
                 v2_sandbox_marker reader-release || true
             fi
-        elif [ "${ROOT_MODE:-fakeroot}" != clean ] && [ "${WRITABLE_SANDBOX:-}" != "" ]; then
+        elif [ "${INSTANCE_STOPPED:-0}" = 1 ] &&
+            [ "${ROOT_MODE:-fakeroot}" != clean ] &&
+            [ "${WRITABLE_SANDBOX:-}" != "" ]; then
             v2_sandbox_marker writer-release || true
         fi
     fi
-    stop_writable_lock_holder || true
+    # Keep the holder alive when teardown is unproven; it retains the marker
+    # PID and marker lock so later cleanup cannot prune a destination the
+    # possibly-live instance may still have mounted.
+    if [ "$INSTANCE_STOPPED" = 1 ]; then
+        stop_writable_lock_holder || true
+    fi
     return "$CLEANUP_RC"
 }
 
@@ -9776,6 +10228,116 @@ PYHOLDER
     return 1
 }
 
+# Return 0 when the recorded writable-lock holder PID is live.  When the job's
+# owner marker records that PID with a process start time, the live PID must
+# also match that start time so a reused PID cannot prove a stop.
+writable_lock_holder_live() {
+    local PID_FILE="$STATE/writable-lock.holder.pid"
+    [ -s "$PID_FILE" ] || return 1
+    python3 - "$PID_FILE" "$STATE" "${JOB_ID:-}" <<'PYHOLDERLIVE'
+import hashlib
+import json
+import os
+import stat
+import sys
+
+pid_file, state_path, job_id = sys.argv[1:4]
+try:
+    pid_fd = os.open(pid_file, os.O_RDONLY | os.O_NOFOLLOW)
+except OSError:
+    raise SystemExit(1)
+try:
+    pst = os.fstat(pid_fd)
+    if not stat.S_ISREG(pst.st_mode) or pst.st_size > 128:
+        raise SystemExit(1)
+    raw = os.read(pid_fd, 129).decode("utf-8", "replace")
+finally:
+    os.close(pid_fd)
+text = raw.strip()
+if not text.isdigit():
+    raise SystemExit(1)
+pid = int(text)
+if pid <= 0 or pid > 2**31 - 1:
+    raise SystemExit(1)
+try:
+    os.kill(pid, 0)
+except ProcessLookupError:
+    raise SystemExit(1)
+except PermissionError:
+    pass
+except OSError:
+    raise SystemExit(1)
+
+
+def _process_start_time(target):
+    try:
+        with open(
+            "/proc/%d/stat" % target,
+            "r",
+            encoding="ascii",
+            errors="replace",
+        ) as handle:
+            data = handle.read()
+    except OSError:
+        return None
+    index = data.rfind(")")
+    if index < 0:
+        return None
+    parts = data[index + 2 :].split()
+    if len(parts) < 20:
+        return None
+    try:
+        return int(parts[19])
+    except ValueError:
+        return None
+
+
+if job_id and state_path:
+    token = hashlib.sha256(
+        (job_id + "\0" + state_path).encode("utf-8")
+    ).hexdigest()[:32]
+    marker_path = os.path.join(
+        state_path, "data-mount-dirs.active." + token
+    )
+    try:
+        marker_fd = os.open(marker_path, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        marker_fd = None
+    except OSError:
+        raise SystemExit(1)
+    if marker_fd is not None:
+        try:
+            mst = os.fstat(marker_fd)
+            if (
+                not stat.S_ISREG(mst.st_mode)
+                or mst.st_uid != os.getuid()
+                or stat.S_IMODE(mst.st_mode) & 0o077
+                or mst.st_size <= 0
+                or mst.st_size > 4096
+            ):
+                raise SystemExit(1)
+            raw_marker = os.read(marker_fd, 4097).decode("utf-8")
+        except (OSError, UnicodeDecodeError):
+            raise SystemExit(1)
+        finally:
+            os.close(marker_fd)
+        try:
+            doc = json.loads(raw_marker)
+        except ValueError:
+            raise SystemExit(1)
+        if not isinstance(doc, dict):
+            raise SystemExit(1)
+        marker_pid = doc.get("pid")
+        start_time = doc.get("start_time")
+        if type(marker_pid) is int and marker_pid == pid:
+            if type(start_time) is not int or start_time < 0:
+                raise SystemExit(1)
+            actual = _process_start_time(pid)
+            if actual is None or actual != start_time:
+                raise SystemExit(1)
+PYHOLDERLIVE
+}
+
 stop_writable_lock_holder() {
     local PID_FILE="$STATE/writable-lock.holder.pid"
     [ -s "$PID_FILE" ] || { rm -f -- "$PID_FILE"; return 0; }
@@ -10219,7 +10781,9 @@ v2_clean_start() {
     verify_apptainer_instance_data_mounts "$NAME" ""
     wait_for_banner 127.0.0.1 "$CONTAINER_PORT" || {
         echo 'Apptainer SSH endpoint did not become ready.' >&2
-        apptainer instance stop "$NAME" >/dev/null 2>&1 || true
+        # Route the clean-start banner failure through the same proven-stop
+        # helper; clean modes have no tracked destination cleanup root.
+        apptainer_instance_stop_proven "$NAME" || true
         exit 1
     }
     printf '%s\n' "127.0.0.1:$CONTAINER_PORT" > "$STATE/container.endpoint"
@@ -10284,14 +10848,41 @@ v2_fakeroot_start() {
     cleanup_data_mount_destinations "$WRITABLE_SANDBOX"
     workspace_start_mounts
     load_data_mounts
+    local EXPECT_MARKER=0
+    if [ "${#DATA_MOUNT_PATHS[@]}" -gt 0 ]; then
+        EXPECT_MARKER=1
+    fi
     if [ "$NEED_WRITABLE_HOLDER" = 1 ]; then
-        local EXPECT_MARKER=0
-        if [ "${#DATA_MOUNT_PATHS[@]}" -gt 0 ]; then
-            EXPECT_MARKER=1
-        fi
         if ! start_writable_lock_holder instance "$$" "$WRITABLE_SANDBOX" "$EXPECT_MARKER"; then
             echo 'Failed to acquire the writable sandbox lock and mountpoint liveness state.' >&2
-            cleanup_data_mount_destinations "$WRITABLE_SANDBOX" || true
+            local STOPPED=0
+            if apptainer_instance_absent "$NAME"; then
+                STOPPED=1
+            fi
+            cleanup_data_mount_destinations "$WRITABLE_SANDBOX" "$STOPPED" || true
+            exit 1
+        fi
+    elif [ "$EXPECT_MARKER" = 1 ]; then
+        # The managed allocation already holds the writable-sandbox lock on its
+        # inherited fd 7.  Duplicate that open lock description to fd 6 (or use
+        # /dev/null when the flag was exported without an inherited descriptor)
+        # and still spawn the detached holder so the marker PID/marker lock
+        # stay anchored, and the sandbox lock stays held, if the allocation
+        # exits while the runtime is unobservable.
+        if [ -e /proc/self/fd/7 ] &&
+            [ "$(readlink -f /proc/self/fd/7 2>/dev/null || true)" = \
+                "$(readlink -f -- "$WRITABLE_SANDBOX.lock" 2>/dev/null || printf '%s' "$WRITABLE_SANDBOX.lock")" ]; then
+            exec 6>&7
+        else
+            exec 6</dev/null
+        fi
+        if ! start_writable_lock_holder instance "$$" "$WRITABLE_SANDBOX" "$EXPECT_MARKER"; then
+            echo 'Failed to acquire mountpoint liveness state.' >&2
+            local STOPPED=0
+            if apptainer_instance_absent "$NAME"; then
+                STOPPED=1
+            fi
+            cleanup_data_mount_destinations "$WRITABLE_SANDBOX" "$STOPPED" || true
             exit 1
         fi
     fi
@@ -10315,16 +10906,29 @@ v2_fakeroot_start() {
         ${DATA_START_BIND[@]+"${DATA_START_BIND[@]}"} \
         ${RESOLV_BIND[@]+"${RESOLV_BIND[@]}"} \
         ${GPU_ARGS[@]+"${GPU_ARGS[@]}"} "$WRITABLE_SANDBOX" "$NAME" 6>&-; then
-        cleanup_data_mount_destinations "$WRITABLE_SANDBOX" || true
-        stop_writable_lock_holder || true
+        local STOPPED=0
+        if apptainer_instance_stop_proven "$NAME"; then
+            STOPPED=1
+        fi
+        cleanup_data_mount_destinations "$WRITABLE_SANDBOX" "$STOPPED" || true
+        # An unproven stop keeps the holder alive as the marker's live anchor.
+        if [ "$STOPPED" = 1 ]; then
+            stop_writable_lock_holder || true
+        fi
         exit 1
     fi
     verify_apptainer_instance_data_mounts "$NAME" "$WRITABLE_SANDBOX"
     wait_for_banner 127.0.0.1 "$CONTAINER_PORT" || {
         echo 'Apptainer SSH endpoint did not become ready.' >&2
-        apptainer instance stop "$NAME" >/dev/null 2>&1 || true
-        cleanup_data_mount_destinations "$WRITABLE_SANDBOX" || true
-        stop_writable_lock_holder || true
+        local STOPPED=0
+        if apptainer_instance_stop_proven "$NAME"; then
+            STOPPED=1
+        fi
+        cleanup_data_mount_destinations "$WRITABLE_SANDBOX" "$STOPPED" || true
+        # An unproven stop keeps the holder alive as the marker's live anchor.
+        if [ "$STOPPED" = 1 ]; then
+            stop_writable_lock_holder || true
+        fi
         exit 1
     }
     printf '%s\n' "127.0.0.1:$CONTAINER_PORT" > "$STATE/container.endpoint"

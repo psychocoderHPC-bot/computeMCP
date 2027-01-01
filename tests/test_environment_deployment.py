@@ -1080,7 +1080,7 @@ def test_writable_lock_holder_keeps_lock_when_instance_list_unobservable(
     """A dead runtime pid plus an unobservable instance list must fail closed."""
     path, config, target = _load(tmp_path)
     plan = _plan(config, queue="q1")
-    tools = _make_tools(tmp_path, instance_list_fail=True)
+    tools = _make_tools(tmp_path)
     env, _settings, state = _env_for(
         target, plan, tmp_path, tools, job_id="unobservable-lock"
     )
@@ -1094,6 +1094,15 @@ def test_writable_lock_holder_keeps_lock_when_instance_list_unobservable(
     lock_path = Path(str(writable) + ".lock")
     started = _start_container(settings_file, env, tmp_path)
     assert started.returncode == 0, started.stderr
+    # Start now fails closed on an unclassifiable instance list, so make the
+    # list unobservable only after the instance is running.
+    _write_tool(
+        tools["bindir"] / "apptainer",
+        "#!/usr/bin/env bash\n"
+        f"printf 'apptainer %s\\n' \"$*\" >> {tools['log']}\n"
+        'if [ "$1" = "instance" ] && [ "$2" = "list" ]; then exit 1; fi\n'
+        "exit 0\n",
+    )
     try:
         runtime = state / "runtime"
         banner_pid = int((runtime / "banner.pid").read_text().strip())
@@ -4658,3 +4667,83 @@ def test_prepared_sandbox_job_reader_skips_writer_blocks(tmp_path):
     assert terminal_payload["job_id"] == "reader-job"
     assert terminal_payload["terminal"] is True
     assert terminal_payload["source"].startswith("computemcp-")
+
+
+def test_v2_managed_interactive_data_start_spawns_writable_lock_holder(tmp_path):
+    path, config, target = _load(tmp_path)
+    source = tmp_path / "managed-source"
+    source.mkdir()
+    plan_path = _write_runtime_data_plan(tmp_path, source)
+    tools = _make_tools(tmp_path)
+    env, _settings, state = _env_for(
+        target,
+        _plan(config, queue="q1"),
+        tmp_path,
+        tools,
+        job_id="v2-managed-holder",
+    )
+    prepared = _prepare(env, tmp_path, "v2-managed-holder")
+    assert prepared.returncode == 0, prepared.stderr
+    settings_file = _settings_path_from(prepared)
+    layout = environment_deployment_layout(
+        target, "q1", "dev", principal="alpaka"
+    )
+    writable = Path(layout.private_sandbox)
+    lock_path = Path(str(writable) + ".lock")
+    holder_pid_file = state / "writable-lock.holder.pid"
+    script = (
+        f"source {shlex.quote(str(settings_file))}\n"
+        f"exec 7>>{shlex.quote(str(lock_path))}\n"
+        "flock -n 7 || exit 97\n"
+        "export COMPUTEMCP_WRITABLE_LOCK_HELD=1\n"
+        f"export COMPUTEMCP_DATA_PLAN_FILE={shlex.quote(str(plan_path))}\n"
+        f"exec bash {shlex.quote(str(CONTAINER))} start\n"
+    )
+    started = subprocess.run(
+        ["bash", "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=env,
+        cwd=tmp_path,
+    )
+    try:
+        assert started.returncode == 0, started.stderr
+        assert (state / "container.endpoint").is_file()
+        assert holder_pid_file.is_file()
+        holder_pid = int(holder_pid_file.read_text(encoding="utf-8").strip())
+        os.kill(holder_pid, 0)
+        markers = [
+            marker
+            for marker in state.glob("data-mount-dirs.active.*")
+            if not marker.name.endswith(".lock")
+        ]
+        assert len(markers) == 1, markers
+        marker_doc = json.loads(markers[0].read_text(encoding="utf-8"))
+        assert marker_doc["pid"] == holder_pid
+        marker_lock = Path(str(markers[0]) + ".lock")
+        with marker_lock.open("a+") as handle:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # The start helper exited; the detached holder keeps the inherited
+        # writable-sandbox lock open for the running instance.
+        with lock_path.open("a+") as handle:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert (writable / "mnt/computemcp/data").is_dir()
+    finally:
+        _kill_banner(state)
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        with lock_path.open("a+") as handle:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                time.sleep(0.02)
+            else:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                break
+    else:
+        raise AssertionError(
+            "writable sandbox lock was not released after holder stop"
+        )

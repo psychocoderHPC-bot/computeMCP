@@ -650,11 +650,15 @@ parallel with `prepared_sandbox: true` (`target-sbatch --prepared-sandbox`); see
   compute hook; a non-Slurm `build-location = "compute"` request warns and
   falls back to building on the login/remote node. Direct config v2 container
   starts spawn a detached writable-sandbox lock holder that keeps the lock for
-  the container lifetime and releases it on stop (or when the instance/runtime
-  pid disappears), failing closed when the runtime is not observable; the
-  container start path also cleans up a started runtime object after
-  post-start banner failure. Managed Apptainer fakeroot jobs wait/queue on the
-  writable-sandbox lock with a bounded interruptible deadline instead of
+  the container lifetime and releases it only after a proven stop (or when the
+  instance/runtime pid disappears), failing closed when the runtime is not
+  observable; an unproven stop keeps the holder alive so later data-mount
+  cleanup cannot prune a destination the possibly-live instance may still have
+  mounted. Data-enabled managed interactive starts also spawn the detached
+  holder inheriting a duplicate of the allocation's writable-sandbox lock.
+  The container start path also cleans up a started runtime object
+  after post-start banner failure. Managed Apptainer fakeroot jobs wait/queue
+  on the writable-sandbox lock with a bounded interruptible deadline instead of
   failing fast; clean root mode remains concurrent, and preview/usage expose
   `writable_concurrency` and active/queued writer counts alongside max_jobs;
   lock-wait budget defaults to 3600 s (maximum 86400 s, configurable through
@@ -1829,8 +1833,9 @@ partition.
   nodes; the lock is an OS `flock` on `<WRITABLE_SANDBOX>.lock`; login
   prepare/configure acquire it before generation, build, configure and home
   writes, and direct starts spawn a detached lock holder that retains it until
-  the instance ends or stop releases it, failing closed when the runtime is not
-  observable). A fakeroot job with `prepared_sandbox: true` is a read-only
+  the instance ends or a proven stop releases it, failing closed when the
+  runtime is not observable or a stop is unproven). A fakeroot job with
+  `prepared_sandbox: true` is a read-only
   reader off the existing persistent writable sandbox: `--fakeroot
   --containall --writable-tmpfs`, no `--writable`, per-job tmpfs rootfs writes
   discarded at exit, no sandbox lock, no configure or data-destination

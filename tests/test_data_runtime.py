@@ -20,6 +20,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import socket
 import stat
 import subprocess
@@ -1600,19 +1601,45 @@ keys = (
     "SINGULARITY_BIND",
     "SINGULARITY_BINDPATH",
 ) + tuple(sorted(k for k in os.environ if k.startswith("APPTAINERENV_")))
+check_path = os.environ.get("FAKE_APPTAINER_CHECK_PATH", "")
 with open(os.environ["FAKE_RUNTIME_LOG"], "a", encoding="utf-8") as log:
     log.write(
-        json.dumps({"argv": args, "env": {key: os.environ.get(key) for key in keys}})
+        json.dumps(
+            {
+                "argv": args,
+                "env": {key: os.environ.get(key) for key in keys},
+                "check_path_exists": os.path.isdir(check_path) if check_path else None,
+            }
+        )
         + "\n"
     )
 if args and args[0] == "--version":
     print("apptainer version 1.3.0")
     raise SystemExit(0)
 if args and args[0] == "instance":
+    started_file = os.environ.get("FAKE_APPTAINER_STARTED_FILE", "")
     if len(args) > 1 and args[1] == "list":
+        started = bool(started_file and os.path.exists(started_file))
+        list_rc = int(os.environ.get("FAKE_APPTAINER_LIST_RC", "0"))
+        if started and "FAKE_APPTAINER_LIST_RC_AFTER_START" in os.environ:
+            list_rc = int(os.environ["FAKE_APPTAINER_LIST_RC_AFTER_START"])
+        if list_rc:
+            raise SystemExit(list_rc)
+        after_start = os.environ.get("FAKE_APPTAINER_INSTANCE_LIST_AFTER_START")
+        if after_start is not None and started:
+            listing = after_start
+        else:
+            listing = os.environ.get("FAKE_APPTAINER_INSTANCE_LIST", "")
+        if listing:
+            sys.stdout.write(listing)
         raise SystemExit(0)
+    if len(args) > 1 and args[1] == "start":
+        if started_file:
+            with open(started_file, "w", encoding="utf-8") as handle:
+                handle.write("started\n")
+        raise SystemExit(int(os.environ.get("FAKE_APPTAINER_START_RC", "0")))
     if len(args) > 1 and args[1] == "stop":
-        raise SystemExit(0)
+        raise SystemExit(int(os.environ.get("FAKE_APPTAINER_STOP_RC", "0")))
     raise SystemExit(0)
 if args and args[0] == "exec":
     if "computemcp-inspect" in args:
@@ -3374,6 +3401,7 @@ def _run_prepare_block(
     state: Path,
     job_id: str,
     *destinations: str,
+    owner_pid: int | None = None,
 ) -> subprocess.CompletedProcess:
     source = _extract_python_block(CONTAINER, "PYDATAPREP")
     return subprocess.run(
@@ -3385,13 +3413,67 @@ def _run_prepare_block(
             "",
             job_id,
             str(state),
-            str(os.getpid()),
+            str(os.getpid() if owner_pid is None else owner_pid),
             *destinations,
         ],
         input=source,
         capture_output=True,
         text=True,
         timeout=20,
+    )
+
+
+def _cleanup_function_text() -> str:
+    text = CONTAINER.read_text(encoding="utf-8")
+    start = text.index("\ncleanup_data_mount_destinations() {\n") + 1
+    heredoc_end = text.index("\nPYDATACLEAN\n", start)
+    end = text.index("\n}\n", heredoc_end) + 3
+    return text[start:end]
+
+
+def _run_cleanup_function(
+    sandbox: Path,
+    job_id: str,
+    state: Path,
+    *,
+    token_stopped: int = 0,
+    inherited_fd: int | None = None,
+    function_text: str | None = None,
+    env_extra: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess:
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock_path = Path(str(sandbox) + ".lock")
+    lines = [
+        "set -eu",
+        _cleanup_function_text() if function_text is None else function_text,
+    ]
+    if inherited_fd is not None:
+        lines.append("exec %d>%s" % (inherited_fd, shlex.quote(str(lock_path))))
+        lines.append("flock -n %d" % inherited_fd)
+    lines.extend(
+        [
+            "JOB_ID=%s" % shlex.quote(job_id),
+            "STATE=%s" % shlex.quote(str(state)),
+            "SSH_USER=ubuntu",
+            "DEPLOYMENT_ID=",
+            "unset IMAGE_DIR || true",
+            "cleanup_data_mount_destinations %s %s"
+            % (shlex.quote(str(sandbox)), token_stopped),
+        ]
+    )
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith("COMPUTEMCP_")
+    }
+    if env_extra:
+        env.update(env_extra)
+    return subprocess.run(
+        ["bash", "-c", "\n".join(lines)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
     )
 
 
@@ -3673,6 +3755,17 @@ def test_apptainer_shared_sandbox_cleanup_preserves_live_job_mountpoint(
         entries = {entry["path"]: entry for entry in doc["entries"]}
         assert len(entries["bigdata"]["owners"]) == 1
 
+        # Report the started instance as running so stop takes the normal
+        # "instance stopped" path and releases this job's own reference even
+        # though its liveness holder is still alive at cleanup time.
+        start_argv = [
+            entry["argv"]
+            for entry in _runtime_log(log)
+            if entry["argv"][:2] == ["instance", "start"]
+        ][-1]
+        interactive_env["FAKE_APPTAINER_INSTANCE_LIST"] = (
+            f"{start_argv[-1]} 123 local image\n"
+        )
         stopped = subprocess.run(
             ["bash", str(CONTAINER), "stop"],
             env=interactive_env,
@@ -4464,7 +4557,11 @@ def test_apptainer_dead_owner_pruning_and_stale_marker_cleanup(tmp_path):
     token_b = _owner_token("job-b", state_b)
     assert token_b in doc["owners"]
 
-    # A vanished owner state directory is also stale even without a lock file.
+    # A vanished owner state directory is no longer proof of death: cleanup
+    # fails closed and keeps the owner reference and destination for a later
+    # retry.  Let the detached pid-mode holder finish unlinking its PID file
+    # before removing the state directory.
+    _wait_holder_gone(state_b)
     shutil.rmtree(state_b)
     state_c = runtime / "state-c"
     plan_c = _write_plan(
@@ -4480,11 +4577,143 @@ def test_apptainer_dead_owner_pruning_and_stale_marker_cleanup(tmp_path):
         timeout=30,
     )
     assert run_c.returncode == 0, run_c.stderr
-    assert not (sandbox / "mnt").exists()
+    assert (sandbox / "mnt" / "job-b" / "input").is_dir()
     doc = json.loads(sidecar.read_text(encoding="utf-8"))
-    assert token_b not in doc["owners"]
-    assert all(entry["path"] != "mnt/job-b/input" for entry in doc["entries"])
+    assert token_b in doc["owners"]
+    kept_b = [
+        entry for entry in doc["entries"] if entry["path"] == "mnt/job-b/input"
+    ]
+    assert kept_b and kept_b[0]["owners"] == [token_b]
     assert _owner_token("job-c", state_c) in doc["owners"]
+    assert (sandbox / "data" / "job-c" / "input").is_dir()
+
+
+def test_cleanup_quiescent_prunes_dead_owner_and_keeps_live_current_token(
+    tmp_path,
+):
+    root = tmp_path / "quiescent"
+    root.mkdir()
+    sandbox = _make_apptainer_headless_sandbox(root)
+    source = root / "source"
+    source.mkdir()
+    state_dead = root / "state-dead"
+    prepare_dead = _run_prepare_block(
+        sandbox, state_dead, "job-dead", "/srv/dead/input"
+    )
+    assert prepare_dead.returncode == 0, prepare_dead.stderr
+    state_own = root / "state-own"
+    prepare_own = _run_prepare_block(
+        sandbox, state_own, "job-own", "/srv/own/input"
+    )
+    assert prepare_own.returncode == 0, prepare_own.stderr
+    dead_pid, dead_start = _dead_pid_and_start_time()
+    _write_marker_doc(
+        state_dead,
+        "job-dead",
+        sandbox,
+        pid=dead_pid,
+        start_time=dead_start,
+    )
+    sidecar = Path(str(sandbox) + ".data-mount-dirs.json")
+    dead_dir = sandbox / "srv" / "dead" / "input"
+    own_dir = sandbox / "srv" / "own" / "input"
+    assert dead_dir.is_dir() and own_dir.is_dir()
+
+    # Quiescent mode (inherited fd 6 lock) prunes the provably dead owner but
+    # keeps the invoking job's own live reference and marker while running.
+    cleanup = _run_cleanup_function(
+        sandbox, "job-own", state_own, inherited_fd=6
+    )
+    assert cleanup.returncode == 0, cleanup.stderr
+    assert not dead_dir.exists()
+    assert not (sandbox / "srv" / "dead").exists()
+    assert own_dir.is_dir()
+    token_dead = _owner_token("job-dead", state_dead)
+    token_own = _owner_token("job-own", state_own)
+    doc = json.loads(sidecar.read_text(encoding="utf-8"))
+    assert token_dead not in doc["owners"]
+    assert token_own in doc["owners"]
+    entries = {entry["path"]: entry for entry in doc["entries"]}
+    assert entries["srv/own/input"]["owners"] == [token_own]
+    assert "srv/dead/input" not in entries
+    assert _marker_path(state_own, "job-own").is_file()
+
+    # Once the invoking runtime is declared stopped its own reference, empty
+    # directories and marker are released.
+    stopped = _run_cleanup_function(
+        sandbox, "job-own", state_own, token_stopped=1, inherited_fd=6
+    )
+    assert stopped.returncode == 0, stopped.stderr
+    assert not (sandbox / "srv").exists()
+    assert not sidecar.exists()
+    assert not _marker_path(state_own, "job-own").exists()
+
+
+def test_cleanup_shared_mode_keeps_cross_host_free_lock_owner(tmp_path):
+    root = tmp_path / "shared-mode"
+    root.mkdir()
+    sandbox = _make_apptainer_headless_sandbox(root)
+    source = root / "source"
+    source.mkdir()
+    state_dead = root / "state-dead"
+    prepare_dead = _run_prepare_block(
+        sandbox, state_dead, "job-dead", "/srv/dead/input"
+    )
+    assert prepare_dead.returncode == 0, prepare_dead.stderr
+    state_remote = root / "state-remote"
+    prepare_remote = _run_prepare_block(
+        sandbox, state_remote, "job-remote", "/srv/remote/input"
+    )
+    assert prepare_remote.returncode == 0, prepare_remote.stderr
+    dead_pid, dead_start = _dead_pid_and_start_time()
+    _write_marker_doc(
+        state_dead,
+        "job-dead",
+        sandbox,
+        pid=dead_pid,
+        start_time=dead_start,
+    )
+    _write_marker_doc(
+        state_remote,
+        "job-remote",
+        sandbox,
+        host="other-node",
+        pid=4242,
+        start_time=1,
+    )
+    marker_lock = Path(str(_marker_path(state_remote, "job-remote")) + ".lock")
+    marker_lock.write_text("", encoding="utf-8")
+    marker_lock.chmod(0o600)
+    sidecar = Path(str(sandbox) + ".data-mount-dirs.json")
+    dead_dir = sandbox / "srv" / "dead" / "input"
+    remote_dir = sandbox / "srv" / "remote" / "input"
+    assert dead_dir.is_dir() and remote_dir.is_dir()
+    state_clean = root / "state-clean"
+    state_clean.mkdir(mode=0o700)
+
+    # Another process holds the sandbox lock: cleanup runs in shared mode.  A
+    # same-host dead owner is still provably dead, while a foreign-host owner
+    # with a free holder lock is "unknown" and must stay tracked.
+    lock_path = Path(str(sandbox) + ".lock")
+    lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        cleanup = _run_cleanup_function(sandbox, "job-clean", state_clean)
+    finally:
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
+    assert cleanup.returncode == 0, cleanup.stderr
+    assert not dead_dir.exists()
+    assert not (sandbox / "srv" / "dead").exists()
+    assert remote_dir.is_dir()
+    token_dead = _owner_token("job-dead", state_dead)
+    token_remote = _owner_token("job-remote", state_remote)
+    doc = json.loads(sidecar.read_text(encoding="utf-8"))
+    assert token_dead not in doc["owners"]
+    assert token_remote in doc["owners"]
+    entries = {entry["path"]: entry for entry in doc["entries"]}
+    assert entries["srv/remote/input"]["owners"] == [token_remote]
+    assert "srv/dead/input" not in entries
 
 
 def test_apptainer_live_marker_preserved_with_unlocked_job_lock(tmp_path):
@@ -6249,6 +6478,162 @@ def test_verify_data_mount_script_requires_active_bind_and_access(tmp_path):
     assert "headless cwd unavailable" in bad_cwd.stderr
 
 
+def test_verify_data_mount_script_reports_missing_destination_errno(tmp_path):
+    root = tmp_path / "verify-missing"
+    parent = root / "mnt" / "computemcp"
+    parent.mkdir(parents=True)
+    dest = parent / "data"
+    mountinfo = root / "mountinfo"
+    raw_dest = str(dest)
+    escaped = raw_dest.replace(" ", r"\040")
+    mountinfo.write_text(
+        f"10 1 8:1 / {escaped} ro,relatime - ext4 /dev/loop0 ro\n",
+        encoding="utf-8",
+    )
+    script_text = _verifier_test_script(root, mountinfo, root / "verify.sh")
+    result = subprocess.run(
+        [
+            "/bin/sh",
+            "-c",
+            script_text,
+            "computemcp-verify-mounts",
+            "verify",
+            "1",
+            "ro",
+            "650:100",
+            raw_dest,
+            escaped,
+        ],
+        env={"PATH": "/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 2, result.stderr
+    assert (
+        "data mount rejected [mount_verify_unavailable]: cannot stat destination: "
+        f"{raw_dest} (" in result.stderr
+    ), result.stderr
+    assert "errno=enoent" in result.stderr, result.stderr
+    assert "dest=missing" in result.stderr, result.stderr
+    assert f"parent={parent} parent_state=present" in result.stderr, result.stderr
+    assert "parent_entries=[]" in result.stderr, result.stderr
+    assert "mount_matches=1" in result.stderr, result.stderr
+    assert "stat_error=" in result.stderr, result.stderr
+    assert not dest.exists()
+    assert list(parent.iterdir()) == []
+
+
+def test_verify_data_mount_script_reports_unreadable_destination_errno(tmp_path):
+    if os.geteuid() == 0:
+        pytest.skip("permission checks require a non-root user")
+    root = tmp_path / "verify-eacces"
+    parent = root / "mnt"
+    parent.mkdir(parents=True)
+    dest = parent / "data"
+    dest.mkdir()
+    mountinfo = root / "mountinfo"
+    raw_dest = str(dest)
+    escaped = raw_dest.replace(" ", r"\040")
+    mountinfo.write_text(
+        f"10 1 8:1 / {escaped} ro,relatime - ext4 /dev/loop0 ro\n",
+        encoding="utf-8",
+    )
+    script_text = _verifier_test_script(root, mountinfo, root / "verify.sh")
+    parent.chmod(0o000)
+    try:
+        result = subprocess.run(
+            [
+                "/bin/sh",
+                "-c",
+                script_text,
+                "computemcp-verify-mounts",
+                "verify",
+                "1",
+                "ro",
+                "650:100",
+                raw_dest,
+                escaped,
+            ],
+            env={"PATH": "/usr/bin:/bin"},
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    finally:
+        parent.chmod(0o755)
+    assert result.returncode == 2, result.stderr
+    assert (
+        "data mount rejected [mount_verify_unavailable]: cannot stat destination: "
+        in result.stderr
+    ), result.stderr
+    assert "errno=eacces" in result.stderr, result.stderr
+    assert dest.is_dir()
+
+
+def test_apptainer_headless_run_reasserts_vanished_destination_before_exec(
+    tmp_path,
+):
+    root = tmp_path / "reassert"
+    root.mkdir()
+    source = root / "source"
+    source.mkdir()
+    dest = "/mnt/computemcp/data"
+    plan_path = _write_plan(
+        root / "plan.json", _plan(_mount(1, source, dest, "ro"))
+    )
+    sandbox = _make_apptainer_headless_sandbox(root)
+    env = _sandbox_plan_env(root, sandbox, plan_path)
+    host_dest = sandbox / dest.lstrip("/")
+    flag = root / "vanished.flag"
+    shim = (
+        "#!/bin/sh\n"
+        "is_prepare=0\n"
+        'if [ "$1" = "-" ] && [ "$#" -ge 8 ]; then\n'
+        '    case "$7" in\n'
+        "        ''|*[!0-9]*) ;;\n"
+        '        *) case "$8" in /*) is_prepare=1 ;; esac ;;\n'
+        "    esac\n"
+        "fi\n"
+        'if [ "$is_prepare" = 1 ]; then\n'
+        f"    {shlex.quote(sys.executable)} \"$@\"\n"
+        "    rc=$?\n"
+        f'    if [ "$rc" = 0 ] && [ ! -e {shlex.quote(str(flag))} ]; then\n'
+        f"        : > {shlex.quote(str(flag))}\n"
+        f"        rm -rf -- {shlex.quote(str(host_dest))}\n"
+        "    fi\n"
+        '    exit "$rc"\n'
+        "fi\n"
+        f"exec {shlex.quote(sys.executable)} \"$@\"\n"
+    )
+    _write_executable(root / "apptainer-bin" / "python3", shim)
+    env["FAKE_APPTAINER_CHECK_PATH"] = str(host_dest)
+    result = subprocess.run(
+        ["bash", str(CONTAINER), "run"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    # The shim removed the prepared destination after the first preparation;
+    # the host-side re-assert before exec must restore it from tracked state.
+    assert flag.is_file()
+    assert host_dest.is_dir()
+    entries = _runtime_log(Path(env["FAKE_RUNTIME_LOG"]))
+    execs = [
+        entry
+        for entry in entries
+        if entry["argv"]
+        and entry["argv"][0] == "exec"
+        and "computemcp-inspect" not in entry["argv"]
+    ]
+    assert len(execs) == 1, entries
+    assert execs[0]["check_path_exists"] is True, execs[0]
+    assert "computemcp-verify-mounts" in execs[0]["argv"]
+    assert "mkdir" not in _extract_shell_block(CONTAINER, "DATA_VERIFY_SH")
+
+
 def test_apptainer_headless_verifier_failure_blocks_user_command(tmp_path):
     source = tmp_path / "source"
     source.mkdir()
@@ -7129,3 +7514,981 @@ def test_consumed_activation_lease_written_and_expiry_rechecked_before_mount(
         timeout=30,
     )
     assert valid.returncode == 0, valid.stderr
+
+
+# ---------------------------------------------------------------------------
+# Stop-proof regressions and cleanup-lock hardening
+# ---------------------------------------------------------------------------
+
+
+def _marker_lock_is_held(path: Path) -> bool:
+    fd = os.open(path, os.O_RDWR)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        else:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return False
+    finally:
+        os.close(fd)
+
+
+def _release_detached_holder(holder_pid_file: Path, state: Path) -> None:
+    if holder_pid_file.is_file():
+        value = holder_pid_file.read_text(encoding="utf-8").strip()
+        if value.isdigit():
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(int(value), signal.SIGTERM)
+    _wait_holder_gone(state)
+
+
+def _start_legacy_interactive(
+    container: Path, env: dict[str, str], log: Path
+) -> subprocess.CompletedProcess:
+    port = int(env["COMPUTEMCP_CONTAINER_PORT"])
+    banners: list[_BannerServer] = []
+    proc = subprocess.Popen(
+        ["bash", str(container), "start"],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            if log.exists() and '"instance", "start"' in log.read_text(
+                encoding="utf-8"
+            ):
+                banners.append(_BannerServer(port))
+                break
+            if proc.poll() is not None:
+                break
+            time.sleep(0.02)
+        out, err = proc.communicate(timeout=30)
+    finally:
+        for banner in banners:
+            banner.close()
+    return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
+
+
+@pytest.mark.parametrize("case", ["instance_still_listed", "list_unreadable"])
+def test_apptainer_unproven_stop_keeps_holder_and_destination(tmp_path, case):
+    source = tmp_path / "source"
+    source.mkdir()
+    dest = "/mnt/computemcp/unproven"
+    plan_path = _write_plan(
+        tmp_path / "plan.json", _plan(_mount(1, source, dest, "ro"))
+    )
+    log = tmp_path / "apptainer.log"
+    env = _apptainer_env(tmp_path, log)
+    sandbox = _make_legacy_sandbox(tmp_path / "runtime")
+    name = "cmcp-stop-proof"
+    env.update(
+        {
+            "COMPUTEMCP_SANDBOX_DIR": str(sandbox),
+            "COMPUTEMCP_DATA_PLAN_FILE": str(plan_path),
+            "COMPUTEMCP_CONTAINER_PORT": str(_free_port()),
+            "COMPUTEMCP_CONTAINER_NAME": name,
+            "COMPUTEMCP_SSH_WAIT_SECONDS": "1",
+            "FAKE_APPTAINER_VERIFY_RC": "2",
+            "FAKE_APPTAINER_VERIFY_STDERR": (
+                "data mount rejected [mount_not_active]: unproven stop\n"
+            ),
+            "FAKE_APPTAINER_STOP_RC": "1",
+        }
+    )
+    if case == "instance_still_listed":
+        env["FAKE_APPTAINER_STARTED_FILE"] = str(tmp_path / "started.flag")
+        env["FAKE_APPTAINER_INSTANCE_LIST_AFTER_START"] = f"{name}  /tmp/x\n"
+    else:
+        env["FAKE_APPTAINER_STARTED_FILE"] = str(tmp_path / "started.flag")
+        env["FAKE_APPTAINER_LIST_RC_AFTER_START"] = "1"
+    state = Path(env["COMPUTEMCP_STATE_DIR"])
+    job_id = env["COMPUTEMCP_JOB_ID"]
+    holder_pid_file = state / "writable-lock.holder.pid"
+    try:
+        result = subprocess.run(
+            ["bash", str(CONTAINER), "start"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert result.returncode != 0
+        stops = [
+            entry
+            for entry in _runtime_log(log)
+            if entry["argv"][:2] == ["instance", "stop"]
+        ]
+        assert len(stops) == 1, result.stderr
+        # The unproven stop keeps the holder alive as the marker's anchor.
+        assert holder_pid_file.is_file(), result.stderr
+        holder_pid = int(holder_pid_file.read_text(encoding="utf-8").strip())
+        os.kill(holder_pid, 0)
+        marker = _marker_path(state, job_id)
+        marker_doc = json.loads(marker.read_text(encoding="utf-8"))
+        assert marker_doc["pid"] == holder_pid
+        assert marker_doc["start_time"] == _process_start_time(holder_pid)
+        marker_lock = Path(str(marker) + ".lock")
+        assert _marker_lock_is_held(marker_lock)
+        dest_dir = sandbox / dest.lstrip("/")
+        sidecar = Path(str(sandbox) + ".data-mount-dirs.json")
+        token = _owner_token(job_id, state)
+        assert dest_dir.is_dir()
+        assert sidecar.is_file()
+        doc = json.loads(sidecar.read_text(encoding="utf-8"))
+        assert token in doc["owners"]
+        # A later quiescent cleanup must classify the anchored owner live and
+        # keep the destination, the sidecar reference and the marker.
+        cleanup = _run_cleanup_function(sandbox, job_id, state, inherited_fd=6)
+        assert cleanup.returncode == 0, cleanup.stderr
+        assert dest_dir.is_dir()
+        assert sidecar.is_file()
+        doc = json.loads(sidecar.read_text(encoding="utf-8"))
+        assert token in doc["owners"]
+        assert marker.is_file()
+        assert _marker_lock_is_held(marker_lock)
+    finally:
+        _release_detached_holder(holder_pid_file, state)
+
+
+def _no_awk_bin(tmp_path: Path) -> Path:
+    bindir = tmp_path / "no-awk-bin"
+    bindir.mkdir()
+    seen: set[str] = set()
+    for base in (Path("/usr/bin"), Path("/bin")):
+        if not base.is_dir():
+            continue
+        for entry in base.iterdir():
+            name = entry.name
+            if name in seen or name in {"awk", "gawk", "mawk", "nawk", "busybox"}:
+                continue
+            resolved = entry.resolve()
+            if not resolved.is_file() or not os.access(resolved, os.X_OK):
+                continue
+            (bindir / name).symlink_to(resolved)
+            seen.add(name)
+    if not (bindir / "python3").exists():
+        (bindir / "python3").symlink_to(sys.executable)
+    for missing in ("awk", "gawk", "mawk", "nawk"):
+        assert not (bindir / missing).exists()
+    return bindir
+
+
+def _optional_bash_function(name: str) -> str | None:
+    text = CONTAINER.read_text(encoding="utf-8")
+    if f"{name}() {{\n" not in text:
+        return None
+    return _extract_bash_function(name)
+
+
+def test_apptainer_missing_awk_keeps_unproven_stop_destination(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    dest = "/srv/awk/input"
+    sandbox = _make_apptainer_headless_sandbox(tmp_path)
+    state = tmp_path / "state-awk"
+    prepared = _run_prepare_block(sandbox, state, "job-awk", dest)
+    assert prepared.returncode == 0, prepared.stderr
+    assert (sandbox / dest.lstrip("/")).is_dir()
+
+    bindir = _no_awk_bin(tmp_path)
+
+    log = tmp_path / "apptainer.log"
+    stub_bin = tmp_path / "apptainer-bin"
+    _write_executable(stub_bin / "apptainer", APPTAINER_STUB)
+    script = "\n".join(
+        [
+            "set -euo pipefail",
+            *(
+                text
+                for text in (
+                    _optional_bash_function("classify_apptainer_instance"),
+                )
+                if text is not None
+            ),
+            _extract_bash_function("apptainer_instance_absent"),
+            _extract_bash_function("apptainer_instance_stop_proven"),
+            _cleanup_function_text(),
+            _extract_bash_function("stop_writable_lock_holder"),
+            _extract_bash_function("verify_apptainer_instance_data_mounts"),
+            "JOB_ID=job-awk",
+            "STATE=%s" % shlex.quote(str(state)),
+            "SSH_USER=ubuntu",
+            "DEPLOYMENT_ID=",
+            "WRITABLE_SANDBOX=%s" % shlex.quote(str(sandbox)),
+            "DATA_MOUNT_PATHS=(/mnt/computemcp/data)",
+            "VERIFY_RECORDS=(ro 1:2 /mnt/computemcp/data /mnt/computemcp/data)",
+            "DATA_VERIFY_SH='exit 2'",
+            'verify_apptainer_instance_data_mounts cmcp-awk "$WRITABLE_SANDBOX"',
+        ]
+    )
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith("COMPUTEMCP_")
+    }
+    env.update(
+        {
+            "PATH": str(stub_bin) + os.pathsep + str(bindir),
+            "FAKE_RUNTIME_LOG": str(log),
+            "FAKE_APPTAINER_VERIFY_RC": "2",
+            "FAKE_APPTAINER_STOP_RC": "1",
+        }
+    )
+    result = subprocess.run(
+        ["/bin/bash", "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode != 0
+    assert (sandbox / dest.lstrip("/")).is_dir(), result.stderr
+    assert Path(str(sandbox) + ".data-mount-dirs.json").is_file()
+    assert _marker_path(state, "job-awk").is_file()
+
+
+def test_apptainer_stop_proven_rc0_releases_holder_and_owner(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    dest = "/mnt/computemcp/stop-rc0"
+    plan_path = _write_plan(
+        tmp_path / "plan.json", _plan(_mount(1, source, dest, "ro"))
+    )
+    log = tmp_path / "apptainer.log"
+    env = _apptainer_env(tmp_path, log)
+    sandbox = _make_legacy_sandbox(tmp_path / "runtime")
+    name = "cmcp-stop-rc0"
+    env.update(
+        {
+            "COMPUTEMCP_SANDBOX_DIR": str(sandbox),
+            "COMPUTEMCP_DATA_PLAN_FILE": str(plan_path),
+            "COMPUTEMCP_CONTAINER_PORT": str(_free_port()),
+            "COMPUTEMCP_CONTAINER_NAME": name,
+            "COMPUTEMCP_SSH_WAIT_SECONDS": "3",
+            "FAKE_APPTAINER_STARTED_FILE": str(tmp_path / "started.flag"),
+            "FAKE_APPTAINER_INSTANCE_LIST_AFTER_START": f"{name}  /tmp/x\n",
+        }
+    )
+    state = Path(env["COMPUTEMCP_STATE_DIR"])
+    job_id = env["COMPUTEMCP_JOB_ID"]
+    holder_pid_file = state / "writable-lock.holder.pid"
+    try:
+        started = _start_legacy_interactive(CONTAINER, env, log)
+        assert started.returncode == 0, started.stderr
+        assert holder_pid_file.is_file()
+        holder_pid = int(holder_pid_file.read_text(encoding="utf-8").strip())
+        dest_dir = sandbox / dest.lstrip("/")
+        sidecar = Path(str(sandbox) + ".data-mount-dirs.json")
+        marker = _marker_path(state, job_id)
+        token = _owner_token(job_id, state)
+        assert dest_dir.is_dir() and sidecar.is_file() and marker.is_file()
+        stop = subprocess.run(
+            ["bash", str(CONTAINER), "stop"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert stop.returncode == 0, stop.stderr
+        assert not dest_dir.exists()
+        assert not sidecar.exists()
+        assert not marker.exists()
+        assert not holder_pid_file.exists()
+        _wait_holder_gone(state)
+        assert not _marker_path(state, job_id).exists()
+        doc = (
+            json.loads(sidecar.read_text(encoding="utf-8"))
+            if sidecar.exists()
+            else {"owners": {}}
+        )
+        assert token not in doc["owners"]
+    finally:
+        _release_detached_holder(holder_pid_file, state)
+
+
+def test_apptainer_stop_unlisted_instance_prunes_interactive_holder(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    dest = "/mnt/computemcp/stop-unlisted"
+    plan_path = _write_plan(
+        tmp_path / "plan.json", _plan(_mount(1, source, dest, "ro"))
+    )
+    log = tmp_path / "apptainer.log"
+    env = _apptainer_env(tmp_path, log)
+    sandbox = _make_legacy_sandbox(tmp_path / "runtime")
+    name = "cmcp-stop-unlisted"
+    env.update(
+        {
+            "COMPUTEMCP_SANDBOX_DIR": str(sandbox),
+            "COMPUTEMCP_DATA_PLAN_FILE": str(plan_path),
+            "COMPUTEMCP_CONTAINER_PORT": str(_free_port()),
+            "COMPUTEMCP_CONTAINER_NAME": name,
+            "COMPUTEMCP_SSH_WAIT_SECONDS": "3",
+            "FAKE_APPTAINER_STARTED_FILE": str(tmp_path / "started.flag"),
+            "FAKE_APPTAINER_INSTANCE_LIST_AFTER_START": f"{name}  /tmp/x\n",
+        }
+    )
+    state = Path(env["COMPUTEMCP_STATE_DIR"])
+    job_id = env["COMPUTEMCP_JOB_ID"]
+    holder_pid_file = state / "writable-lock.holder.pid"
+    dest_dir = sandbox / dest.lstrip("/")
+    sidecar = Path(str(sandbox) + ".data-mount-dirs.json")
+    marker = _marker_path(state, job_id)
+    try:
+        started = _start_legacy_interactive(CONTAINER, env, log)
+        assert started.returncode == 0, started.stderr
+        assert holder_pid_file.is_file()
+        assert dest_dir.is_dir() and sidecar.is_file() and marker.is_file()
+        # The stop helper's instance list is readable and empty; the detached
+        # holder proves this direct interactive runtime has ended.
+        stop_env = dict(env)
+        stop_env.pop("FAKE_APPTAINER_INSTANCE_LIST_AFTER_START", None)
+        stop = subprocess.run(
+            ["bash", str(CONTAINER), "stop"],
+            env=stop_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert stop.returncode == 0, stop.stderr
+        assert not dest_dir.exists()
+        assert not sidecar.exists()
+        assert not marker.exists()
+        assert not holder_pid_file.exists()
+        _wait_holder_gone(state)
+    finally:
+        _release_detached_holder(holder_pid_file, state)
+
+
+def test_apptainer_stop_unlisted_instance_keeps_headless_references(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    dest = "/srv/headless-stop/input"
+    sandbox = _make_apptainer_headless_sandbox(tmp_path)
+    state = tmp_path / "state-headless"
+    job_id = "job-headless"
+    prepared = _run_prepare_block(
+        sandbox, state, job_id, dest, owner_pid=os.getpid()
+    )
+    assert prepared.returncode == 0, prepared.stderr
+    dest_dir = sandbox / dest.lstrip("/")
+    sidecar = Path(str(sandbox) + ".data-mount-dirs.json")
+    marker = _marker_path(state, job_id)
+    token = _owner_token(job_id, state)
+    assert dest_dir.is_dir() and sidecar.is_file() and marker.is_file()
+    log = tmp_path / "apptainer.log"
+    env = _apptainer_env(tmp_path, log)
+    env.update(
+        {
+            "COMPUTEMCP_SANDBOX_DIR": str(sandbox),
+            "COMPUTEMCP_RUN_MODE": "headless",
+            "COMPUTEMCP_JOB_KIND": "private",
+            "COMPUTEMCP_JOB_ID": job_id,
+            "COMPUTEMCP_STATE_DIR": str(state),
+            "COMPUTEMCP_CONTAINER_NAME": "cmcp-headless-stop",
+        }
+    )
+    stop = subprocess.run(
+        ["bash", str(CONTAINER), "stop"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert stop.returncode == 0, stop.stderr
+    # A headless exec has no direct-interactive holder: a readable empty
+    # instance list does not prove teardown and keeps the live reference.
+    assert dest_dir.is_dir()
+    assert sidecar.is_file()
+    doc = json.loads(sidecar.read_text(encoding="utf-8"))
+    assert token in doc["owners"]
+    assert marker.is_file()
+
+
+def test_cleanup_too_broad_lock_mode_degrades_to_shared(tmp_path):
+    root = tmp_path / "broad-mode"
+    root.mkdir()
+    sandbox = _make_apptainer_headless_sandbox(root)
+    state_dead = root / "state-dead"
+    prepare_dead = _run_prepare_block(
+        sandbox, state_dead, "job-dead", "/srv/dead/input"
+    )
+    assert prepare_dead.returncode == 0, prepare_dead.stderr
+    state_remote = root / "state-remote"
+    prepare_remote = _run_prepare_block(
+        sandbox, state_remote, "job-remote", "/srv/remote/input"
+    )
+    assert prepare_remote.returncode == 0, prepare_remote.stderr
+    dead_pid, dead_start = _dead_pid_and_start_time()
+    _write_marker_doc(
+        state_dead, "job-dead", sandbox, pid=dead_pid, start_time=dead_start
+    )
+    _write_marker_doc(
+        state_remote,
+        "job-remote",
+        sandbox,
+        host="other-node",
+        pid=4242,
+        start_time=1,
+    )
+    marker_lock = Path(str(_marker_path(state_remote, "job-remote")) + ".lock")
+    marker_lock.write_text("", encoding="utf-8")
+    marker_lock.chmod(0o600)
+    lock_path = Path(str(sandbox) + ".lock")
+    lock_path.write_text("", encoding="utf-8")
+    lock_path.chmod(0o644)
+    state_clean = root / "state-clean"
+    cleanup = _run_cleanup_function(sandbox, "job-clean", state_clean)
+    assert cleanup.returncode == 0, cleanup.stderr
+    assert not (sandbox / "srv" / "dead" / "input").exists()
+    assert (sandbox / "srv" / "remote" / "input").is_dir()
+    sidecar = Path(str(sandbox) + ".data-mount-dirs.json")
+    doc = json.loads(sidecar.read_text(encoding="utf-8"))
+    assert _owner_token("job-remote", state_remote) in doc["owners"]
+
+
+def test_cleanup_lock_path_symlink_rejected_and_target_untouched(tmp_path):
+    root = tmp_path / "symlink-lock"
+    root.mkdir()
+    sandbox = _make_apptainer_headless_sandbox(root)
+    state_dead = root / "state-dead"
+    prepare_dead = _run_prepare_block(
+        sandbox, state_dead, "job-dead", "/srv/dead/input"
+    )
+    assert prepare_dead.returncode == 0, prepare_dead.stderr
+    state_remote = root / "state-remote"
+    prepare_remote = _run_prepare_block(
+        sandbox, state_remote, "job-remote", "/srv/remote/input"
+    )
+    assert prepare_remote.returncode == 0, prepare_remote.stderr
+    dead_pid, dead_start = _dead_pid_and_start_time()
+    _write_marker_doc(
+        state_dead, "job-dead", sandbox, pid=dead_pid, start_time=dead_start
+    )
+    _write_marker_doc(
+        state_remote,
+        "job-remote",
+        sandbox,
+        host="other-node",
+        pid=4242,
+        start_time=1,
+    )
+    marker_lock = Path(str(_marker_path(state_remote, "job-remote")) + ".lock")
+    marker_lock.write_text("", encoding="utf-8")
+    marker_lock.chmod(0o600)
+    sentinel = root / "sentinel.lock"
+    sentinel.write_text("do-not-touch\n", encoding="utf-8")
+    sentinel.chmod(0o600)
+    lock_path = Path(str(sandbox) + ".lock")
+    lock_path.symlink_to(sentinel)
+    state_clean = root / "state-clean"
+    cleanup = _run_cleanup_function(sandbox, "job-clean", state_clean)
+    assert cleanup.returncode == 0, cleanup.stderr
+    assert not (sandbox / "srv" / "dead" / "input").exists()
+    assert (sandbox / "srv" / "remote" / "input").is_dir()
+    sidecar = Path(str(sandbox) + ".data-mount-dirs.json")
+    doc = json.loads(sidecar.read_text(encoding="utf-8"))
+    assert _owner_token("job-remote", state_remote) in doc["owners"]
+    assert sentinel.read_text(encoding="utf-8") == "do-not-touch\n"
+
+
+def test_cleanup_lock_path_append_preserves_existing_content(tmp_path):
+    root = tmp_path / "append-lock"
+    root.mkdir()
+    sandbox = _make_apptainer_headless_sandbox(root)
+    state_remote = root / "state-remote"
+    prepare_remote = _run_prepare_block(
+        sandbox, state_remote, "job-remote", "/srv/remote/input"
+    )
+    assert prepare_remote.returncode == 0, prepare_remote.stderr
+    _write_marker_doc(
+        state_remote,
+        "job-remote",
+        sandbox,
+        host="other-node",
+        pid=4242,
+        start_time=1,
+    )
+    marker_lock = Path(str(_marker_path(state_remote, "job-remote")) + ".lock")
+    marker_lock.write_text("", encoding="utf-8")
+    marker_lock.chmod(0o600)
+    lock_path = Path(str(sandbox) + ".lock")
+    lock_path.write_text("sentinel-lock\n", encoding="utf-8")
+    lock_path.chmod(0o600)
+    state_clean = root / "state-clean"
+    cleanup = _run_cleanup_function(sandbox, "job-clean", state_clean)
+    assert cleanup.returncode == 0, cleanup.stderr
+    # Quiescent acquisition happened (the foreign free-lock owner is pruned)
+    # and the append open left the existing lock content untouched.
+    assert not (sandbox / "srv" / "remote" / "input").exists()
+    assert lock_path.read_text(encoding="utf-8") == "sentinel-lock\n"
+
+
+def test_cleanup_root_parent_lock_path_single_slash(tmp_path):
+    shim_bin = tmp_path / "python-shim"
+    shim_bin.mkdir()
+    log = tmp_path / "lock-args.log"
+    shim = (
+        "#!/bin/bash\n"
+        'if [ "$#" -eq 2 ] && [ "$1" = "-" ]; then\n'
+        f"  {shlex.quote(sys.executable)} \"$@\"\n"
+        "  rc=$?\n"
+        "  printf '%s rc=%s\\n' \"$2\" \"$rc\" >> \"$CMP_LOCK_ARG_LOG\"\n"
+        "  exit \"$rc\"\n"
+        "fi\n"
+        f"exec {shlex.quote(sys.executable)} \"$@\"\n"
+    )
+    _write_executable(shim_bin / "python3", shim)
+    name = "cmp-w2b-rootparent-%d" % os.getpid()
+    lock_file = Path("/" + name + ".lock")
+    sidecar = Path("/" + name + ".data-mount-dirs.json")
+    sandbox = Path("/" + name)
+    state = tmp_path / "state-root"
+    env_path = os.environ.get("PATH", "/usr/bin:/bin")
+    try:
+        cleanup = _run_cleanup_function(
+            sandbox,
+            "job-root",
+            state,
+            env_extra={
+                "PATH": str(shim_bin) + os.pathsep + env_path,
+                "CMP_LOCK_ARG_LOG": str(log),
+            },
+        )
+        lines = log.read_text(encoding="utf-8").splitlines()
+        assert lines == [f"/{name}.lock rc=0"], (cleanup.stderr, lines)
+    finally:
+        for path in (lock_file, sidecar):
+            with contextlib.suppress(OSError):
+                path.unlink()
+
+
+def test_cleanup_lock_path_and_fd_reject_foreign_owner_and_mismatch(tmp_path):
+    cleanlock = _extract_python_block(CONTAINER, "PYCLEANLOCK")
+    owned = tmp_path / "owned.lock"
+    owned.write_text("", encoding="utf-8")
+    owned.chmod(0o600)
+    ok = subprocess.run(
+        [sys.executable, "-", str(owned)],
+        input=cleanlock,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert ok.returncode == 0, ok.stderr
+    assert ok.stdout.strip() == (
+        "%d:%d" % (owned.stat().st_dev, owned.stat().st_ino)
+    )
+    foreign = Path("/etc/shadow")
+    if foreign.is_file() and os.getuid() != foreign.stat().st_uid:
+        rejected = subprocess.run(
+            [sys.executable, "-", str(foreign)],
+            input=cleanlock,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert rejected.returncode != 0
+        assert rejected.stdout.strip() == ""
+
+    fdblock = _extract_python_block(CONTAINER, "PYCLEANLOCKFD")
+    lock_a = tmp_path / "a.lock"
+    lock_b = tmp_path / "b.lock"
+    for path in (lock_a, lock_b):
+        path.write_text("", encoding="utf-8")
+        path.chmod(0o600)
+    st = lock_a.stat()
+    identity = "%d:%d" % (st.st_dev, st.st_ino)
+
+    def run_fd(open_path: Path, expected_path: Path, expected_id: str):
+        script = (
+            "exec 9>>%s\n"
+            "%s - %s %s 9 <<'PYCLEANLOCKFD'\n%s\nPYCLEANLOCKFD\n"
+            % (
+                shlex.quote(str(open_path)),
+                shlex.quote(sys.executable),
+                shlex.quote(str(expected_path)),
+                shlex.quote(expected_id),
+                fdblock,
+            )
+        )
+        return subprocess.run(
+            ["/bin/bash", "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+
+    assert run_fd(lock_a, lock_a, identity).returncode == 0
+    assert run_fd(lock_a, lock_b, identity).returncode != 0
+    assert run_fd(lock_a, lock_a, "1:1").returncode != 0
+    lock_a.chmod(0o644)
+    assert run_fd(lock_a, lock_a, identity).returncode != 0
+
+
+def test_cleanup_pid_liveness_unknown_when_proc_stat_unopenable(tmp_path):
+    root = tmp_path / "proc-stat"
+    root.mkdir()
+    sandbox = _make_apptainer_headless_sandbox(root)
+    state_dead = root / "state-dead"
+    prepare_dead = _run_prepare_block(
+        sandbox, state_dead, "job-dead", "/srv/dead/input"
+    )
+    assert prepare_dead.returncode == 0, prepare_dead.stderr
+    dead_pid, dead_start = _dead_pid_and_start_time()
+    _write_marker_doc(
+        state_dead, "job-dead", sandbox, pid=dead_pid, start_time=dead_start
+    )
+    function_text = _cleanup_function_text()
+    needle = '"/proc/self/stat"'
+    assert function_text.count(needle) == 1
+    function_text = function_text.replace(
+        needle, '"/nonexistent/cmp-proc/self/stat"'
+    )
+    state_own = root / "state-own"
+    cleanup = _run_cleanup_function(
+        sandbox,
+        "job-own",
+        state_own,
+        inherited_fd=6,
+        function_text=function_text,
+    )
+    assert cleanup.returncode == 0, cleanup.stderr
+    assert (sandbox / "srv" / "dead" / "input").is_dir()
+    sidecar = Path(str(sandbox) + ".data-mount-dirs.json")
+    doc = json.loads(sidecar.read_text(encoding="utf-8"))
+    assert _owner_token("job-dead", state_dead) in doc["owners"]
+
+
+def test_verify_data_mount_script_minimal_path_emits_diagnostics(tmp_path):
+    root = tmp_path / "verify-minimal"
+    parent = root / "mnt" / "computemcp"
+    parent.mkdir(parents=True)
+    (parent / "entry.txt").write_text("x", encoding="utf-8")
+    dest = parent / "data"
+    mountinfo = root / "mountinfo"
+    raw_dest = str(dest)
+    escaped = raw_dest
+    mountinfo.write_text(
+        f"10 1 8:1 / {escaped} ro,relatime - ext4 /dev/loop0 ro\n",
+        encoding="utf-8",
+    )
+    script_text = _verifier_test_script(root, mountinfo, root / "verify.sh")
+    stat_bin = root / "stat-only-bin"
+    _write_executable(
+        stat_bin / "stat",
+        "#!/bin/sh\n"
+        "printf '%s\\n' 'stat: cannot stat: No such file or directory' >&2\n"
+        "exit 1\n",
+    )
+    result = subprocess.run(
+        [
+            "/bin/sh",
+            "-c",
+            script_text,
+            "computemcp-verify-mounts",
+            "verify",
+            "1",
+            "ro",
+            "650:100",
+            raw_dest,
+            escaped,
+        ],
+        env={"PATH": str(stat_bin)},
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 2, result.stderr
+    assert (
+        "data mount rejected [mount_verify_unavailable]: cannot stat destination: "
+        f"{raw_dest} (" in result.stderr
+    ), result.stderr
+    assert "errno=enoent" in result.stderr
+    assert "dest=missing" in result.stderr
+    assert (
+        f"parent={parent} parent_state=present parent_entries=[] "
+        "mount_matches=1"
+    ) in result.stderr, result.stderr
+    assert "stat_error=" in result.stderr
+
+
+def _run_extracted_stop(
+    tmp_path: Path,
+    env: dict[str, str],
+    sandbox: Path,
+    state: Path,
+    name: str,
+) -> subprocess.CompletedProcess:
+    parts = ["set -euo pipefail"]
+    for function_name in (
+        "classify_apptainer_instance",
+        "writable_lock_holder_live",
+    ):
+        text = _optional_bash_function(function_name)
+        if text is not None:
+            parts.append(text)
+    parts.extend(
+        [
+            _cleanup_function_text(),
+            _extract_bash_function("stop_writable_lock_holder"),
+            _extract_bash_function("apptainer_stop"),
+            "unset IMAGE_DIR",
+            "NAME=%s" % shlex.quote(name),
+            "STATE=%s" % shlex.quote(str(state)),
+            "JOB_ID=job-stop-awk",
+            "SSH_USER=ubuntu",
+            "DEPLOYMENT_ID=",
+            "ROOT_MODE=fakeroot",
+            "WRITABLE_SANDBOX=%s" % shlex.quote(str(sandbox)),
+            "SANDBOX=%s" % shlex.quote(str(sandbox)),
+            "apptainer_stop",
+        ]
+    )
+    return subprocess.run(
+        ["/bin/bash", "-c", "\n".join(parts)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+
+def test_apptainer_stop_missing_awk_with_listed_instance_fails_closed(tmp_path):
+    sandbox = _make_apptainer_headless_sandbox(tmp_path)
+    state = tmp_path / "state-stop-awk"
+    state.mkdir(mode=0o700)
+    job_id = "job-stop-awk"
+    dest = "/srv/stop-awk/input"
+    name = "cmcp-stop-awk"
+    holder_proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import time; time.sleep(120)",
+            f"computemcp-writable-lock-holder:{sandbox}",
+        ]
+    )
+    try:
+        prepared = _run_prepare_block(
+            sandbox, state, job_id, dest, owner_pid=holder_proc.pid
+        )
+        assert prepared.returncode == 0, prepared.stderr
+        dest_dir = sandbox / dest.lstrip("/")
+        sidecar = Path(str(sandbox) + ".data-mount-dirs.json")
+        marker = _marker_path(state, job_id)
+        token = _owner_token(job_id, state)
+        holder_pid_file = state / "writable-lock.holder.pid"
+        holder_pid_file.write_text(f"{holder_proc.pid}\n", encoding="utf-8")
+        holder_pid_file.chmod(0o600)
+        endpoint = state / "container.endpoint"
+        port = state / "container.port"
+        endpoint.write_text("127.0.0.1:2222\n", encoding="utf-8")
+        port.write_text("2222\n", encoding="utf-8")
+        log = tmp_path / "apptainer.log"
+        stub_bin = tmp_path / "apptainer-bin"
+        _write_executable(stub_bin / "apptainer", APPTAINER_STUB)
+        bindir = _no_awk_bin(tmp_path)
+        env = {
+            key: value
+            for key, value in os.environ.items()
+            if not key.startswith("COMPUTEMCP_")
+        }
+        env.update(
+            {
+                "PATH": str(stub_bin) + os.pathsep + str(bindir),
+                "FAKE_RUNTIME_LOG": str(log),
+                "FAKE_APPTAINER_INSTANCE_LIST": f"{name}  /tmp/x\n",
+            }
+        )
+        result = _run_extracted_stop(tmp_path, env, sandbox, state, name)
+        assert result.returncode != 0, result.stderr
+        entries = _runtime_log(log)
+        assert any(
+            entry["argv"][:2] == ["instance", "list"] for entry in entries
+        )
+        assert not any(
+            entry["argv"][:2] == ["instance", "stop"] for entry in entries
+        )
+        assert endpoint.read_text(encoding="utf-8") == "127.0.0.1:2222\n"
+        assert port.read_text(encoding="utf-8") == "2222\n"
+        assert holder_pid_file.is_file()
+        assert holder_pid_file.read_text(encoding="utf-8").strip() == str(
+            holder_proc.pid
+        )
+        assert holder_proc.poll() is None
+        assert marker.is_file()
+        assert dest_dir.is_dir() and sidecar.is_file()
+        cleanup = _run_cleanup_function(
+            sandbox, job_id, state, token_stopped=0, inherited_fd=6
+        )
+        assert cleanup.returncode == 0, cleanup.stderr
+        assert dest_dir.is_dir()
+        doc = json.loads(sidecar.read_text(encoding="utf-8"))
+        assert token in doc["owners"]
+        assert marker.is_file()
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            holder_proc.terminate()
+        try:
+            holder_proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            holder_proc.kill()
+            holder_proc.wait(timeout=5)
+
+
+def test_instance_exists_missing_awk_fails_closed(tmp_path):
+    name = "cmcp-exists-awk"
+    log = tmp_path / "apptainer.log"
+    stub_bin = tmp_path / "apptainer-bin"
+    _write_executable(stub_bin / "apptainer", APPTAINER_STUB)
+    bindir = _no_awk_bin(tmp_path)
+    parts = ["set -euo pipefail"]
+    classify = _optional_bash_function("classify_apptainer_instance")
+    if classify is not None:
+        parts.append(classify)
+    parts.extend(
+        [
+            _extract_bash_function("instance_exists"),
+            "NAME=%s" % shlex.quote(name),
+            "instance_exists",
+        ]
+    )
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith("COMPUTEMCP_")
+    }
+    env.update(
+        {
+            "PATH": str(stub_bin) + os.pathsep + str(bindir),
+            "FAKE_RUNTIME_LOG": str(log),
+            "FAKE_APPTAINER_INSTANCE_LIST": f"{name}  /tmp/x\n",
+        }
+    )
+    result = subprocess.run(
+        ["/bin/bash", "-c", "\n".join(parts)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("case", ["awk_failure", "list_failure"])
+def test_apptainer_start_refuses_unknown_instance_state(tmp_path, case):
+    log = tmp_path / "apptainer.log"
+    env = _apptainer_env(tmp_path, log)
+    sandbox = _make_legacy_sandbox(tmp_path / "runtime")
+    name = "cmcp-unknown-state"
+    env.update(
+        {
+            "COMPUTEMCP_SANDBOX_DIR": str(sandbox),
+            "COMPUTEMCP_CONTAINER_PORT": str(_free_port()),
+            "COMPUTEMCP_CONTAINER_NAME": name,
+            "COMPUTEMCP_SSH_WAIT_SECONDS": "1",
+        }
+    )
+    if case == "awk_failure":
+        _write_executable(
+            tmp_path / "apptainer-bin" / "awk", "#!/bin/sh\nexit 2\n"
+        )
+    else:
+        env["FAKE_APPTAINER_LIST_RC"] = "1"
+    result = subprocess.run(
+        ["bash", str(CONTAINER), "start"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode != 0
+    assert "already running" in result.stderr, result.stderr
+    assert not [
+        entry
+        for entry in _runtime_log(log)
+        if entry["argv"][:2] == ["instance", "start"]
+    ]
+
+
+def test_apptainer_stop_stale_holder_does_not_prove_absent_instance(tmp_path):
+    sandbox = _make_apptainer_headless_sandbox(tmp_path)
+    state = tmp_path / "state-stale"
+    state.mkdir(mode=0o700)
+    job_id = "job-stale"
+    dest = "/srv/stale/input"
+    prepared = _run_prepare_block(
+        sandbox, state, job_id, dest, owner_pid=os.getpid()
+    )
+    assert prepared.returncode == 0, prepared.stderr
+    stale_pid, _stale_start = _dead_pid_and_start_time()
+    holder_pid_file = state / "writable-lock.holder.pid"
+    holder_pid_file.write_text(f"{stale_pid}\n", encoding="utf-8")
+    holder_pid_file.chmod(0o600)
+    log = tmp_path / "apptainer.log"
+    env = _apptainer_env(tmp_path, log)
+    env.update(
+        {
+            "COMPUTEMCP_SANDBOX_DIR": str(sandbox),
+            "COMPUTEMCP_RUN_MODE": "headless",
+            "COMPUTEMCP_JOB_KIND": "private",
+            "COMPUTEMCP_JOB_ID": job_id,
+            "COMPUTEMCP_STATE_DIR": str(state),
+            "COMPUTEMCP_CONTAINER_NAME": "cmcp-stale-holder",
+        }
+    )
+    stop = subprocess.run(
+        ["bash", str(CONTAINER), "stop"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert stop.returncode == 0, stop.stderr
+    dest_dir = sandbox / dest.lstrip("/")
+    sidecar = Path(str(sandbox) + ".data-mount-dirs.json")
+    marker = _marker_path(state, job_id)
+    assert dest_dir.is_dir()
+    assert sidecar.is_file()
+    doc = json.loads(sidecar.read_text(encoding="utf-8"))
+    assert _owner_token(job_id, state) in doc["owners"]
+    assert marker.is_file()
+
+
+def test_cleanup_lock_fd_rejects_symlinked_expected_path(tmp_path):
+    fdblock = _extract_python_block(CONTAINER, "PYCLEANLOCKFD")
+    lock_a = tmp_path / "a.lock"
+    lock_a.write_text("", encoding="utf-8")
+    lock_a.chmod(0o600)
+    link = tmp_path / "link.lock"
+    link.symlink_to(lock_a)
+    st = lock_a.stat()
+    identity = "%d:%d" % (st.st_dev, st.st_ino)
+
+    def run_fd(expected_id: str) -> subprocess.CompletedProcess:
+        script = (
+            "exec 9>>%s\n"
+            "%s - %s %s 9 <<'PYCLEANLOCKFD'\n%s\nPYCLEANLOCKFD\n"
+            % (
+                shlex.quote(str(lock_a)),
+                shlex.quote(sys.executable),
+                shlex.quote(str(link)),
+                shlex.quote(expected_id),
+                fdblock,
+            )
+        )
+        return subprocess.run(
+            ["/bin/bash", "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+
+    assert run_fd("absent").returncode != 0
+    assert run_fd(identity).returncode != 0
