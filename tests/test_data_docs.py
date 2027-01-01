@@ -393,6 +393,22 @@ def test_data_mcp_registration_matches_closed_models_and_server() -> None:
         assert "\"data_handles\"" in server_source, tool
 
 
+def test_skill_examples_match_registered_request_models() -> None:
+    """Validate literal tool calls in the skill without executing them."""
+    _, models, _ = _server_registration()
+    blocks = _fenced_blocks(SKILL.read_text(encoding="utf-8"), "python")
+    assert blocks
+    for _, body in blocks:
+        for statement in ast.parse(body).body:
+            assert isinstance(statement, ast.Expr)
+            call = statement.value
+            assert isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+            assert not call.args
+            model = getattr(mcp_schemas, models[call.func.id])
+            payload = {kw.arg: ast.literal_eval(kw.value) for kw in call.keywords}
+            model.model_validate(payload)
+
+
 def _skill_tool_table() -> str:
     skill = SKILL.read_text(encoding="utf-8")
     start = skill.index("## 5. Tool reference")
@@ -430,6 +446,8 @@ def test_skill_tool_table_matches_server_registration_and_parameters() -> None:
         f"missing={sorted(tool_names - set(rows))} "
         f"extra={sorted(set(rows) - tool_names)}"
     )
+    for tool, params in rows.items():
+        assert params == function_args[tool], tool
     for tool in DATA_MCP_TOOLS:
         model_fields = _model_fields(request_models[tool])
         assert rows[tool] == model_fields, (
@@ -598,6 +616,9 @@ def test_docs_and_skill_include_required_data_safety_warnings() -> None:
             "mutable live directories",
             "ro` prevents writes through that mount rather than preventing external writers",
             "neither deletes the underlying directory",
+            "duplicate handles are **rejected**",
+            "never add a data mount to a running job",
+            "running shared processes may keep mount access until the shared container stops",
             "data_handles",
             "data_source_create_v1",
             "data_create_source",
@@ -838,3 +859,333 @@ def test_docs_do_not_claim_raw_native_slurm_submission_for_shim() -> None:
                     "unsupported",
                 )
             ), f"{path.relative_to(REPO)} claims shim submission support: {line}"
+
+
+def test_skill_inlines_closed_schema_literals_bounds_and_safe_handle_rules() -> None:
+    """SKILL.md states the enums/bounds its examples need instead of deferring."""
+    import types
+    import typing
+
+    from compute_mcp.config import SESSION_CWD_MAX_BYTES
+    from compute_mcp.placement import (
+        MAX_PLACEMENT_HOSTLIST_GROUPS,
+        MAX_PLACEMENT_HOSTLIST_NODES,
+        PLACEMENT_OVERRIDE_KEYS,
+    )
+
+    def literal_values(model: type[Any], field: str) -> list[str]:
+        node: object = model.model_fields[field].annotation
+        while True:
+            origin = typing.get_origin(node)
+            if origin in (typing.Union, types.UnionType):
+                node = next(
+                    arg for arg in typing.get_args(node) if arg is not type(None)
+                )
+                continue
+            if origin is typing.Annotated:
+                node = typing.get_args(node)[0]
+                continue
+            break
+        assert typing.get_origin(node) is typing.Literal, (model, field)
+        return [str(value) for value in typing.get_args(node)]
+
+    def bounds(model: type[Any], field: str) -> tuple[int, int]:
+        schema = model.model_json_schema()["properties"][field]
+
+        def walk(node: object) -> tuple[int | None, int | None]:
+            if not isinstance(node, dict):
+                return None, None
+            low = node.get("minimum", node.get("ge"))
+            high = node.get("maximum", node.get("le"))
+            if isinstance(low, (int, float)) and isinstance(high, (int, float)):
+                return int(low), int(high)
+            for child in node.values():
+                if isinstance(child, dict):
+                    found = walk(child)
+                    if found != (None, None):
+                        return found
+                elif isinstance(child, list):
+                    for item in child:
+                        found = walk(item)
+                        if found != (None, None):
+                            return found
+            return None, None
+
+        minimum, maximum = walk(schema)
+        assert minimum is not None and maximum is not None, (model, field, schema)
+        return minimum, maximum
+
+    text = SKILL.read_text(encoding="utf-8")
+    lower = re.sub(r"\s+", " ", text.lower())
+
+    for literal in literal_values(mcp_schemas.DataRequestsListRequest, "status"):
+        assert literal in lower, f"skill omits data request status {literal!r}"
+    for model in (mcp_schemas.TestOverrides, mcp_schemas.DraftOverrides):
+        for literal in literal_values(model, "mode"):
+            assert literal in lower, f"skill omits override mode {literal!r}"
+    for literal in literal_values(mcp_schemas.FileWriteRequest, "encoding"):
+        assert literal in lower, f"skill omits file_write encoding {literal!r}"
+    for literal in literal_values(mcp_schemas.PrivateJobStartRequest, "run_mode"):
+        assert literal in lower, f"skill omits run_mode {literal!r}"
+
+    for model, field in (
+        (mcp_schemas.DataRequestsListRequest, "limit"),
+        (mcp_schemas.DataListRequest, "limit"),
+    ):
+        minimum, maximum = bounds(model, field)
+        assert f"{minimum}..{maximum}" in lower, (model, field)
+    artifact_min, artifact_max = bounds(mcp_schemas.JobArtifactsRequest, "limit")
+    assert f"{artifact_min}..{artifact_max}" in lower
+    for model, field in (
+        (mcp_schemas.JobWaitRequest, "timeout"),
+        (mcp_schemas.SessionReadRequest, "wait"),
+    ):
+        _minimum, maximum = bounds(model, field)
+        assert str(maximum) in lower, (model, field)
+    assert str(SESSION_CWD_MAX_BYTES) in lower
+
+    assert "clean_home" in mcp_schemas.PrivateJobStartRequest.model_fields
+    assert "clean_home" in lower and "relative subdirectory" in lower
+    assert re.search(
+        r"duplicate handles.*?rejected.*?not deduplicated", lower
+    ), "skill must state that duplicate data handles are rejected"
+    assert "inside the same `overrides` object" in lower
+    for key in PLACEMENT_OVERRIDE_KEYS:
+        assert key in lower, f"skill omits placement key {key!r}"
+        assert key in mcp_schemas.PreservedOverrides.model_fields, key
+    assert "check the tool schema for types" not in lower
+
+    # Context-anchored checks: a literal that appears in more than one place
+    # must still be present in its own §5 row or controlling sentence, so a
+    # partial deletion cannot hide behind another occurrence.
+    tool_table = _skill_tool_table()
+
+    def tool_row(tool: str) -> str:
+        for line in tool_table.splitlines():
+            if line.strip().startswith(f"| `{tool}("):
+                return re.sub(r"\s+", " ", line).lower()
+        raise AssertionError(f"§5 tool table omits row for {tool}")
+
+    upload_tree_row = tool_row("computeMCP_file_upload_tree")
+    assert 'include=["*.py"]' in upload_tree_row, upload_tree_row
+    assert 'exclude=["build/*"]' in upload_tree_row, upload_tree_row
+    assert "list" in upload_tree_row and "fnmatch glob" in upload_tree_row
+    assert "`overwrite` default true" in upload_tree_row
+    assert "`skip_existing` default false" in upload_tree_row
+    assert "`max_files` default 0" in upload_tree_row
+    # The §2 bullet carries the same array example and list-type rule.
+    section_two = text[text.index("## 2.") : text.index("## 3.")]
+    assert 'include=["*.py"], exclude=["build/*"]' in section_two
+    assert "lists** of fnmatch glob strings" in re.sub(r"\s+", " ", section_two)
+
+    data_requests_row = tool_row("computeMCP_data_requests")
+    for literal in literal_values(mcp_schemas.DataRequestsListRequest, "status"):
+        assert literal in data_requests_row, (literal, data_requests_row)
+    data_list_row = tool_row("computeMCP_data_list")
+    for model, tool, row_text in (
+        (mcp_schemas.DataRequestsListRequest, "computeMCP_data_requests", data_requests_row),
+        (mcp_schemas.DataListRequest, "computeMCP_data_list", data_list_row),
+    ):
+        minimum, maximum = bounds(model, "limit")
+        assert f"{minimum}..{maximum}" in row_text, (tool, minimum, maximum)
+        assert "default 50" in row_text, tool
+
+    override_modes = re.search(r"`mode` in \{([^}]*)\}", lower)
+    assert override_modes is not None, "skill omits anchored override mode set"
+    anchored_modes = {
+        value.strip() for value in override_modes.group(1).split(",")
+    }
+    for model in (mcp_schemas.TestOverrides, mcp_schemas.DraftOverrides):
+        for literal in literal_values(model, "mode"):
+            assert literal in anchored_modes, (model, literal, anchored_modes)
+
+    preview_row = tool_row("computeMCP_job_preview")
+    assert "`run_mode` is `interactive` or `headless`" in preview_row, preview_row
+    for literal in literal_values(mcp_schemas.PrivateJobStartRequest, "run_mode"):
+        assert literal in preview_row
+
+    job_artifacts_row = tool_row("computeMCP_job_artifacts")
+    assert "`limit` 1..100 (default 50)" in job_artifacts_row, job_artifacts_row
+    artifacts_section = text[
+        text.index("### Headless output") : text.index("## 4.")
+    ]
+    assert "limit\n  is 1..100 (default 50)" in artifacts_section or (
+        "1..100 (default 50)" in artifacts_section
+    )
+
+    for model, field, tool in (
+        (mcp_schemas.SessionReadRequest, "wait", "computeMCP_session_read"),
+        (mcp_schemas.JobWaitRequest, "timeout", "computeMCP_job_wait"),
+    ):
+        minimum, maximum = bounds(model, field)
+        row_text = tool_row(tool)
+        assert f"{minimum}..{maximum}" in row_text, (tool, minimum, maximum)
+    assert "default 0" in tool_row("computeMCP_session_read")
+    assert "default 30" in tool_row("computeMCP_job_wait")
+    assert "1..1000" in tool_row("computeMCP_session_create")
+    assert "1–1000" in tool_row("computeMCP_session_resize")
+    assert "default 160×50" in tool_row("computeMCP_session_create")
+    assert "`encoding` is `utf-8` (default)" in tool_row("computeMCP_file_write")
+
+    placement_section = lower[
+        lower.index("placement keys") : lower.index("use a granted **locked preset**")
+    ]
+    assert f"<={MAX_PLACEMENT_HOSTLIST_GROUPS} hostlist groups" in placement_section
+    assert f"{MAX_PLACEMENT_HOSTLIST_NODES} expanded nodes" in placement_section
+    assert "`exclude` cannot combine with `nodelist`" in placement_section
+
+    assert "`parents` default false" in tool_row("computeMCP_file_upload")
+    upload_tree_row = tool_row("computeMCP_file_upload_tree")
+    assert "`exclude` wins when both match" in upload_tree_row
+    assert "`uploaded`, `skipped` and `failed`" in upload_tree_row
+    assert "missing local parent directories are created automatically" in tool_row(
+        "computeMCP_file_download"
+    )
+    section_three = lower[
+        lower.index("## 3.") : lower.index("## 4.")
+    ]
+    assert "omitted `nodes` defaults to 1 node" in section_three
+    assert "`bash_env`/shell-init" in section_three
+    assert "bare draft id string (which resolves to the current latest revision)" in lower
+
+    logs_row = tool_row("computeMCP_job_logs")
+    assert "`stdout_truncated`/`stderr_truncated`" in logs_row
+    assert "`stdout_present`/`stderr_present`" in logs_row
+    assert "`stdout_offset`/`stderr_offset`" in logs_row
+    assert "`stdout_next_offset`/`stderr_next_offset`" in logs_row
+    assert "`stdout_size`/`stderr_size`" in logs_row
+    assert "`stdout_eof`/`stderr_eof`" in logs_row
+    assert "`stdout_complete`/`stderr_complete`" in logs_row
+    assert "defaults to 32768 bytes" in logs_row
+    assert "up to 1024 raw bytes" in logs_row
+    assert "`version`, `job_id`, `slurm_job_id`, `exit_code`, `state`" in logs_row
+    assert (
+        "paged log and artifact results are null when malformed or id-mismatched, "
+        "while the legacy tail copies result fields without the id check" in logs_row
+    )
+    assert "`scheduler_<state>`" in tool_row("computeMCP_job_status")
+    section_one = lower[lower.index("## 1.") : lower.index("## 2.")]
+    assert "`usage.target.remaining`" in section_one
+    assert "`target_suspended`" in section_one
+    assert "full rows omit compact `remaining_jobs` and `connected`" in section_one
+    section_two = lower[lower.index("## 2.") : lower.index("## 3.")]
+    assert "u+fffd" in section_two
+    assert "a codepoint larger than `max_bytes` returns whole on the next read" in section_two
+    assert "tcsh/csh use `$status`" in section_two
+    section_three = lower[lower.index("## 3.") : lower.index("## 4.")]
+    assert "a saved capabilities or status snapshot is not authorization" in section_three
+    assert (
+        "shared jobless access with selected data needs a prior selection/attach"
+        in section_three
+    )
+    assert (
+        "using, attaching to, previewing or reusing an existing shared job requires "
+        "only `shared-use` and the environment grant" in section_three
+    )
+    assert "without `shared-create`, do not attempt creation" in section_three
+    assert (
+        "reload rotating provisioning, hooks, renderer or deployment identity"
+        in section_three
+    )
+    assert "shared jobs consume no private client slot" in section_three
+    refusals = section_three[
+        section_three.index("refusals:") : section_three.index("hidden/absent names")
+    ]
+    assert "over-cap queue bounds return 422 `plan_invalid` without clamping" in refusals
+    for code in ("pool_quota_exceeded", "partition_quota_exceeded", "client_quota_exceeded"):
+        assert code in refusals, code
+    assert "stub preview/start returns 403 `operation_denied` even with an environment" in refusals
+    assert "stub test/validation with an environment returns 422 `plan_invalid`" in refusals
+    section_six = lower[lower.index("## 6.") :]
+    for component in (".ssh", ".netrc", "known_hosts", "id_rsa", "tokens.toml", ".terok", ".computemcp"):
+        assert f"`{component}`" in section_six, component
+    assert "single-use" in section_six
+    assert "never an mcp argument" in section_six
+    assert "one host fingerprint out of band" in section_six
+    assert "400 `invalid_request` with message `invalid cursor`" in lower
+
+    assert "`status` requires the physical target name, not a preset alias" in section_one
+    assert "invent job ids such as `job-...` literals" in section_one
+    assert "require it to report exit status 0 before closing the session" in section_two
+    assert (
+        "walltime resolves in order: request `walltime`, then local environment "
+        "`walltime`, then queue `default-time`" in section_three
+    )
+    assert "pool caps sum usage across all queues in the pool" in section_three
+    assert "client `resource_limits` sum the client's jobs across that pool" in section_three
+    assert (
+        "start/reuse of a mismatched or rotated shared profile returns "
+        "`shared_profile_conflict`" in section_three
+    )
+    assert "only an operator may replace or stop an active shared job" in section_three
+    assert (
+        "revocation does not recalculate a running shared job's frozen `ro`/`rw` mode"
+        in section_three
+    )
+    assert (
+        "job metadata `data_mounts[]` carries effective `access` (`ro`/`rw`) and a "
+        "`grant_id` per entry" in section_three
+    )
+    assert "describe the shared preview and start calls instead of emitting them" in section_three
+    section_five = lower[lower.index("## 5.") : lower.index("## 6.")]
+    assert (
+        "use the cross-client admin tools only when the user explicitly asks "
+        "about that other client" in section_five
+    )
+    assert "no computemcp call is possible while the bridge is unconfigured" in section_six
+
+    # Part A readability / Part B new facts, context-anchored.
+    assert "`stream=\"both\"` applies the same offset to both streams" in logs_row
+    assert (
+        "`gpu-proportional` is the gpu-share mode and `cpu-proportional` is the "
+        "cpu-share mode" in section_three
+    )
+    assert "default_environment_not_granted" in section_three
+    assert "with message `default environment is not permitted`" in section_three
+    assert "stub: true" in section_three and "discovery_only: true" in section_three
+    assert "reasons" in section_three and "stub_not_runnable" in section_three
+    section_four = lower[lower.index("## 4.") : lower.index("## 5.")]
+    job_test_section = section_four[
+        section_four.index("`job_test` is scheduler test_only") :
+    ]
+    assert (
+        "with a closed or never-opened route the deployed-capability check fails "
+        "and returns status `unsupported` with `unsupported_capability`"
+        in job_test_section
+    )
+    assert (
+        "if transport fails at dispatch time, the result status is `inconclusive`: "
+        "a raised transport exception yields a `transport_unavailable` diagnostic, "
+        "while a transport `route_not_connected` result is not in the known "
+        "diagnostic-code set and may leave the diagnostics list empty"
+        in job_test_section
+    )
+    assert (
+        "returns 403 `operation_denied` with message `default environment is not "
+        "permitted`" in section_three
+    )
+    assert "the refusal envelope carries only `code`, `message` and optional `retry_after`" in section_three
+    assert "`default_environment_not_granted` separately" in section_three
+    assert "no fallback to another environment or queue" in section_three
+    preset_section = section_three[
+        section_three.index("use a granted **locked preset**") : section_three.index(
+            "check preview charges"
+        )
+    ]
+    assert "slurm_capabilities.presets.<alias>.locks" in preset_section
+    assert "lock_paths" in preset_section
+    assert "never the pinned or supplied value" in preset_section
+    assert "direct jobs and all aliases compete for the same physical target" in preset_section
+    assert "preset_quota_exceeded" in preset_section
+    step5 = section_three[
+        section_three.index("5. for shared jobs") : section_three.index(
+            "never add a data mount"
+        )
+    ]
+    assert "for shared previews, `data_mounts[]` reports each mount's effective mode" in step5
+    assert "`rw` only if every audience participant has `rw`, otherwise `ro`" in step5
+    assert (
+        "a non-admin caller sees only its own `grant_id` per entry and never "
+        "another client's grant identity" in step5
+    )
+    assert "an admin projection bypasses that substitution" in step5

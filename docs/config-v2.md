@@ -1,32 +1,39 @@
 # Config v2: queue-local environments
 
-Config v2 adds queue-local environments and locked target presets to the
-policy-controlled native Slurm extension. An operator defines a target once,
-its physical queues, and the environments each queue may run. A client selects
-a queue and a queue-local environment; that choice fixes the container recipe
-and default requested resources. Changing only a job size uses a typed
-override, not a new environment. Locked target presets let an operator publish
-named aliases with fixed request values, inheritance and independent client
-grants.
+A gateway configuration answers three questions:
 
-Config v2 is the clean-start schema for every gateway configuration:
-`config-version = 2` in the entry configuration file is required for routes,
-targets, clients, queues, queue-local environments, presets, queue limits,
-resource pools, inspection and accounting. There is no v1 or versionless
-schema; the legacy v1 policy schema is removed and there is no migration tool
-or conversion command: write a config v2 file fresh. The complete synthetic
-example is [examples/config-v2.example.toml](../examples/config-v2.example.toml);
-see [slurm-managed-queues.md](slurm-managed-queues.md) for the managed Slurm
-behavior and [configuration.md](configuration.md) for the key reference.
+1. **Where can jobs run?** A target defines how to reach a system. Each
+   runnable queue on that target maps to a Slurm partition and sets limits.
+2. **What runs there?** Each queue lists its own environments. An environment
+   selects a container recipe and default resources. To request a different
+   job size, use a typed override within the limits, not a new environment.
+3. **Who can use it?** Client grants specify which targets, queues and
+   environments a client can use. A locked preset gives a client a named
+   shortcut with settings the client cannot change.
 
-All examples are synthetic. The hermetic offline test suite contacts no live
-cluster or scheduler: **site-dependent checks are fake-tested only** in that
-suite. The GitHub-hosted live-stack workflow (see
-[live-stack-testing.md](live-stack-testing.md)) additionally exercises a real
-single-host localhost stack with Slurm, MariaDB/`slurmdbd`, Munge, Docker or
-Apptainer, config v2 and MCP workflows, but does not replace the site-specific
-checklist. The operator must complete the site checklist below before enabling
-v2 queues or grants.
+## Where to start
+
+- **New installation:** follow the [authoring checklist](#8-clean-start-and-authoring-config-v2)
+  alongside the [example configuration](../examples/config-v2.example.toml).
+- **Changing an existing setup:** check [which file owns each setting](#1-version-dispatch-includes-and-ownership),
+  [environment defaults](#23-environment-selection-and-default) and
+  [queue limits](#26-queue-limits-and-node-ceilings).
+- **Granting access:** see [client permissions](#3-client-access-trees-limits-and-shared-use)
+  and [locked presets](#32-locked-target-preset-definitions-and-inheritance).
+- **Running a job:** use the [managed Slurm guide](slurm-managed-queues.md#53-preview-and-managed-submission).
+  For individual keys, see the [configuration reference](configuration.md).
+
+Config v2 is the clean-start schema for every gateway. Put `config-version = 2`
+in the entry file only. There is no versionless or v1 configuration path.
+The legacy v1 policy schema is removed and there is no migration tool.
+Write a fresh configuration rather than changing the version number in an
+old file.
+
+**Before enabling queues or grants**, replace the synthetic example values
+and complete the [site checklist](#13-site-checklist-and-limitations).
+In the offline suite, **site-dependent checks are fake-tested only**.
+[Live-stack tests](live-stack-testing.md) run on a single host and cannot
+verify your site's policies.
 
 ## 1. Version dispatch, includes and ownership
 
@@ -2414,22 +2421,10 @@ ambient operator environment or TOML keys. Full contracts are in
 
 ## 8. Clean start and authoring config v2
 
-There is no migration command or tool; the legacy v1 policy schema is removed.
-Author a config v2 file fresh, starting from
-[examples/config-v2.example.toml](../examples/config-v2.example.toml) or the
-setup wizard with `computeMCP-gateway --bootstrap`. Config
-writers use unique temporary files with atomic publication, validation rollback
-and ownership-preserving cleanup where they write files; draft-export creates
-artifacts with no-replace `O_EXCL` semantics and refuses existing/symlink
-destinations. Setup and client-appending config writers render
-literal dotted identifiers as quoted TOML key components (for example
-`[clients."ci.bot"]`, `[targets."site.a".queues."gpu.a"]`,
-`[resource_pools."pool.a"]` and `[presets."pre.a"]`) so generated files parse
-and load as literal names; bare identifiers stay unquoted.
-
-There is no versionless or v1 configuration path: `config-version = 2` is
-required in the entry file, included fragments stay version-free, and removed
-v1 keys fail closed at load.
+Start with [the example TOML](../examples/config-v2.example.toml) or run
+`computeMCP-gateway --bootstrap` for guided setup. The checklist below is for
+managed Slurm. For a direct host without a container, see
+[native host access](#52-native-host-access-for-non-slurm-targets).
 
 Authoring checklist:
 
@@ -2446,44 +2441,7 @@ Authoring checklist:
    `[container]` only with an explicit bundle `deploy-dir` for helper
    deployment. A bundle-less stub still loads route metadata but cannot run
    live helper inspection.
-   Canonical Slurm `storage-root` and `home_base` must be absolute safe paths;
-   direct/non-Slurm targets also accept `$HOME`/`~` prefixes for subdirectories
-   expanded on the target host, while a bare storage root `/`, `$HOME` or `~`
-   is rejected at config load and by setup (use a subdirectory below `$HOME`
-   or a dedicated absolute directory; the loader normalizes one trailing slash
-   away, while the setup wizard rejects any trailing slash); unset `home_base`
-   derives the disjoint sibling
-   `<storage-root>-homes/<target>/queues/<queue>/environments/<environment>`
-   (`<storage-root>-homes/<deployment_id>` in direct shell fallback; the policy
-   fallback also rejects root `/` without an explicit `home_base`), resolved
-   homes/`host_home` reject bidirectional overlap with
-   storage/environment/image/writable/state/deploy paths, and setup/add-target
-   default `home_base` to `/scratch/USER/computemcp-homes`. Canonical layout
-   separation applies to all v2 container/bundle targets including
-   non-Slurm/direct and dotted environments. Runtime provision/container
-   helpers validate explicit `COMPUTEMCP_STATE_DIR`/effective state against
-   homes, `home_base`, `host_home`, deploy, environment, image and writable
-   paths and reject a state directory containing the storage root.
-   `bundle.deploy-dir` accepts an absolute
-   path or exact `$HOME`, `$HOME/...`, `~` or `~/...` prefix under the same
-   canonical policy, rejecting relative paths, `.`/`..`/`//`, root `/` and
-   state-path overlap; custom deploy-dir is validated at config load/bundle
-   layout and is a protected path for homes (the direct provision shell helper
-   checks the default `<storage-root>/bundle` path only).
-   `container.memory` is
-   `0`/`"0"` or an exact whole-MiB quantity. `node.memory` must be a non-empty
-   Slurm memory string; a bare TOML integer is rejected. Manual Slurm option
-   values reject floats, tables, dates, `null` and arrays containing bool or
-   float at load and render. Setup renders positive pool/partition/queue/test
-   memory as canonical quoted `"<MiB>M"` strings, positive client
-   `resource_limits` memory as integer MiB, and zero pool-partition/client
-   memory as the quoted string `"0"`,
-   and rolls back overwritten files on a failed bootstrap, including `--force`
-   and malformed token files. Client-append writers restore the original config
-   on any post-write validation failure, including a missing or malformed
-   explicit token file; `append_token_hash` and `append_include` rewrite TOML
-   in place with comment/quoting preservation, validate the reparsed table and
-   reject malformed files without mutation.
+   Check the [path and memory rules](#paths-and-memory-values) below.
 4. Define `T.queues.<alias>` with partition, account/QoS or explicit site
    defaults, nested `.limits` (`nodes`, `time`, optional per-node caps),
    `.node`, and optional `.allocation`, `.stages`, `.provision-env`, `.test`
@@ -2500,6 +2458,58 @@ Authoring checklist:
 8. Validate with the real loader and preview plans, then complete the
    [site checklist](#13-site-checklist-and-limitations). Keep the previous
    config active until cutover and roll back per [section 12](#12-rollback).
+
+### Paths and memory values
+
+Keep homes separate from storage, environments, images, writable layers,
+state and deployment files. Neither directory may contain the other. This
+also applies to `host_home`, direct targets and dotted environments.
+
+- **Storage:** On canonical Slurm targets, use absolute paths for
+  `storage-root` and `home_base`. Direct targets also accept subdirectories
+  under `$HOME` or `~` on the remote host. Never set the storage root to
+  `/`, `$HOME` or `~` itself. Omit the trailing slash: the loader removes one,
+  but the wizard rejects it.
+- **Homes:** Setup and add-target default `home_base` to
+  `/scratch/USER/computemcp-homes`. If you omit it in a hand-written config,
+  the policy derives
+  `<storage-root>-homes/<target>/queues/<queue>/environments/<environment>`.
+  The direct shell fallback uses `<storage-root>-homes/<deployment_id>`.
+- **Deployment:** `bundle.deploy-dir` accepts an absolute path, `$HOME`, `~`
+  or a subdirectory under either. Relative paths, `.`, `..`, `//`, root `/`
+  and overlap with state are invalid. Config and bundle validation protect
+  custom deployment paths from overlap with homes. The direct provision
+  shell helper checks only the default `<storage-root>/bundle`.
+- **State:** The runtime helpers check the effective state directory
+  (including explicit `COMPUTEMCP_STATE_DIR`) against homes, `home_base`,
+  `host_home`, deployment, environment, image and writable paths. The state
+  directory cannot contain the storage root.
+
+| Memory setting | Format |
+| --- | --- |
+| `container.memory` | `0`, `"0"` or an exact whole-MiB quantity |
+| `node.memory` | Non-empty Slurm memory string, not a bare TOML integer |
+| Positive pool, partition, queue or test memory written by setup | Quoted `"<MiB>M"` |
+| Positive client `resource_limits` memory written by setup | Integer MiB |
+| Zero pool-partition or client memory written by setup | Quoted `"0"` |
+
+Manual Slurm options reject floats, tables, dates, `null` and arrays containing
+booleans or floats at load and render time.
+
+### How the tools write files
+
+- Config writers use unique temporary files, publish changes atomically and
+  preserve ownership during cleanup. If bootstrap fails, setup restores
+  overwritten files, even with `--force` or a malformed token file.
+- Adding a client restores the original config if validation fails, including
+  when an explicit token file is missing or malformed. `append_token_hash` and
+  `append_include` preserve TOML comments and quoting, validate the reparsed
+  table and leave malformed files untouched.
+- Setup and client writers quote dotted identifiers so TOML treats them as
+  literal names: `[clients."ci.bot"]`, `[targets."site.a".queues."gpu.a"]`,
+  `[resource_pools."pool.a"]` and `[presets."pre.a"]`. Bare names stay unquoted.
+- `draft-export` uses no-replace semantics (`O_EXCL`). It refuses existing
+  files and symlink destinations.
 
 ## 9. Legacy compatibility and deprecation
 
