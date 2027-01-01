@@ -172,7 +172,7 @@ flock -n 8 || { echo 'Another job is already using this state directory.' >&2; e
 # the per-job state directory); run before the compute provision hook.
 rm -f "$STATE/ready" "$STATE/container.port" "$STATE/container.endpoint"
 for _STALE_FILE in "$STATE"/ready.* "$STATE"/container.port.tmp.* \
-    "$STATE"/container.endpoint.tmp.*; do
+    "$STATE"/container.endpoint.tmp.* "$STATE"/.terminal.json.tmp-*; do
     [ -e "$_STALE_FILE" ] || continue
     rm -f -- "$_STALE_FILE"
 done
@@ -238,19 +238,25 @@ except OSError:
     pass
 fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
 try:
-    os.fchmod(fd, 0o600)
-    os.write(fd, data)
-    os.fsync(fd)
-except BaseException:
-    os.close(fd)
+    try:
+        os.fchmod(fd, 0o600)
+        written = 0
+        while written < len(data):
+            n = os.write(fd, data[written:])
+            if n <= 0:
+                raise OSError("short write")
+            written += n
+        if written != len(data):
+            raise OSError("short write")
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, target)
+finally:
     try:
         os.unlink(tmp)
     except OSError:
         pass
-    raise
-else:
-    os.close(fd)
-os.replace(tmp, target)
 try:
     dfd = os.open(state, os.O_RDONLY)
     try:

@@ -8843,6 +8843,10 @@ import time
 host = os.uname().nodename
 JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 PATH_RE = re.compile(r"^/[A-Za-z0-9._/@+=-]*\Z")
+# Gateway-mirrored terminal records can be much larger than the shell marker:
+# scheduler evidence is bounded at 2048 characters, records may carry
+# scheduler id lists, and the mirror is pretty-printed JSON.
+TERMINAL_EVIDENCE_MAX_BYTES = 65536
 BUSY = "Prepared sandbox %s is busy: readers are active or a writer marker is present."
 
 
@@ -8946,13 +8950,19 @@ def terminal_evidence_valid(path, name):
         return False
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > 4096:
+        if (
+            not stat.S_ISREG(st.st_mode)
+            or st.st_size <= 0
+            or st.st_size > TERMINAL_EVIDENCE_MAX_BYTES
+        ):
             return False
-        raw = os.read(fd, 4097)
+        raw = os.read(fd, TERMINAL_EVIDENCE_MAX_BYTES + 1)
     except OSError:
         return False
     finally:
         os.close(fd)
+    if not raw or len(raw) > TERMINAL_EVIDENCE_MAX_BYTES:
+        return False
     try:
         doc = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
@@ -9209,19 +9219,25 @@ fd = os.open(
     0o600,
 )
 try:
-    os.fchmod(fd, 0o600)
-    os.write(fd, data)
-    os.fsync(fd)
-except BaseException:
-    os.close(fd)
+    try:
+        os.fchmod(fd, 0o600)
+        written = 0
+        while written < len(data):
+            n = os.write(fd, data[written:])
+            if n <= 0:
+                raise OSError("short write")
+            written += n
+        if written != len(data):
+            raise OSError("short write")
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, target)
+finally:
     try:
         os.unlink(tmp)
     except OSError:
         pass
-    raise
-else:
-    os.close(fd)
-os.replace(tmp, target)
 try:
     dfd = os.open(state_dir, os.O_RDONLY)
     try:

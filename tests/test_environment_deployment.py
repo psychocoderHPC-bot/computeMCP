@@ -3625,6 +3625,77 @@ def test_prepared_sandbox_reader_headless_argv_and_marker_requirement(tmp_path):
     assert _tree_fingerprint(writable) == before
 
 
+def test_prepared_sandbox_headless_direct_reader_refused(tmp_path):
+    _path, config, target = _load(tmp_path)
+    plan = _plan(config, queue="q1")
+    tools = _make_tools(tmp_path)
+    writer_env, _settings, _ = _env_for(
+        target, plan, tmp_path, tools, job_id="headless-direct-writer"
+    )
+    writer_prep = _prepare(writer_env, tmp_path, "headless-direct-writer")
+    assert writer_prep.returncode == 0, writer_prep.stderr
+    reader_env, settings, reader_state = _env_for(
+        target,
+        plan,
+        tmp_path,
+        tools,
+        job_id="headless-direct-reader",
+        extra={"COMPUTEMCP_PREPARED_SANDBOX": "1"},
+    )
+    reader_prep = _prepare(reader_env, tmp_path, "headless-direct-reader")
+    assert reader_prep.returncode == 0, reader_prep.stderr
+    settings_file = _settings_path_from(reader_prep)
+    (reader_state / "run.argv").write_bytes(b"/bin/true\x00")
+    (reader_state / "run.env").write_bytes(b"")
+    (reader_state / "run.cwd").write_text(
+        f"/home/{settings['COMPUTEMCP_SSH_USER']}\n", encoding="utf-8"
+    )
+    target_state = (
+        Path(settings["COMPUTEMCP_STORAGE_ROOT"])
+        / settings["COMPUTEMCP_SYSTEM"]
+        / "state"
+    )
+    apptainer_log = Path(tools["log"])
+    before_log = (
+        apptainer_log.read_text(encoding="utf-8")
+        if apptainer_log.exists()
+        else ""
+    )
+    run_env = dict(reader_env)
+    run_env["COMPUTEMCP_APPTAINER_PROBE"] = "true"
+    run_env["COMPUTEMCP_APPTAINER_ROOT_MAPPED_PROBE"] = "true"
+    refused = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f"source {shlex.quote(str(settings_file))}; "
+            "export COMPUTEMCP_RUN_MODE=headless; "
+            "export COMPUTEMCP_SANDBOX_MARKER_HELD=1; "
+            "export COMPUTEMCP_JOB_ID=default; "
+            f"export COMPUTEMCP_STATE_DIR={shlex.quote(str(target_state))}; "
+            f"exec bash {shlex.quote(str(CONTAINER))} run",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=run_env,
+        cwd=tmp_path,
+    )
+    assert refused.returncode == 2, (refused.returncode, refused.stderr)
+    assert "direct runs are not supported." in refused.stderr, refused.stderr
+    after_log = (
+        apptainer_log.read_text(encoding="utf-8")
+        if apptainer_log.exists()
+        else ""
+    )
+    new_log_lines = after_log[len(before_log):].splitlines()
+    # Only the runtime prerequisite version check may run; no container exec,
+    # instance or build invocation may happen for a refused direct reader.
+    assert all(
+        line == "apptainer --version" for line in new_log_lines
+    ), new_log_lines
+
+
 def _run_overlay_probe(
     probe: str, mountinfo: Path, probe_root: Path | None = None
 ):
@@ -3910,12 +3981,62 @@ def test_prepared_sandbox_marker_protocol_both_directions_and_pruning(tmp_path):
     contentless_terminal = _sandbox_marker(live_env, tmp_path, "writer-acquire")
     assert contentless_terminal.returncode == 75, contentless_terminal.stderr
     assert stale.exists()
+    (job_state / "terminal.json").write_text("not-json\n", encoding="utf-8")
+    malformed_terminal = _sandbox_marker(live_env, tmp_path, "writer-acquire")
+    assert malformed_terminal.returncode == 75, malformed_terminal.stderr
+    assert stale.exists()
     (job_state / "terminal.json").write_text(
         '{"job_id":"terminal-job","terminal":true,"state":"terminal"}\n',
         encoding="utf-8",
     )
     pruned = _sandbox_marker(live_env, tmp_path, "writer-acquire")
     assert pruned.returncode == 0, pruned.stderr
+    assert not stale.exists()
+    assert writer_path.is_file()
+    assert _sandbox_marker(live_env, tmp_path, "writer-release").returncode == 0
+
+    # Gateway-mirrored terminal records carry state without a "terminal" key;
+    # pruning accepts them, while non-terminal or foreign records refuse.
+    stale.write_text("job_id=terminal-job\n", encoding="utf-8")
+    (job_state / "terminal.json").write_text(
+        '{"job_id":"terminal-job","state":"running"}\n', encoding="utf-8"
+    )
+    running_terminal = _sandbox_marker(live_env, tmp_path, "writer-acquire")
+    assert running_terminal.returncode == 75, running_terminal.stderr
+    assert stale.exists()
+    (job_state / "terminal.json").write_text(
+        '{"job_id":"other-job","terminal":true,"state":"terminal"}\n',
+        encoding="utf-8",
+    )
+    foreign_terminal = _sandbox_marker(live_env, tmp_path, "writer-acquire")
+    assert foreign_terminal.returncode == 75, foreign_terminal.stderr
+    assert stale.exists()
+    (job_state / "terminal.json").write_text(
+        '{"job_id":"terminal-job","state":"terminal"}\n', encoding="utf-8"
+    )
+    state_only = _sandbox_marker(live_env, tmp_path, "writer-acquire")
+    assert state_only.returncode == 0, state_only.stderr
+    assert not stale.exists()
+    assert writer_path.is_file()
+    assert _sandbox_marker(live_env, tmp_path, "writer-release").returncode == 0
+
+    # A large pretty-printed gateway mirror (scheduler evidence plus id lists)
+    # exceeds the old 4096-byte cap but remains valid terminal evidence.
+    stale.write_text("job_id=terminal-job\n", encoding="utf-8")
+    large_document = {
+        "job_id": "terminal-job",
+        "state": "terminal",
+        "scheduler_evidence": "e" * 2048,
+        "conflicting_slurm_job_ids": [str(i) for i in range(100)],
+        "resolved_slurm_job_ids": [str(i) for i in range(100)],
+        "slurm_job_ids": [str(i) for i in range(100)],
+        "marker_source": "gateway:job-store",
+    }
+    large_text = json.dumps(large_document, sort_keys=True, indent=2) + "\n"
+    assert len(large_text.encode("utf-8")) > 4096
+    (job_state / "terminal.json").write_text(large_text, encoding="utf-8")
+    large_pruned = _sandbox_marker(live_env, tmp_path, "writer-acquire")
+    assert large_pruned.returncode == 0, large_pruned.stderr
     assert not stale.exists()
     assert writer_path.is_file()
     assert _sandbox_marker(live_env, tmp_path, "writer-release").returncode == 0
@@ -4183,6 +4304,95 @@ def test_prepared_sandbox_container_stop_failure_keeps_marker(tmp_path):
     assert readers_dir.is_dir()
 
 
+def _terminal_writer_script(shell_script: Path) -> str:
+    text = shell_script.read_text(encoding="utf-8")
+    opener = "<<'PYTERMINAL'\n"
+    start = text.index(opener) + len(opener)
+    end = text.index("\nPYTERMINAL\n", start)
+    return text[start:end] + "\n"
+
+
+def _run_terminal_writer_with_patch(
+    tmp_path, writer_script: Path, label: str, patch: str
+):
+    script_path = tmp_path / f"terminal-writer-{label}.py"
+    script_path.write_text(
+        _terminal_writer_script(writer_script), encoding="utf-8"
+    )
+    wrapper = (
+        "import os, sys\n"
+        "script_path = sys.argv[1]\n"
+        "sys.argv = [sys.argv[0]] + sys.argv[2:]\n"
+        + patch
+        + "with open(script_path, encoding='utf-8') as handle:\n"
+        "    source = handle.read()\n"
+        "exec(compile(source, script_path, 'exec'), {'__name__': '__main__'})\n"
+    )
+    state = tmp_path / f"terminal-writer-state-{label}"
+    state.mkdir(mode=0o700)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            wrapper,
+            str(script_path),
+            str(state),
+            "terminal-writer-job",
+            "test:writer",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    return result, state
+
+
+@pytest.mark.parametrize(
+    "writer_script", [CONTAINER, JOB], ids=["container", "job"]
+)
+def test_terminal_evidence_writer_handles_partial_writes(
+    tmp_path, writer_script
+):
+    result, state = _run_terminal_writer_with_patch(
+        tmp_path,
+        writer_script,
+        writer_script.stem,
+        "real_write = os.write\n"
+        "def partial_write(fd, data):\n"
+        "    return real_write(fd, bytes(data)[:7])\n"
+        "os.write = partial_write\n",
+    )
+    assert result.returncode == 0, result.stderr
+    terminal = state / "terminal.json"
+    assert terminal.is_file() and not terminal.is_symlink()
+    assert (terminal.stat().st_mode & 0o777) == 0o600
+    assert list(state.glob(".terminal.json.tmp-*")) == []
+    payload = json.loads(terminal.read_text(encoding="utf-8"))
+    assert payload["job_id"] == "terminal-writer-job"
+    assert payload["terminal"] is True
+    assert payload["state"] == "terminal"
+
+
+@pytest.mark.parametrize(
+    "writer_script", [CONTAINER, JOB], ids=["container", "job"]
+)
+def test_terminal_evidence_writer_removes_temp_on_rename_failure(
+    tmp_path, writer_script
+):
+    result, state = _run_terminal_writer_with_patch(
+        tmp_path,
+        writer_script,
+        writer_script.stem,
+        "def failing_replace(src, dst):\n"
+        "    raise OSError(5, 'simulated rename failure', src, dst)\n"
+        "os.replace = failing_replace\n",
+    )
+    assert result.returncode != 0
+    assert "simulated rename failure" in result.stderr
+    assert not (state / "terminal.json").exists()
+    assert list(state.glob(".terminal.json.tmp-*")) == []
+
+
 def _run_fake_prepared_interactive_job(tmp_path, stop_rc):
     bundle = tmp_path / f"fake-job-bundle-{stop_rc}"
     bundle.mkdir()
@@ -4224,6 +4434,9 @@ def _run_fake_prepared_interactive_job(tmp_path, stop_rc):
     fake_container.chmod(0o755)
     state = tmp_path / f"job-state-{stop_rc}"
     state.mkdir(mode=0o700)
+    (state / ".terminal.json.tmp-stale").write_text(
+        "stale\n", encoding="utf-8"
+    )
     env = {
         key: value
         for key, value in os.environ.items()
@@ -4293,6 +4506,7 @@ def test_prepared_sandbox_job_interactive_failed_stop_keeps_marker(tmp_path):
     ], lines
     assert not terminal.exists()
     assert marker.is_file()
+    assert list(terminal.parent.glob(".terminal.json.tmp-*")) == []
 
 
 def test_prepared_sandbox_invalid_env_rejected_by_helper_and_provision(tmp_path):
