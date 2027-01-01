@@ -780,6 +780,7 @@ class _JobRecordBase(ForwardResponse, Generic[SchemaVersionT]):
     workspace_scope: StrictStr | None = None
     workspace_mode: StrictStr | None = None
     workspace_dir: StrictStr | None = None
+    prepared_sandbox: StrictBool = False
     data_handles: list[str] = Field(default_factory=list)
     data_mounts: list[JsonObject] = Field(default_factory=_empty_json_objects)
     data_audience: list[str] = Field(default_factory=list)
@@ -1587,6 +1588,7 @@ def dump_record_model(model: JobRecordModel) -> dict[str, object]:
         "workspace_scope": model.workspace_scope,
         "workspace_mode": model.workspace_mode,
         "workspace_dir": model.workspace_dir,
+        "prepared_sandbox": model.prepared_sandbox,
         "data_handles": list(model.data_handles),
         "data_mounts": [dict(item) for item in model.data_mounts],
         "data_audience": list(model.data_audience),
