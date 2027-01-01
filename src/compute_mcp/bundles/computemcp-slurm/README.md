@@ -461,20 +461,52 @@ with a live job holding that writable-sandbox lock. The same deferral applies
 to every managed Apptainer fakeroot job (interactive or headless, data or no
 data): login `prepare` verifies/builds the immutable template and writes the
 per-job `writable-deferred` marker; the compute job configures the writable
-sandbox and home under the acquired writable-sandbox lock. Managed jobs wait
-for that lock with a bounded, interruptible deadline (`SLURM_JOB_END_TIME`
-minus a 30 s margin and/or `COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS`, default
-3600 s and maximum 86400 s; empty/0 uses the default and an unparseable
-`SLURM_JOB_END_TIME` is ignored) and serialize instead of failing fast; a
-bounded deadline expiry still exits 75 with a clear timeout message. The setting
-is allowlisted/validated in managed settings and persisted by
+sandbox and home under the acquired writable-sandbox lock. The writable-sandbox
+lock is an OS `flock` on `<WRITABLE_SANDBOX>.lock`; its exclusion holds per
+compute node and does not exclude same-key writers on different nodes where
+`flock` does not coordinate nodes (measured on rosi GPFS: three same-key pairs
+ran concurrently). Managed jobs wait for that lock with a bounded,
+interruptible deadline (`SLURM_JOB_END_TIME` minus a 30 s margin and/or
+`COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS`, default 3600 s and maximum 86400 s;
+empty/0 uses the default and an unparseable `SLURM_JOB_END_TIME` is ignored)
+and serialize while they contend on the same node instead of failing fast; a
+bounded deadline expiry still exits 75 with a clear timeout message. The
+setting is allowlisted/validated in managed settings and persisted by
 `computemcp-provision.sh write_settings` when exported by a login provision-env
-hook or supplied in managed settings. Clean root mode keeps disposable
-per-job writes and remains parallel without the lock, and Docker/Podman runs
-(interactive and headless) skip the persistent sandbox lock. `usage` and preview report
-additive `writable_concurrency` (1 for Apptainer fakeroot, null otherwise) and
-active/queued writer counts while `max_jobs` remains the in-flight admission
-quota. `COMPUTEMCP_DEPLOYMENT_GENERATION` and
+hook or supplied in managed settings. Private Apptainer fakeroot jobs with
+`prepared_sandbox: true` are lock-free readers of the existing persistent
+writable sandbox: they start it read-only with `--fakeroot --containall
+--writable-tmpfs` and no `--writable`, write the root filesystem into a
+per-job tmpfs upper layer discarded at job exit (`/run` and `/tmp` are
+per-job binds), never build, configure or mutate the sandbox, skip
+data-destination cleanup and preparation, verify the overlay fail-closed
+inside the container (`/` in `/proc/self/mountinfo` must be
+`overlay`/`fuse-overlayfs` and a rootfs probe write must succeed, else exit 1
+with `prepared_sandbox requires a writable tmpfs overlay: <detail>`; GPFS
+needs `fuse-overlayfs`; no fallback to `--writable`), report
+`writable_concurrency: null` and `queue_behavior: parallel`, are excluded from
+writer counts and still occupy one private job slot. The tmpfs upper layer is
+bounded by the 64 MiB `sessiondir max size` default (larger rootfs writes fail
+with `No space left on device`). Gateway admission is the authoritative
+cross-node guard: a reader is refused with 409 `sandbox_busy` while any
+non-terminal writer shares its sandbox key (target, kind, principal or `None`,
+queue, environment, generation), and a writer is refused with the same code
+while any non-terminal reader shares it; readers overlap each other. Writers
+create the shared-storage marker `<WRITABLE_SANDBOX>.writer` (0600,
+`O_CREAT|O_EXCL|O_NOFOLLOW`) then scan `<WRITABLE_SANDBOX>.readers/`; readers
+create `<WRITABLE_SANDBOX>.readers/<JOB_ID>` (0600, directory 0700) then check
+`.writer`; both fail fast with exit 75 and fail closed on stale entries (a
+stale `.writer` is removed only by an operator; a stale reader marker is
+pruned by the next writer only when the job state directory carries
+`terminal.json`). `COMPUTEMCP_PREPARED_SANDBOX` (`1` for readers, absent or `0`
+otherwise) is allowlisted and value-checked as `0`/`1`; the manifest declares
+`prepared_sandbox_v1` without changing `bundle_revision`. Clean root mode
+keeps disposable per-job writes and remains parallel without the lock, and
+Docker/Podman runs (interactive and headless) skip the persistent sandbox
+lock. `usage` and preview report additive `writable_concurrency` (1 for
+Apptainer fakeroot, null for clean, non-Apptainer and `prepared_sandbox`
+readers) and active/queued writer counts while `max_jobs` remains the
+in-flight admission quota. `COMPUTEMCP_DEPLOYMENT_GENERATION` and
 `COMPUTEMCP_DATA_ACTIVATION_TIMEOUT` are validated and carried through the
 per-job settings file when present.
 
@@ -821,10 +853,12 @@ the frozen identity keys are mandatory and there is no legacy layout fallback.
   Writable copies are created per client (private) or one shared copy and are
   never shared across clients.  Login configure and the compute-node
   build/start use the same selected paths; the managed batch job holds an
-  exclusive lock on its writable sandbox for the allocation lifetime, waiting
-  with a bounded interruptible deadline instead of failing fast on capacity
-  contention (three concurrent submissions are accepted and run serially; a
-  deadline expiry still exits 75 with a timeout message).  Login
+  exclusive `flock` on its writable sandbox for the allocation lifetime on one
+  compute node, waiting with a bounded interruptible deadline instead of
+  failing fast on capacity contention (concurrent submissions on one node
+  serialize; same-key writers on different nodes are not excluded where
+  `flock` does not coordinate nodes, measured on rosi GPFS; a deadline expiry
+  still exits 75 with a timeout message).  Login
   `prepare`/`configure` and direct starts acquire that same writable-sandbox
   lock before generation, build, configure or writable/home writes (honoring
   an inherited `COMPUTEMCP_WRITABLE_LOCK_HELD=1` descriptor); manual/direct
@@ -835,9 +869,23 @@ the frozen identity keys are mandatory and there is no legacy layout fallback.
   `HOST_HOME`, and writes the `writable-deferred` marker; the compute node
   configures the writable copy, host home and authorized key under the
   acquired writable-sandbox lock after the activation gate (for data jobs)
-  and before start/run.  Clean root mode runs concurrently without the lock;
-  preview/usage expose additive `writable_concurrency` and active/queued
-  writer counts without lowering max-jobs admission.
+  and before start/run.  A managed Apptainer fakeroot job with
+  `COMPUTEMCP_PREPARED_SANDBOX=1` is a reader: the batch job replaces the lock
+  block with `sandbox-marker reader-acquire`, `container.sh` starts the
+  existing `COMPUTEMCP_WRITABLE_SANDBOX_DIR` read-only with `--fakeroot
+  --containall --writable-tmpfs` and no `--writable` (readers never build or
+  configure; a missing or unconfigured sandbox exits 1), proves the overlay
+  inside the container (`overlay`/`fuse-overlayfs` root and a rootfs probe
+  write, else exit 1 with `prepared_sandbox requires a writable tmpfs
+  overlay: <detail>`), skips data-destination cleanup/preparation and stop
+  host cleanup, and releases its reader marker in cleanup; a headless reader
+  without a held marker exits 2.  Writers additionally hold
+  `<WRITABLE_SANDBOX>.writer` and readers `<WRITABLE_SANDBOX>.readers/<JOB_ID>`
+  (exit 75 on conflict; stale markers fail closed).  Clean root mode runs
+  concurrently without the lock; preview/usage expose additive
+  `writable_concurrency` and active/queued writer counts without lowering
+  max-jobs admission, and readers report `null`/`parallel`, are excluded from
+  writer counts and still occupy one private job slot.
   Direct-v2 `stop` keeps a live detached holder's writable-sandbox lock during
   mountpoint cleanup via a PID-checked stop-hold marker (stale markers from a
   dead stop process are ignored), avoiding a cleanup/start race without

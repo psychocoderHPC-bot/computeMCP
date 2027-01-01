@@ -216,6 +216,11 @@ A queue-local environment accepts exactly these keys:
 `image-digest`, `build-revision`, `nodes`, `gpus-per-node`, `cpus-per-node`,
 `mem-per-node`, `walltime`.
 
+`prepared_sandbox` is a per-job private request field and is not a TOML key.
+Config validation is unchanged; the per-job settings key
+`COMPUTEMCP_PREPARED_SANDBOX` (`1` for a reader, absent or `0` otherwise) is
+allowlisted and value-checked on the gateway and helper.
+
 A local environment cannot own `partition`, `account`, `qos`, any duration or
 hard cap, `stages`, `provision-env`, `runtime`, route/credential fields,
 storage root, host-home, private keys, custom commands, trust policy or a more
@@ -1204,6 +1209,8 @@ D/images/<generation>/manifest.json                    immutable provenance (for
 D/images/<generation>/identity/dropbear_ed25519_host_key  protected Apptainer host identity (0700 dir, 0600 key)
 D/images/<generation>/identity/ssh_host_ed25519_key       protected Docker host identity (0700 dir, 0600 key)
 D/writable/<generation>/agents/<client>/sandbox/       persistent private root
+D/writable/<generation>/agents/<client>/sandbox.writer   shared-storage writer marker
+D/writable/<generation>/agents/<client>/sandbox.readers/<job_id>  shared-storage reader marker
 D/writable/<generation>/shared/sandbox/                shared job root
 ```
 
@@ -1279,6 +1286,10 @@ secrets such as private keys, tokens, host pins and protected paths remain
 sanitized/redacted. `container.host_home` and target `clean_home` are part of
 the frozen deployment identity and attach/dial rules: rotation forces a new
 shared plan and old identities lacking those fields fail closed.
+`prepared_sandbox` is a per-job field and not part of the frozen deployment
+identity; plan and intent digests include `prepared_sandbox` only when true,
+so plans without the flag keep stable digests and jobs store and echo the flag
+(additive record field, no schema version bump).
 
 Each canonical managed job builds one job-specific dial target from its
 verified frozen deployment identity: the frozen `container_user` and container
@@ -1308,15 +1319,39 @@ explicit local/recipe mode rejects conflicting request overrides.
 - **`fakeroot`** uses a persistent writable sandbox. The protected generation
   template is built once under a generation lock and never modified. Each
   private client (or the shared job) gets its own persistent writable copy from
-  the template; concurrent managed writers to the same copy are queued and run
-  serially under a bounded interruptible wait (honoring `SLURM_JOB_END_TIME`
-  minus a margin and/or `COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS`, default
-  3600 s and maximum 86400 s; empty/0 uses the default and unparseable Slurm
-  end time is ignored; an expired deadline still exits 75 with a timeout
-  message), while manual/direct
-  configure/start contention remains exit 75. Clean root mode and non-Apptainer
-  runtimes (Docker/Podman, interactive and headless) have no persistent
-  Apptainer writable sandbox and run concurrently. The selected home is mounted at
+  the template; concurrent managed writers to the same copy serialize while
+  they contend for the writable-sandbox lock on the same compute node, under a
+  bounded interruptible wait (honoring `SLURM_JOB_END_TIME` minus a margin
+  and/or `COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS`, default 3600 s and maximum
+  86400 s; empty/0 uses the default and unparseable Slurm end time is
+  ignored; an expired deadline still exits 75 with a timeout message), while
+  manual/direct configure/start contention remains exit 75. The lock is an OS
+  `flock` on `<WRITABLE_SANDBOX>.lock`; its exclusion holds per compute node
+  and does not exclude same-key writers on different nodes where `flock` does
+  not coordinate nodes (measured on rosi GPFS: three same-key pairs ran
+  concurrently). Clean root mode and non-Apptainer runtimes (Docker/Podman,
+  interactive and headless) have no persistent Apptainer writable sandbox and
+  run concurrently. Private Apptainer fakeroot jobs with
+  `prepared_sandbox: true` are readers: they start the existing persistent
+  writable sandbox read-only with `--fakeroot --containall --writable-tmpfs`
+  and no `--writable`, write the root filesystem into a per-job tmpfs upper
+  layer that is discarded at job exit, never build, configure, update or
+  mutate the sandbox, take no sandbox `flock`, skip data-destination cleanup
+  and preparation (Apptainer creates missing bind destinations inside the
+  overlay), report `writable_concurrency: null` and `queue_behavior:
+  parallel`, and are excluded from `active_writers`/`queued_writers` while
+  still occupying one private job slot. Before any user code runs, a reader
+  proves the overlay fail-closed inside the container: `/` in
+  `/proc/self/mountinfo` must have a fstype containing `overlay` (kernel
+  overlay or `fuse-overlayfs`) and a rootfs probe file must create and unlink;
+  Apptainer silently disables `--writable-tmpfs` on an incompatible lower
+  filesystem (GPFS, Lustre, PanFS, DPC), so the reader exits 1 with
+  `prepared_sandbox requires a writable tmpfs overlay: <detail>`. GPFS needs
+  `fuse-overlayfs` on the compute-node `PATH` and site overlay enabled; there
+  is no fallback to `--writable`. The tmpfs upper layer is bounded by
+  Apptainer's `sessiondir max size` (default 64 MiB): rootfs writes beyond
+  that capacity fail with `No space left on device`, not `Read-only file
+  system`. The selected home is mounted at
   `/home/<container_user>`. The Dropbear host key is generated inside the
   staging build sandbox, immediately moved to the protected operator-only
   `<image-dir>/identity/dropbear_ed25519_host_key` (directory `0700`, key
@@ -1408,7 +1443,9 @@ explicit local/recipe mode rejects conflicting request overrides.
   explicit conflict. Trusted provisioning must supply the scoped SSH identity;
   a host key embedded in a shared SIF is never cloned. Clean mode keeps the
   operator-prepared immutable SIF's own host identity within the SIF and does
-  not copy it to writable layers.
+  not copy it to writable layers. A request with `prepared_sandbox: true` under
+  `root_mode = "clean"` or a non-Apptainer runtime is rejected with 422
+  `plan_invalid` (`prepared_sandbox requires Apptainer fakeroot root mode`).
 - Docker handling keeps its runtime behavior; Apptainer-only local settings on
   another runtime are rejected. Docker container memory accepts `0`/`"0"` as
   unlimited or a positive exact whole-MiB quantity.
@@ -1839,7 +1876,28 @@ change the allocation charge.
   A direct v2 container start acquires the writable lock and holds it through a
   detached lock holder that inherits the open descriptor until the container
   exits or `stop` runs. The holder is recorded in the job state directory and
-  exits when the instance disappears or the runtime pid file shows exit.
+  exits when the instance disappears or the runtime pid file shows exit. The
+  writable-sandbox lock is an OS `flock` on `<WRITABLE_SANDBOX>.lock`; its
+  exclusion holds per compute node and does not exclude same-key writers on
+  different nodes where `flock` does not coordinate nodes (measured on rosi
+  GPFS). Writers (ordinary fakeroot jobs, `prepare`, `configure`, `update`,
+  direct starts) create the shared-storage marker `<WRITABLE_SANDBOX>.writer`
+  (0600, `O_CREAT|O_EXCL|O_NOFOLLOW`), then scan
+  `<WRITABLE_SANDBOX>.readers/`; `prepared_sandbox: true` readers take no lock
+  and create `<WRITABLE_SANDBOX>.readers/<JOB_ID>` (0600) before checking
+  `.writer`. Both sides fail fast with exit 75 (`Prepared sandbox <path> is
+  busy: readers are active or a writer marker is present.`, `Prepared sandbox
+  <path> is being written; refusing a reader.`, `Prepared sandbox reader
+  marker <path> already exists.`). Gateway admission is the authoritative
+  cross-node guard: a reader submission is refused with 409 `sandbox_busy`
+  while any non-terminal writer shares its sandbox key (target, kind, principal
+  or `None`, queue, environment, generation; an unknown generation groups with
+  every generation), and a writer submission is refused with the same code
+  while any non-terminal reader shares it. Markers fail closed: a leftover
+  `.writer` blocks readers and writers until an operator removes it; a
+  leftover `.readers/<id>` blocks writers unless the job state directory
+  carries `terminal.json`, in which case the next writer prunes it; an unknown
+  reader job is treated as live. Readers never prune.
 - `INSPECT` runs `sinfo -a` and `squeue --all` so hidden partitions and states
   stay visible; `sinfo` partition filters are applied client-side because Slurm
   rejects `-a` combined with `-p`. A configured `cluster_id` scopes `sacct`
@@ -2005,7 +2063,7 @@ New or extended selectors:
 
 | Command | Config v2 flags |
 |---|---|
-| `target-sbatch TARGET` | `--environment ENV`, `--queue Q`, `--set K=V` typed overrides, `--walltime`, `--root-mode`, `--clean-home`, `--request-id`, `--dry-run`. `TARGET` may be a granted preset alias for private preview/submit; repeated or conflicting `--set` keys are rejected locally. `--dry-run` calls only `/preview`. |
+| `target-sbatch TARGET` | `--environment ENV`, `--queue Q`, `--set K=V` typed overrides, `--walltime`, `--root-mode`, `--clean-home`, `--prepared-sandbox`, `--request-id`, `--dry-run`. `TARGET` may be a granted preset alias for private preview/submit; repeated or conflicting `--set` keys are rejected locally. `--prepared-sandbox` emits `prepared_sandbox: true` for private Apptainer fakeroot jobs only (`target-shared` has no such flag). `--dry-run` calls only `/preview`. |
 | `target-shared TARGET` | `--environment ENV`, `--set`, `--root-mode`, `--clean-home`, `--dry-run`. Pins the fixed shared queue/environment; downgrades/changes rejected. |
 | `target-sbatch-test TARGET` | queue form `--queue Q`, `--environment ENV`, `--walltime`, `--set`; draft form `--draft-id`/`--revision`; mixed selectors rejected locally. |
 | `target-draft SOURCE` | `--environment ENV`, `--partition`, `--name`, `--set`, `--walltime`, association flags, `--previous`. |
@@ -2129,7 +2187,13 @@ schemas and recorded mounts. Additive
 
 `computeMCP_job_preview` and `computeMCP_job_start` also accept a granted preset
 alias in their existing `target` argument for private preview/submit; shared
-preview with an alias is denied. The bridges preserve omitted versus explicitly
+preview with an alias is denied. Both accept additive `prepared_sandbox: bool`
+(closed `StrictBool | None`; non-boolean rejected locally) between `run_mode`
+and `command` for private Apptainer fakeroot jobs; it is a field of the
+private request models only, so shared starts/previews supplying it are
+rejected locally by the closed schema. Preview and public job responses echo
+`"prepared_sandbox": true` only when set; a reader preview reports
+`writable_concurrency: null` and `queue_behavior: parallel`. The bridges preserve omitted versus explicitly
 supplied fields so explicit `null` values reach gateway lock validation instead
 of being dropped. Their closed input schemas (`additionalProperties: false`)
 still reject unknown fields, including `preset`, before any HTTP call. Additive
@@ -2149,6 +2213,10 @@ names and absent names return the same not-found error.
 Capabilities (`slurm_capabilities` / `GET /targets/{target}/slurm-capabilities`)
 keep `version = 1` and add `capability_version = 2`, `queue_environments`,
 `config_versions = [2]` and `environment_support` (from the helper/manifest).
+The deployed bundle manifest declares the optional capability
+`prepared_sandbox_v1` without changing `bundle_revision` 8; an old deployed
+bundle rejects a reader's `COMPUTEMCP_PREPARED_SANDBOX` settings file with
+`invalid_settings`/`settings_mismatch` instead of downgrading to `--writable`.
 Per visible queue, `environments` lists permitted names with resolved default
 resources/architecture, plus `default_environment`, `max_jobs`,
 `effective_max_jobs`, `can_submit`, `can_test`, `can_associate`, `runnable`,
@@ -2216,10 +2284,24 @@ Closed request bodies gain optional `environment` on:
 - `POST /v1/targets/{source}/drafts`
 - `POST /v1/jobs/{id}/diagnose`
 
+`POST /v1/targets/{T}/preview` and `/sbatch` also accept optional
+`prepared_sandbox` (boolean) on private Apptainer fakeroot plans
+(`TargetSbatchRequest` and `PreviewRequest` gain `prepared_sandbox: bool |
+None = None` after `run_mode`; `TargetSharedRequest` does not); `/shared`
+rejects `prepared_sandbox` with 400 `invalid_request` (`prepared_sandbox is
+only permitted for private jobs`) and shared preview rejects the key the same
+way. A non-boolean value returns 400 `invalid_request` (`prepared_sandbox must
+be a boolean`); `root_mode = "clean"` and non-Apptainer runtimes return 422
+`plan_invalid` (`prepared_sandbox requires Apptainer fakeroot root mode`);
+writer/reader admission conflicts return 409 `sandbox_busy` with no job record
+and no scheduler call. Preview and public job responses echo
+`"prepared_sandbox": true` only when set; a reader preview reports
+`writable_concurrency: null` and `queue_behavior: parallel`.
+
 Example preview body:
 
 ```json
-{"queue": "gpu-v100", "environment": "development", "overrides": {"gpus-per-node": 2}}
+{"queue": "gpu-v100", "environment": "development", "overrides": {"gpus-per-node": 2}, "prepared_sandbox": true}
 ```
 
 The same managed private preview/submit routes accept a granted preset alias in
@@ -2252,7 +2334,9 @@ operator/admin caller; with
 diagnosis requires current direct visibility or an active preset grant with
 revoked/no-grant callers receiving the hidden 404.
 
-V2 error mapping additions: `preset_locked` → 422 with additive safe `path` and
+V2 error mapping additions: `sandbox_busy` → 409 (writer/reader admission
+conflict for the same sandbox key; no job record and no scheduler call),
+`preset_locked` → 422 with additive safe `path` and
 `reason` (`value_conflict`, `unsupported_precision`, `invalid_value` or
 `planner_mismatch`), `preset_quota_exceeded` → 409,
 `environment_quota_exceeded` → 409, `unsupported_history` → 409,
@@ -2663,12 +2747,20 @@ protocol 2 and legacy mux aliases/actions are rejected or removed.
   configuration or policy.
 - `fakeroot` templates are protected from writable copies; private writable
   roots and homes are per client; a shared writable root is distinct. Concurrent
-  managed writers wait and serialize (preview/usage report `writable_concurrency=1`
-  and active/queued writer counts; a bounded wait timeout still exits 75),
+  managed writers serialize while they contend for the writable-sandbox lock on
+  the same compute node (preview/usage report `writable_concurrency=1` and
+  active/queued writer counts; a bounded wait timeout still exits 75),
   including deferred login prepare/configure acquiring the same lock on compute;
-  manual/direct contention is refused. `clean` uses an operator-verified SIF and
-  digest, has `writable_concurrency=null`, runs concurrently without the lock,
-  and never downgrades to a writable build. Host-key pins live only in
+  manual/direct contention is refused. The lock is an OS `flock` whose
+  exclusion holds per compute node and does not exclude same-key writers on
+  different nodes where `flock` does not coordinate nodes (measured on rosi
+  GPFS). `prepared_sandbox: true` readers take no lock, run read-only off the
+  prepared sandbox with a per-job tmpfs overlay, report
+  `writable_concurrency=null` and `queue_behavior=parallel`, and are guarded by
+  gateway admission (`sandbox_busy` 409) plus the `<sandbox>.writer` and
+  `<sandbox>.readers/<job_id>` markers (exit 75). `clean` uses an
+  operator-verified SIF and digest, has `writable_concurrency=null`, runs
+  concurrently without the lock, and never downgrades to a writable build. Host-key pins live only in
   the declaring queue-local environment table; never copy target pins into
   recipes or new queues, and never expose or clone a host key embedded in a SIF.
 - Protected container host identity is outside writable layers: the fakeroot
@@ -2812,7 +2904,8 @@ data contents or credentials.
 | `build-revision` | Optional safe token matching `^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`; default `"0"`; recipe scalar overridden by local; manifest v2 `build_manifest_version = 2`; mutable OCI tags remain `source_identity_verified = false` |
 | Scheduler parser/hostlist bounds | Helper parser `computemcp-slurm-ops-parser-v8`; squeue and squeue-binding projections use `0x1F` delimiter; parser versions `sinfo-delimited-v2`, `nodes-delimited-v1`, `squeue-delimited-v4`, `sacct-delimited-v4`, `sacctmgr-delimited-v1`, `squeue-binding-v4`, `sacct-binding-v4`, `sbatch-delimited-v1`, pinned in `bundle-manifest.json`; `nodes` is enabled by default when a present target `slurm.inspect` table omits `operations` (or includes `nodes`), disabled when an explicit `operations` list omits it, and requires an explicit caller queue alias; its fixed helper argv is `sinfo -h -N -p <partition> -o` with `%N|%P|%a|%T|%E|%c|%m|%G|%f`, gateway partition intersection omits hidden/unauthorized rows, and any malformed/wrong-field-count row or invalid/overlong `%E` reason fails closed (no partial page; reason cap 128 in helper and gateway; delimiter/control/C1/Cf/Cs/Zl/Zp/bidi rejected; empty/`none`/`(null)`/`n/a` normalized to null); accounting rows use the fixed 16- or 17-field `sacct` projection selected by a once-per-process `sacct --helpformat` probe (`TimedOut` included only when listed; Slurm 23.11 uses 16 fields without it and newer versions are expected to expose it, with 24.05 remaining a site check; `NodeList`, `DerivedExitCode` and `Reason` always requested; probe failure fails closed; response advertises `sacct_field_variant` `timed_out`/`base` and the gateway requires it on accounting `ok` results and rejects unknown/mismatched variants), `NodeList` bounded to 512 bytes/256 expanded nodes (explicit error, never truncation), `TimedOut` `0`/`1`/empty as bool/null, `DerivedExitCode` empty or `n:m`, and 128-character sanitized/null-normalized `Reason` (new fields optional for old records); nodelists at most 512 bytes, 64 comma groups, 64 range items, 18-digit range endpoints, and 256 expanded nodes without returning the expanded form; partition lists at most 16 entries; squeue comments bounded at 256 characters without control characters; malformed ordinary rows isolated with at most 64 skips and 10 warnings, managed rows fail closed; all-malformed/over-limit pages and repeated `(partition, node)` rows fail closed; `sinfo -N` partition node counts derive from distinct accepted rows; `ALLOCATED+`/`ALLOC+` and node-state suffix flags (`-` planned and `?` degraded remain available) normalized; blank `MaxNodes` becomes unlimited |
 | `image-digest` | `sha256:` plus 64 lowercase hex for clean images |
-| Job record schema | Readable canonical records are schema 3 (frozen environment/deployment identity), schema 4 (locked-preset selector/alias/binding lock digests/parent chain), schema 5 (headless/workspace fields), schema 6 (explicit data mounts/shared attach ledger) and schema 7 (canonical agent placement overrides); schema 1/2 records are rejected, never relabeled. All readable schemas require non-empty legacy internal `correlation_token` and matching `scheduler_binding` at load; schema-4+ preset records require matching `requested_selectors.target` and deployment identity target/deployment_id/queue/environment/partition metadata. Additive fields include `revision` (CAS), `auth_verified`/`auth_verified_at`, `scheduler_running_at`, `scheduler_status`/`scheduler_code`, `deployment_binding_digest`, `dispatch_lease`, and one-time host-key adoption marker/timestamp. Schema 6 adds frozen `data_handles`, `data_mounts`, `data_audience`, `data_audience_grants`, `data_plan_digest`, `data_attached_clients` and `data_activated_at`; schema 7 adds frozen canonical `placement_overrides` (`constraint`/`exclude`/`nodelist`) and rejects nonempty placement overrides under schema 3/4/5/6; schema 3/4/5/6 records remain readable with empty data/placement defaults, and old readers reject newer schema versions including schema 6 fail closed; schema 7 likewise fails closed on older readers |
+| `prepared_sandbox` | Job field, private Apptainer fakeroot jobs only, boolean; no TOML key; settings key `COMPUTEMCP_PREPARED_SANDBOX` `1`/`0`; shared rejected (MCP local; HTTP 400 `invalid_request` `prepared_sandbox is only permitted for private jobs`); non-boolean 400 `invalid_request` (`prepared_sandbox must be a boolean`); clean or non-Apptainer 422 `plan_invalid`; admission conflict 409 `sandbox_busy`; helper exit 2/75/1 (validation/headless marker, busy or duplicate marker, overlay probe or sandbox verification); markers `<sandbox>.writer` (0600, `O_CREAT\|O_EXCL`) and `<sandbox>.readers/<job_id>` (0600); reader preview `writable_concurrency: null`, `queue_behavior: parallel`; one private job slot, excluded from writer counts; bundle manifest capability `prepared_sandbox_v1` |
+| Job record schema | Readable canonical records are schema 3 (frozen environment/deployment identity), schema 4 (locked-preset selector/alias/binding lock digests/parent chain), schema 5 (headless/workspace fields), schema 6 (explicit data mounts/shared attach ledger) and schema 7 (canonical agent placement overrides); schema 1/2 records are rejected, never relabeled. All readable schemas require non-empty legacy internal `correlation_token` and matching `scheduler_binding` at load; schema-4+ preset records require matching `requested_selectors.target` and deployment identity target/deployment_id/queue/environment/partition metadata. Additive fields include `revision` (CAS), `auth_verified`/`auth_verified_at`, `scheduler_running_at`, `scheduler_status`/`scheduler_code`, `deployment_binding_digest`, `dispatch_lease`, `prepared_sandbox`, and one-time host-key adoption marker/timestamp. Schema 6 adds frozen `data_handles`, `data_mounts`, `data_audience`, `data_audience_grants`, `data_plan_digest`, `data_attached_clients` and `data_activated_at`; schema 7 adds frozen canonical `placement_overrides` (`constraint`/`exclude`/`nodelist`) and rejects nonempty placement overrides under schema 3/4/5/6; schema 3/4/5/6 records remain readable with empty data/placement defaults, and old readers reject newer schema versions including schema 6 fail closed; schema 7 likewise fails closed on older readers |
 | Data-directory grants | State under `<state-root>/data/`; record schema `schema_version = 1`; 32 pending requests per client/target (`rate_limited` 422); list limit 1..200 default 50; bounded regex <= 256 chars / <= 50000 scanned records; malformed/tampered/wrong-context cursor returns `invalid_cursor` 400; 32 unique handles per job sorted normalized; plan digest `sha256:<64hex>` (private includes full mount spec; shared uses client-independent mount facts/audience, excluding per-client grant IDs/revisions); activation decision window 60 s; `COMPUTEMCP_DATA_ACTIVATION_TIMEOUT` default 600 s range 1..3600 s; paths <= 1024 UTF-8 bytes and bind-safe (no `,`/`:`), protected destinations/roots (`/computemcp-runtime`, `/libx32`, managed homes/workspace) rejected; no expiry in v1 (`expires_at: null`); no TOML keys; helper capabilities `data_mounts_v1` and `data_source_create_v1`; only pending-request approval creates a missing single-level source via `DATA_CREATE_SOURCE` (parent must exist and be writable, canonical candidate protected-checked, `0755` masked by umask; only paths reported missing by `DATA_PROBE` are created, existing directory follows existing-source approval, existing file returns `data_source_not_directory`, dangling symlink returns `data_source_missing`, `DATA_CREATE_SOURCE` refuses any existing target with `data_source_changed`; approval validates destination/mount selection and request state before creating and same-request decisions are serialized in the gateway); probe, activation and runtime startup never create or repair missing sources; no implicit mounts, no automatic remount/restart/delete, single-node container launch scope; headless retrieval rechecks grants/shared-use pre/post helper with the recorded plan digest |
 | Headless artifact and log retrieval | Tools `computeMCP_job_artifacts`/`computeMCP_job_artifact_download` and paged `computeMCP_job_logs`; routes `GET /v1/jobs/{job_id}/artifacts`, `/artifacts/read` and extended `/logs`; recorded `workspace` or `data_[A-Za-z0-9_-]{16,64}` mount only; relative POSIX paths <= 1024 UTF-8 bytes, components <= 255 bytes; list limit 1..100 default 50, streaming scan cap 5000 examined entries (including skipped entries), depth cap 8, canonical base64url cursor <= 4096 chars; read page 1..65536 default 65536; log paging offset >= 0 raw bytes, limit 4..32768 default 32768, bounded ANSI CSI 1024 bytes (`limit + 1024` raw page only for a CSI starting at the page offset); page text <= 65536 chars; helper response 256 KiB, gateway 262144 bytes; `sha256`/`artifact_version` 64 lowercase hex; atomic local download temp+replace with symlink/directory refusal and no partial output; current-bytes only, no snapshot/TTL/gateway copy/retention cleanup; owner-only headless logs and artifacts (no admin bypass), non-headless logs unchanged; bundle revision 3 capability `job_artifacts_v1`, gateway-first deploy |
 | State/draft permissions | State/draft dirs 0700, files 0600; protected deployment templates/manifests are read-only during jobs |
@@ -2946,6 +3039,20 @@ Operator-only site validation, separate from repository tests:
   home isolation. Confirm `container_user` exists with the expected home,
   permissions and UID/GID policy in the prepared image and that the route login
   `user` is unchanged.
+- Verify `prepared_sandbox` on the site filesystem: on a compute node,
+  `command -v fuse-overlayfs` and the in-container `/` mountinfo fstype must
+  report `overlay`/`fuse-overlayfs` (Apptainer 1.x silently disables
+  `--writable-tmpfs` on an incompatible lower filesystem and the reader probe
+  exits 1 otherwise); two concurrent readers of one prepared sandbox must
+  overlap, discard rootfs writes per job, write outputs to an approved `rw`
+  data mount/workspace/`$HOST_HOME`, and report `writable_concurrency: null`,
+  `queue_behavior: parallel` with `active_writers == 0`; a rootfs write beyond
+  the 64 MiB `sessiondir max size` default must fail ENOSPC, not EROFS;
+  `O_CREAT|O_EXCL` and readdir visibility of `<sandbox>.writer` and
+  `<sandbox>.readers/<job_id>` across two compute nodes must block the opposite
+  role with exit 75; gateway admission must refuse both directions with 409
+  `sandbox_busy`. Confirm the `flock` scope across compute nodes before
+  relying on the writable-sandbox lock for any exclusion.
 - Verify filesystem boundary permissions and no symlink/traversal escape in
   `storage-root` and `home_base`; confirm login and compute nodes see the same
   sandbox paths and shared storage.
@@ -2999,10 +3106,15 @@ Operator-only site validation, separate from repository tests:
   `parser_versions` (v8 overall; binding v4), `renderer_revision`/`inspect_kinds` equality,
   protected settings and manifest v2 verification, clean SIF/account
   verification, generation and writable locks, and that a second concurrent
-  writer waits/serializes for managed Apptainer fakeroot jobs (or is refused
-  on manual/direct contention), including login prepare and configure
-  acquiring the writable-sandbox lock before generation, build, configure or
-  home writes; clean root and non-Apptainer modes remain parallel. Confirm an old deployed manifest fails
+  writer waits/serializes for managed Apptainer fakeroot jobs on the same
+  compute node (or is refused on manual/direct contention), including login
+  prepare and configure acquiring the writable-sandbox lock before generation,
+  build, configure or home writes; clean root, non-Apptainer modes and
+  `prepared_sandbox` readers remain parallel. Confirm the `flock` is node-local
+  on this filesystem (same-key writers on different nodes are not excluded) and
+  that admission refuses reader/writer conflicts with 409 `sandbox_busy`; a
+  `prepared_sandbox: true` reader needs the declared `prepared_sandbox_v1`
+  capability and an overlay-capable sandbox filesystem. Confirm an old deployed manifest fails
   closed for typed inspection/TEST_ONLY, managed known-ID observe/cancel and
   new builds (and fails headless artifact/log-paging retrieval with
   `unsupported_capability` while legacy logs work), and that a custom
@@ -3164,6 +3276,15 @@ Unsupported/deferred at this revision:
   or disable pending trust and require a verified pin before submission.
 - No automatic clean/fakeroot downgrade, no missing-SIF fallback, no retry as
   root or ubuntu, no data deletion on rebuild.
+- `prepared_sandbox: true` readers are private Apptainer fakeroot jobs only:
+  there is no shared reader, no reader build or configure, no fallback to
+  `--writable` when the overlay probe fails, and no automatic repair of readers
+  on a site without `fuse-overlayfs`. Reader rootfs writes are a per-job tmpfs
+  upper layer bounded by the 64 MiB `sessiondir max size` default and are
+  discarded at job exit, so durable results belong on an approved `rw` data
+  mount, the workspace or `$HOST_HOME`. The writable-sandbox `flock` remains
+  node-local; cross-node exclusion relies on gateway admission and the
+  shared-storage markers, whose cross-node coherence is a site check.
 - No MCP/config-write/install/reload tool; no raw scheduler options or
   scripts; no multi-node per-node container steps or system MPI (multi-node
   admission charges all requested nodes, while the container/relay launch on

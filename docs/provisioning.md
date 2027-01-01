@@ -1067,13 +1067,23 @@ D/writable/<generation>/shared/sandbox/                shared job root
   prepare and configure acquire the writable-sandbox lock before generation,
   build, configure or home writes and honor an inherited held-lock descriptor;
   manual/direct contention exits 75 before build/start and leaves writable,
-  home and template files unchanged. Managed Apptainer fakeroot jobs defer
-  login-side writable/home configuration (`writable-deferred` marker) and wait
-  with a bounded interruptible deadline (default 3600 s, maximum 86400 s,
-  honoring `SLURM_JOB_END_TIME` minus 30 s and
-  `COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS`; the setting is allowlisted/validated
-  and emitted by `write_settings`) so concurrent jobs serialize and timeout
-  exits 75; clean root mode runs concurrently. A direct v2 container start
+  home and template files unchanged. The writable-sandbox lock is an OS `flock`
+  on `<WRITABLE_SANDBOX>.lock`; its exclusion holds per compute node and
+  same-key writers on different nodes are not excluded where `flock` does not
+  coordinate nodes (measured on rosi GPFS: three same-key pairs ran
+  concurrently). Managed Apptainer fakeroot jobs defer login-side
+  writable/home configuration (`writable-deferred` marker) and wait with a
+  bounded interruptible deadline (default 3600 s, maximum 86400 s, honoring
+  `SLURM_JOB_END_TIME` minus 30 s and `COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS`;
+  the setting is allowlisted/validated and emitted by `write_settings`) so
+  concurrent jobs on one node serialize and timeout exits 75; clean root mode
+  runs concurrently. Private Apptainer fakeroot jobs with `prepared_sandbox:
+  true` are lock-free readers of the existing persistent writable sandbox
+  (`--fakeroot --containall --writable-tmpfs`, no `--writable`, per-job tmpfs
+  rootfs writes discarded at exit, no build/configure/data-destination
+  preparation; overlay probe fail-closed; gateway admission `sandbox_busy` 409
+  plus `<sandbox>.writer`/`<sandbox>.readers/<job_id>` markers with exit 75).
+  A direct v2 container start
   holds the writable-sandbox lock through a detached lock holder that inherits
   the open descriptor until the container exits or `stop` runs; the holder
   exits when the instance disappears or the runtime pid file shows exit. The Dropbear host key is
@@ -1095,7 +1105,9 @@ D/writable/<generation>/shared/sandbox/                shared job root
   the prepared image account and runs with `--fakeroot --containall
   --writable-tmpfs` (disposable writes; not strictly read-only, no sandbox
   build, no fakeroot/clean downgrade). A missing artifact, digest/account
-  mismatch or explicit image/build conflict fails closed. A host key embedded
+  mismatch or explicit image/build conflict fails closed. A `prepared_sandbox:
+  true` request under `clean` or a non-Apptainer runtime is rejected with 422
+  `plan_invalid` (`prepared_sandbox requires Apptainer fakeroot root mode`). A host key embedded
   in a shared SIF is never cloned; trusted provisioning supplies the scoped SSH
   identity and clean mode keeps the SIF's own host identity. Headless retrieval
   never rebuilds, starts or mounts containers; it reads recorded workspace/data
@@ -1109,6 +1121,8 @@ D/writable/<generation>/shared/sandbox/                shared job root
   `COMPUTEMCP_SSH_USER`, `COMPUTEMCP_ROOT_MODE`, `COMPUTEMCP_CLEAN_IMAGE`,
   `COMPUTEMCP_IMAGE_DIGEST`, `COMPUTEMCP_ARCHITECTURE`,
   `COMPUTEMCP_BUILD_REVISION`, `COMPUTEMCP_BUILD_SETUP_DIGEST`,
+  `COMPUTEMCP_PREPARED_SANDBOX` (emitted only as `1` for
+  `prepared_sandbox: true` readers; allowlisted and value-checked as `0`/`1`),
   `COMPUTEMCP_BUILD_HELPER_REVISION`, `COMPUTEMCP_PROVISION_ENV` (login
   hooks) and `COMPUTEMCP_COMPUTE_PROVISION_ENV` (compute hooks; multi-line
   allowed). Login and compute hooks are independently resolved from the queue
@@ -1374,9 +1388,14 @@ column and recovery conflict handling, `container.host_home` and target `clean_h
 deployment identity rotation with shared-reuse conflict and fail-closed prior
 identities,
 writable-sandbox locks during login prepare and configure plus bounded managed
-Apptainer fakeroot wait/queue serialization (deferred compute configure,
-timeout exit 75) and the detached holder for direct container starts, clean-mode
-parallelism, and additive usage/preview `writable_concurrency` reporting,
+Apptainer fakeroot wait/queue serialization on one compute node (deferred
+compute configure, timeout exit 75), the measured `flock` scope across compute
+nodes, the detached holder for direct container starts, clean-mode and
+`prepared_sandbox` reader parallelism (overlay probe with `fuse-overlayfs` on
+GPFS, per-job tmpfs rootfs writes discarded at exit, ENOSPC beyond the 64 MiB
+`sessiondir max size`, gateway 409 `sandbox_busy` and shared-storage marker
+`<sandbox>.writer`/`<sandbox>.readers/<job_id>` behavior including stale-marker
+cleanup), and additive usage/preview `writable_concurrency` reporting,
 filesystem flock support with token/inode fencing and live-local-pid lease authority, hidden partition/state visibility
 and array/step fail-closed handling, known-ID exact accounting versus no-ID
 lookback recovery, OBSERVE/CANCEL 905 s client deadline, container

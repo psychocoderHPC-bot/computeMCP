@@ -809,7 +809,10 @@ otherwise renders `use-site-account = true`; a blank queue QoS answer renders
 `use-site-qos = true`; a named answer renders `account` or `qos`. One canonical
 queue and queue-local environment are generated per invocation; adding more
 queues or environments, clean-image recipes and explicit client access grants
-remain manual edits. Queue `provision-env` login/compute lists override the
+remain manual edits. `prepared_sandbox` is a per-job private Apptainer
+fakeroot request field and adds no config key; the per-job settings key
+`COMPUTEMCP_PREPARED_SANDBOX` (`1` for a reader, absent or `0` otherwise) is
+gateway/helper-managed. Queue `provision-env` login/compute lists override the
 target bundle `provision-env` lines per stage; an empty stage list falls back
 to the target bundle lines.
 Literal dotted identifiers are rendered as quoted TOML key components (for
@@ -1829,6 +1832,9 @@ resource pools, inspection, discovery fields and accounting. There is no v1
 schema and no migration tool: write a config v2 file fresh. The complete
 schema, validation rules, examples and threat model are in
 [config-v2.md](config-v2.md) and [slurm-managed-queues.md](slurm-managed-queues.md).
+No config key exists for `prepared_sandbox`: it is a per-job private Apptainer
+fakeroot request field (per-job settings key `COMPUTEMCP_PREPARED_SANDBOX`;
+bundle manifest capability `prepared_sandbox_v1`).
 
 | Config v2 area | Location |
 |---|---|

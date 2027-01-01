@@ -6,6 +6,47 @@ semantic versioning.
 
 ## [Unreleased]
 
+### Added
+
+- `prepared_sandbox: true` read-only reuse of a prepared Apptainer fakeroot
+  sandbox. After a writer job installs into the persistent writable sandbox (by
+  hand or with `sudo apt-get`/`sudo dpkg`), follow-up private Apptainer
+  fakeroot jobs with `prepared_sandbox: true` (`target-sbatch
+  --prepared-sandbox`, MCP `prepared_sandbox`, HTTP `/preview` and `/sbatch`)
+  start that sandbox read-only with `--fakeroot --containall
+  --writable-tmpfs`, no `--writable`, no sandbox `flock`, no configure and no
+  data-destination preparation. Root filesystem writes go to a per-job tmpfs
+  upper layer discarded at job exit (`/run` and `/tmp` are per-job binds);
+  durable results belong on an approved `rw` data mount, the workspace or
+  `$HOST_HOME`. Preview and the job record echo `prepared_sandbox: true` only
+  when set; readers report `writable_concurrency: null` and `queue_behavior:
+  parallel`, are excluded from `active_writers`/`queued_writers` and still
+  occupy one private job slot. Refusal codes: 400 `invalid_request`
+  (non-boolean value; shared job `prepared_sandbox is only permitted for
+  private jobs`), 422 `plan_invalid` (`prepared_sandbox requires Apptainer
+  fakeroot root mode` for clean root mode and Docker/Podman), 409
+  `sandbox_busy` (gateway admission, authoritative cross-node: a reader is
+  refused while a same-key writer is non-terminal and a writer is refused while
+  a same-key reader is non-terminal; readers overlap each other). Helper exits:
+  2 (invalid `COMPUTEMCP_PREPARED_SANDBOX`, non-Apptainer-fakeroot, headless
+  without a reader marker), 75 (busy or duplicate marker), 1 (overlay probe or
+  sandbox verification failure). Shared-storage backstop markers
+  `<WRITABLE_SANDBOX>.writer` (0600, `O_CREAT|O_EXCL|O_NOFOLLOW`) and
+  `<WRITABLE_SANDBOX>.readers/<JOB_ID>` (0600 under a 0700 directory) fail
+  closed; a stale `.writer` blocks both roles until an operator removes it and
+  a stale reader marker is pruned by the next writer only when the job state
+  directory carries `terminal.json`. The in-container overlay probe fails
+  closed: `/` in `/proc/self/mountinfo` must be `overlay`/`fuse-overlayfs` and
+  a rootfs probe write must succeed, else exit 1 with `prepared_sandbox
+  requires a writable tmpfs overlay: <detail>` (Apptainer silently disables
+  `--writable-tmpfs` on incompatible lower filesystems; GPFS needs
+  `fuse-overlayfs`; no fallback to `--writable`). The tmpfs upper layer is
+  bounded by the 64 MiB `sessiondir max size` default (larger rootfs writes
+  fail ENOSPC). Settings key `COMPUTEMCP_PREPARED_SANDBOX` (`1`/`0`, emitted
+  only for readers) is allowlisted and value-checked; bundle manifest declares
+  `prepared_sandbox_v1` without changing `bundle_revision` 8; plan and intent
+  digests include the flag only when true.
+
 ### Fixed
 
 - Apptainer headless jobs now keep working GPU runtime paths under
@@ -48,14 +89,21 @@ semantic versioning.
   honoring `SLURM_JOB_END_TIME` and `COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS`
   (default 3600 s, maximum 86400 s; setting allowlisted/validated and emitted
   by `write_settings`).
-  Concurrent submissions queue and run serially instead of exiting 75, while
-  deadline expiry still exits 75 with a timeout message and SIGTERM/INT
-  releases without starting a container. Docker/Podman (interactive and
-  headless) and clean root mode remain parallel; direct/manual start/configure
-  contention keeps exit 75. Usage reports and preview now advertise additive
-  `writable_concurrency` (1 for Apptainer fakeroot, null for clean or other
-  runtimes), `active_writers`/`queued_writers`, and preview `queue_behavior`
-  (`serialized`/`parallel`) without changing max-jobs admission.
+  Concurrent submissions serialize while they contend for the writable-sandbox
+  lock on the same compute node instead of exiting 75, while deadline expiry
+  still exits 75 with a timeout message and SIGTERM/INT releases without
+  starting a container. The lock is an OS `flock` on
+  `<WRITABLE_SANDBOX>.lock`; its exclusion holds per compute node and does not
+  exclude same-key writers on different nodes where `flock` does not coordinate
+  nodes (measured on rosi GPFS: three same-key pairs ran concurrently).
+  Docker/Podman (interactive and headless), clean root mode and
+  `prepared_sandbox` readers run in parallel; direct/manual start/configure
+  contention keeps exit 75. Usage reports and preview advertise additive
+  `writable_concurrency` (1 for Apptainer fakeroot, null for clean, other
+  runtimes and `prepared_sandbox` readers), `active_writers`/`queued_writers`,
+  and preview `queue_behavior` (`serialized`/`parallel`) without changing
+  max-jobs admission; readers are excluded from writer counts and still occupy
+  one private job slot.
 - Documented `computeMCP_exec` timeout and long-running command semantics in
   the tool description, schema description, agent skill and README: the call
   is synchronous, the omitted timeout uses gateway `server.exec_timeout`

@@ -517,11 +517,16 @@ never submits a Slurm job and never starts a container.
 computeMCP-gatewayctl target-open frontier --2fa     # route only, reconcile jobs
 computeMCP-gatewayctl target-shared frontier         # target-wide shared job
 computeMCP-gatewayctl target-sbatch frontier \
-    --root-mode clean --clean-home /benchmarks/run-42   # private job
+    --root-mode clean --clean-home /benchmarks/run-42   # private job (needs operator clean-image config)
 computeMCP-gatewayctl job-list --target frontier
 computeMCP-gatewayctl job-wait job-<id> --timeout 3600
 computeMCP-gatewayctl job-stop job-<id>              # explicit cancel
 ```
+
+`root_mode = "clean"` needs an operator `clean-image` and `image-digest` pair.
+Without them, prepare a fakeroot sandbox in a writer job and reuse it in
+parallel with `prepared_sandbox: true` (`target-sbatch --prepared-sandbox`); see
+[Prepare and reuse a prepared sandbox](#prepare-and-reuse-a-prepared-sandbox).
 
 - On a multi-job Slurm target, `target-connect` is route-only like
   `target-open`: it opens or recovers the login route and reconciles jobs,
@@ -653,7 +658,19 @@ computeMCP-gatewayctl job-stop job-<id>              # explicit cancel
   failing fast; clean root mode remains concurrent, and preview/usage expose
   `writable_concurrency` and active/queued writer counts alongside max_jobs;
   lock-wait budget defaults to 3600 s (maximum 86400 s, configurable through
-  `COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS`).
+  `COMPUTEMCP_WRITABLE_LOCK_WAIT_SECONDS`). The writable-sandbox lock is an
+  OS `flock` on `<WRITABLE_SANDBOX>.lock`; its exclusion holds per compute
+  node. On a filesystem where `flock` does not coordinate nodes, same-key
+  writers on different nodes are not excluded (measured on rosi GPFS: three
+  same-key pairs ran concurrently). A fakeroot job with `prepared_sandbox:
+  true` starts read-only off the prepared persistent writable sandbox with a
+  per-job tmpfs overlay (`--writable-tmpfs`, no `--writable`), takes no sandbox
+  `flock`, reports `writable_concurrency: null` and `queue_behavior: parallel`,
+  and is guarded by gateway admission (`sandbox_busy` 409) plus the
+  shared-storage `<WRITABLE_SANDBOX>.writer` and
+  `<WRITABLE_SANDBOX>.readers/<job_id>` markers (exit 75). Gate parallel work
+  on `active_writers` and `prepared_sandbox`; never rely on the lock for
+  cross-node exclusion.
 
 Agent tools: `computeMCP_job_start`, `computeMCP_job_list`,
 `computeMCP_job_status`, `computeMCP_job_wait`, `computeMCP_job_stop`,
@@ -676,12 +693,23 @@ when an integrated bootstrap would exceed the bounded SSH exec command size,
 the session starts a cwd-preserving login shell without shell integration.
 
 Managed Slurm private jobs can run headless without an SSH endpoint. Additive
-private preview/start fields `run_mode`, `command`, `env`, `cwd` and
-`workspace` start a one-shot command and mount a target-scoped workspace at
+private preview/start fields `run_mode`, `prepared_sandbox`, `command`, `env`,
+`cwd` and `workspace` start a one-shot command and mount a target-scoped workspace at
 `/computemcp/workspace`; CPU and GPU queues of the same target share that
 workspace path, so data stays in place between simulation and analysis. No new
 TOML schema keys are required; existing private and shared-use grants still
-apply. Private interactive and headless jobs also accept explicit
+apply. Private Apptainer fakeroot preview/start also accept
+`prepared_sandbox: true` (`target-sbatch --prepared-sandbox`, MCP
+`prepared_sandbox`, closed HTTP `/preview` and `/sbatch` bodies); preview and
+the job record echo `prepared_sandbox: true` only when set, and preview reports
+`writable_concurrency: null` and `queue_behavior: parallel`. Shared jobs reject
+the field (the private-only MCP request models reject it locally; HTTP
+`/shared` and shared preview return 400 `invalid_request` `prepared_sandbox is
+only permitted for private jobs`); a non-boolean value is rejected locally by
+MCP `StrictBool` and with 400 `invalid_request` (`prepared_sandbox must be a
+boolean`) on HTTP and CLI; `root_mode = "clean"` and non-Apptainer runtimes
+reject it with 422 `plan_invalid`. Private interactive and headless
+jobs also accept explicit
 `data_handles` for operator-approved research directories; omitted/empty means
 no data mounts, and handles never select a queue or environment. Headless jobs
 capture Slurm stdout/stderr under the protected job state
@@ -722,6 +750,107 @@ workflow, quotas, and reconciliation, and
 [docs/configuration.md](docs/configuration.md) for client access grants
 (`max-jobs`, `environment-limits`), `root_mode`, `home_base`, `clean_home`,
 and the mapping precedence.
+
+### Prepare and reuse a prepared sandbox
+
+A private Apptainer fakeroot job can prepare the persistent writable sandbox
+and follow-up jobs can reuse that sandbox read-only in parallel. The reuse
+flag is the per-job boolean `prepared_sandbox` and requires Apptainer fakeroot
+root mode. No config change is involved.
+
+| Situation | Use | Check before |
+| --- | --- | --- |
+| Install or edit inside the persistent sandbox | plain private Apptainer fakeroot job (interactive or `run_mode = "headless"`) | preview `writable_concurrency: 1`, `queue_behavior: serialized`; `active_writers` in `usage` |
+| N parallel jobs from one prepared rootfs | private Apptainer fakeroot job with `prepared_sandbox: true` (`target-sbatch --prepared-sandbox`) | no other non-terminal job on the same sandbox key; preview `writable_concurrency: null`, `queue_behavior: parallel` |
+| Operator-prepared clean SIF | `root_mode = "clean"` with operator `clean-image` and `image-digest` | keys are operator-only |
+
+```bash
+# 1. Prepare: ordinary private fakeroot job; install by hand or with sudo
+# apt-get/dpkg inside the container.
+computeMCP-gatewayctl target-sbatch rosi --queue gpu-v100 \
+    --environment development --root-mode fakeroot --request-id prep1
+computeMCP-gatewayctl job-wait job-<prep-id> --timeout 3600
+# 2. Reuse read-only, in parallel: no --writable, per-job tmpfs overlay.
+computeMCP-gatewayctl target-sbatch rosi --queue gpu-v100 \
+    --environment development --root-mode fakeroot --prepared-sandbox \
+    --request-id run1
+```
+
+Headless readers set `run_mode: "headless"` plus `command`, `env`, `cwd` and
+`workspace` through MCP `computeMCP_job_start`/`computeMCP_job_preview` or the
+HTTP `/preview` and `/sbatch` bodies; the CLI `target-sbatch` exposes
+`--prepared-sandbox` and the existing selectors only. Add `--data-handle` on
+readers exactly as on writer jobs to mount approved `rw` data directories.
+
+Rules:
+
+- A reader starts the existing persistent writable sandbox
+  (`COMPUTEMCP_WRITABLE_SANDBOX_DIR`) with `--fakeroot --containall
+  --writable-tmpfs` and no `--writable`. Root filesystem writes land in a
+  per-job tmpfs upper layer and are discarded when the job ends; `/run` and
+  `/tmp` are per-job binds from the job state runtime directory. Write results
+  to keep to an approved `rw` data mount, the workspace or `$HOST_HOME`.
+- A reader never builds, configures, updates or mutates the sandbox, takes no
+  sandbox `flock`, skips data-destination cleanup and preparation (missing
+  bind destinations are created inside the overlay), and reports
+  `writable_concurrency: null` and `queue_behavior: parallel`. Preview and the
+  job record echo `prepared_sandbox: true` only when set.
+- The overlay is verified fail-closed inside the container before any user
+  command: `/` in `/proc/self/mountinfo` must have a fstype containing
+  `overlay` (kernel overlay or `fuse-overlayfs`) and a rootfs probe file must
+  create and unlink. Apptainer silently disables `--writable-tmpfs` on an
+  incompatible lower filesystem (GPFS, Lustre, PanFS, DPC) and leaves the
+  rootfs read-only with only a warning. On GPFS the reader requires
+  `fuse-overlayfs` on the compute-node `PATH` and site overlay enabled;
+  otherwise it exits 1 with `prepared_sandbox requires a writable tmpfs
+  overlay: <detail>` (`root filesystem is <fstype>, not overlay` or `root
+  filesystem write failed: <shell error>`). There is no fallback to
+  `--writable`.
+- The tmpfs upper layer is bounded by Apptainer's `sessiondir max size`
+  (default 64 MiB): rootfs writes beyond that capacity fail with `No space
+  left on device`, not `Read-only file system`.
+- A reader requires a prepared sandbox: a missing writable sandbox or a
+  sandbox that was never configured exits 1 (`Missing writable sandbox` or
+  `Prepared sandbox is not configured (missing startscript); run a writer
+  configure job.`). A reader never builds or configures.
+- Refusals: a non-boolean value fails local MCP `StrictBool` validation and
+  returns 400 `invalid_request` (`prepared_sandbox must be a boolean`) on HTTP
+  and CLI; shared jobs reject the field (the private-only MCP request models
+  reject it locally, and HTTP `/shared`/shared preview return 400
+  `invalid_request` `prepared_sandbox is only permitted for private jobs`);
+  `clean` root mode or a non-Apptainer runtime returns 422 `plan_invalid`
+  (`prepared_sandbox requires Apptainer fakeroot root mode`); a
+  same-key writer/reader conflict at admission returns 409 `sandbox_busy` with
+  no job record and no scheduler call. The helper mirrors the runtime check
+  with exit 2 (`prepared_sandbox requires Apptainer fakeroot root mode, not
+  clean or Docker/Podman.`), exits 75 on a busy or duplicate marker, and exits
+  1 on the overlay probe or a sandbox verification failure.
+- Gateway admission is the authoritative cross-node guard. A reader
+  submission is refused with 409 `sandbox_busy` while any non-terminal writer
+  for the same sandbox key exists; a writer submission (ordinary fakeroot job,
+  `prepare`, `configure`, `update`) is refused with the same code while any
+  non-terminal reader exists for that key. Readers may overlap each other. A
+  reader still occupies one private job slot under `max_jobs` and is excluded
+  from `active_writers`/`queued_writers`.
+- Shared-storage markers back up admission next to the sandbox:
+  `<WRITABLE_SANDBOX>.writer` (0600, `O_CREAT|O_EXCL|O_NOFOLLOW`) and
+  `<WRITABLE_SANDBOX>.readers/<JOB_ID>` (0600) under the `0700` directory
+  `<WRITABLE_SANDBOX>.readers/`. A writer creates `.writer` then scans
+  `.readers`; a reader creates its marker then checks `.writer`; both fail
+  fast with exit 75 (`Prepared sandbox <path> is busy: readers are active or a
+  writer marker is present.`, `Prepared sandbox <path> is being written;
+  refusing a reader.`, `Prepared sandbox reader marker <path> already
+  exists.`). Markers fail closed: a leftover `.writer` blocks readers and
+  writers until an operator removes it; a leftover `.readers/<id>` blocks
+  writers unless the job state directory carries `terminal.json`, in which
+  case the next writer prunes it. A direct helper invocation with no job id
+  uses `direct-<pid>-<hostname>`. See
+  [docs/troubleshooting.md](docs/troubleshooting.md) for cleanup.
+- The writable-sandbox lock is an OS `flock` on `<WRITABLE_SANDBOX>.lock`
+  whose exclusion holds per compute node; same-key writers on different nodes
+  are not excluded on a filesystem where `flock` does not coordinate nodes
+  (measured on rosi GPFS). Readers are lock-free by design and are guarded by
+  gateway admission plus the markers.
 
 ### Route and job lifecycle notes
 
@@ -963,9 +1092,10 @@ computeMCP-slurm --target rosi sacct --job-id job-example
   capabilities add `environment_support`, `job_name_binding_v1`,
   `stdout_stderr_separated`, `test_only_estimate`, `build_manifest_v2`,
   `headless_jobs_v1`, `target_workspace_v1`, `data_mounts_v1`,
-  `job_artifacts_v1`, `data_source_create_v1`, `placement_overrides_v1` and
-  `test_only_placement_verify_v1`; the bundle manifest
-  `bundle_revision` is 8 (revision 5 added `placement_overrides_v1` and
+  `job_artifacts_v1`, `data_source_create_v1`, `placement_overrides_v1`,
+  `test_only_placement_verify_v1` and `prepared_sandbox_v1`; the bundle
+  manifest declares `prepared_sandbox_v1` without changing `bundle_revision`
+  8 (revision 5 added `placement_overrides_v1` and
   renderer `computemcp-slurm-renderer-v3`; revision 6 added the closed `nodes`
   inspection kind and `nodes-delimited-v1` parser; revision 7 added the
   explicit `sacct` node-failure accounting fields and `sacct-delimited-v4`;
@@ -1047,11 +1177,17 @@ computeMCP-slurm --target rosi sacct --job-id job-example
   acquire the writable-sandbox lock before generation, build, configure and
   home writes; managed Apptainer fakeroot jobs defer login writable/home
   configuration and wait with a bounded interruptible deadline on the compute
-  node so concurrent submissions run serially (timeout exits 75), while
-  manual/direct contention exits 75 and leaves files unchanged. Clean root
-  mode runs concurrently. Usage/preview report additive `writable_concurrency`
-  (1 for Apptainer fakeroot, null for clean/non-Apptainer) and active/queued
-  writer counts without lowering max-jobs admission.
+  node so concurrent submissions on one node serialize (timeout exits 75),
+  while manual/direct contention exits 75 and leaves files unchanged. The lock
+  is an OS `flock` on `<WRITABLE_SANDBOX>.lock` whose exclusion holds per
+  compute node; on rosi GPFS same-key writers on different nodes ran
+  concurrently, so read `active_writers` instead of assuming the lock
+  serializes across nodes. Clean root mode runs concurrently.
+  Usage/preview report additive `writable_concurrency` (1 for Apptainer
+  fakeroot, null for clean, non-Apptainer and `prepared_sandbox` readers) and
+  active/queued writer counts without lowering max-jobs admission; a
+  `prepared_sandbox: true` reader reports `queue_behavior: parallel`, is
+  excluded from writer counts and still occupies one job slot.
 - Config v2 is the only schema and uses strict closed-schema validation.
   `config-version = 2` is required in the entry file only; versionless and
   version 1 configs fail load, and there is no migration tool. Targets without
@@ -1687,11 +1823,19 @@ partition.
   each canonical job dials its frozen `container_user` and pin for direct and
   mux paths and never falls back to a current target default.
   `fakeroot` uses a protected generation template plus isolated persistent
-  writable copies (concurrent writers refused/serialized, including login
-  prepare/configure acquiring the writable-sandbox lock before generation,
-  build, configure and home writes; direct starts spawn a detached lock holder
-  that retains the writable-sandbox lock until the instance ends or stop
-  releases it, failing closed when the runtime is not observable). Dropbear
+  writable copies (concurrent writers serialize when they contend for the
+  writable-sandbox lock on the same compute node and are not excluded across
+  nodes; the lock is an OS `flock` on `<WRITABLE_SANDBOX>.lock`; login
+  prepare/configure acquire it before generation, build, configure and home
+  writes, and direct starts spawn a detached lock holder that retains it until
+  the instance ends or stop releases it, failing closed when the runtime is not
+  observable). A fakeroot job with `prepared_sandbox: true` is a read-only
+  reader off the existing persistent writable sandbox: `--fakeroot
+  --containall --writable-tmpfs`, no `--writable`, per-job tmpfs rootfs writes
+  discarded at exit, no sandbox lock, no configure or data-destination
+  preparation, gateway admission `sandbox_busy` 409 plus
+  `<sandbox>.writer`/`<sandbox>.readers/<job_id>` markers, and
+  `writable_concurrency: null`/`queue_behavior: parallel`. Dropbear
   starts under a minimal `/usr/bin/fakeroot` wrapper for login/setuid/account
   switching in the root-mapped user namespace without subuid mappings; the
   configured login shell, SFTP subsystem wrapper and headless commands strip
@@ -1831,7 +1975,10 @@ partition.
   authoritative. `enrollments` and the console print shorthand and explicit-default suggested approval commands for pending requests.
   Capabilities add `capability_version=2`, `queue_environments`,
   `config_versions = [2]` and `environment_support`; helpers without it fail
-  closed with `unsupported`.
+  closed with `unsupported`. Private Apptainer fakeroot preview/start accept
+  the additive `prepared_sandbox: true` field (`--prepared-sandbox` on
+  `target-sbatch` only; MCP optional `prepared_sandbox`; HTTP `/preview` and
+  `/sbatch`); admission conflicts return 409 `sandbox_busy`.
 - Clean start: config v2 is required for every configuration; versionless
   configs and config version 1 fail load, and there is no migration command or
   tool. Users write config v2 fresh and keep the previous config active until
