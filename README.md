@@ -527,9 +527,19 @@ computeMCP-gatewayctl job-stop job-<id>              # explicit cancel
 are both present (the clean SIF may differ from the fakeroot image) and derived
 mode when both are absent: derived mode snapshots the same environment's
 fakeroot generation's shared sandbox or template into an immutable SIF and
-starts lock-free without building. One-key clean configs, explicit local/recipe
-image or build-location, non-Apptainer runtimes and an explicit host pin are
-rejected for derived clean. For a read-only reader of a prepared fakeroot
+starts lock-free without building. Configure verifies the source stamp or
+template manifest; derived start verifies only its own derived manifest,
+`sif_digest` and the shared-sandbox stamp and never builds. The helper
+advertises `derived_clean_v1`, and settings emit `COMPUTEMCP_CLEAN_SOURCE` and
+`COMPUTEMCP_DERIVED_SOURCE_REVISION` for clean mode. One-key clean configs,
+explicit local/recipe image or build-location, non-Apptainer runtimes, a
+client override of `root_mode = "clean"` on a fakeroot environment and an
+explicit host pin are rejected for derived clean. To migrate from operator
+clean, remove both keys and run configure or prepare; a shared-sandbox stamp
+bump rebuilds on the next clean configure or prepare while existing clean jobs
+keep their SIF, and every derived rebuild generates a fresh Dropbear host key
+inside the SIF, so refresh `known_hosts` and do not expect a host pin to apply.
+For a read-only reader of a prepared fakeroot
 sandbox, use `prepared_sandbox: true` (`target-sbatch --prepared-sandbox`); see
 [Prepare and reuse a prepared sandbox](#prepare-and-reuse-a-prepared-sandbox).
 
@@ -1876,10 +1886,20 @@ partition.
   derived mode (both absent, snapshotting the same environment's fakeroot
   shared sandbox/template, recorded with `clean_source="derived"`,
   `derived_source_revision`, `derived_source`, `sif_digest` and source identity
-  `derived-sandbox` verified false). Both use `--fakeroot --containall
-  --writable-tmpfs`, never downgrade or build a writable sandbox, and start
-  lock-free; derived start verifies manifest, `sif_digest` and stamp and never
-  builds, and a setuid Apptainer root-owned SIF or host pin fails closed.
+  `derived-sandbox` verified false; settings emit `COMPUTEMCP_CLEAN_SOURCE` and
+  `COMPUTEMCP_DERIVED_SOURCE_REVISION`, capability `derived_clean_v1`). Both
+  use `--fakeroot --containall --writable-tmpfs`, never downgrade or build a
+  writable sandbox, and start lock-free; configure verifies the source stamp
+  or template manifest, and derived start verifies only its own derived
+  manifest, `sif_digest` and shared-sandbox stamp and never builds. A
+  shared-sandbox writer stamp bump rebuilds on the next clean configure or
+  prepare while existing clean jobs keep their SIF; every derived rebuild
+  creates a fresh in-SIF Dropbear key at
+  `/etc/dropbear/dropbear_ed25519_host_key`, so refresh host-key trust and the
+  derived clean rejects a queue-local host pin. A root-owned SIF from a setuid
+  Apptainer build is accepted only when regular, non-setuid/setgid, not
+  group/other writable and readable (never chmodded); any other owner or unsafe
+  mode fails closed.
   Fakeroot Dropbear host identity is generated during the
   build and moved out of writable layers to
   `<image-dir>/identity/dropbear_ed25519_host_key` (`0700` dir, `0600` key),

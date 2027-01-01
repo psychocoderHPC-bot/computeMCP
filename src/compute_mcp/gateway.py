@@ -7365,6 +7365,16 @@ class Gateway:
                 settings_clean_source = "operator"
         if not settings_clean_source:
             settings_clean_source = None
+        # Operator clean identities intentionally omit the derived-only fields
+        # so their deployment/plan digests stay unchanged.  Normalise that
+        # omission to the emitted settings value "operator" for clean jobs;
+        # derived identities always carry "derived" plus a source revision.
+        identity_clean_source = identity.get("clean_source")
+        if root_mode == "clean" and identity_clean_source is None:
+            identity_clean_source = "operator"
+        identity_derived_revision = identity.get("derived_source_revision")
+        if identity_derived_revision in (None, ""):
+            identity_derived_revision = None
         checks: list[tuple[Any, Any]] = [
             (identity.get("target"), record.target),
             (identity.get("queue"), record.queue),
@@ -7416,10 +7426,10 @@ class Gateway:
                 settings.get("COMPUTEMCP_IMAGE_DIGEST") or None,
                 identity.get("image_digest"),
             ),
-            (settings_clean_source, identity.get("clean_source")),
+            (settings_clean_source, identity_clean_source),
             (
                 settings.get("COMPUTEMCP_DERIVED_SOURCE_REVISION") or None,
-                identity.get("derived_source_revision"),
+                identity_derived_revision,
             ),
             (settings.get("COMPUTEMCP_JOB_ID"), record.job_id),
         ]

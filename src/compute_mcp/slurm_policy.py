@@ -4193,6 +4193,19 @@ def _validate_environment_effective(
             if not _IMAGE_DIGEST_RE.fullmatch(environment.image_digest):
                 raise error_cls("image-digest is not a valid sha256 digest")
         else:
+            # Derived clean mode is operator-configured on the environment and
+            # must never be selected by a request-level root_mode override on
+            # an inherited fakeroot environment.
+            if fixed != "clean":
+                if requested_root_mode is not None:
+                    raise error_cls(
+                        "root_mode override conflicts with the configured "
+                        "environment"
+                    )
+                raise error_cls(
+                    "derived clean root_mode requires the environment to "
+                    "configure root_mode 'clean'"
+                )
             container = target.container
             if container is None or container.runtime != "apptainer":
                 raise error_cls(
@@ -4780,6 +4793,11 @@ def derived_source_revision_for(
     if not isinstance(profile, QueueProfile):
         raise PlanInvalid("stub queues do not provide environment builds")
     env = _coerce_environment(profile, environment)
+    if env.root_mode != "clean":
+        raise PlanInvalid(
+            "derived clean root_mode requires the environment to configure "
+            "root_mode 'clean'"
+        )
     if container_user is None:
         container_user = _effective_container_user_for(target_config, env)
     return recipe_build_revision_for(

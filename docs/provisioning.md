@@ -1087,7 +1087,8 @@ D/writable/<generation>/shared/sandbox.stamp           derived clean source stam
   A direct v2 container start
   holds the writable-sandbox lock through a detached lock holder that inherits
   the open descriptor until the container exits or `stop` runs; the holder
-  exits when the instance disappears or the runtime pid file shows exit. The Dropbear host key is
+  exits when the instance disappears or the runtime pid file shows exit. The
+  fakeroot template Dropbear host key is
   generated inside the staging build sandbox, immediately moved to
   operator-only `<image-dir>/identity/dropbear_ed25519_host_key` (`0700`
   directory, `0600` regular non-symlink key) and deleted from the sandbox; the
@@ -1111,27 +1112,43 @@ D/writable/<generation>/shared/sandbox.stamp           derived clean source stam
   keys are absent: it selects the same environment's fakeroot generation named
   by `COMPUTEMCP_DERIVED_SOURCE_REVISION`, prefers the shared writable sandbox
   when its `<sandbox>.stamp` is valid and no `<sandbox>.writer` marker exists,
-  and falls back to the verified fakeroot template manifest. The snapshot is
+  and falls back to the verified fakeroot template manifest. Configure verifies
+  the source stamp or template fallback manifest; start never verifies the
+  source template manifest. The snapshot is
   staged under `D/images/.staging-<gen>.XXXXXX` (private tmp), stripped of host
   identity, homes, SSH keys, runtime state and stale Dropbear files, given
   `/computemcp/workspace`, a fresh Dropbear host key inside the image and the
   `/etc/dropbear/dropbear_ed25519_host_key` startscript path, built with
-  `apptainer build --fakeroot`, verified as a regular non-symlink SIF owned by
-  the operator account (`chmod 0444`; a setuid Apptainer root-owned SIF fails
-  closed), and published atomically under the generation lock. The manifest
+  `apptainer build --fakeroot`, verified as a regular non-symlink SIF that is
+  either owned by the operator account (`chmod 0444`) or root-owned from a
+  setuid Apptainer build (accepted only when not setuid/setgid, not group/other
+  writable and readable by the operator, and never chmodded; any other owner,
+  unsafe mode or unreadable root-owned file fails closed), and published
+  atomically under the generation lock. The manifest
   records `clean_source="derived"`, `derived_source_revision`,
   `source_identity.kind="derived-sandbox"` with `verified=false`,
   `derived_source={kind, generation, stamp}` and `sif_digest`. Reuse requires
   matching kind and stamp; a changed stamp rebuilds `base.sif` then
   `manifest.json` in place under the lock. Clean start never builds and takes
-  no generation or writer lock: it verifies the manifest, requires `base.sif`
-  SHA-256 to equal `sif_digest`, and requires the current shared stamp to
-  match, failing closed otherwise (`Missing materialized clean base`,
-  `Deployment manifest missing`, `Clean snapshot mismatch`, `Clean snapshot is
-  stale`). Derived limits: it snapshots only the same environment's shared
-  sandbox or template under the same environment directory; an explicit host
-  pin, one-key clean config, explicit local/recipe image or build-location,
-  non-Apptainer runtime or an active/stale `.writer` marker is refused.
+  no generation or writer lock: it verifies only its own derived manifest,
+  requires `base.sif` SHA-256 to equal `sif_digest`, and requires the current
+  shared stamp to match, failing closed otherwise (`Missing materialized clean
+  base`, `Deployment manifest missing`, `Clean snapshot mismatch`, `Clean
+  snapshot is stale`). Derived limits: it snapshots only the same environment's
+  shared sandbox or template under the same environment directory; an explicit
+  host pin, one-key clean config, explicit local/recipe image or build-location,
+  non-Apptainer runtime, a client override of `root_mode="clean"` on a
+  fakeroot environment or an active/stale `.writer` marker is refused.
+  Migrating from operator clean removes both clean artifact keys and any
+  queue-local `host_key_sha256` pin, then runs configure or prepare; the
+  fakeroot recipe revision (`COMPUTEMCP_DERIVED_SOURCE_REVISION`) and
+  `clean_source` rotate the clean generation. A configured prepare or proven
+  writer stop bumps `<shared sandbox>.stamp` before the writer marker is
+  released; the next clean configure or prepare rebuilds `base.sif` and its
+  manifest in place while existing clean jobs keep their SIF. Every derived
+  rebuild generates a fresh Dropbear key at
+  `/etc/dropbear/dropbear_ed25519_host_key`, so refresh `known_hosts` or
+  reconnect; the operator `host_key_sha256` pin is refused and does not apply.
   `prepared_sandbox: true` under `clean` or a non-Apptainer runtime is rejected
   with 422 `plan_invalid` (`prepared_sandbox requires Apptainer fakeroot root
   mode`). Headless retrieval never rebuilds, starts or mounts containers; it
@@ -1177,8 +1194,8 @@ D/writable/<generation>/shared/sandbox.stamp           derived clean source stam
   false` (the on-disk SIF digest is the content check); operator clean and
   fakeroot manifests keep their previous fields. Mutable OCI tags are recorded
   `verified = false`
-  (never content-verified); an OCI `@sha256:` ref or clean SIF with digest is
-  verified. `build-revision` (optional token default `"0"`, recipe value
+  (never content-verified); an OCI `@sha256:` ref or operator clean SIF with
+  digest is verified. `build-revision` (optional token default `"0"`, recipe value
   overridden by local) is the explicit rebuild/rotation control. Builds stage
   under a hidden same-filesystem
   `.staging-<generation>.XXXXXX` directory and publish atomically to
@@ -1403,7 +1420,8 @@ the GitHub-hosted live-stack workflow adds real single-host
 Docker/Podman/Apptainer, Slurm, MariaDB/`slurmdbd` and localhost SSH route
 coverage (see [live-stack-testing.md](live-stack-testing.md)), while site-specific
 checks still require operator verification. Verify Apptainer 1.x/fakeroot,
-prepared SIF content and SHA-256, UID/GID and home permissions, protected
+operator clean SIF content and SHA-256, derived clean snapshot rebuild,
+manifest and fresh in-SIF Dropbear key, UID/GID and home permissions, protected
 operator-only host-identity storage and read-only bind, module initialization
 in both trusted stages (login hooks once before Slurm/prerequisite detection
 and for `attach`/`shell`), cold-cache/rebuild/interrupted publication behavior,

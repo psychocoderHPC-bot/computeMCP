@@ -368,8 +368,10 @@ than preventing external writers.
   ran concurrently on rosi GPFS, so never treat the lock as a cross-node guard.
   For parallel jobs from one prepared sandbox use `prepared_sandbox: true`
   readers (see Prepare once, then run parallel readers). `root_mode="clean"`
-  requires operator `clean-image` and `image-digest`, is the lock-free
-  concurrent mode, and is never an agent-supplied setting.
+  is the lock-free concurrent mode when the environment allows it: operator
+  clean has `clean-image` and `image-digest` configured, derived clean has both
+  keys absent and needs helper capability `derived_clean_v1`. An agent never
+  adds `root_mode`, `clean-image` or `image-digest`.
   `writable_concurrency` and `queue_behavior` are in preview and `budgets`;
   `active_writers` and `queued_writers` only in `usage` (nested in preview);
   none are in `slurm_capabilities`.
@@ -444,12 +446,12 @@ requires a writable tmpfs overlay: root filesystem is tmpfs, not overlay`; check
 and report `fuse-overlayfs` on the compute-node PATH as the site prerequisite.
 Interactive stderr is lost; probe with `run_mode="headless"` and `job_logs`.
 
-Concurrent plain fakeroot writers are serialized by the node-local shared-
-sandbox flock (a second job on the same node waits); it is not a cross-
-node guard, so never present plain writers as parallel work. `root_mode="clean"`
-is the lock-free concurrent mode; a `plan_invalid: clean root_mode requires
-clean-image and image-digest for this environment` refusal is final. Do not
-retry, request keys, or work around it; run sequentially or escalate.
+Concurrent plain fakeroot writers use the node-local shared-sandbox flock,
+not a cross-node guard; never present them as parallel work. Clean is
+lock-free concurrent: operator keys configured, or derived with both keys
+absent and `derived_clean_v1`. An older deployment without that capability
+refuses derived clean with the old `plan_invalid` message and remains final;
+never retry, request keys or work around it; run sequentially or escalate.
 
 Never pack independent simulations into one multi-GPU job or raise
 `cpus-per-node`/`gpus-per-node` above real need to shorten queueing; both are
@@ -465,7 +467,7 @@ change is involved.
 | --- | --- | --- |
 | Install or edit inside the persistent sandbox | one private Apptainer fakeroot job, `root_mode="fakeroot"` (interactive or `run_mode="headless"`) as the prepare job | preview `writable_concurrency: 1`, `queue_behavior: serialized`; wait for terminal state |
 | N parallel jobs from one prepared sandbox | N private Apptainer fakeroot jobs with `prepared_sandbox: true` | prepare job terminal; `active_writers` and `queued_writers` 0; reader preview `writable_concurrency: null`, `queue_behavior: parallel` |
-| Environment has operator `clean-image` and `image-digest` | `root_mode="clean"` only when an operator configured those keys | keys are operator-only; an agent never adds them; it is the lock-free concurrent mode |
+| Environment allows `root_mode="clean"` | `root_mode="clean"` only when the operator configured operator keys or derived mode; an agent never adds `root_mode`, `clean-image` or `image-digest` | operator clean has `clean-image` and `image-digest`; derived clean has both absent and helper capability `derived_clean_v1`; lock-free concurrent mode |
 | One job legitimately needs several GPUs or one allocation | one private job with `overrides={"gpus-per-node": N}` | multi-node results carry `multi_node_scope` |
 
 Steps:
@@ -551,7 +553,7 @@ Refusals and recovery:
 - 422 `plan_invalid`: `prepared_sandbox requires Apptainer fakeroot root mode`
   when the runtime is not Apptainer or `root_mode` is `clean`. The helper prints
   the same refusal and exits 2. Use an Apptainer fakeroot target, queue and
-  environment; never add `clean-image` or `image-digest`.
+  environment; never add `root_mode`, `clean-image` or `image-digest`.
 - Helper exit 1 with `prepared_sandbox requires a writable tmpfs overlay:
   <detail>`: the per-job tmpfs overlay was not active or a rootfs write failed.
   The job fails closed; report the error to the operator and do not retry with
@@ -560,10 +562,14 @@ Refusals and recovery:
   prepare it with a writer job first.`, `Missing writable sandbox; configure
   first.` or headless `Missing writable sandbox.`): run a prepare job first.
 
-`root_mode="clean"` is the lock-free concurrent mode where an operator
-configured `clean-image` and `image-digest`; an agent never adds them. Use
-`prepared_sandbox: true` readers instead only after proving them concurrent,
-otherwise run sequentially or escalate.
+`root_mode="clean"` is the lock-free concurrent mode when the environment
+allows it: operator clean has `clean-image` and `image-digest` configured,
+derived clean has both keys absent and needs helper capability
+`derived_clean_v1`, and an agent never adds `root_mode`, `clean-image` or
+`image-digest`. Clean start never builds or takes a generation lock; a
+missing or stale snapshot fails closed until the operator runs configure or
+prepare. Use `prepared_sandbox: true` readers instead only after proving them
+concurrent, otherwise run sequentially or escalate.
 
 ### Preview, submit once, then wait
 
@@ -901,13 +907,19 @@ instead of acting.
   Versionless configs and config version 1 fail load. Clean start:
   no migration tool. Queue-local environments define recipes and defaults.
   Never supply image settings, pins, `build-revision` or hooks.
-  `prepared_sandbox` is a per-job field and needs no config change; an operator
-  `clean-image`/`image-digest` pair is still required for `root_mode="clean"`,
-  and an agent never adds it.
+  `prepared_sandbox` is a per-job field and needs no config change.
+  `root_mode="clean"` is valid with operator `clean-image`/`image-digest` both
+  configured, or with both keys absent as derived clean on deployments with
+  helper capability `derived_clean_v1`; an agent never adds `root_mode`,
+  `clean-image` or `image-digest`.
   Multi-line compute hooks
   (`COMPUTEMCP_COMPUTE_PROVISION_ENV`) are separate from login hooks; module
   initialization (e.g. `/etc/profile.d/modules.sh`) is operator policy.
-- Check helper compatibility (`build_manifest_v2`, `job_name_binding_v1`).
+- Check helper compatibility (`build_manifest_v2`, `derived_clean_v1`,
+  `job_name_binding_v1`). Derived clean manifests record `clean_source =
+  "derived"`, `derived_source_revision`, `source_identity.kind =
+  "derived-sandbox"` and `sif_digest`; settings emit `COMPUTEMCP_CLEAN_SOURCE`
+  and `COMPUTEMCP_DERIVED_SOURCE_REVISION` only for clean mode.
   Bundle revision is 8. Job records are not schema 3/4 only: the current reader
   accepts schema 3, 4, 5, 6 and 7. Deployments where older readers reject
   newer schemas including schema 6 fail closed on rollback.

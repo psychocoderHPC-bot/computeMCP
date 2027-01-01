@@ -29,7 +29,7 @@ workflow do not start a cluster.
 
 [Live stack CI](../.github/workflows/live-stack.yml) runs on pull requests
 and manual dispatch. It tests six combinations: Docker, Podman and Apptainer,
-each with `off` and `secured` host-key modes. Each job has a 75-minute timeout.
+each with `off` and `secured` host-key modes. Each job has a 90-minute timeout.
 A failure does not cancel other combinations (`fail-fast: false`). A newer run
 for the same pull request or ref cancels the previous job for that combination.
 The workflow has `contents: read` permissions and uses no repository secrets.
@@ -175,6 +175,14 @@ a `late` client that the shared-job test grants `shared-use` by config edit + re
 preset alias granted to `live2` for alias private-start data coverage, and on
 Apptainer an `ubuntu-clean` queue-local environment backed by a prepared clean
 SIF built during provisioning (Docker and Podman have no clean-root environment).
+On the Apptainer host-key `off` cells, provisioning also renders an
+`ubuntu-derived` queue-local environment with `root_mode = "clean"`, no
+`clean-image`/`image-digest` and no `host_key_sha256` pin, and deliberately
+does not prebuild a clean SIF for it: derived clean start never builds, so the
+first derived build happens through the gateway prepare path during the live
+test. Secured cells omit `ubuntu-derived` because derived clean refuses a
+queue-local host-key pin; operator `ubuntu-clean` stays unchanged in both
+Apptainer cells.
 
 The non-Slurm direct target `[targets.direct]` shares the same localhost
 `cmcp-live-route` alias with its own route pin, storage root, shared home base
@@ -284,6 +292,34 @@ drives the public HTTP API and asserts:
   the clean container, and runs a two-rank `mpirun` smoke test there. Host
   module trees are not auto-bound; only module-derived environment plus
   binaries/libraries present in the image, workspace or data mounts are used;
+- derived clean root mode on the Apptainer host-key `off` cell only
+  (`tests_live/test_derived_clean.py`; skipped on Docker/Podman and secured
+  cells): discovers `ubuntu-derived` through target status and preview
+  (`clean_source = "derived"`, `derived_source_revision`, `writable_concurrency
+  = null`, `queue_behavior = parallel`, deployed `derived_clean_v1` capability)
+  and asserts no clean SIF exists before the first clean job. A temporary admin
+  config reload in the same environment shape (`root_mode = "fakeroot"`, queue
+  default pinned to `ubuntu-derived`) runs a real shared fakeroot writer job
+  that installs `/opt/derived-marker` in the shared sandbox and stops cleanly;
+  each prepare and proven stop writes the mode-0600 `<shared sandbox>.stamp`
+  with a 32-hex token and releases the writer marker. After restoring the clean
+  derived config, the first private headless clean job builds
+  `images/<clean generation>/base.sif` (regular file owned by the run user or
+  root from the `apptainer-suid` build, mode 0444, `sha256sum` equal to
+  manifest `sif_digest`, manifest
+  `clean_source = "derived"`, `derived_source_revision`,
+  `source_identity.kind = "derived-sandbox"`, `derived_source` shared-sandbox
+  stamp, no `.staging-*` left) and sees the marker. Two concurrent clean jobs
+  meet a shared-workspace barrier, both see the marker, write distinct outputs
+  and overlap in both workspace event timestamps and gateway job record
+  intervals. A second shared writer adds a marker and stops cleanly to bump the
+  stamp; the next clean job rebuilds `base.sif` in place with the new stamp
+  token and `sif_digest` and sees both markers. Finally the test appends a byte
+  to `base.sif` and asserts the next clean submission fails closed in prepare
+  (`prepare_failed`) with the tampered digest and manifest unchanged and no
+  staging directory created, then restores the original `base.sif`, removes
+  test markers/workspace files, cancels test jobs and restores the original
+  config.
 - Apptainer fakeroot writable-sandbox lock serialization on one node: one
   lock-holding headless job plus two concurrently submitted same-client
   headless jobs all return exit code 0 without exiting 75, log wait/acquire

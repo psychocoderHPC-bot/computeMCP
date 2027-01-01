@@ -4104,6 +4104,40 @@ async def test_inspection_cursor_max_offset_cap_marks_incomplete(tmp_path):
     assert "incomplete" not in second_two.to_dict()
 
 
+async def test_derived_clean_environment_identity_exposed_in_inspect(tmp_path):
+    raw = base_v2_raw()
+    bench = raw["targets"]["rosi"]["queues"]["q-v100"]["environments"][
+        "benchmark"
+    ]
+    bench.pop("clean-image", None)
+    bench.pop("image-digest", None)
+    bench.pop("host_key_sha256", None)
+    snap = snapshot_for(raw)
+    transport = StubTransport(
+        lambda target, request: result(partition_rows())
+        if request.kind in ("partitions", "discover_partitions")
+        else result(association_rows())
+    )
+    env = make_service(tmp_path / "derived-inspect", snapshot=snap, transport=transport)
+    clock = FakeClock()
+    page = await env.service.inspect(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "partitions",
+        environment="benchmark",
+        now=clock.now(),
+    )
+    assert page.unavailable is False
+    row = rows_by_partition(page.rows)["gpu-v100-int"]
+    identity = row["queue_metadata"]["q-v100"]["environments"]["benchmark"]
+    assert identity["root_mode"] == "clean"
+    assert identity["clean_source"] == "derived"
+    assert identity["derived_source_revision"].startswith("sha256:")
+    assert identity["deployment_digest"].startswith("sha256:")
+    _assert_no_protected_fields(page.to_dict())
+
+
 # ---------------------------------------------------------------------------
 # two-queue clean target / multi-target inspection grants
 # ---------------------------------------------------------------------------

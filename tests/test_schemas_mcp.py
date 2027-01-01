@@ -1664,6 +1664,34 @@ def test_aliased_mcp_models_reject_python_field_names_on_the_wire() -> None:
     }).use_site_account is True
 
 
+def test_client_supplied_clean_source_and_derived_revision_rejected() -> None:
+    values = (
+        ("clean_source", "derived"),
+        ("derived_source_revision", "sha256:" + "a" * 64),
+    )
+    for key, value in values:
+        _invalid(PreservedOverrides, {key: value})
+        _invalid(DraftOverrides, {key: value})
+        _invalid(TestOverrides, {key: value})
+        _invalid(PrivateJobStartRequest, {"target": "rosi", key: value})
+        _invalid(
+            PrivateJobStartRequest,
+            {"target": "rosi", "overrides": {key: value}},
+        )
+        _invalid(PrivateJobPreviewRequest, {"target": "rosi", key: value})
+        _invalid(SharedJobStartRequest, {"target": "rosi", key: value})
+        _invalid(SharedJobPreviewRequest, {"target": "rosi", key: value})
+        _invalid(
+            TargetDraftRequest,
+            {
+                "source_target": "rosi",
+                "partition": "gpu",
+                "name": "derived-draft",
+                key: value,
+            },
+        )
+
+
 def test_aliased_mcp_model_schemas_publish_only_wire_names() -> None:
     expected: dict[type[BaseModel], set[str]] = {
         PreservedOverrides: {

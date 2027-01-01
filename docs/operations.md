@@ -2326,9 +2326,17 @@ shield:
 - Config v2 drafts omit host pins, hooks, secrets and protected paths; client-proposed associations are provisional until an administrator confirms them (clients cannot self-confirm; export/installer reject unresolved artifacts; legacy drafts fail `stale_draft`); pending
   trust is explicit and unresolved until operator pin enrollment, and an
   already-submitted pinless job requires the operator-only one-time
-  `adopt_pending_job_host_key` flow (enrollment alone does not bind it). Clean images
-  require an operator-verified SIF and SHA-256; fakeroot templates are protected
-  from per-client writable copies; managed concurrent writers serialize while
+  `adopt_pending_job_host_key` flow (enrollment alone does not bind it). Clean
+  mode is operator clean when `clean-image` and `image-digest` are both present
+  (operator-prepared immutable SIF plus expected `sha256` digest, which may
+  differ from the fakeroot image) or derived clean when both are absent (same
+  image definition as fakeroot; the helper builds `base.sif` from the fakeroot
+  generation shared sandbox or template with a fresh in-SIF Dropbear key and
+  `derived-sandbox` manifest, requires inherited image/build-location,
+  Apptainer, no `host_key_sha256` pin and helper capability `derived_clean_v1`,
+  and start never builds). One-key clean configs fail. Fakeroot templates are
+  protected from per-client writable copies; managed concurrent writers
+  serialize while
   they contend for the writable-sandbox lock on the same compute node with a
   bounded interruptible deadline (timeout exits 75), while manual/direct
   contention is refused. The lock is an OS `flock` on `<WRITABLE_SANDBOX>.lock`;

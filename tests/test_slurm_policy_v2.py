@@ -3520,3 +3520,60 @@ def test_derived_clean_refuses_mixed_explicit_and_pinned_configs():
     docker_target = _make_target(container=docker_container)
     with pytest.raises(PlanInvalid, match="apptainer"):
         deployment_identity_for(docker_target, profile, env)
+
+
+def test_derived_clean_requires_configured_root_mode_clean():
+    inherited = resolve_queue_environment(
+        "development",
+        container=CONTAINER,
+        recipe=None,
+        local={
+            "architecture": "x86_64",
+            "container_user": "runner",
+            "gpus-per-node": 1,
+            "walltime": "02:00:00",
+        },
+    )
+    assert inherited.root_mode is None
+    policy = _complete_policy()
+    v100 = policy.queues["gpu-v100"]
+    profile = dataclasses.replace(
+        v100,
+        environments=MappingProxyType(
+            {**dict(v100.environments), "development": inherited}
+        ),
+    )
+    policy = _replace_queue(policy, "gpu-v100", profile)
+    target = _make_target(policy)
+    assert target.root_mode == "fakeroot"
+    _c, snap, _ = _fixture(target=target)
+    with pytest.raises(PlanInvalid, match="root_mode override conflicts"):
+        _plan(
+            snap,
+            queue="gpu-v100",
+            environment="development",
+            root_mode="clean",
+        )
+    with pytest.raises(PlanInvalid):
+        build_manifest_inputs_for(
+            target,
+            profile,
+            inherited,
+            root_mode="clean",
+            container_user="runner",
+        )
+    with pytest.raises(PlanInvalid):
+        deployment_identity_for(
+            target,
+            profile,
+            inherited,
+            root_mode="clean",
+            container_user="runner",
+        )
+    with pytest.raises(PlanInvalid):
+        derived_source_revision_for(
+            target, profile, inherited, container_user="runner"
+        )
+    # Operator clean configuration keeps its unchanged derived-less behaviour.
+    _op_cfg, op_snap, _ = _fixture()
+    assert _plan(op_snap, queue="gpu-v100", environment="benchmark").clean_source == "operator"

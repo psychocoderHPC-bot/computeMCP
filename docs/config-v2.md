@@ -278,7 +278,9 @@ snapshots the same environment's fakeroot image). One-key mixed settings fail.
 Derived mode requires an inherited `image` and `build-location` from the
 container or target, the `apptainer` runtime and no `host_key_sha256` pin;
 explicit local/recipe `image` or `build-location` overrides are rejected for
-both clean modes.
+both clean modes, and a request override of `root_mode = "clean"` on a
+fakeroot environment is refused. Derived clean also requires helper capability
+`derived_clean_v1`.
 
 ### 2.3 Environment selection and default
 
@@ -1368,8 +1370,9 @@ explicit local/recipe mode rejects conflicting request overrides.
   Apptainer's `sessiondir max size` (default 64 MiB): rootfs writes beyond
   that capacity fail with `No space left on device`, not `Read-only file
   system`. The selected home is mounted at
-  `/home/<container_user>`. The Dropbear host key is generated inside the
-  staging build sandbox, immediately moved to the protected operator-only
+  `/home/<container_user>`. For the fakeroot template, the Dropbear host key is
+  generated inside the staging build sandbox, immediately moved to the
+  protected operator-only
   `<image-dir>/identity/dropbear_ed25519_host_key` (directory `0700`, key
   `0600`, regular non-symlink) and deleted from the sandbox tree. Runtime binds
   the identity directory read-only at `/computemcp-identity`; the sandbox
@@ -1382,9 +1385,14 @@ explicit local/recipe mode rejects conflicting request overrides.
   cannot read or mutate the `0700`/`0600` identity directory. Sites unable to
   guarantee protected storage and the read-only bind must disable fakeroot
   container provisioning; never restore a shared key in a writable layer. The
-  identity path is always `<image-dir>/identity/dropbear_ed25519_host_key`.
-  For Docker, the same generated environment's protected identity directory
-  holds an ed25519 OpenSSH host identity
+  fakeroot template uses
+  `<image-dir>/identity/dropbear_ed25519_host_key`. For operator clean, the
+  prepared SIF keeps its own host identity inside the SIF. For derived clean,
+  the snapshot strips host identity and stale Dropbear files and generates a
+  fresh key inside the immutable SIF at
+  `/etc/dropbear/dropbear_ed25519_host_key` (`0600`, startscript rewritten to
+  that in-image path). For Docker, the same generated environment's protected
+  identity directory holds an ed25519 OpenSSH host identity
   `<image-dir>/identity/ssh_host_ed25519_key` (directory `0700`, key `0600`,
   public key `0644`; created under a lock and validated as a regular
   operator-owned file). Docker job containers bind that directory read-only at
@@ -1461,22 +1469,27 @@ explicit local/recipe mode rejects conflicting request overrides.
     the same environment's fakeroot generation named by the config-only
     `derived_source_revision` (the fakeroot recipe revision). It prefers the
     shared writable sandbox when its `<sandbox>.stamp` is valid and no
-    `<sandbox>.writer` marker exists, and otherwise falls back to the verified
-    fakeroot template manifest. The snapshot is staged under
+    `<sandbox>.writer` marker exists, and otherwise falls back to the fakeroot
+    template manifest. Configure verifies the source stamp, or for template
+    fallback the fakeroot template manifest. The snapshot is staged under
     `images/.staging-<generation>.XXXXXX`, stripped of host identity, home
     keys, runtime state and stale keys, given `/computemcp/workspace`, a fresh
     internal Dropbear host key and the `/etc/dropbear` startscript path, built
     with `apptainer build --fakeroot`, verified as a regular non-symlink SIF
-    owned by the operator account (`0444`; setuid Apptainer root-owned SIFs
-    fail closed), and published atomically under the generation lock. The
+    that is either owned by the operator account (`chmod 0444`) or root-owned
+    from a setuid Apptainer build (accepted only when not setuid/setgid, not
+    group/other writable and readable by the operator, and never chmodded; any
+    other owner, unsafe mode or unreadable root-owned file fails closed), and
+    published atomically under the generation lock. The
     manifest records `clean_source = "derived"`, `derived_source_revision`,
     `source_identity.kind = "derived-sandbox"` with `verified = false`,
     `derived_source = {kind, generation, stamp | "template"}` and
     `sif_digest`. An existing derived generation is reused when kind and stamp
     match and rebuilt in place under the lock when the stamp changes. Start
     and headless run never build and take no generation or writer lock: they
-    verify the manifest, require `base.sif` SHA-256 to equal `sif_digest` and
-    require the current stamp to match, failing closed otherwise.
+    verify only their own derived manifest, require `base.sif` SHA-256 to
+    equal `sif_digest` and, for shared-sandbox sources, require the current
+    stamp to match, failing closed otherwise.
   Both modes use `--fakeroot --containall --writable-tmpfs` with disposable
   job writes; `clean` is not a strictly read-only filesystem, does not disable
   fakeroot and does not erase the home. Clean mode never builds a writable
@@ -1494,6 +1507,25 @@ explicit local/recipe mode rejects conflicting request overrides.
   `COMPUTEMCP_DERIVED_SOURCE_REVISION` (derived only, empty for operator) only
   for `root_mode = "clean"`; previews keep `COMPUTEMCP_IMAGE_DIGEST` for
   operator clean and blank `COMPUTEMCP_CLEAN_IMAGE`.
+  * **Migrate operator clean to derived:** remove both `clean-image` and
+    `image-digest` from the queue-local environment (or legacy settings), keep
+    the inherited `image`/`build-location` and `apptainer` runtime, remove any
+    queue-local `host_key_sha256` pin, and run configure or prepare on the clean
+    environment. The fakeroot recipe revision
+    (`COMPUTEMCP_DERIVED_SOURCE_REVISION`) and `clean_source` rotate the clean
+    generation; old generations stay for running jobs.
+  * **Writer changes to the shared sandbox:** a configured prepare and a proven
+    writer stop bump `<shared sandbox>.stamp` before the writer marker is
+    released. The next clean configure or prepare sees the changed stamp and
+    rebuilds `base.sif` and its derived manifest in place under the generation
+    lock. Existing clean jobs keep their SIF and are not restarted; start never
+    rebuilds and fails closed with `Clean snapshot is stale` until configure or
+    prepare runs.
+  * **Fresh Dropbear host key per derived rebuild:** every derived rebuild
+    generates a new key at `/etc/dropbear/dropbear_ed25519_host_key` inside
+    `base.sif`. Refresh host-key trust (`known_hosts`) or reconnect on the new
+    job; a queue-local `host_key_sha256` pin is refused for derived clean and
+    does not apply there.
 - Docker handling keeps its runtime behavior; Apptainer-only local settings on
   another runtime are rejected. Docker container memory accepts `0`/`"0"` as
   unlimited or a positive exact whole-MiB quantity.
@@ -2821,8 +2853,10 @@ protocol 2 and legacy mux aliases/actions are rejected or removed.
   `writable_concurrency=null` and `queue_behavior=parallel`, and are guarded by
   gateway admission (`sandbox_busy` 409) plus the `<sandbox>.writer` and
   `<sandbox>.readers/<job_id>` markers (exit 75). `clean` uses an
-  operator-verified SIF and digest, has `writable_concurrency=null`, runs
-  concurrently without the lock, and never downgrades to a writable build. Host-key pins live only in
+  operator-verified SIF and digest or a derived snapshot of the same
+  environment's fakeroot shared sandbox/template, has `writable_concurrency=null`,
+  runs concurrently without the lock, and never downgrades to a writable build.
+  Host-key pins live only in
   the declaring queue-local environment table; never copy target pins into
   recipes or new queues, and never expose or clone a host key embedded in a SIF.
 - Protected container host identity is outside writable layers: the fakeroot
@@ -2830,7 +2864,10 @@ protocol 2 and legacy mux aliases/actions are rejected or removed.
   `<image-dir>/identity/dropbear_ed25519_host_key`, is bound read-only at
   `/computemcp-identity`, and fails closed if missing, unsafe or overlapping a
   writable tree. Sites unable to guarantee that boundary must keep fakeroot
-  provisioning disabled. Clean mode uses the prepared SIF's own identity.
+  provisioning disabled. Operator clean keeps the prepared SIF's own identity;
+  derived clean generates a fresh key at
+  `/etc/dropbear/dropbear_ed25519_host_key` inside the derived SIF on every
+  rebuild.
 - Managed job dials use the frozen container account and pin for both direct
   and mux paths; an old job never falls back to a current target default, and
   a missing pin fails closed. Pending-trust binding of an existing job is an
@@ -2966,7 +3003,7 @@ data contents or credentials.
 | `build-revision` | Optional safe token matching `^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`; default `"0"`; recipe scalar overridden by local; manifest v2 `build_manifest_version = 2`; mutable OCI tags remain `source_identity_verified = false` |
 | Scheduler parser/hostlist bounds | Helper parser `computemcp-slurm-ops-parser-v8`; squeue and squeue-binding projections use `0x1F` delimiter; parser versions `sinfo-delimited-v2`, `nodes-delimited-v1`, `squeue-delimited-v4`, `sacct-delimited-v4`, `sacctmgr-delimited-v1`, `squeue-binding-v4`, `sacct-binding-v4`, `sbatch-delimited-v1`, pinned in `bundle-manifest.json`; `nodes` is enabled by default when a present target `slurm.inspect` table omits `operations` (or includes `nodes`), disabled when an explicit `operations` list omits it, and requires an explicit caller queue alias; its fixed helper argv is `sinfo -h -N -p <partition> -o` with `%N|%P|%a|%T|%E|%c|%m|%G|%f`, gateway partition intersection omits hidden/unauthorized rows, and any malformed/wrong-field-count row or invalid/overlong `%E` reason fails closed (no partial page; reason cap 128 in helper and gateway; delimiter/control/C1/Cf/Cs/Zl/Zp/bidi rejected; empty/`none`/`(null)`/`n/a` normalized to null); accounting rows use the fixed 16- or 17-field `sacct` projection selected by a once-per-process `sacct --helpformat` probe (`TimedOut` included only when listed; Slurm 23.11 uses 16 fields without it and newer versions are expected to expose it, with 24.05 remaining a site check; `NodeList`, `DerivedExitCode` and `Reason` always requested; probe failure fails closed; response advertises `sacct_field_variant` `timed_out`/`base` and the gateway requires it on accounting `ok` results and rejects unknown/mismatched variants), `NodeList` bounded to 512 bytes/256 expanded nodes (explicit error, never truncation), `TimedOut` `0`/`1`/empty as bool/null, `DerivedExitCode` empty or `n:m`, and 128-character sanitized/null-normalized `Reason` (new fields optional for old records); nodelists at most 512 bytes, 64 comma groups, 64 range items, 18-digit range endpoints, and 256 expanded nodes without returning the expanded form; partition lists at most 16 entries; squeue comments bounded at 256 characters without control characters; malformed ordinary rows isolated with at most 64 skips and 10 warnings, managed rows fail closed; all-malformed/over-limit pages and repeated `(partition, node)` rows fail closed; `sinfo -N` partition node counts derive from distinct accepted rows; `ALLOCATED+`/`ALLOC+` and node-state suffix flags (`-` planned and `?` degraded remain available) normalized; blank `MaxNodes` becomes unlimited |
 | `image-digest` | `sha256:` plus 64 lowercase hex for clean images; must appear together with `clean-image` (operator clean) or both absent (derived clean) |
-| `clean_source` / derived source | Clean-only settings keys `COMPUTEMCP_CLEAN_SOURCE` (`operator` or `derived`) and `COMPUTEMCP_DERIVED_SOURCE_REVISION` (fakeroot recipe revision, derived only); legacy clean settings infer operator when `clean-image` and `image-digest` are present; derived requires inherited image/build-location provenance, Apptainer runtime, no host pin and a shared-sandbox/template source; derived manifest source identity kind `derived-sandbox` with `verified = false` and content check via `sif_digest`; start verifies manifest, `sif_digest` and stamp without building or taking the generation/writer lock |
+| `clean_source` / derived source | Clean-only settings keys `COMPUTEMCP_CLEAN_SOURCE` (`operator` or `derived`) and `COMPUTEMCP_DERIVED_SOURCE_REVISION` (fakeroot recipe revision, derived only); legacy clean settings infer operator when `clean-image` and `image-digest` are present; derived requires inherited image/build-location provenance, Apptainer runtime, no host pin and a shared-sandbox/template source; derived manifest source identity kind `derived-sandbox` with `verified = false` and content check via `sif_digest`; configure verifies the source stamp or template manifest and start verifies only its own derived manifest, `sif_digest` and shared-sandbox stamp without building or taking the generation/writer lock |
 | `prepared_sandbox` | Job field, private Apptainer fakeroot jobs only, boolean; no TOML key; settings key `COMPUTEMCP_PREPARED_SANDBOX` `1`/`0`; shared rejected (MCP local; HTTP 400 `invalid_request` `prepared_sandbox is only permitted for private jobs`); non-boolean 400 `invalid_request` (`prepared_sandbox must be a boolean`); clean or non-Apptainer 422 `plan_invalid`; admission conflict 409 `sandbox_busy`; helper exit 2/75/1 (validation/headless marker, busy or duplicate marker, overlay probe or sandbox verification); markers `<sandbox>.writer` (0600, `O_CREAT\|O_EXCL`) and `<sandbox>.readers/<job_id>` (0600); reader preview `writable_concurrency: null`, `queue_behavior: parallel`; one private job slot, excluded from writer counts; bundle manifest capability `prepared_sandbox_v1` |
 | Job record schema | Readable canonical records are schema 3 (frozen environment/deployment identity), schema 4 (locked-preset selector/alias/binding lock digests/parent chain), schema 5 (headless/workspace fields), schema 6 (explicit data mounts/shared attach ledger) and schema 7 (canonical agent placement overrides); schema 1/2 records are rejected, never relabeled. All readable schemas require non-empty legacy internal `correlation_token` and matching `scheduler_binding` at load; schema-4+ preset records require matching `requested_selectors.target` and deployment identity target/deployment_id/queue/environment/partition metadata. Additive fields include `revision` (CAS), `auth_verified`/`auth_verified_at`, `scheduler_running_at`, `scheduler_status`/`scheduler_code`, `deployment_binding_digest`, `dispatch_lease`, `prepared_sandbox`, and one-time host-key adoption marker/timestamp. Schema 6 adds frozen `data_handles`, `data_mounts`, `data_audience`, `data_audience_grants`, `data_plan_digest`, `data_attached_clients` and `data_activated_at`; schema 7 adds frozen canonical `placement_overrides` (`constraint`/`exclude`/`nodelist`) and rejects nonempty placement overrides under schema 3/4/5/6; schema 3/4/5/6 records remain readable with empty data/placement defaults, and old readers reject newer schema versions including schema 6 fail closed; schema 7 likewise fails closed on older readers |
 | Data-directory grants | State under `<state-root>/data/`; record schema `schema_version = 1`; 32 pending requests per client/target (`rate_limited` 422); list limit 1..200 default 50; bounded regex <= 256 chars / <= 50000 scanned records; malformed/tampered/wrong-context cursor returns `invalid_cursor` 400; 32 unique handles per job sorted normalized; plan digest `sha256:<64hex>` (private includes full mount spec; shared uses client-independent mount facts/audience, excluding per-client grant IDs/revisions); activation decision window 60 s; `COMPUTEMCP_DATA_ACTIVATION_TIMEOUT` default 600 s range 1..3600 s; paths <= 1024 UTF-8 bytes and bind-safe (no `,`/`:`), protected destinations/roots (`/computemcp-runtime`, `/libx32`, managed homes/workspace) rejected; no expiry in v1 (`expires_at: null`); no TOML keys; helper capabilities `data_mounts_v1` and `data_source_create_v1`; only pending-request approval creates a missing single-level source via `DATA_CREATE_SOURCE` (parent must exist and be writable, canonical candidate protected-checked, `0755` masked by umask; only paths reported missing by `DATA_PROBE` are created, existing directory follows existing-source approval, existing file returns `data_source_not_directory`, dangling symlink returns `data_source_missing`, `DATA_CREATE_SOURCE` refuses any existing target with `data_source_changed`; approval validates destination/mount selection and request state before creating and same-request decisions are serialized in the gateway); probe, activation and runtime startup never create or repair missing sources; no implicit mounts, no automatic remount/restart/delete, single-node container launch scope; headless retrieval rechecks grants/shared-use pre/post helper with the recorded plan digest |
@@ -3097,8 +3134,9 @@ Operator-only site validation, separate from repository tests:
   `data_source_create_v1` must be advertised by the deployed manifest and both
   direct and mux transports must dispatch `DATA_PROBE`, `DATA_CREATE_SOURCE`
   and `DATA_ACTIVATE`.
-- Verify Apptainer 1.x, fakeroot path, UID/GID mapping, prepared clean SIF
-  content and its SHA-256, per-client home ownership/permissions and shared
+- Verify Apptainer 1.x, fakeroot path, UID/GID mapping, operator clean SIF
+  content and its SHA-256, derived clean snapshot rebuild and
+  `derived-sandbox` manifest, per-client home ownership/permissions and shared
   home isolation. Confirm `container_user` exists with the expected home,
   permissions and UID/GID policy in the prepared image and that the route login
   `user` is unchanged.
@@ -3163,12 +3201,14 @@ Operator-only site validation, separate from repository tests:
   `environment_support`, `job_name_binding_v1`, `stdout_stderr_separated`,
   `test_only_estimate`, `build_manifest_v2`, `headless_jobs_v1`,
   `target_workspace_v1`, `data_mounts_v1`, `job_artifacts_v1`,
-  `data_source_create_v1`, `placement_overrides_v1` and
-  `test_only_placement_verify_v1`, `bundle_revision` 8,
+  `data_source_create_v1`, `placement_overrides_v1`,
+  `test_only_placement_verify_v1`, `prepared_sandbox_v1` and
+  `derived_clean_v1`, `bundle_revision` 8,
   `parser_version`/
   `parser_versions` (v8 overall; binding v4), `renderer_revision`/`inspect_kinds` equality,
-  protected settings and manifest v2 verification, clean SIF/account
-  verification, generation and writable locks, and that a second concurrent
+  protected settings and manifest v2 verification, clean SIF/derived
+  snapshot/account verification, generation and writable locks, and that a
+  second concurrent
   writer waits/serializes for managed Apptainer fakeroot jobs on the same
   compute node (or is refused on manual/direct contention), including login
   prepare and configure acquiring the writable-sandbox lock before generation,

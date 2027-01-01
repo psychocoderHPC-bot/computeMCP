@@ -1767,8 +1767,16 @@ writes, has no persistent writable sandbox, takes no writable-sandbox lock, and
 derived clean starts also take no generation lock, so concurrent jobs run in
 parallel. Operator clean uses an approved `clean-image`/`image-digest` pair;
 derived clean leaves both keys absent and snapshots the same environment's
-fakeroot shared sandbox or template, with start verifying the manifest,
-`sif_digest` and stamp and never building. Example:
+fakeroot shared sandbox or template. Configure verifies the source stamp or
+template manifest; start verifies only its own derived manifest
+(`clean_source = "derived"`, `derived_source_revision`, source identity
+`derived-sandbox`, `sif_digest`), requires the shared-sandbox stamp to match
+and never builds. Settings emit `COMPUTEMCP_CLEAN_SOURCE` and
+`COMPUTEMCP_DERIVED_SOURCE_REVISION`; helper capability `derived_clean_v1`
+gates derived clean. A shared-sandbox writer stamp bump rebuilds on the next
+clean configure or prepare while existing clean jobs keep their SIF, and every
+derived rebuild generates a fresh in-SIF Dropbear key at
+`/etc/dropbear/dropbear_ed25519_host_key`. Example:
 
 ```toml
 [targets.rosi.queues.gpu-v100.environments.benchmark]
@@ -1927,8 +1935,9 @@ The additive request fields are available on private managed
   `<home_base>/<target>/workspaces/agents/<client>` for a private workspace and
   `<home_base>/<target>/workspaces/shared` for a shared workspace (or the
   equivalent under `<storage-root>-homes/<target>`). It is mounted at
-  `/computemcp/workspace`; fakeroot sandboxes and derived Docker images create
-  that directory, and clean root images must already contain it. A shared workspace requires the target's existing
+  `/computemcp/workspace`; fakeroot sandboxes, derived clean SIFs and derived
+  Docker images create that directory, and operator clean root images must
+  already contain it. A shared workspace requires the target's existing
   shared-use grant; shared jobs always mount the shared workspace read-write.
   The path is identical across CPU and GPU queues of the same target, so one
   queue can write a simulation output and another queue can analyse it without
@@ -3709,7 +3718,9 @@ a denied managed request.
   and still occupy one private job slot. A direct v2 container start holds the
   writable lock through a detached lock holder that inherits the open
   descriptor for the container lifetime and exits when the instance ends or
-  `stop` runs. Clean mode uses the operator-prepared immutable SIF identity. Module hooks run in minimal
+  `stop` runs. Fakeroot uses the protected identity path, operator clean keeps
+  the prepared SIF's own identity, and derived clean generates a fresh
+  in-SIF Dropbear key per rebuild. Module hooks run in minimal
   non-interactive Bash; login hooks apply once at helper startup before
   Slurm/prerequisite detection and for `attach`/`shell`, and a bare `module`
   without explicit trusted initialization fails closed before prerequisite
@@ -4266,8 +4277,9 @@ Operator-only site checklist, separate from automated tests:
   `COMPUTEMCP_SLURM_HELPER_PATH` alias is rejected — and `COMPUTEMCP_SLURM_CONF`),
   site-directory ownership/mode checks, `HOME` derivation from the account
   database, and stripped inherited `SLURM_*`.
-- Config v2 additional checks: verify Apptainer 1.x/fakeroot, prepared clean
-  SIF content and SHA-256, UID/GID and per-client home ownership, Apptainer
+- Config v2 additional checks: verify Apptainer 1.x/fakeroot, operator clean
+  SIF content and SHA-256, derived clean snapshot rebuild and fresh in-SIF
+  Dropbear key, UID/GID and per-client home ownership, Apptainer
   account verification, host-key pin enrollment (`accept-new` with no target
   pin or via the gateway API), pending-trust operator-only one-time
   `adopt_pending_job_host_key` flow (including restart and stale/conflicting
@@ -4279,8 +4291,9 @@ Operator-only site checklist, separate from automated tests:
   `bundle-manifest.json` `environment_support`, `job_name_binding_v1`,
   `stdout_stderr_separated`, `test_only_estimate`, `build_manifest_v2`,
   `headless_jobs_v1`, `target_workspace_v1`, `data_mounts_v1`,
-  `job_artifacts_v1`, `data_source_create_v1`, `placement_overrides_v1` and
-  `test_only_placement_verify_v1`, `renderer_revision`/`inspect_kinds`
+  `job_artifacts_v1`, `data_source_create_v1`, `placement_overrides_v1`,
+  `test_only_placement_verify_v1`, `prepared_sandbox_v1` and
+  `derived_clean_v1`, `renderer_revision`/`inspect_kinds`
   equality and parser-version matching (plus helper `--capabilities` as an
   operator diagnostic) with parser v8/`0x1F` and capability checks,
   accounting `--clusters`/`--local` and
@@ -4493,7 +4506,7 @@ migration tool. The full schema and examples are in
 | Environment selection | explicit local env or configured default (sole local env may be implicit); missing/unauthorized default fails closed with no fallback. |
 | Shared | pinned `shared-queue` default environment, `shared-use` + named environment grant for attach, `shared-create` + positive target/queue allowances for creation with `shared-create = true` validated at load; preview and `/shared` compare the frozen deployment identity digest including `container.host_home` and target `clean_home`, and compare persisted login/compute provision-env hooks against recomputed current values, so pin/`home_base`/`storage-root`/`host_home`/`clean_home` or hook rotation reports `settings_conflict`/`shared_profile_conflict` and creates a new plan after the old job terminates; prior identities lacking the new fields fail closed; no overrides/root/home/env switching. |
 | Deployment paths | `D = S/<target>/queues/<queue>/environments/<environment>` holds `{images/<generation>,identity,writable/<generation>}`; a sandbox carries shared-storage markers `<sandbox>.writer` and `<sandbox>.readers/<job_id>`; homes default to the disjoint sibling `<storage-root>-homes/<target>/queues/<queue>/environments/<environment>` (direct shell fallback `<storage-root>-homes/<deployment_id>`) or `<home_base>/<target>/queues/<queue>/environments/<environment>` when `home_base` is set, with per-client directories; a bare storage root `/`, `$HOME` or `~` is rejected at config load (the policy fallback also rejects root `/` without explicit `home_base`); runtime helpers validate explicit state against homes/deploy/environment/image/writable and reject state containing storage-root; fakeroot host identity in protected `images/<generation>/identity/dropbear_ed25519_host_key` (`0700`/`0600`, bound `:ro` at `/computemcp-identity`), or for Docker `images/<generation>/identity/ssh_host_ed25519_key` (`0700`/`0600`, bound `:ro` at `/run/computemcp-identity` and staged root-owned for sshd); login prepare/configure take the writable-sandbox lock before any generation/build/configure/home write. |
-| Container account/root | local > recipe > target > `COMPUTEMCP_SSH_USER` > `ubuntu`; frozen per-job `container_user`+pin dial for direct/mux with no target-default fallback; `fakeroot` private persistent writable copy with protected host identity and fail-closed boundary, plus lock-free `prepared_sandbox: true` readers (`--writable-tmpfs`, no `--writable`, overlay probe fail-closed, gateway `sandbox_busy` admission and `<sandbox>.writer`/`<sandbox>.readers/<job_id>` markers, `writable_concurrency: null`/`queue_behavior: parallel`); `clean` operator SIF + sha256 with `--fakeroot --containall --writable-tmpfs`; no downgrade; manifest v2 + `build-revision` + selected-stage setup/helper/source identity drive generations; `prepared_sandbox_v1` manifest capability; module hooks need explicit trusted init. |
+| Container account/root | local > recipe > target > `COMPUTEMCP_SSH_USER` > `ubuntu`; frozen per-job `container_user`+pin dial for direct/mux with no target-default fallback; `fakeroot` private persistent writable copy with protected host identity and fail-closed boundary, plus lock-free `prepared_sandbox: true` readers (`--writable-tmpfs`, no `--writable`, overlay probe fail-closed, gateway `sandbox_busy` admission and `<sandbox>.writer`/`<sandbox>.readers/<job_id>` markers, `writable_concurrency: null`/`queue_behavior: parallel`); `clean` operator SIF + digest or derived shared-sandbox/template snapshot with `--fakeroot --containall --writable-tmpfs`; no downgrade; manifest v2 + `build-revision` + selected-stage setup/helper/source identity drive generations; `prepared_sandbox_v1` and `derived_clean_v1` manifest capabilities; module hooks need explicit trusted init. |
 | Host trust | queue-local env pin only; target `host_key_check` defaults to `off` and newly admitted pinless jobs freeze that opt-out in their deployment identity while an explicit env pin always wins; explicit `on`/`accept-new` missing pins fail closed; accept-new writes only the declaring `Q.environments.E` table; operator enrollment via gateway API; config enrollment alone does not bind an existing pinless job, and the operator-only atomic one-time `Gateway.adopt_pending_job_host_key` (no HTTP/CLI/MCP) binds that exact pending deployment; adoption and per-job dial/attach require configured route-cluster match (`cluster_mismatch` otherwise); pending-trust drafts omit pin/hooks/secrets; later policy reloads never relax existing frozen jobs. |
 | Native host access | explicit `native_access = true` required for containerless non-Slurm targets; conflicts with container/bundle/provision_command; rejected for Slurm; connect warns; managed Slurm with runnable queues requires container/image and rejects `native_access`; a pure discovery-only minimal stub may omit the container only with an explicit bundle deploy-dir for helper inspection; wizard keeps container defaults and opts in explicitly when declined. |
 | Selectors and CLI | granted preset alias works in the existing `target` selector for private preview/submit; no `--preset` flag, MCP `preset` argument or raw preset markers; `--environment` exists on sbatch/shared/sbatch-test/draft/slurm-inspect/job-diagnose and MCP six tools and shim views. |

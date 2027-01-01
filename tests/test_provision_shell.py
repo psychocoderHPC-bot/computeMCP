@@ -10524,3 +10524,328 @@ def test_interactive_data_prepare_without_template_defers_home_mutation(
     )
     assert authorized_keys.is_file()
     assert "ssh-ed25519" in authorized_keys.read_text(encoding="utf-8")
+
+# --- derived clean settings, exports and shell validation gates -------------
+
+
+def _clean_v2_provision_env(
+    tmp_path,
+    stubs,
+    system,
+    *,
+    root_mode="clean",
+    clean_source="",
+    derived_rev="",
+    clean_image="",
+    digest="",
+):
+    workdir = tmp_path / system
+    workdir.mkdir()
+    storage = workdir / "storage"
+    env = _base_env(system, storage, _free_port())
+    app_bin = tmp_path / f"{system}-appbin"
+    app_bin.mkdir()
+    apptainer_stub = app_bin / "apptainer"
+    apptainer_stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    apptainer_stub.chmod(0o755)
+    env["PATH"] = str(app_bin) + os.pathsep + stubs.direct.shell_path
+    generation = "a" * 16
+    deployment_id = f"{system}/queues/q1/environments/dev"
+    environment_dir = storage / deployment_id
+    image_dir = environment_dir / "images" / generation
+    env.update(
+        {
+            "COMPUTEMCP_QUEUE": "q1",
+            "COMPUTEMCP_ENVIRONMENT": "dev",
+            "COMPUTEMCP_DEPLOYMENT_ID": deployment_id,
+            "COMPUTEMCP_RECIPE_BUILD_REVISION": "sha256:" + generation,
+            "COMPUTEMCP_ENVIRONMENT_DIR": str(environment_dir),
+            "COMPUTEMCP_IMAGE_DIR": str(image_dir),
+            "COMPUTEMCP_SANDBOX_DIR": str(image_dir / "sandbox"),
+            "COMPUTEMCP_WRITABLE_SANDBOX_DIR": str(
+                environment_dir / "writable" / generation / "shared" / "sandbox"
+            ),
+            "COMPUTEMCP_CONTAINER_RUNTIME": "apptainer",
+            "COMPUTEMCP_ROOT_MODE": root_mode,
+            "COMPUTEMCP_IMAGE": "docker://ubuntu:24.04",
+            "COMPUTEMCP_BUILD_LOCATION": "login",
+            "COMPUTEMCP_BUILD_REVISION": "0",
+            "COMPUTEMCP_BUILD_SETUP_DIGEST": "sha256:" + "c" * 64,
+            "COMPUTEMCP_BUILD_HELPER_REVISION": "sha256:" + "d" * 64,
+            "COMPUTEMCP_JOB_KIND": "shared",
+            "COMPUTEMCP_CLIENT_ID": "",
+            "COMPUTEMCP_HOME_BASE": str(tmp_path / f"{system}-homes"),
+            "COMPUTEMCP_CLEAN_SOURCE": clean_source,
+            "COMPUTEMCP_DERIVED_SOURCE_REVISION": derived_rev,
+            "COMPUTEMCP_CLEAN_IMAGE": clean_image,
+            "COMPUTEMCP_IMAGE_DIGEST": digest,
+        }
+    )
+    return workdir, storage, env
+
+
+def test_provision_clean_source_exports_and_settings_only_for_clean(tmp_path, stubs):
+    bundle = tmp_path / "clean-settings-bundle"
+    shutil.copytree(
+        BUNDLE_DIR,
+        bundle,
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+    )
+    log = tmp_path / "clean-settings-container.log"
+    stub = bundle / "computemcp-container.sh"
+    stub.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        "printf '%s|%s|%s\\n' \"${1:-}\" "
+        "\"${COMPUTEMCP_CLEAN_SOURCE-}\" "
+        "\"${COMPUTEMCP_DERIVED_SOURCE_REVISION-}\" "
+        f">> {shlex.quote(str(log))}\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+
+    revision = "sha256:" + "b" * 32
+    clean_workdir, clean_storage, clean_env = _clean_v2_provision_env(
+        tmp_path,
+        stubs,
+        "cleansrc",
+        root_mode="clean",
+        clean_source="derived",
+        derived_rev=revision,
+    )
+    clean_result = subprocess.run(
+        [
+            "bash",
+            str(bundle / "computemcp-provision.sh"),
+            "prepare",
+            "cleanjob",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env=clean_env,
+        cwd=clean_workdir,
+    )
+    assert clean_result.returncode == 0, clean_result.stderr
+    clean_log = log.read_text(encoding="utf-8").splitlines()
+    assert clean_log == [f"configure|derived|{revision}"], clean_log
+    clean_settings = Path(
+        next(
+            line.split(" ", 1)[1]
+            for line in clean_result.stdout.splitlines()
+            if line.startswith("SETTINGS_PATH ")
+        ).strip()
+    )
+    clean_text = clean_settings.read_text(encoding="utf-8")
+    assert "export COMPUTEMCP_CLEAN_SOURCE=" in clean_text
+    assert "export COMPUTEMCP_DERIVED_SOURCE_REVISION=" in clean_text
+    roundtrip = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f"source {shlex.quote(str(clean_settings))}; "
+            "printf '%s|%s|%s' \"$COMPUTEMCP_ROOT_MODE\" "
+            "\"$COMPUTEMCP_CLEAN_SOURCE\" "
+            "\"$COMPUTEMCP_DERIVED_SOURCE_REVISION\"",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert roundtrip.returncode == 0, roundtrip.stderr
+    assert roundtrip.stdout == f"clean|derived|{revision}"
+
+    fake_workdir, fake_storage, fake_env = _clean_v2_provision_env(
+        tmp_path,
+        stubs,
+        "fakesrc",
+        root_mode="fakeroot",
+        clean_source="",
+        derived_rev="",
+    )
+    fake_result = subprocess.run(
+        [
+            "bash",
+            str(bundle / "computemcp-provision.sh"),
+            "prepare",
+            "fakejob",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env=fake_env,
+        cwd=fake_workdir,
+    )
+    assert fake_result.returncode == 0, fake_result.stderr
+    fake_log = log.read_text(encoding="utf-8").splitlines()
+    fake_action, fake_clean, fake_rev = fake_log[-1].split("|")
+    assert fake_action in ("build", "configure"), fake_log
+    assert fake_clean == "" and fake_rev == "", fake_log
+    fake_settings = Path(
+        next(
+            line.split(" ", 1)[1]
+            for line in fake_result.stdout.splitlines()
+            if line.startswith("SETTINGS_PATH ")
+        ).strip()
+    )
+    fake_text = fake_settings.read_text(encoding="utf-8")
+    assert "COMPUTEMCP_CLEAN_SOURCE" not in fake_text
+    assert "COMPUTEMCP_DERIVED_SOURCE_REVISION" not in fake_text
+
+
+@pytest.mark.parametrize(
+    ("label", "root_mode", "clean_source", "derived_rev", "keyword"),
+    [
+        ("invalid-source", "clean", "bogus", "", "CLEAN_SOURCE"),
+        (
+            "invalid-revision",
+            "clean",
+            "derived",
+            "sha256:not-hex",
+            "derived-source-revision",
+        ),
+        (
+            "derived-fakeroot",
+            "fakeroot",
+            "derived",
+            "sha256:" + "b" * 32,
+            "root mode clean",
+        ),
+    ],
+)
+def test_provision_rejects_invalid_clean_source_settings(
+    tmp_path, stubs, label, root_mode, clean_source, derived_rev, keyword
+):
+    workdir, storage, env = _clean_v2_provision_env(
+        tmp_path,
+        stubs,
+        f"bad{label}",
+        root_mode=root_mode,
+        clean_source=clean_source,
+        derived_rev=derived_rev,
+        clean_image=(
+            "/tmp/clean.sif"
+            if root_mode == "clean" and clean_source != "derived"
+            else ""
+        ),
+        digest=(
+            "sha256:" + "e" * 64
+            if root_mode == "clean" and clean_source != "derived"
+            else ""
+        ),
+    )
+    result = _raw_run_provision(env, workdir, "prepare", "badclean")
+    assert result.returncode == 2, (label, result.returncode, result.stderr)
+    assert keyword in result.stderr, (label, result.stderr)
+
+
+def _clean_container_gate_env(tmp_path):
+    storage = tmp_path / "storage"
+    generation = "a" * 16
+    deployment_id = "site/queues/q1/environments/dev"
+    environment_dir = storage / deployment_id
+    image_dir = environment_dir / "images" / generation
+    writable = environment_dir / "writable" / generation / "shared" / "sandbox"
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "COMPUTEMCP_SYSTEM": "site",
+        "COMPUTEMCP_STORAGE_ROOT": str(storage),
+        "COMPUTEMCP_QUEUE": "q1",
+        "COMPUTEMCP_ENVIRONMENT": "dev",
+        "COMPUTEMCP_DEPLOYMENT_ID": deployment_id,
+        "COMPUTEMCP_RECIPE_BUILD_REVISION": "sha256:" + generation,
+        "COMPUTEMCP_ENVIRONMENT_DIR": str(environment_dir),
+        "COMPUTEMCP_IMAGE_DIR": str(image_dir),
+        "COMPUTEMCP_SANDBOX_DIR": str(image_dir / "sandbox"),
+        "COMPUTEMCP_WRITABLE_SANDBOX_DIR": str(writable),
+        "COMPUTEMCP_ROOT_MODE": "fakeroot",
+        "COMPUTEMCP_CONTAINER_RUNTIME": "apptainer",
+        "COMPUTEMCP_SSH_USER": "agent",
+        "COMPUTEMCP_CLEAN_IMAGE": "",
+        "COMPUTEMCP_IMAGE_DIGEST": "",
+        "COMPUTEMCP_ARCHITECTURE": "",
+        "COMPUTEMCP_JOB_KIND": "shared",
+        "COMPUTEMCP_CLIENT_ID": "",
+        "COMPUTEMCP_IMAGE": "docker://ubuntu:24.04",
+        "COMPUTEMCP_BUILD_LOCATION": "login",
+        "COMPUTEMCP_BUILD_REVISION": "0",
+        "COMPUTEMCP_BUILD_SETUP_DIGEST": "sha256:" + "c" * 64,
+        "COMPUTEMCP_BUILD_HELPER_REVISION": "sha256:" + "d" * 64,
+        "COMPUTEMCP_STATE_DIR": str(storage / "site" / "state" / "jobs" / "job-1"),
+        "COMPUTEMCP_JOB_ID": "job-1",
+        "COMPUTEMCP_CONTAINER_PORT": "0",
+        "COMPUTEMCP_SSH_PUBLIC_KEY": "ssh-ed25519 AAAA test",
+        "COMPUTEMCP_HOST_HOME": str(tmp_path / "host-home"),
+        "COMPUTEMCP_HOME_BASE": str(tmp_path / "home-base"),
+    }
+    return env
+
+
+@pytest.mark.parametrize(
+    ("label", "updates", "keyword"),
+    [
+        (
+            "derived-with-clean-image",
+            {
+                "COMPUTEMCP_ROOT_MODE": "clean",
+                "COMPUTEMCP_CLEAN_SOURCE": "derived",
+                "COMPUTEMCP_DERIVED_SOURCE_REVISION": "sha256:" + "b" * 32,
+                "COMPUTEMCP_CLEAN_IMAGE": "/tmp/base.sif",
+            },
+            "COMPUTEMCP_CLEAN_IMAGE",
+        ),
+        (
+            "derived-without-revision",
+            {
+                "COMPUTEMCP_ROOT_MODE": "clean",
+                "COMPUTEMCP_CLEAN_SOURCE": "derived",
+                "COMPUTEMCP_DERIVED_SOURCE_REVISION": "",
+            },
+            "COMPUTEMCP_DERIVED_SOURCE_REVISION",
+        ),
+        (
+            "derived-on-fakeroot",
+            {
+                "COMPUTEMCP_ROOT_MODE": "fakeroot",
+                "COMPUTEMCP_CLEAN_SOURCE": "derived",
+                "COMPUTEMCP_DERIVED_SOURCE_REVISION": "sha256:" + "b" * 32,
+            },
+            "root mode clean",
+        ),
+        (
+            "operator-empty-digest-legacy",
+            {
+                "COMPUTEMCP_ROOT_MODE": "clean",
+                "COMPUTEMCP_CLEAN_SOURCE": "operator",
+                "COMPUTEMCP_CLEAN_IMAGE": "/tmp/base.sif",
+                "COMPUTEMCP_IMAGE_DIGEST": "",
+            },
+            "COMPUTEMCP_IMAGE_DIGEST",
+        ),
+    ],
+)
+def test_container_rejects_clean_source_gate_errors(tmp_path, label, updates, keyword):
+    env = _clean_container_gate_env(tmp_path)
+    if label == "operator-empty-digest-legacy":
+        for key in (
+            "COMPUTEMCP_QUEUE",
+            "COMPUTEMCP_ENVIRONMENT",
+            "COMPUTEMCP_DEPLOYMENT_ID",
+            "COMPUTEMCP_RECIPE_BUILD_REVISION",
+            "COMPUTEMCP_ENVIRONMENT_DIR",
+            "COMPUTEMCP_IMAGE_DIR",
+        ):
+            env.pop(key, None)
+    env.update(updates)
+    result = subprocess.run(
+        ["bash", str(CONTAINER), "endpoint"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env=env,
+        cwd=tmp_path,
+    )
+    assert result.returncode == 2, (label, result.returncode, result.stderr)
+    assert keyword in result.stderr, (label, result.stderr)
+

@@ -848,6 +848,11 @@ if [ "$ROOT_MODE" = clean ]; then
             echo 'COMPUTEMCP_CLEAN_IMAGE is required for clean root mode.' >&2
             exit 2
         }
+        if [ "$CLEAN_SOURCE" = operator ] &&
+            ! [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo 'operator clean root mode requires COMPUTEMCP_IMAGE_DIGEST (sha256:<64 hex>).' >&2
+            exit 2
+        fi
     else
         if [ -z "$CLEAN_SOURCE" ]; then
             if [ -n "$CLEAN_IMAGE" ] || [ -n "$IMAGE_DIGEST" ]; then
@@ -873,6 +878,10 @@ if [ "$ROOT_MODE" = clean ]; then
                 echo 'COMPUTEMCP_CLEAN_IMAGE is required for clean root mode.' >&2
                 exit 2
             }
+            if ! [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+                echo 'operator clean root mode requires COMPUTEMCP_IMAGE_DIGEST (sha256:<64 hex>).' >&2
+                exit 2
+            fi
             if [ -n "$DERIVED_SOURCE_REVISION" ]; then
                 echo 'COMPUTEMCP_DERIVED_SOURCE_REVISION requires COMPUTEMCP_CLEAN_SOURCE=derived.' >&2
                 exit 2
@@ -9242,6 +9251,7 @@ v2_verify_manifest() {
         "$VERIFY_ROOT_MODE" "$SSH_USER" "$RUNTIME" "$IMAGE" "$GPU_VENDORS" \
         "$BUILD_LOCATION" "$ARCHITECTURE" "$CLEAN_IMAGE" "$IMAGE_DIGEST" \
         "$VERIFY_CLEAN_SOURCE" "$VERIFY_DERIVED_REVISION" <<'PYVERIFY'
+import hashlib
 import json
 import os
 import re
@@ -9397,10 +9407,19 @@ if root_mode == "clean" and clean_source == "derived":
     expected["clean_source"] = "derived"
     expected["derived_source_revision"] = derived_source_revision
 # Verify source-generation fakeroot templates without an image reference in
-# clean derivation settings: the recipe revision already binds the image.
+# clean derivation settings: the recipe revision already binds the image,
+# build-location and build-setup stage.  Clean settings always carry the login
+# build-location/digest, so accept the source generation's compute stage when
+# its setup digest matches the emitted compute hooks.
 relaxed_fakeroot_image = root_mode == "fakeroot" and not image
 if relaxed_fakeroot_image:
-    for key in ("image", "source_identity", "source_identity_verified"):
+    for key in (
+        "image",
+        "source_identity",
+        "source_identity_verified",
+        "build_location",
+        "build_setup_digest",
+    ):
         expected.pop(key, None)
 for key, value in expected.items():
     if manifest.get(key) != value:
@@ -9416,6 +9435,35 @@ if relaxed_fakeroot_image:
         raise SystemExit(
             "deployment manifest mismatch for source_identity_verified"
         )
+    manifest_location = manifest.get("build_location")
+    manifest_setup_digest = manifest.get("build_setup_digest")
+    if manifest_location not in ("login", "compute"):
+        raise SystemExit("deployment manifest mismatch for build_location")
+    if not isinstance(manifest_setup_digest, str) or not re.fullmatch(
+        r"sha256:[0-9a-f]{8,128}", manifest_setup_digest
+    ):
+        raise SystemExit("deployment manifest mismatch for build_setup_digest")
+    allowed_stages = {(build_location, build_setup_digest)}
+    compute_hooks = [
+        line
+        for line in os.environ.get(
+            "COMPUTEMCP_COMPUTE_PROVISION_ENV", ""
+        ).split("\n")
+        if line
+    ]
+    compute_canonical = json.dumps(
+        {"stage": "compute", "hooks": compute_hooks},
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        allow_nan=False,
+    ).encode("utf-8")
+    compute_digest = (
+        "sha256:" + hashlib.sha256(compute_canonical).hexdigest()
+    )
+    allowed_stages.add(("compute", compute_digest))
+    if (manifest_location, manifest_setup_digest) not in allowed_stages:
+        raise SystemExit("deployment manifest mismatch for build_location")
 if root_mode == "clean" and clean_source == "derived":
     sif_digest = manifest.get("sif_digest")
     if not isinstance(sif_digest, str) or not re.fullmatch(
@@ -10806,9 +10854,19 @@ v2_fakeroot_prepare() {
     chmod 700 "$WRITABLE_SANDBOX"
     SANDBOX="$WRITABLE_SANDBOX" apptainer_configure
     # A configured shared writer sandbox becomes a derivable clean source only
-    # after this stamp is durable.  Readers/prepared jobs never write it.
+    # after this stamp is durable.  Readers/prepared jobs never write it.  On
+    # failure keep the writer marker held (clear the release trap before the
+    # nonzero exit) so a later derived prepare cannot reuse a stale stamp.
     if [ "${JOB_KIND:-shared}" = shared ]; then
-        v2_clean_stamp_write "$WRITABLE_SANDBOX" || exit 1
+        if ! v2_clean_stamp_write "$WRITABLE_SANDBOX"; then
+            echo "Failed to record the clean source stamp for $WRITABLE_SANDBOX; keeping the writer marker." >&2
+            if [ "${V2_WRITER_MARKER_ACQUIRED:-0}" = 1 ]; then
+                trap - EXIT
+                unset V2_WRITER_MARKER_ACQUIRED
+                unset COMPUTEMCP_SANDBOX_MARKER_HELD
+            fi
+            exit 1
+        fi
     fi
     chmod 700 "$HOST_HOME"
     rm -f -- "$STATE/writable-deferred" 2>/dev/null || true
@@ -10860,6 +10918,22 @@ import stat
 import sys
 
 path, generation = sys.argv[1:3]
+parent = os.path.dirname(os.path.normpath(path))
+for component in (
+    os.path.dirname(os.path.dirname(parent)),
+    os.path.dirname(parent),
+    parent,
+):
+    try:
+        pst = os.lstat(component)
+    except FileNotFoundError:
+        raise SystemExit(3)
+    except OSError as exc:
+        sys.stderr.write("cannot inspect clean source stamp parent %s: %s\n" % (component, exc))
+        raise SystemExit(1)
+    if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode):
+        sys.stderr.write("clean source stamp parent is not a real directory: %s\n" % component)
+        raise SystemExit(1)
 try:
     st = os.lstat(path)
 except FileNotFoundError:
@@ -10995,14 +11069,18 @@ v2_clean_source_paths() {
     SOURCE_SANDBOX=""
     SOURCE_STAMP_TOKEN=""
     SOURCE_STAMP_VALUE=""
-    if [ -e "$SOURCE_SHARED.writer" ] || [ -L "$SOURCE_SHARED.writer" ]; then
-        echo "Clean source sandbox has an active or stale writer marker: $SOURCE_SHARED.writer" >&2
+    if [ -L "$ENVIRONMENT_DIR" ] || [ -L "$ENVIRONMENT_DIR/images" ] || \
+        [ -L "$SOURCE_IMAGE_DIR" ] || [ -L "$SOURCE_TEMPLATE" ] || \
+        [ -L "$SOURCE_IMAGE_DIR/manifest.json" ] || \
+        [ -L "$ENVIRONMENT_DIR/writable" ] || \
+        [ -L "$ENVIRONMENT_DIR/writable/$SOURCE_GEN" ] || \
+        [ -L "$ENVIRONMENT_DIR/writable/$SOURCE_GEN/shared" ] || \
+        [ -L "$SOURCE_SHARED" ] || [ -L "$SOURCE_STAMP" ]; then
+        echo "Clean source path is a symlink: $SOURCE_IMAGE_DIR" >&2
         exit 1
     fi
-    if [ -L "$SOURCE_IMAGE_DIR" ] || [ -L "$SOURCE_TEMPLATE" ] || \
-        [ -L "$SOURCE_IMAGE_DIR/manifest.json" ] || [ -L "$SOURCE_SHARED" ] || \
-        [ -L "$SOURCE_STAMP" ]; then
-        echo "Clean source path is a symlink: $SOURCE_IMAGE_DIR" >&2
+    if [ -e "$SOURCE_SHARED.writer" ] || [ -L "$SOURCE_SHARED.writer" ]; then
+        echo "Clean source sandbox has an active or stale writer marker: $SOURCE_SHARED.writer" >&2
         exit 1
     fi
     if [ -e "$SOURCE_SHARED" ]; then
@@ -11037,6 +11115,22 @@ v2_clean_source_paths() {
             exit 1
         fi
     fi
+}
+
+v2_clean_source_recheck() {
+    if [ -e "$SOURCE_SHARED.writer" ] || [ -L "$SOURCE_SHARED.writer" ]; then
+        echo "Clean source writer marker appeared during snapshot: $SOURCE_SHARED.writer" >&2
+        return 1
+    fi
+    if [ "$SOURCE_KIND" = shared-sandbox ]; then
+        local TOKEN=""
+        if ! TOKEN="$(v2_clean_stamp_read "$SOURCE_STAMP" "$SOURCE_GEN")" ||
+            [ "$TOKEN" != "$SOURCE_STAMP_TOKEN" ]; then
+            echo "Clean source stamp changed during snapshot: $SOURCE_STAMP" >&2
+            return 1
+        fi
+    fi
+    return 0
 }
 
 v2_prepare_clean_stage() {
@@ -11230,17 +11324,30 @@ if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
 if st.st_size <= 0:
     sys.stderr.write("Derived clean SIF is empty: %s\n" % path)
     raise SystemExit(1)
-if st.st_uid != os.getuid():
-    sys.stderr.write(
-        "Derived clean SIF is not owned by the operator account (a setuid Apptainer build produces root-owned images): %s\n"
-        % path
-    )
-    raise SystemExit(1)
 if st.st_mode & (stat.S_ISUID | stat.S_ISGID):
     sys.stderr.write("Derived clean SIF has unsafe setuid/setgid mode bits: %s\n" % path)
     raise SystemExit(1)
-os.chmod(path, 0o444)
-fd = os.open(path, os.O_RDONLY)
+if st.st_mode & 0o022:
+    sys.stderr.write(
+        "Derived clean SIF has unsafe group/other write mode bits: %s\n" % path
+    )
+    raise SystemExit(1)
+if st.st_uid == os.getuid():
+    os.chmod(path, 0o444)
+elif st.st_uid != 0:
+    sys.stderr.write(
+        "Derived clean SIF is not owned by the operator account or root "
+        "(a setuid Apptainer --fakeroot build may produce root-owned images): %s\n"
+        % path
+    )
+    raise SystemExit(1)
+try:
+    fd = os.open(path, os.O_RDONLY)
+except OSError:
+    sys.stderr.write(
+        "Derived clean SIF is not readable by the operator account: %s\n" % path
+    )
+    raise SystemExit(1)
 try:
     os.fsync(fd)
 finally:
@@ -11317,8 +11424,27 @@ except OSError:
 if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
     sys.stderr.write("Materialized clean base is not a regular non-symlink file: %s\n" % path)
     raise SystemExit(1)
-if st.st_uid != os.getuid():
-    sys.stderr.write("Materialized clean base is not owned by the operator account: %s\n" % path)
+if st.st_mode & (stat.S_ISUID | stat.S_ISGID):
+    sys.stderr.write("Materialized clean base has unsafe setuid/setgid mode bits: %s\n" % path)
+    raise SystemExit(1)
+if st.st_mode & 0o022:
+    sys.stderr.write(
+        "Materialized clean base has unsafe group/other write mode bits: %s\n" % path
+    )
+    raise SystemExit(1)
+if st.st_uid == 0:
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        sys.stderr.write(
+            "Materialized clean base is not readable by the operator account: %s\n" % path
+        )
+        raise SystemExit(1)
+    os.close(fd)
+elif st.st_uid != os.getuid():
+    sys.stderr.write(
+        "Materialized clean base is not owned by the operator account or root: %s\n" % path
+    )
     raise SystemExit(1)
 digest = hashlib.sha256()
 with open(path, "rb") as handle:
@@ -11476,6 +11602,10 @@ v2_clean_configure_derived() {
             rm -rf -- "$STAGE"
             exit 1
         fi
+        if ! v2_clean_source_recheck; then
+            rm -rf -- "$STAGE"
+            exit 75
+        fi
         if ! NEW_DIGEST="$(v2_build_clean_sif "$STAGE")"; then
             rm -rf -- "$STAGE"
             exit 1
@@ -11490,6 +11620,10 @@ v2_clean_configure_derived() {
             exit 1
         fi
         v2_fsync_dir "$STAGE"
+        if ! v2_clean_source_recheck; then
+            rm -rf -- "$STAGE"
+            exit 75
+        fi
         if [ ! -d "$IMAGE_DIR" ] || [ -L "$IMAGE_DIR" ]; then
             rm -rf -- "$STAGE"
             echo "Refusing symlink/invalid clean generation directory: $IMAGE_DIR" >&2
@@ -11521,6 +11655,10 @@ v2_clean_configure_derived() {
         rm -rf -- "$STAGE"
         exit 1
     fi
+    if ! v2_clean_source_recheck; then
+        rm -rf -- "$STAGE"
+        exit 75
+    fi
     if ! SIF_DIGEST="$(v2_build_clean_sif "$STAGE")"; then
         rm -rf -- "$STAGE"
         exit 1
@@ -11535,6 +11673,10 @@ v2_clean_configure_derived() {
         exit 1
     fi
     v2_fsync_dir "$STAGE"
+    if ! v2_clean_source_recheck; then
+        rm -rf -- "$STAGE"
+        exit 75
+    fi
     v2_publish_clean_generation "$STAGE" "$IMAGE_DIR"
     install_authorized_key
     HEX="${SIF_DIGEST#sha256:}"

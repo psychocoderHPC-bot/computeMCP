@@ -17,8 +17,10 @@ semantic versioning.
   an immutable `0444` `base.sif`, stripping host identity, home keys, runtime
   state and stale Dropbear files, creating `/computemcp/workspace`, injecting
   a fresh Dropbear host key and startscript path, building with `apptainer
-  build --fakeroot`, rejecting root-owned/setuid Apptainer SIFs, and publishing
-  atomically under the generation lock. The manifest records
+  build --fakeroot`, accepting either an operator-owned SIF (`chmod 0444`) or a
+  root-owned SIF from a setuid Apptainer build (regular, non-setuid/setgid, not
+  group/other writable and readable, never chmodded; any other owner or unsafe
+  mode fails closed), and publishing atomically under the generation lock. The manifest records
   `clean_source="derived"`, `derived_source_revision`,
   `source_identity.kind="derived-sandbox"` (`verified=false`),
   `derived_source={kind,generation,stamp}` and `sif_digest`. Settings emit

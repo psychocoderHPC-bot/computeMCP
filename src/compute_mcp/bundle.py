@@ -430,7 +430,8 @@ def _effective_recipe_values(
             f"invalid environment build_location {build_location!r}"
         )
     values["build_location"] = build_location
-    root_mode = values["root_mode"]
+    configured_root_mode = values["root_mode"]
+    root_mode = configured_root_mode
     if root_mode is None:
         root_mode = target.root_mode
     if root_mode not in _ROOT_MODES:
@@ -494,6 +495,13 @@ def _effective_recipe_values(
         clean_source = None
     values["clean_source"] = clean_source
     values["derived_source_revision"] = None
+    if clean_source == "derived" and configured_root_mode != "clean":
+        # Derived clean mode is operator-configured on the environment; a
+        # request-level root_mode override or inherited clean default must not
+        # select it.
+        raise DeploymentLayoutError(
+            "resolved root_mode conflicts with the configured environment"
+        )
     if values["host_key_sha256"] is None and profile is not None and profile_env is not None:
         values["host_key_sha256"] = getattr(profile_env, "host_key_sha256", None)
     host_pin = values["host_key_sha256"]

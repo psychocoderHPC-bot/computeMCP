@@ -84,7 +84,15 @@ def render_config(args: argparse.Namespace) -> str:
         and bool(getattr(args, "clean_image", ""))
         and bool(getattr(args, "clean_image_digest", ""))
     )
+    # Derived clean snapshots the same environment's fakeroot generation, so
+    # it cannot carry a queue-local host_key_sha256 pin (and host_key_check
+    # "on" pins every managed environment in secured cells).  Render it only
+    # for the Apptainer host-key off cell; operator clean stays unchanged in
+    # both cells.
+    derived_env_enabled = runtime == "apptainer" and args.host_key_mode == "off"
     live_environments = ["ubuntu"]
+    if derived_env_enabled:
+        live_environments.append("ubuntu-derived")
     if clean_env_enabled:
         live_environments.append("ubuntu-clean")
     lines: list[str] = []
@@ -234,6 +242,17 @@ def render_config(args: argparse.Namespace) -> str:
         add(f"host_key_sha256 = {toml_str(container_pin)}")
     add("gpus = []")
     add("")
+    if derived_env_enabled:
+        # Derived clean: root_mode clean with both clean-image and image-digest
+        # absent, no host_key_sha256 pin, inherited OCI image/build-location
+        # from the target container block.  Provisioning must not prebuild a
+        # clean SIF for this environment; start never builds and the first
+        # derived build happens through the gateway prepare path.
+        add("[targets.live.queues.cpu.environments.ubuntu-derived]")
+        add('architecture = "x86_64"')
+        add('root_mode = "clean"')
+        add("gpus = []")
+        add("")
     if clean_env_enabled:
         add("[targets.live.queues.cpu.environments.ubuntu-clean]")
         add('architecture = "x86_64"')

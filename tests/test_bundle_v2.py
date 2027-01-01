@@ -14,6 +14,8 @@ from __future__ import annotations
 import base64
 import dataclasses
 import json
+import subprocess
+import sys
 import textwrap
 from pathlib import Path
 
@@ -390,6 +392,29 @@ def test_manifest_environment_support_required(monkeypatch):
     old_caps = CapabilitySet(target="site")
     assert old_caps.environment_support is False
     assert old_caps.to_dict()["environment_support"] is False
+
+
+def test_derived_clean_capability_in_manifest_and_helper_capabilities():
+    manifest = load_bundle_manifest("computemcp-container")
+    assert manifest.derived_clean_v1 is True
+    bundle_dir = (
+        Path(bundle_module.__file__).resolve().parent
+        / "bundles"
+        / "computemcp-slurm"
+    )
+    raw = json.loads(
+        (bundle_dir / "bundle-manifest.json").read_text(encoding="utf-8")
+    )
+    assert raw["derived_clean_v1"] is True
+    caps = subprocess.run(
+        [sys.executable, str(bundle_dir / "computemcp-slurm-ops.py"), "--capabilities"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert caps.returncode == 0, caps.stderr
+    payload = json.loads(caps.stdout)
+    assert payload["derived_clean_v1"] is True
 
 
 @pytest.mark.parametrize("caps_mode", ["missing", "none"])
