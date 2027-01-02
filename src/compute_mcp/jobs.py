@@ -424,19 +424,36 @@ _ANSI_ESCAPE_RE = re.compile(
 _BEARER_HEADER_RE = re.compile(r"(?i)\bbearer\s+\S+")
 _CORRELATION_TOKEN_RE = re.compile(r"\bcmcp-[A-Za-z0-9._:-]+")
 _SESSION_TOKEN_RE = re.compile(r"\btok-[A-Za-z0-9._:-]+")
+_PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]+-----")
+_PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]+-----")
+_SENSITIVE_NAME_PATTERN = (
+    r"token|secret|password|passwd|credential|api[_-]?key|"
+    r"access[_-]?key|private[-_]?key|auth(?:orization)?|bearer|"
+    r"cookie|session|key"
+)
+_SENSITIVE_HEADER_RE = re.compile(
+    r"(?i)\b[A-Za-z0-9_-]*(?:" + _SENSITIVE_NAME_PATTERN + r")\s*:\s*.*$"
+)
+_SHELL_ASSIGNMENT_RE = re.compile(
+    r"(?i)\b(?:export|declare\s+-[xX]|typeset\s+-[xX])\s+"
+    r"[A-Za-z_][A-Za-z0-9_]*=(?:\"[^\"]*\"|'[^']*'|[^\s]*)"
+)
 _UPPER_ENV_ASSIGNMENT_RE = re.compile(
-    r"\b(?:export\s+)?[A-Z][A-Z0-9_]{1,}=\S+"
+    r"\b[A-Z][A-Z0-9_]*=(?:\"[^\"]*\"|'[^']*'|[^\s]*)"
 )
 _SENSITIVE_ASSIGNMENT_RE = re.compile(
-    r"(?i)\b(?:export\s+)?[A-Za-z0-9_-]*"
-    r"(?:token|secret|password|passwd|credential|api[_-]?key|"
-    r"access[_-]?key|private[_-]?key|auth(?:orization)?|bearer|"
-    r"cookie|session|key)=\S+"
+    r"(?i)\b[A-Za-z0-9_-]*(?:" + _SENSITIVE_NAME_PATTERN + r")="
+    r"(?:\"[^\"]*\"|'[^']*'|[^\s]*)"
 )
 _FAILURE_SECRET_KEY_RE = re.compile(
-    r"(?i)(?:token|secret|password|passwd|credential|private[_-]?key|"
-    r"api[_-]?key|access[_-]?key|auth)"
+    r"(?i)(?:token|secret|password|passwd|credential|"
+    r"private[-_]?key|api[_-]?key|access[_-]?key|auth(?:orization)?)"
 )
+
+
+def record_may_have_failure_diagnostics(record: object) -> bool:
+    """Only terminal records can carry pre-dispatch rejection diagnostics."""
+    return getattr(record, "state", None) == TERMINAL
 
 
 def failure_diagnostic_secrets(record: "JobRecord | None") -> tuple[str, ...]:
@@ -446,7 +463,7 @@ def failure_diagnostic_secrets(record: "JobRecord | None") -> tuple[str, ...]:
     secrets: list[str] = []
     for attr in ("correlation_token", "scheduler_binding"):
         value = getattr(record, attr, None)
-        if isinstance(value, str) and len(value) >= 4:
+        if isinstance(value, str) and value:
             secrets.append(value)
     settings = getattr(record, "settings", None)
     if isinstance(settings, Mapping):
@@ -454,7 +471,7 @@ def failure_diagnostic_secrets(record: "JobRecord | None") -> tuple[str, ...]:
             if (
                 isinstance(key, str)
                 and isinstance(value, str)
-                and len(value) >= 4
+                and value
                 and _FAILURE_SECRET_KEY_RE.search(key)
             ):
                 secrets.append(value)
@@ -464,16 +481,21 @@ def failure_diagnostic_secrets(record: "JobRecord | None") -> tuple[str, ...]:
 def _sanitize_failure_diagnostic_line(
     line: str, secrets: Sequence[str]
 ) -> str:
-    text = _ANSI_ESCAPE_RE.sub("", line)
+    # Bound before any regex so pathological helper output cannot trigger
+    # backtracking over an unbounded line.
+    text = line[:FAILURE_DIAGNOSTICS_MAX_CHARS]
+    text = _ANSI_ESCAPE_RE.sub("", text)
     text = "".join(
         ch if ch.isprintable() else " " for ch in text
     )
     for secret in secrets:
         if secret:
             text = text.replace(secret, "[redacted]")
+    text = _SENSITIVE_HEADER_RE.sub("[redacted]", text)
     text = _BEARER_HEADER_RE.sub("Bearer [redacted]", text)
     text = _CORRELATION_TOKEN_RE.sub("[redacted-token]", text)
     text = _SESSION_TOKEN_RE.sub("[redacted-token]", text)
+    text = _SHELL_ASSIGNMENT_RE.sub("[redacted]", text)
     text = _UPPER_ENV_ASSIGNMENT_RE.sub("[redacted]", text)
     text = _SENSITIVE_ASSIGNMENT_RE.sub("[redacted]", text)
     text = " ".join(text.split())
@@ -493,8 +515,9 @@ def sanitize_failure_diagnostics(
 
     Keeps at most :data:`FAILURE_DIAGNOSTICS_MAX_LINES` printable lines of at
     most :data:`FAILURE_DIAGNOSTICS_MAX_CHARS` characters, removing ANSI and
-    control characters and redacting bearer/session/correlation tokens and
-    environment-style secret assignments.
+    control characters and redacting bearer/session/correlation tokens,
+    sensitive header/colon and shell assignment values, PEM/SSH key blocks
+    and every configured secret value.
     """
     if isinstance(values, str):
         items: Sequence[object] = (values,)
@@ -503,15 +526,32 @@ def sanitize_failure_diagnostics(
     else:
         return []
     clean_secrets = tuple(
-        dict.fromkeys(
-            secret
-            for secret in secrets
-            if isinstance(secret, str) and len(secret) >= 4
+        sorted(
+            {
+                secret
+                for secret in secrets
+                if isinstance(secret, str) and secret
+            },
+            key=len,
+            reverse=True,
         )
     )
     result: list[str] = []
+    in_key_block = False
     for value in items:
         if not isinstance(value, str):
+            continue
+        bounded = value[:FAILURE_DIAGNOSTICS_MAX_CHARS]
+        if in_key_block:
+            if _PEM_END_RE.search(bounded):
+                in_key_block = False
+            continue
+        if _PEM_BEGIN_RE.search(bounded):
+            result.append("[redacted-key-block]")
+            if not _PEM_END_RE.search(bounded):
+                in_key_block = True
+            if len(result) >= FAILURE_DIAGNOSTICS_MAX_LINES:
+                break
             continue
         line = _sanitize_failure_diagnostic_line(value, clean_secrets)
         if not line:
@@ -4957,6 +4997,10 @@ class JobStore:
                 record = self.try_load_record(job_id)
             except Exception:
                 record = None
+        if record is not None and not record_may_have_failure_diagnostics(
+            record
+        ):
+            return []
         secrets = failure_diagnostic_secrets(record)
         for loader in (self.load_terminal, self.load_submission):
             try:
@@ -4972,6 +5016,28 @@ class JobStore:
             if cleaned:
                 return cleaned
         return []
+
+    def attach_failure_diagnostics_if_missing(
+        self, job_id: str, diagnostics: Sequence[str]
+    ) -> None:
+        """Backfill diagnostics on an already-terminal record without overwrite."""
+        clean = [str(line) for line in diagnostics if isinstance(line, str)]
+        if not clean:
+            return
+        existing_terminal = self.load_terminal(job_id)
+        if isinstance(existing_terminal, Mapping) and not (
+            existing_terminal.get("failure_diagnostics")
+        ):
+            terminal_payload = dict(existing_terminal)
+            terminal_payload["failure_diagnostics"] = clean
+            self.save_terminal(job_id, terminal_payload)
+        existing_submission = self.load_submission(job_id)
+        if isinstance(existing_submission, Mapping) and not (
+            existing_submission.get("failure_diagnostics")
+        ):
+            submission_payload = dict(existing_submission)
+            submission_payload["failure_diagnostics"] = clean
+            self.save_submission(job_id, submission_payload)
 
     # -- locking ------------------------------------------------------------
 
@@ -7147,24 +7213,9 @@ class JobStore:
             )
             if record.state == TERMINAL:
                 if clean_diagnostics:
-                    existing_terminal = self.load_terminal(job_id)
-                    if isinstance(existing_terminal, Mapping) and not (
-                        existing_terminal.get("failure_diagnostics")
-                    ):
-                        terminal_payload = dict(existing_terminal)
-                        terminal_payload["failure_diagnostics"] = (
-                            clean_diagnostics
-                        )
-                        self.save_terminal(job_id, terminal_payload)
-                        existing_submission = self.load_submission(job_id)
-                        if isinstance(existing_submission, Mapping) and not (
-                            existing_submission.get("failure_diagnostics")
-                        ):
-                            submission_payload = dict(existing_submission)
-                            submission_payload["failure_diagnostics"] = (
-                                clean_diagnostics
-                            )
-                            self.save_submission(job_id, submission_payload)
+                    self.attach_failure_diagnostics_if_missing(
+                        job_id, clean_diagnostics
+                    )
                 if (
                     record.charged
                     and not terminal_activation_cancel_pending(record)
@@ -9393,6 +9444,15 @@ class JobManager:
                     **submission_updates,
                 )
                 return current
+            if current.state == TERMINAL:
+                clean_diagnostics = sanitize_failure_diagnostics(
+                    failure_diagnostics,
+                    secrets=failure_diagnostic_secrets(current),
+                )
+                if clean_diagnostics:
+                    self.store.attach_failure_diagnostics_if_missing(
+                        current.job_id, clean_diagnostics
+                    )
             if current.charged:
                 current.charged = False
                 current.uncertainty_code = None

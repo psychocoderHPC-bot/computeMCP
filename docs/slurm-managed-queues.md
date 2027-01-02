@@ -1721,12 +1721,16 @@ Managed submission uses one frozen per-job binding for the whole lifecycle:
   (including timeout/truncation/exec error) are definitive `prepare_failed`
   rejections and release the reservation because no allocation exists.
   Rejected helper diagnostics are persisted as optional bounded, sanitized
-  `failure_diagnostics` (at most 10 lines of 240 characters, with tokens,
-  bearer/header values, environment assignments and configured secrets
-  redacted) in `terminal.json` and `submission.json`, and exposed to the owner
-  on `job_status`, `job_list`, the `job_not_started` `job_logs` envelope and
-  unavailable `job_diagnose` results without changing `terminal_reason` or
-  rejection semantics. A
+  `failure_diagnostics` (at most 10 lines of 240 characters; ANSI/control
+  characters stripped; bearer, `cmcp-*`/`tok-*`, sensitive header/colon
+  values such as `Authorization:`, `*api-key:`, `password:` and `credential:`,
+  shell `export`/`declare -x` and environment assignments including quoted
+  values, complete PEM/SSH key blocks, and every configured record/settings
+  secret value redacted; ordinary paths and digests remain readable) in
+  `terminal.json` and `submission.json`, and exposed to the owner or an
+  administrator on `job_status`, `job_list`, the `job_not_started` `job_logs`
+  envelope and unavailable `job_diagnose` results without changing
+  `terminal_reason` or rejection semantics. A
   nonzero `sbatch` releases as `scheduler_rejected` only when stderr proves a
   scheduler validation/admission rejection and stdout has no possible
   acknowledgement; signals, timeouts, truncation, unavailable transport,

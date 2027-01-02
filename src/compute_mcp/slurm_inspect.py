@@ -5322,12 +5322,17 @@ class SlurmInspectionService:
             and authoritative.owner_client_id != caller_principal
         ):
             raise _not_found()
-        try:
-            failure_diagnostics = store.load_failure_diagnostics(
-                authoritative.job_id, record=authoritative
-            )
-        except Exception:
-            failure_diagnostics = []
+        failure_diagnostics: list[str] = []
+        if (
+            operator_request
+            or authoritative.owner_client_id == caller_principal
+        ):
+            try:
+                failure_diagnostics = store.load_failure_diagnostics(
+                    authoritative.job_id, record=authoritative
+                )
+            except Exception:
+                failure_diagnostics = []
         try:
             prepared = self._prepare_diagnose_record(
                 snapshot,

@@ -6756,8 +6756,19 @@ class Gateway:
         return True
 
     def _record_failure_diagnostics(
-        self, record: "jobcore.JobRecord"
+        self,
+        record: "jobcore.JobRecord",
+        *,
+        client: Client | None = None,
     ) -> list[str]:
+        if not jobcore.record_may_have_failure_diagnostics(record):
+            return []
+        if (
+            client is not None
+            and not client.is_admin
+            and record.owner_client_id != client.client_id
+        ):
+            return []
         store = self.job_store
         if store is None:
             return []
@@ -6780,7 +6791,9 @@ class Gateway:
             record,
             include_owner=include_owner,
             detached=self._job_is_detached(record),
-            failure_diagnostics=self._record_failure_diagnostics(record),
+            failure_diagnostics=self._record_failure_diagnostics(
+                record, client=client
+            ),
         )
         data_fields = gd.job_data_fields(
             self,
@@ -12955,7 +12968,11 @@ class Gateway:
         return record
 
     async def _job_logs_legacy(
-        self, record: "jobcore.JobRecord", stream: str
+        self,
+        record: "jobcore.JobRecord",
+        stream: str,
+        *,
+        client: Client | None = None,
     ) -> dict[str, Any]:
         """Legacy bounded tail log read (byte-for-byte unchanged contract)."""
         result: dict[str, Any] = {
@@ -12986,7 +13003,9 @@ class Gateway:
             result.pop("stdout_truncated")
         if not isinstance(record.slurm_job_id, str) or not record.slurm_job_id:
             result["code"] = "job_not_started"
-            diagnostics = self._record_failure_diagnostics(record)
+            diagnostics = self._record_failure_diagnostics(
+                record, client=client
+            )
             if diagnostics:
                 result["failure_diagnostics"] = diagnostics
             return result
@@ -13167,7 +13186,7 @@ class Gateway:
                     "invalid_request",
                     "job logs are available for headless jobs only",
                 )
-            return await self._job_logs_legacy(record, stream)
+            return await self._job_logs_legacy(record, stream, client=client)
         with self._ended_by_revocation(client):
             return await self._job_logs_paged(
                 client, job_id, stream, offset, limit
@@ -13195,7 +13214,9 @@ class Gateway:
         )
         if not isinstance(record.slurm_job_id, str) or not record.slurm_job_id:
             base["code"] = "job_not_started"
-            diagnostics = self._record_failure_diagnostics(record)
+            diagnostics = self._record_failure_diagnostics(
+                record, client=client
+            )
             if diagnostics:
                 base["failure_diagnostics"] = diagnostics
             return base

@@ -678,10 +678,12 @@ def test_sidecar_models_valid_specimens() -> None:
             },
             "conflicting_slurm_job_ids": ["1", "2"],
             "updated_at": 2.0,
+            "failure_diagnostics": ["prepare failed"],
             "future_extra": "ignored",
         }
     )
     assert submission.status == "intent"
+    assert submission.failure_diagnostics == ["prepare failed"]
     assert submission.reservation_lease == {
         "host": "host",
         "pid": 10,
@@ -749,10 +751,12 @@ def test_sidecar_models_valid_specimens() -> None:
             "scheduler_evidence": "absent",
             "confirmed_absent": True,
             "unsent_before_dispatch": False,
+            "failure_diagnostics": ["prepare failed"],
         }
     )
     assert terminal.state == "terminal"
     assert terminal.authoritative is True
+    assert terminal.failure_diagnostics == ["prepare failed"]
 
 
 def _assert_sidecar_non_mapping(

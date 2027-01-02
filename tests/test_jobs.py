@@ -1604,7 +1604,9 @@ def test_record_rejection_persists_bounded_sanitized_failure_diagnostics(
     submission = store.load_submission(job_id)
     diagnostics = terminal["failure_diagnostics"]
     assert diagnostics == submission["failure_diagnostics"]
-    assert 1 <= len(diagnostics) <= 10
+    assert len(diagnostics) == 10
+    assert diagnostics[-1] == "line-1"
+    assert diagnostics[-2] == "line-0"
     assert all(len(line) <= 240 for line in diagnostics)
     joined = "\n".join(diagnostics)
     for marker in (
@@ -1629,7 +1631,9 @@ def test_record_rejection_persists_bounded_sanitized_failure_diagnostics(
     submission_model = load_submission_model(submission)
     assert terminal_model.failure_diagnostics == diagnostics
     assert submission_model.failure_diagnostics == diagnostics
-    assert store.load_failure_diagnostics(job_id, record=record) == diagnostics
+    assert store.load_failure_diagnostics(
+        job_id, record=store.load_record(job_id)
+    ) == diagnostics
 
     # A repeated rejection is non-destructive and preserves diagnostics.
     again = store.record_rejection(
@@ -1645,6 +1649,218 @@ def test_record_rejection_persists_bounded_sanitized_failure_diagnostics(
     )
 
 
+def test_failure_diagnostics_sanitization_rules_are_isolated():
+    from compute_mcp.jobs import sanitize_failure_diagnostics
+
+    # Configured secret values (including short ones) are redacted even when
+    # they appear bare and do not match any token-shaped rule.
+    assert sanitize_failure_diagnostics(
+        ["bare configured s3cr3t value"],
+        secrets=("s3cr3t",),
+    ) == ["bare configured [redacted] value"]
+    assert sanitize_failure_diagnostics(
+        ["short pw stays hidden"], secrets=("pw",)
+    ) == ["short [redacted] stays hidden"]
+
+    # Shell/env assignment forms are redacted including quoted tails.
+    env_lines = sanitize_failure_diagnostics(
+        [
+            "COMPUTEMCP_QUEUE=debug",
+            "export COMPUTEMCP_STORAGE_ROOT=/tmp/secretroot",
+            'declare -x VAR="a b tail"',
+            'export OTHER="quoted value"',
+        ]
+    )
+    assert env_lines == ["[redacted]", "[redacted]", "[redacted]", "[redacted]"]
+
+    # Header/colon forms and PEM/SSH key blocks are redacted; surrounding
+    # legitimate lines stay readable.
+    header_lines = sanitize_failure_diagnostics(
+        [
+            "Authorization: Basic dXNlcjpwYXNz",
+            "X-Api-Key: abc123secret",
+            "password: hunter2",
+            "-----BEGIN OPENSSH PRIVATE KEY-----",
+            "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ==",
+            "-----END OPENSSH PRIVATE KEY-----",
+            "after key block",
+        ]
+    )
+    assert header_lines[:3] == ["[redacted]", "[redacted]", "[redacted]"]
+    assert header_lines[3] == "[redacted-key-block]"
+    assert header_lines[4] == "after key block"
+    joined = "\n".join(header_lines)
+    for marker in (
+        "dXNlcjpwYXNz",
+        "abc123secret",
+        "hunter2",
+        "b3BlbnNzaC",
+    ):
+        assert marker not in joined
+    # An unterminated key block drops the remaining block content.
+    assert sanitize_failure_diagnostics(
+        [
+            "before",
+            "-----BEGIN RSA PRIVATE KEY-----",
+            "MIIEowIBAAKCAQEA",
+            "still-secret",
+        ]
+    ) == ["before", "[redacted-key-block]"]
+
+
+def test_failure_diagnostics_rejects_malformed_input_and_long_lines_fast():
+    from compute_mcp.jobs import sanitize_failure_diagnostics
+
+    assert sanitize_failure_diagnostics(None) == []
+    assert sanitize_failure_diagnostics({"diagnostics": ["x"]}) == []
+    assert sanitize_failure_diagnostics(
+        ["ok", 42, None, {"x": 1}, ["nested"]]
+    ) == ["ok"]
+    assert sanitize_failure_diagnostics("single line") == ["single line"]
+    assert len(
+        sanitize_failure_diagnostics([f"line-{i}" for i in range(25)])
+    ) == 10
+
+    started = time.monotonic()
+    cleaned = sanitize_failure_diagnostics(
+        ["a-" * 4000, "b+" * 4000]
+    )
+    elapsed = time.monotonic() - started
+    assert elapsed < 0.5, elapsed
+    assert len(cleaned) == 2
+    assert all(len(line) <= 240 for line in cleaned)
+
+
+def test_record_rejection_backfills_and_preserves_terminal_diagnostics(tmp_path):
+    store = JobStore(tmp_path / "state")
+    job_id = jobs.new_job_id()
+    record = JobRecord(
+        job_id=job_id,
+        request_id="terminal-backfill",
+        owner_client_id="agent",
+        target="rosi",
+        kind="private",
+        schema_version=3,
+        state=jobs.TERMINAL,
+        terminal_reason="scheduler_rejected: prepare_failed",
+    )
+    store.save_record(record)
+    store.save_terminal(
+        job_id,
+        {
+            "state": jobs.TERMINAL,
+            "reason": "scheduler_rejected: prepare_failed",
+            "authoritative": True,
+            "rejected": True,
+        },
+    )
+    store.save_submission(job_id, {"status": "rejected"})
+    store.record_rejection(
+        job_id,
+        "scheduler_rejected: prepare_failed",
+        failure_diagnostics=["backfilled diagnostic"],
+    )
+    assert store.load_terminal(job_id)["failure_diagnostics"] == [
+        "backfilled diagnostic"
+    ]
+    assert store.load_submission(job_id)["failure_diagnostics"] == [
+        "backfilled diagnostic"
+    ]
+    store.record_rejection(
+        job_id,
+        "scheduler_rejected: different",
+        failure_diagnostics=["must not replace"],
+    )
+    assert store.load_terminal(job_id)["failure_diagnostics"] == [
+        "backfilled diagnostic"
+    ]
+    assert store.load_terminal(job_id)["reason"] == (
+        "scheduler_rejected: prepare_failed"
+    )
+
+
+@pytest.mark.asyncio
+async def test_legacy_submit_and_persist_terminal_failure_diagnostics(tmp_path):
+    class RejectingScheduler(FakeScheduler):
+        def submit(self, record: JobRecord) -> str:
+            self.submit_calls += 1
+            raise jobs.SchedulerRejected(
+                "prepare_failed",
+                failure_diagnostics=[
+                    "legacy stderr line",
+                    "Authorization: Basic legacy-secret",
+                ],
+            )
+
+    manager, _scheduler, store, quota = make_manager(
+        tmp_path, RejectingScheduler()
+    )
+    with pytest.raises(jobs.SubmissionRejected) as exc:
+        await manager.submit(request("legacy-failure-diag"))
+    record = next(
+        item
+        for item in store.scan()
+        if item.request_id == "legacy-failure-diag"
+    )
+    assert record.terminal_reason == "scheduler_rejected: prepare_failed"
+    terminal = store.load_terminal(record.job_id)
+    submission = store.load_submission(record.job_id)
+    assert terminal["failure_diagnostics"] == [
+        "legacy stderr line",
+        "[redacted]",
+    ]
+    assert submission["failure_diagnostics"] == terminal["failure_diagnostics"]
+    assert "legacy-secret" not in json.dumps(terminal)
+    assert quota.counted("agent", "hal") == 0
+
+    # Legacy already-terminal parity: backfill without overwriting.
+    job_id = jobs.new_job_id()
+    existing = JobRecord(
+        job_id=job_id,
+        request_id="legacy-terminal",
+        owner_client_id="agent",
+        target="hal",
+        kind="private",
+        schema_version=3,
+        state=jobs.TERMINAL,
+        terminal_reason="scheduler_rejected: prepare_failed",
+        charged=False,
+    )
+    store.save_record(existing)
+    store.save_terminal(
+        job_id,
+        {
+            "state": jobs.TERMINAL,
+            "reason": "scheduler_rejected: prepare_failed",
+            "authoritative": True,
+            "rejected": True,
+        },
+    )
+    store.save_submission(job_id, {"status": "rejected"})
+    manager._persist_terminal(
+        existing,
+        "scheduler_rejected: prepare_failed",
+        failure_diagnostics=["legacy backfill"],
+    )
+    assert store.load_terminal(job_id)["failure_diagnostics"] == [
+        "legacy backfill"
+    ]
+    assert store.load_submission(job_id)["failure_diagnostics"] == [
+        "legacy backfill"
+    ]
+    manager._persist_terminal(
+        existing,
+        "scheduler_rejected: different",
+        failure_diagnostics=["must not replace"],
+    )
+    assert store.load_terminal(job_id)["failure_diagnostics"] == [
+        "legacy backfill"
+    ]
+    assert store.load_terminal(job_id)["reason"] == (
+        "scheduler_rejected: prepare_failed"
+    )
+
+
 def test_scheduler_rejected_carries_optional_failure_diagnostics():
     plain = jobs.SchedulerRejected("prepare_failed")
     assert str(plain) == "prepare_failed"
@@ -1654,6 +1870,27 @@ def test_scheduler_rejected_carries_optional_failure_diagnostics():
     )
     assert str(with_diag) == "prepare_failed"
     assert with_diag.failure_diagnostics == ("line one", 42)
+
+
+def test_gateway_extracts_bounded_malformed_outcome_diagnostics():
+    from types import SimpleNamespace
+
+    from compute_mcp.gateway import Gateway
+
+    outcome = SimpleNamespace(
+        records=(
+            None,
+            "not-a-mapping",
+            {"diagnostics": "not-a-list"},
+            {"diagnostics": {"not": "a-list"}},
+            {"diagnostics": ["one", 42, None]},
+            {"diagnostics": [f"two-{i}" for i in range(12)]},
+        )
+    )
+    lines = Gateway._outcome_failure_diagnostics(outcome)
+    assert len(lines) == 10
+    assert lines[0] == "one"
+    assert lines[-1] == "two-8"
 
 
 def test_cr2_managed_binding_and_settings_are_persisted_before_dispatch(tmp_path):

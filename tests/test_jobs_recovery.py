@@ -2936,3 +2936,47 @@ async def test_cancel_during_authorize_dispatch_releases_intent_and_lease(
     )
     assert released.state == jobs.TERMINAL
     assert released.charged is False
+
+
+@pytest.mark.asyncio
+async def test_rejected_failure_diagnostics_survive_restart_reconcile(tmp_path):
+    manager, _scheduler, store, _quota = build(tmp_path)
+    job_id = jobs.new_job_id()
+    record = JobRecord(
+        job_id=job_id,
+        request_id="reject-recovery-diag",
+        owner_client_id="agent",
+        target="hal",
+        kind="private",
+        schema_version=3,
+        charged=True,
+        correlation_token="cmcp-recovery-secret",
+        scheduler_binding="cmcp-recovery-secret",
+    )
+    store.save_record(record)
+    expected = [
+        "Prepared clean image lacks /computemcp/workspace/input",
+        "[redacted]",
+    ]
+    store.record_rejection(
+        job_id,
+        "scheduler_rejected: prepare_failed",
+        now=30.0,
+        failure_diagnostics=[
+            "Prepared clean image lacks /computemcp/workspace/input",
+            "Authorization: Basic cmcp-recovery-secret",
+        ],
+    )
+    terminal_before = store.load_terminal(job_id)
+    submission_before = store.load_submission(job_id)
+    assert terminal_before["failure_diagnostics"] == expected
+    assert submission_before["failure_diagnostics"] == expected
+
+    restarted, _scheduler2, restarted_store, _quota2 = build(tmp_path)
+    await restarted.reconcile_all()
+    assert restarted_store.load_terminal(job_id)["failure_diagnostics"] == expected
+    assert restarted_store.load_submission(job_id)["failure_diagnostics"] == expected
+    assert restarted_store.load_failure_diagnostics(
+        job_id, record=restarted_store.load_record(job_id)
+    ) == expected
+    assert restarted_store.load_record(job_id).state == jobs.TERMINAL
