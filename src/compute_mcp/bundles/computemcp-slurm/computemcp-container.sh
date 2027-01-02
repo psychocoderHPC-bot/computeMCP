@@ -476,8 +476,10 @@ raw_plan, _plan_stat = read_regular_bounded(
 )
 plan = load_json_bytes(raw_plan)
 plan_digest, shared, handles, mounts = validate_plan(plan)
-for mount in mounts:
-    validate_source(mount["native_path"], mount["access"])
+# Publish the bounded activation request before validating source directories:
+# the gateway may auto-create a missing granted rw source in response to the
+# request.  All sources are re-validated after the one-use decision and before
+# any mount or user command runs.
 
 decision_path = os.path.join(state, "data-activation-decision.json")
 lease_path = os.path.join(state, "data-activation-consumed.json")

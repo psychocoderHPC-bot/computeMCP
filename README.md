@@ -1274,9 +1274,10 @@ Data model and flow:
   schema-7) job
   records. Operator diagnostics may expose full audience evidence while
   callers see only their own grant IDs in previews and job metadata. Resource
-  listings and previews report availability `unchecked` or `verified_on_route`;
-  job `data_mounts` may report `verified_at_start` after activation.
-  Availability is reported separately from grant state. Submission
+  listings report `unchecked`, `verified_on_route`, `missing` or `stale`
+  (live route probe; missing/stale keep the last successful `verified_at`);
+  previews report `unchecked`; job `data_mounts` may report `verified_at_start`
+  after activation. Availability is reported separately from grant state. Submission
   idempotency includes the selection: reordered identical handles replay the
   same job; the same `request_id` with different mounts conflicts.
 
@@ -1313,12 +1314,19 @@ including a symlink resolving to one, follows normal existing-source approval;
 an existing file or other non-directory returns `data_source_not_directory`; a
 dangling symlink is never created (`data_source_missing`). The
 `DATA_CREATE_SOURCE` operation itself refuses any existing target (file,
-directory or symlink) with `data_source_changed`. Only pending request
-approval may create a missing source, and it requires
-helper capability `data_source_create_v1` (older helpers fail closed with
+directory or symlink) with `data_source_changed`. A missing source may also be
+recreated before use (job submission/startup and activation preflight) when the
+active grant is `rw` and the helper supports `data_source_create_v1`; creation
+is audited, is limited to the exact granted single-level path under its
+validated parent, and does not bypass protected-path, identity or capability
+checks. Pending request approval remains the path for missing sources without
+an authorized `rw` grant. Both paths require helper capability
+`data_source_create_v1` (older helpers fail closed with
 `data_capability_missing` or an unsupported capability error and require
-redeploy). Proactive `data-grant`, repeat-approval retries, `DATA_PROBE`,
-activation and job startup never create or repair missing sources.
+redeploy). Proactive `data-grant` and repeat-approval retries never create or
+repair missing sources; missing `ro` sources or failed creation fail
+activation closed and drive the job to a terminal failed state with a
+diagnostic.
 `data-request-cancel`, `data-deny` and `data-revoke` require exact IDs
 (no regex or bulk mutation); cancelling an approved request returns
 `request_state_conflict`. Lists default to `pending` for requests and `active`
@@ -1412,10 +1420,12 @@ Validation and runtime enforcement:
 - Sources must be existing absolute canonical directories that are readable
   and searchable (`R_OK`/`X_OK`) by the actual remote account; `rw` approval and
   grants additionally require actual final-directory write access (`W_OK`/`X_OK`),
-  while `ro` accepts readable non-writable directories; runtime activation and
-  job startup never create or repair missing sources (only pending-request
-  approval may create the single missing directory as described above), and
-  permissions the account lacks are never granted. `DATA_PROBE` stays
+  while `ro` accepts readable non-writable directories; runtime preflight and
+  activation recreate a deleted `rw` source only through the authorized
+  single-level `DATA_CREATE_SOURCE` path described above, while missing `ro`
+  sources or unauthorized/unsupported creation fail activation closed into a
+  terminal failed job with a diagnostic, and permissions the account lacks are
+  never granted. `DATA_PROBE` stays
   read-only; missing-directory records include `parent_canonical_path`,
   `parent_exists`, `parent_is_directory` and `parent_writable` on the route.
   Intermediate ancestors may be owned by other users, have any permissions and

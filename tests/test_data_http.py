@@ -61,6 +61,7 @@ class DataFakeTransport:
         self.submits: list[tuple] = []
         self.probe_calls: list[object] = []
         self.activate_calls: list[object] = []
+        self.cancel_calls: list[dict] = []
         self.create_calls: list[object] = []
         self.observe_calls: list[dict] = []
         self.probe_responses: dict[str, dict] = {}
@@ -138,7 +139,10 @@ class DataFakeTransport:
             "data_source_create_v1": self.data_source_create_v1,
             "placement_overrides_v1": True,
             "test_only_placement_verify_v1": True,
-            "parser_versions": {"squeue_binding": "squeue-binding-v4"},
+            "parser_versions": {
+                "squeue_binding": "squeue-binding-v4",
+                "sacct_binding": "sacct-binding-v2",
+            },
         }
 
     async def deployed_capabilities(self, target=None) -> dict[str, object]:
@@ -240,6 +244,15 @@ class DataFakeTransport:
             records=(record,),
             parser_version="computemcp-data-probe-v1",
             remote_cost=0,
+        )
+
+    async def cancel_job(self, target, **kwargs):
+        self.cancel_calls.append(dict(kwargs))
+        return SimpleNamespace(
+            status="ok",
+            code="ok",
+            records=(),
+            parser_version="cancel-scancel-v1",
         )
 
     async def data_activate(self, target, request, **kwargs):
@@ -4322,7 +4335,7 @@ async def _open_symbolic_max_sessions_mux_route(
     return tunnel, commands, after_start
 
 
-async def test_symbolic_host_home_mux_route_serves_existing_grant_without_probe(
+async def test_symbolic_host_home_mux_route_serves_existing_grant_with_route_probe(
     tmp_path, monkeypatch
 ):
     from compute_mcp import gateway_data as gd
@@ -4377,7 +4390,11 @@ async def test_symbolic_host_home_mux_route_serves_existing_grant_without_probe(
             },
         )
         assert start.status == 200, await start.text()
-        assert len(transport.probe_calls) == probes_before == 0
+        # Submission verifies the granted source on the live route directly
+        # without opening another route operation; the cached account home is
+        # still used for bind checks.
+        assert len(transport.probe_calls) == probes_before + 1
+        assert transport.probe_calls[-1].target_path == "/project/input"
     finally:
         await close_gateway(gw, client)
 
@@ -5075,3 +5092,377 @@ async def test_restart_replay_schema6_data_job_without_route_or_capability(tmp_p
         assert transport2.submits == []
     finally:
         await close_gateway(gw2, client2)
+
+
+def _missing_probe(transport, path: str) -> dict:
+    return {
+        **transport.default_probe(path),
+        "exists": False,
+        "is_directory": False,
+        "canonical_path": None,
+        "code": "data_source_missing",
+        "parent_canonical_path": path.rsplit("/", 1)[0],
+        "parent_exists": True,
+        "parent_is_directory": True,
+        "parent_writable": True,
+    }
+
+
+async def test_rw_missing_source_auto_created_on_start_and_activation_audited(
+    tmp_path, caplog
+):
+    import logging
+
+    caplog.set_level(logging.INFO, logger="compute_mcp.gateway")
+    gw, transport, client = await make_gateway(tmp_path)
+    try:
+        grant = await admin_grant(
+            transport, client, path="/project/auto-create", access="rw"
+        )
+        transport.probe_responses["/project/auto-create"] = _missing_probe(
+            transport, "/project/auto-create"
+        )
+        start = await client.post(
+            "/v1/targets/site/sbatch",
+            headers=auth("tok-alice"),
+            json={
+                "queue": "q1",
+                "environment": "dev",
+                "request_id": "auto-create-start",
+                "data_handles": [grant["handle"]],
+            },
+        )
+        assert start.status == 200, await start.text()
+        assert len(transport.create_calls) == 1
+        create_request = transport.create_calls[0]
+        assert create_request.op == "DATA_CREATE_SOURCE"
+        assert create_request.target_path == "/project/auto-create"
+        assert create_request.expected_parent == "/project"
+        assert transport.probe_responses["/project/auto-create"]["exists"] is True
+
+        # Creation is audited with the granted path and grant handle.
+        audit_payloads = []
+        for record in caplog.records:
+            message = record.getMessage()
+            if message.startswith("data_activation_audit "):
+                audit_payloads.append(json.loads(message.split(" ", 1)[1]))
+        created_events = [
+            payload
+            for payload in audit_payloads
+            if payload.get("operation") == "data-source-create"
+            and payload.get("code") == "data_source_created"
+        ]
+        assert created_events
+        assert created_events[-1]["native_path"] == "/project/auto-create"
+        assert created_events[-1]["handle"] == grant["handle"]
+
+        job_id = (await start.json())["job_id"]
+        record = gw.job_store.load_record(job_id)
+        transport.pending_activation = {
+            "job_id": job_id,
+            "deployment_generation": record.generation,
+            "nonce": "auto-create-nonce",
+            "plan_digest": record.data_plan_digest,
+            "target": "site",
+            "shared": False,
+            "handles": list(record.data_handles),
+            "requested_at": time.time(),
+        }
+        activated = await gw.process_data_activations_once()
+        assert activated and activated[0]["outcome"] == "activated"
+        assert transport.activate_calls[-1].allowed is True
+        assert gw.job_store.load_record(job_id).data_activated_at is not None
+
+        # The activation path also auto-creates when the directory disappears
+        # after submission but before the compute-node gate.
+        grant2 = await admin_grant(
+            transport, client, path="/project/auto-activate", access="rw"
+        )
+        start2 = await client.post(
+            "/v1/targets/site/sbatch",
+            headers=auth("tok-alice"),
+            json={
+                "queue": "q1",
+                "environment": "dev",
+                "request_id": "auto-create-activation",
+                "data_handles": [grant2["handle"]],
+            },
+        )
+        assert start2.status == 200, await start2.text()
+        transport.probe_responses["/project/auto-activate"] = _missing_probe(
+            transport, "/project/auto-activate"
+        )
+        job2 = (await start2.json())["job_id"]
+        record2 = gw.job_store.load_record(job2)
+        transport.pending_activation = {
+            "job_id": job2,
+            "deployment_generation": record2.generation,
+            "nonce": "auto-activate-nonce",
+            "plan_digest": record2.data_plan_digest,
+            "target": "site",
+            "shared": False,
+            "handles": list(record2.data_handles),
+            "requested_at": time.time(),
+        }
+        activated2 = await gw.process_data_activations_once()
+        assert any(
+            item["job_id"] == job2 and item["outcome"] == "activated"
+            for item in activated2
+        )
+        assert len(transport.create_calls) == 2
+        assert transport.create_calls[-1].target_path == "/project/auto-activate"
+        assert transport.activate_calls[-1].allowed is True
+        assert gw.job_store.load_record(job2).data_activated_at is not None
+    finally:
+        await close_gateway(gw, client)
+
+
+async def test_ro_missing_source_activation_fails_cleanly_terminal(tmp_path):
+    gw, transport, client = await make_gateway(tmp_path)
+    try:
+        grant = await admin_grant(
+            transport, client, path="/project/ro-gone", access="ro"
+        )
+        start = await client.post(
+            "/v1/targets/site/sbatch",
+            headers=auth("tok-alice"),
+            json={
+                "queue": "q1",
+                "environment": "dev",
+                "request_id": "ro-gone",
+                "data_handles": [grant["handle"]],
+            },
+        )
+        assert start.status == 200, await start.text()
+        job_id = (await start.json())["job_id"]
+        record = gw.job_store.load_record(job_id)
+        transport.probe_responses["/project/ro-gone"] = _missing_probe(
+            transport, "/project/ro-gone"
+        )
+        transport.pending_activation = {
+            "job_id": job_id,
+            "deployment_generation": record.generation,
+            "nonce": "ro-gone-nonce",
+            "plan_digest": record.data_plan_digest,
+            "target": "site",
+            "shared": False,
+            "handles": list(record.data_handles),
+            "requested_at": time.time(),
+        }
+        denied = await gw.process_data_activations_once()
+        assert denied and denied[0]["outcome"] == "denied"
+        assert denied[0]["reason_code"] == "data_source_missing"
+        assert transport.activate_calls[-1].allowed is False
+        assert transport.create_calls == []
+        final = gw.job_store.load_record(job_id)
+        assert final.state == jobs.TERMINAL
+        assert final.terminal_reason is not None
+        assert "data_source_missing" in final.terminal_reason
+        assert final.data_activated_at is None
+        assert final.charged is False
+        assert transport.cancel_calls
+    finally:
+        await close_gateway(gw, client)
+
+
+async def test_missing_source_without_create_capability_keeps_operator_path(
+    tmp_path,
+):
+    gw, transport, client = await make_gateway(tmp_path)
+    try:
+        transport.data_source_create_v1 = False
+        path = "/project/capability-approval"
+        transport.probe_responses[path] = _missing_probe(transport, path)
+        created = await client.post(
+            "/v1/data/requests",
+            headers=auth("tok-alice"),
+            json={
+                "target": "site",
+                "path": path,
+                "access": "rw",
+                "reason": "needs operator approval",
+            },
+        )
+        assert created.status == 200, await created.text()
+        rid = (await created.json())["request_id"]
+        denied = await client.post(
+            f"/v1/data/requests/{rid}/approve",
+            headers=auth("tok-admin"),
+            json={},
+        )
+        assert denied.status == 409, await denied.text()
+        assert (await denied.json())["code"] == "data_capability_missing"
+        detail = await client.get(
+            f"/v1/data/requests/{rid}", headers=auth("tok-admin")
+        )
+        assert (await detail.json())["state"] == "pending"
+        assert transport.create_calls == []
+
+        # A previously approved rw grant whose directory vanished fails closed
+        # before submitting when the helper cannot create it.
+        grant = await admin_grant(
+            transport,
+            client,
+            path="/project/capability-grant",
+            access="rw",
+        )
+        transport.probe_responses["/project/capability-grant"] = _missing_probe(
+            transport, "/project/capability-grant"
+        )
+        start = await client.post(
+            "/v1/targets/site/sbatch",
+            headers=auth("tok-alice"),
+            json={
+                "queue": "q1",
+                "environment": "dev",
+                "request_id": "capability-absent",
+                "data_handles": [grant["handle"]],
+            },
+        )
+        assert start.status == 409, await start.text()
+        assert (await start.json())["code"] == "data_capability_missing"
+        assert transport.submits == []
+    finally:
+        await close_gateway(gw, client)
+
+
+async def test_interactive_activation_failure_regression_terminal_failed(tmp_path):
+    gw, transport, client = await make_gateway(tmp_path)
+    try:
+        grant = await admin_grant(
+            transport, client, path="/project/stuck", access="ro"
+        )
+        start = await client.post(
+            "/v1/targets/site/sbatch",
+            headers=auth("tok-alice"),
+            json={
+                "queue": "q1",
+                "environment": "dev",
+                "request_id": "stuck-submitting",
+                "data_handles": [grant["handle"]],
+            },
+        )
+        assert start.status == 200, await start.text()
+        job_id = (await start.json())["job_id"]
+        record = gw.job_store.load_record(job_id)
+        transport.probe_responses["/project/stuck"] = _missing_probe(
+            transport, "/project/stuck"
+        )
+        transport.pending_activation = {
+            "job_id": job_id,
+            "deployment_generation": record.generation,
+            "nonce": "stuck-nonce",
+            "plan_digest": record.data_plan_digest,
+            "target": "site",
+            "shared": False,
+            "handles": list(record.data_handles),
+            "requested_at": time.time(),
+        }
+        denied = await gw.process_data_activations_once()
+        assert denied and denied[0]["outcome"] == "denied"
+        final = gw.job_store.load_record(job_id)
+        assert final.state == jobs.TERMINAL
+        assert final.terminal_reason is not None
+        assert "data_source_missing" in final.terminal_reason
+        assert final.container_endpoint is None
+        assert final.ready_at is None
+        assert transport.cancel_calls
+        assert transport.cancel_calls[-1]["scheduler_id"] == record.slurm_job_id
+
+        # A later unavailable scheduler observation must not revive or leave
+        # the job active after the activation failure.
+        async def unavailable_observe(target, **kwargs):
+            return SimpleNamespace(
+                status="unavailable", code="route_unavailable", records=()
+            )
+
+        transport.observe_job = unavailable_observe
+        await gw.poll_jobs_once()
+        still = gw.job_store.load_record(job_id)
+        assert still.state == jobs.TERMINAL
+        assert still.charged is False
+    finally:
+        await close_gateway(gw, client)
+
+
+async def test_data_list_and_resolve_report_missing_then_fresh_after_create(
+    tmp_path,
+):
+    gw, transport, client = await make_gateway(tmp_path)
+    try:
+        grant = await admin_grant(
+            transport, client, path="/project/list-state", access="rw"
+        )
+        resources = await client.get(
+            "/v1/data/resources?target=site&path=/project/list-state",
+            headers=auth("tok-alice"),
+        )
+        assert resources.status == 200, await resources.text()
+        item = (await resources.json())["items"][0]
+        assert item["availability"] == "verified_on_route"
+        first_verified_at = item["verified_at"]
+        assert first_verified_at is not None
+
+        transport.probe_responses["/project/list-state"] = _missing_probe(
+            transport, "/project/list-state"
+        )
+        missing_items = await client.get(
+            "/v1/data/resources?target=site&path=/project/list-state",
+            headers=auth("tok-alice"),
+        )
+        assert missing_items.status == 200
+        missing_item = (await missing_items.json())["items"][0]
+        assert missing_item["availability"] == "missing"
+        assert missing_item["verified_at"] == first_verified_at
+        resolved_missing = await client.post(
+            "/v1/data/resolve",
+            headers=auth("tok-alice"),
+            json={
+                "target": "site",
+                "path": "/project/list-state/file",
+                "access": "rw",
+            },
+        )
+        assert resolved_missing.status == 200
+        resolved_missing_body = await resolved_missing.json()
+        assert resolved_missing_body["availability"] == "missing"
+        assert resolved_missing_body["verified_at"] == first_verified_at
+
+        # Starting a job on the rw grant recreates the directory; listings then
+        # report fresh verified state and that the source was auto-created.
+        start = await client.post(
+            "/v1/targets/site/sbatch",
+            headers=auth("tok-alice"),
+            json={
+                "queue": "q1",
+                "environment": "dev",
+                "request_id": "list-state-create",
+                "data_handles": [grant["handle"]],
+            },
+        )
+        assert start.status == 200, await start.text()
+        assert len(transport.create_calls) == 1
+        fresh = await client.get(
+            "/v1/data/resources?target=site&path=/project/list-state",
+            headers=auth("tok-alice"),
+        )
+        fresh_item = (await fresh.json())["items"][0]
+        assert fresh_item["availability"] == "verified_on_route"
+        assert fresh_item["verified_at"] >= first_verified_at
+        assert fresh_item["auto_created"] is True
+        assert fresh_item["auto_created_at"] is not None
+        resolved_fresh = await client.post(
+            "/v1/data/resolve",
+            headers=auth("tok-alice"),
+            json={
+                "target": "site",
+                "path": "/project/list-state/file",
+                "access": "rw",
+            },
+        )
+        assert resolved_fresh.status == 200, await resolved_fresh.text()
+        fresh_resolve_body = await resolved_fresh.json()
+        assert fresh_resolve_body["availability"] == "verified_on_route"
+        assert fresh_resolve_body["auto_created"] is True
+    finally:
+        await close_gateway(gw, client)

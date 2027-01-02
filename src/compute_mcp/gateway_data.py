@@ -953,6 +953,7 @@ async def _create_missing_source_directory(
             "source directory path changed during creation",
             422,
         )
+    metadata["auto_created_at"] = float(time.time())
     return reprobed_canonical, metadata
 
 
@@ -1151,6 +1152,147 @@ async def probe_source_directory(
         if isinstance(value, (str, int)) and not isinstance(value, bool):
             metadata[key] = value
     return canonical, metadata
+
+
+async def verify_grant_source(
+    gw: Any,
+    target_name: str,
+    requested_path: str,
+    *,
+    handle: str | None = None,
+    access: str | None = None,
+    allow_create: bool = False,
+    actor: str | None = "gateway",
+    timeout: float = 15.0,
+    job_id: str | None = None,
+) -> dict[str, Any]:
+    """Probe one granted source on the live route and persist fresh evidence.
+
+    Missing sources are created only when ``allow_create`` is set and the
+    effective access mode is ``rw``.  The durable resource metadata is updated
+    to ``verified``/``missing``/``stale`` without bumping its revision.
+    """
+    started = float(time.time())
+    create_missing = bool(allow_create) and access == "rw"
+    try:
+        canonical, metadata = await probe_source_directory(
+            gw,
+            target_name,
+            requested_path,
+            timeout=timeout,
+            access=access,
+            create_missing=create_missing,
+        )
+    except DataAccessError as exc:
+        state = "missing" if exc.code == "data_source_missing" else "stale"
+        merged = None
+        if handle:
+            try:
+                merged = gw._data_access().update_resource_probe(
+                    handle, state=state, code=exc.code
+                )
+            except Exception:  # noqa: BLE001 - availability never masks error
+                merged = None
+        return {
+            "canonical": None,
+            "metadata": merged or {},
+            "created": False,
+            "availability": state,
+            "availability_code": exc.code,
+            "error": exc,
+        }
+    auto_created_at = metadata.get("auto_created_at")
+    created = (
+        isinstance(auto_created_at, (int, float))
+        and not isinstance(auto_created_at, bool)
+        and float(auto_created_at) >= started
+    )
+    merged = metadata
+    if handle:
+        try:
+            merged = (
+                gw._data_access().update_resource_probe(
+                    handle, state="verified", metadata=metadata
+                )
+                or metadata
+            )
+        except Exception:  # noqa: BLE001 - probe result still returned
+            merged = metadata
+    if created:
+        audit_data_event(
+            operation="data-source-create",
+            actor=actor,
+            target=target_name,
+            outcome="success",
+            code="data_source_created",
+            handle=handle,
+            native_path=canonical,
+            job_id=job_id,
+            created=True,
+        )
+    return {
+        "canonical": canonical,
+        "metadata": merged,
+        "created": created,
+        "availability": "verified_on_route",
+        "availability_code": None,
+        "error": None,
+    }
+
+
+async def prepare_job_source_mounts(
+    gw: Any,
+    target_name: str,
+    plan: Any,
+    *,
+    actor: str | None,
+    job_id: str | None = None,
+    timeout: float = 15.0,
+) -> list[dict[str, Any]]:
+    """Verify granted sources before submit; auto-create missing rw sources."""
+    results: list[dict[str, Any]] = []
+    raw_mounts = getattr(plan, "mounts", None)
+    if raw_mounts is None:
+        raw_mounts = getattr(plan, "data_mounts", ())
+    for spec in raw_mounts or ():
+        getter = (
+            spec.get
+            if isinstance(spec, Mapping)
+            else lambda key, _item=spec: getattr(_item, key, None)
+        )
+        native_path = getter("native_path")
+        access = getter("access")
+        handle = getter("handle")
+        if not isinstance(native_path, str) or access not in ("ro", "rw"):
+            raise DataAccessError(
+                "data_source_invalid", "invalid data mount selection", 422
+            )
+        allow_create = access == "rw"
+        outcome = await verify_grant_source(
+            gw,
+            target_name,
+            native_path,
+            handle=handle if isinstance(handle, str) else None,
+            access=access,
+            allow_create=allow_create,
+            actor=actor,
+            timeout=timeout,
+            job_id=job_id,
+        )
+        results.append(outcome)
+        error = outcome.get("error")
+        if error is None:
+            continue
+        if error.code in ("data_source_missing", "data_source_protected"):
+            # Missing sources that cannot be created here and legacy grants
+            # rejected by route protection are denied by the activation gate
+            # with a terminal diagnostic rather than leaving a hidden or hung
+            # submission.
+            continue
+        if allow_create:
+            raise error
+        raise error
+    return results
 
 
 def suggest_mount_conflict(error: DataAccessError, destination: str) -> DataAccessError:
@@ -1900,6 +2042,7 @@ __all__ = [
     "other_binds_for_target_approval",
     "parse_data_handles_field",
     "parse_query_model",
+    "prepare_job_source_mounts",
     "probe_source_directory",
     "project_grant_view",
     "project_preview_data_mounts",
@@ -1917,4 +2060,5 @@ __all__ = [
     "target_protected_source_paths",
     "validate_destination_for_target",
     "validate_protected_source",
+    "verify_grant_source",
 ]

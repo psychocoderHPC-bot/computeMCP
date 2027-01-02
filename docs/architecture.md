@@ -115,7 +115,9 @@ name a configured target, and an arbitrary SSH hostname is never accepted.
   request state before creating so deterministic rejection leaves the target
   filesystem unchanged; same-request decisions are serialized in the gateway),
   while proactive grants, `DATA_PROBE`,
-  activation and runtime startup never create or repair missing sources;
+  activation and runtime startup probe fresh and recreate only an authorized
+  `rw` missing single-level source through audited `DATA_CREATE_SOURCE`;
+  other missing sources fail activation closed into a terminal failed job;
   protected container destinations include `/computemcp-runtime` and `/libx32` alongside
   the standard system/workspace/home roots; `ro` is enforced by the runtime
   bind (Docker `readonly`, Apptainer `:ro`), not only API checks; no implicit
@@ -882,9 +884,14 @@ Data-directory access is a separate explicit flow from job/queue policy:
    `data_source_not_directory`, and a dangling symlink is never created
    (`data_source_missing`). `DATA_CREATE_SOURCE` itself refuses any existing
    target (file, directory or symlink) with `data_source_changed`. Only
-   pending-request approval creates; proactive `data-grant`, repeat approvals,
-   `DATA_PROBE`, activation and runtime startup never create or repair missing
-   sources.
+   pending-request approval and authorized `rw` pre-use recovery before mount
+   at submission/startup or activation create a missing single-level source;
+   pre-use recovery applies only to active `rw` grants with
+   `data_source_create_v1`, is audited, and follows the same parent and
+   protected-path checks. Proactive `data-grant`, repeat approvals and
+   read-only `DATA_PROBE` never create or repair missing sources; other
+   activation failures terminate the managed job failed with a diagnostic and
+   scheduler cancellation.
 2. `slurm_policy`/`jobs` authorize explicit per-job `data_handles` (max 32,
    sorted unique; omitted/empty = none) before scheduler work/reservation,
    build an immutable mount plan (`data_mounts`, revisions, effective modes,
@@ -906,13 +913,15 @@ Data-directory access is a separate explicit flow from job/queue policy:
    nonempty; an empty selection keeps baseline startup. A nonempty data job
    requires that plan file and fails closed before any container/user command
    when it is missing, malformed, tampered or digest-mismatched. On the
-   allocated compute node, `computemcp-job.sh` validates the plan shape, digest,
-   source directories and canonical paths (intermediate ancestor ownership,
-   permissions and symlinks are intentionally unrestricted; `rw` sources also
-   require final-directory write access) before any runtime/user command, writes
+   allocated compute node, `computemcp-job.sh` validates the plan shape and
+   digest before any runtime/user command, writes
    `data-activation-request.json` with job ID, deployment generation, nonce and
-   plan digest, and polls
-   `data-activation-decision.json`. The gateway observes the request through
+   plan digest, and polls `data-activation-decision.json`. After the decision
+   and immediately before any mount it validates source directories and
+   canonical paths (intermediate ancestor ownership, permissions and symlinks
+   are intentionally unrestricted; `rw` sources also require final-directory
+   write access), allowing an authorized gateway preflight to recreate a
+   missing `rw` directory first. The gateway observes the request through
    typed `OBSERVE`, rechecks current grants and shared audience, persists a
    one-use decision (60 s validity window, serialized with grant mutation) and
    answers with typed `DATA_ACTIVATE`; denial/expiry/mismatch/timeout fails

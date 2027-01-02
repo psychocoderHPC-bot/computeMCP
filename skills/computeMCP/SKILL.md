@@ -821,8 +821,8 @@ instead of acting.
 
 | Tool | When to use it and what to check |
 | --- | --- |
-| `computeMCP_data_list(target, path?, cursor?, limit?)` | Active grants: native path, `mount_path`, `access`, `handle`, `grant_id`, `label`, resource/grant revisions and `availability` (`verified_on_route`/`unchecked`). Optional exact-root `path`; `limit` 1..200 (default 50). Follow `next_cursor`. |
-| `computeMCP_data_resolve(target, path, access)` | Lexical lookup under approved roots for `ro` or `rw` (no existence test). Returns `matched`, `handle`, `container_path`, `grant_id`, `relative_suffix`, `availability`; else `reason` `no_match` (empty choices) or `ambiguous` (choices). `rw` never matches an `ro` grant. |
+| `computeMCP_data_list(target, path?, cursor?, limit?)` | Active grants: native path, `mount_path`, `access`, `handle`, `grant_id`, `label`, resource/grant revisions and live-probed `availability` (`verified_on_route`/`missing`/`stale`/`unchecked`, with last `verified_at` and `auto_created`). Optional exact-root `path`; `limit` 1..200 (default 50). Follow `next_cursor`. |
+| `computeMCP_data_resolve(target, path, access)` | Lookup under approved roots for `ro` or `rw` with live source probe for availability. Returns `matched`, `handle`, `container_path`, `grant_id`, `relative_suffix`, `availability`; else `reason` `no_match` (empty choices) or `ambiguous` (choices). `rw` never matches an `ro` grant. |
 | `computeMCP_data_requests(target?, status?, cursor?, limit?)` | Status `pending` (default), `approved`, `denied`, `cancelled` or `all`; `limit` 1..200 (default 50). Page through `items` using `next_cursor`. |
 | `computeMCP_data_request(target, path, access, reason, label?, request_id?)` | Request a native directory, explicit `ro` or `rw` and reason; returns a pending request, not access. `request_id` is a 1..128 char idempotency key distinct from the issued `dreq_` ID; same key with different parameters returns `request_state_conflict`; identical pending requests deduplicate. |
 | `computeMCP_data_request_status(request_id)` | Poll with the issued `dreq_` ID. Check `state`, decision, approved path and mode, and linked grant state before proceeding. |
@@ -901,11 +901,13 @@ instead of acting.
   `/computemcp/workspace`, `/computemcp-identity`, `/computemcp-runtime`,
   `/proc`, `/sys`, `/dev`, `/etc`, `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`,
   `/lib32`, `/libx32`, `/run`, `/tmp`, `/boot`, `/var`, `/opt` and `/root`.
-- Pending-request approval of a missing source directory creates that
-  single-level directory only after validation with an existing writable,
+- Pending-request approval of a missing source directory, and authorized
+  pre-use recovery when a granted `rw` directory vanished before mount, create
+  that single-level directory only after validation with an existing writable,
   searchable parent and `data_source_create_v1` (`DATA_CREATE_SOURCE`).
-  Proactive grants and startup never create missing sources. Do not retry
-  around a rejection or change permissions.
+  Proactive grants and read-only operations never create missing sources;
+  missing `ro` sources fail activation closed into a terminal failed job with a
+  diagnostic. Do not retry around a rejection or change permissions.
 - Activation rechecks grants, shared audience, source identity and access.
   Shared plan digests use client-independent mount facts and frozen audience.
   With selected data, a missing, malformed or digest-mismatched plan file

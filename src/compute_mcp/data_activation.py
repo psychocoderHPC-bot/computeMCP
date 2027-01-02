@@ -285,15 +285,23 @@ class DataActivationCoordinator:
             access = item.get("access")
             if access not in ("ro", "rw"):
                 return "data_source_changed"
+            handle = item.get("handle")
             try:
-                canonical, _meta = await gd.probe_source_directory(
+                outcome = await gd.verify_grant_source(
                     self.gateway,
                     record.target,
                     native_path,
-                    timeout=self._activation_timeout(record),
+                    handle=handle if isinstance(handle, str) else None,
                     access=access,
+                    allow_create=access == "rw",
+                    actor="gateway",
+                    timeout=self._activation_timeout(record),
+                    job_id=record.job_id,
                 )
-            except DataAccessError as exc:
+            except Exception:  # noqa: BLE001 - transient transport failure
+                return None
+            exc = outcome.get("error")
+            if exc is not None:
                 if exc.code == "route_required" or exc.transient:
                     return None
                 if exc.code in (
@@ -303,14 +311,80 @@ class DataActivationCoordinator:
                     "data_source_unavailable",
                     "data_source_protected",
                     "data_source_invalid",
+                    "data_capability_missing",
                 ):
                     return exc.code
                 return "data_source_unavailable"
-            except Exception:  # noqa: BLE001 - transient transport failure
-                return None
+            canonical = outcome.get("canonical")
             if canonical != native_path:
                 return "data_source_changed"
         return ""
+
+    async def _fail_job_activation(
+        self, record: Any, reason_code: str
+    ) -> None:
+        """Drive a pre-ready activation failure to a clean terminal state."""
+        if record.state in (jobcore.STOPPING, jobcore.TERMINAL):
+            return
+        if (
+            getattr(record, "container_endpoint", None) is not None
+            or getattr(record, "ready_at", None) is not None
+        ):
+            return
+        gw = self.gateway
+        reason = f"data_activation_failed:{reason_code}"
+        cancelled = False
+        if isinstance(getattr(record, "slurm_job_id", None), str) and record.slurm_job_id:
+            try:
+                await gw._managed_cancel_dispatch(record)
+                cancelled = True
+            except Exception as exc:  # noqa: BLE001 - terminal still recorded
+                gd.audit_data_event(
+                    operation="data-activation",
+                    actor="gateway",
+                    target=record.target,
+                    outcome="unavailable",
+                    code="activation_cancel_failed",
+                    job_id=record.job_id,
+                    terminal_reason=reason,
+                    error=type(exc).__name__,
+                )
+        try:
+            manager = gw._ensure_jobs()
+            manager.store.record_terminal(record.job_id, reason=reason)
+            try:
+                await manager.quota.release(record.job_id, definitive=True)
+            except Exception:  # noqa: BLE001 - best effort release
+                pass
+            try:
+                await gw._cleanup_job_resources(
+                    record.job_id, reason="data activation failed"
+                )
+            except Exception:  # noqa: BLE001 - best effort cleanup
+                pass
+        except Exception as exc:  # noqa: BLE001 - never hang the coordinator
+            gd.audit_data_event(
+                operation="data-activation",
+                actor="gateway",
+                target=record.target,
+                outcome="error",
+                code="activation_terminal_failed",
+                job_id=record.job_id,
+                terminal_reason=reason,
+                error=type(exc).__name__,
+            )
+            return
+        gd.audit_data_event(
+            operation="data-activation",
+            actor="gateway",
+            target=record.target,
+            outcome="failed",
+            code="data_activation_failed",
+            reason_code=reason_code,
+            job_id=record.job_id,
+            terminal_reason=reason,
+            scheduler_cancelled=cancelled,
+        )
 
     async def process_data_activations_once(self) -> list[dict[str, Any]]:
         """Process one deterministic pass; safe to call repeatedly."""
@@ -453,6 +527,7 @@ class DataActivationCoordinator:
                     allowed=False,
                     sent=ok,
                 )
+                await self._fail_job_activation(record, "data_access_denied")
                 results.append(
                     {
                         "job_id": record.job_id,
@@ -518,6 +593,7 @@ class DataActivationCoordinator:
                     allowed=False,
                     sent=ok,
                 )
+                await self._fail_job_activation(record, source_failure)
                 results.append(
                     {
                         "job_id": record.job_id,
@@ -636,6 +712,9 @@ class DataActivationCoordinator:
                         }
                     )
                 else:
+                    await self._fail_job_activation(
+                        record, decision.reason_code or "data_access_denied"
+                    )
                     gd.audit_data_event(
                         operation="data-activation",
                         actor="gateway",
@@ -656,6 +735,10 @@ class DataActivationCoordinator:
                         }
                     )
             else:
+                if not decision.allowed:
+                    await self._fail_job_activation(
+                        record, decision.reason_code or "data_access_denied"
+                    )
                 gd.audit_data_event(
                     operation="data-activation",
                     actor="gateway",

@@ -428,8 +428,11 @@ States and entities:
   directory and destination reuse the resource handle internally across
   clients/grant IDs without exposing other clients' grants. Moving a
   source/destination requires an explicit new approval/grant revision.
-  Resource listings report availability `unchecked` or `verified_on_route`;
-  previews report `unchecked`; job `data_mounts` may report
+  Resource listings and resolve probe the granted source on the live route and
+  report availability `unchecked`, `verified_on_route`, `missing` or `stale`
+  (missing/stale retain the last successful `verified_at` and include
+  `availability_code`; successful auto-creation reports `auto_created` and
+  `auto_created_at`). Previews report `unchecked`; job `data_mounts` may report
   `verified_at_start` after activation. Availability is reported separately
   from grant state.
 - Grants (`dgrant_<opaque>`): `active`/`revoked`, bound to client identity
@@ -535,9 +538,14 @@ Command rules:
   recursive parents. This requires helper capability `data_source_create_v1`;
   older helpers fail closed
   with `data_capability_missing` or an unsupported capability error and require
-  redeploy. Proactive `data-grant`, repeat-approval retries, probe, activation
-  and runtime startup never create or repair missing sources, and approval
-  never chmods or chowns sources.
+  redeploy. Authorized pre-use recovery at job submission/startup and
+  activation also creates a vanished single-level source only when the grant is
+  `rw` and `data_source_create_v1` is supported, using the same parent,
+  protected-path and capability checks and audited creation; missing `ro`
+  sources or failed/unsupported creation deny activation and drive the managed
+  job to a terminal failed state with a diagnostic and scheduler cleanup.
+  Proactive `data-grant` and repeat-approval retries never create or repair
+  missing sources, and approval never chmods or chowns sources.
 - `data-grant TARGET` requires `--for-client`, `--path` and exactly one of
   `--read-only`/`--read-write` (no request exists to inherit), plus optional
   `--mount-at`, `--label`, `--reason`. `TARGET` is normally a physical target; an
@@ -622,8 +630,9 @@ plan digest and fails a nonempty data job closed when `data-plan.json` is
 missing, malformed or mismatched. `DATA_PROBE` remains read-only and its
 missing-directory records include `parent_canonical_path`, `parent_exists`,
 `parent_is_directory` and `parent_writable` on the route; runtime activation
-and startup still fail closed on a missing source and never create or repair
-it.
+and startup probe the source fresh, auto-create a missing `rw` source when
+authorized and supported, and otherwise fail closed with a terminal failed job
+and diagnostic.
 
 For job selection, `target-sbatch TARGET` and `target-shared TARGET` accept
 repeatable `--data-handle HANDLE` (including with `--dry-run`). Handles are

@@ -1409,8 +1409,14 @@ approval, an existing file or other non-directory returns
 (`data_source_missing`). `DATA_CREATE_SOURCE` itself refuses any existing
 target (file, directory or symlink) with `data_source_changed`.
 Approval never changes host permissions and never creates for proactive
-`data-grant`, repeat-approval retries, probe, activation or runtime startup.
-Missing-source approval requires helper capability `data_source_create_v1`;
+`data-grant`, repeat-approval retries or read-only `DATA_PROBE`. Job
+submission/startup and activation preflight also recreate a missing single-level
+source when the active grant is `rw` and helper capability
+`data_source_create_v1` is present (audited, same parent/protected/capability
+checks); missing `ro` sources or unsupported creation fail closed with a clear
+error and activation failures drive the managed job to terminal failed with a
+diagnostic. Missing-source approval and authorized pre-use creation require
+helper capability `data_source_create_v1`;
 old helpers fail closed with `data_capability_missing` or an unsupported
 capability error and require redeploy. Pending listings print a suggested
 `data-approve ID` command. There are no new TOML keys for data grants: grants
@@ -1705,9 +1711,11 @@ helper operation `DATA_PROBE` observes a directory on the route node without
 shell interpolation and remains read-only; its missing-directory records add
 `parent_canonical_path`, `parent_exists`, `parent_is_directory` and
 `parent_writable` on the route. `DATA_CREATE_SOURCE` creates one missing
-single-level source directory for pending data-request approval under the
-canonical `expected_parent` as the route account and only after the gateway
-pre-validates the canonical candidate against protected paths. Only a path
+single-level source directory for pending data-request approval or authorized
+`rw` pre-use recovery before job mount under the canonical `expected_parent` as
+the route account and only after the gateway pre-validates the canonical
+candidate against protected paths; pre-use recovery is restricted to an active
+`rw` grant with `data_source_create_v1` and is audited. Only a path
 reported missing by `DATA_PROBE` is created; an existing directory (including a
 symlink resolving to one) follows normal existing-source approval, an existing
 file or other non-directory returns `data_source_not_directory`, and a dangling
@@ -2093,7 +2101,9 @@ Data-directory tools and fields are additive to the managed surface:
 `computeMCP_job_start` and `computeMCP_job_preview` for both private
 (interactive/headless) and shared jobs. Job responses and previews add
 bounded `data_handles`/`data_mounts` metadata with handle, grant ID, native and
-mount path, mode, revisions and availability. Preview is offline (no route,
+mount path, mode, revisions and availability (`unchecked`, `verified_on_route`,
+`missing` or `stale` on live resource listings/resolve, with `auto_created`
+after gateway creation). Preview is offline (no route,
 helper contact or filesystem probe) and shared preview exposes caller-specific
 grant IDs, never another participant's. Approval rejects `/`, protected
 credential/control/state/bundle/image/writable/identity storage, whole-home

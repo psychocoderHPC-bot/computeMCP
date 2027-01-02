@@ -61,7 +61,9 @@ _SAFE_JOB_ID_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-
 DataAccessMode = Literal["ro", "rw"]
 DataRequestState = Literal["pending", "approved", "denied", "cancelled"]
 DataGrantState = Literal["active", "revoked"]
-DataAvailability = Literal["unchecked", "verified_on_route", "verified_at_start"]
+DataAvailability = Literal[
+    "unchecked", "verified_on_route", "verified_at_start", "missing", "stale"
+]
 
 _ACCESS_MODES = frozenset({"ro", "rw"})
 

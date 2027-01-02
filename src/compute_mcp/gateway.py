@@ -12410,6 +12410,13 @@ class Gateway:
                 await self._require_derived_clean_capability(name, plan)
                 await self._require_stdout_stderr_capability(name)
                 await self._require_headless_workspace_capability(name)
+                if tuple(getattr(plan, "data_handles", ()) or ()):
+                    await gd.prepare_job_source_mounts(
+                        self,
+                        name,
+                        plan,
+                        actor=client.client_id,
+                    )
                 key = self._managed_plan_key(
                     target=name,
                     principal=client.client_id,
@@ -12622,6 +12629,13 @@ class Gateway:
                 or getattr(plan, "workspace_scope", None) is not None
             ):
                 await self._require_headless_workspace_capability(physical_name)
+            if tuple(getattr(plan, "data_handles", ()) or ()):
+                await gd.prepare_job_source_mounts(
+                    self,
+                    physical_name,
+                    plan,
+                    actor=client.client_id,
+                )
         manager = self._ensure_jobs()
         key = self._managed_plan_key(
             target=name,
@@ -17613,8 +17627,41 @@ class Gateway:
         for item in result.get("items", ()):
             if not isinstance(item, dict):
                 continue
+            projected = dict(item)
+            item_target = item.get("target")
+            native_path = item.get("native_path")
+            handle = item.get("handle")
+            access = item.get("access")
+            if (
+                isinstance(item_target, str)
+                and isinstance(native_path, str)
+                and isinstance(handle, str)
+            ):
+                outcome = await gd.verify_grant_source(
+                    self,
+                    item_target,
+                    native_path,
+                    handle=handle,
+                    access=access if access in ("ro", "rw") else "ro",
+                    allow_create=False,
+                    actor=client.client_id,
+                )
+                projected["availability"] = outcome["availability"]
+                metadata = outcome.get("metadata")
+                if isinstance(metadata, dict):
+                    if metadata.get("verified_at") is not None:
+                        projected["verified_at"] = metadata.get("verified_at")
+                    if metadata.get("auto_created_at") is not None:
+                        projected["auto_created"] = True
+                        projected["auto_created_at"] = metadata.get(
+                            "auto_created_at"
+                        )
+                if outcome.get("availability_code"):
+                    projected["availability_code"] = outcome[
+                        "availability_code"
+                    ]
             projected = self._project_data_item_target(
-                client, dict(item), selector_hint=selector_hint
+                client, projected, selector_hint=selector_hint
             )
             if client.is_admin and isinstance(item.get("target"), str):
                 projected["physical_target"] = item.get("target")
@@ -17641,6 +17688,32 @@ class Gateway:
                 access=parsed.access,
             )
         )
+        if result.get("matched") is True:
+            handle = result.get("handle")
+            native_path = result.get("native_path")
+            access = result.get("access")
+            if isinstance(handle, str) and isinstance(native_path, str):
+                outcome = await gd.verify_grant_source(
+                    self,
+                    physical,
+                    native_path,
+                    handle=handle,
+                    access=access if access in ("ro", "rw") else parsed.access,
+                    allow_create=False,
+                    actor=client.client_id,
+                )
+                result["availability"] = outcome["availability"]
+                metadata = outcome.get("metadata")
+                if isinstance(metadata, dict):
+                    if metadata.get("verified_at") is not None:
+                        result["verified_at"] = metadata.get("verified_at")
+                    if metadata.get("auto_created_at") is not None:
+                        result["auto_created"] = True
+                        result["auto_created_at"] = metadata.get(
+                            "auto_created_at"
+                        )
+                if outcome.get("availability_code"):
+                    result["availability_code"] = outcome["availability_code"]
         result["target"] = gd.project_target_selector(
             self, client, physical, admin=client.is_admin
         )
