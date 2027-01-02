@@ -1722,15 +1722,19 @@ Managed submission uses one frozen per-job binding for the whole lifecycle:
   rejections and release the reservation because no allocation exists.
   Rejected helper diagnostics are persisted as optional bounded, sanitized
   `failure_diagnostics` (at most 10 lines of 240 characters; ANSI/control
-  characters stripped; bearer, `cmcp-*`/`tok-*`, sensitive header/colon
-  values such as `Authorization:`, `*api-key:`, `password:` and `credential:`,
-  shell `export`/`declare -x` and environment assignments including quoted
-  values, complete PEM/SSH key blocks, and every configured record/settings
-  secret value redacted; ordinary paths and digests remain readable) in
-  `terminal.json` and `submission.json`, and exposed to the owner or an
-  administrator on `job_status`, `job_list`, the `job_not_started` `job_logs`
-  envelope and unavailable `job_diagnose` results without changing
-  `terminal_reason` or rejection semantics. A
+  characters stripped; bearer, `cmcp-*`/`tok-*`, URL userinfo, exact sensitive
+  header/colon and quoted-key values such as `Authorization:`,
+  `Authentication:`, `*api-key:`, `password:` and `credential:`, spaced
+  `key = value`, shell `export`/`declare -x` and `COMPUTEMCP_*` assignments
+  including quoted values, complete PEM/SSH key blocks, and configured
+  record correlation/binding tokens plus sensitive-key settings values of at
+  least 4 characters redacted; shorter configured values are ignored to avoid
+  mangling text, and ordinary paths/digests remain readable) in `terminal.json`
+  and `submission.json`, and exposed to the owner or an administrator on
+  `job_status`, `job_list` and unavailable `job_diagnose` results, and to the
+  owner only on the `job_not_started` `job_logs` envelope (headless logs keep
+  their no-admin-bypass rule) without changing `terminal_reason` or rejection
+  semantics. A
   nonzero `sbatch` releases as `scheduler_rejected` only when stderr proves a
   scheduler validation/admission rejection and stdout has no possible
   acknowledgement; signals, timeouts, truncation, unavailable transport,
@@ -1986,11 +1990,11 @@ Slurm writes a headless job's stdout and stderr to protected per-job files
 `GET /v1/jobs/{job_id}/logs?stream=both|stdout|stderr`) defaults to at most
 32 KiB per selected stream, sanitized for control characters, plus the small
 result summary. Missing logs while a job is pending report `available: false`
-with a safe `code`; a rejected-before-dispatch job additionally includes its
-bounded sanitized `failure_diagnostics` on the `job_not_started` envelope. A
-foreign or unknown job id returns the same not-found answer. Start-time Slurm
-rejection messages still appear in the submission error diagnostics; logs are
-bounded and owner-scoped.
+with a safe `code`; an owner-requested rejected-before-dispatch job additionally
+includes its bounded sanitized `failure_diagnostics` on the `job_not_started`
+envelope. A foreign, admin non-owner or unknown job id returns the same
+not-found answer. Start-time Slurm rejection messages still appear in the
+submission error diagnostics; logs are bounded and owner-scoped.
 
 Headless log reads (legacy tail and paging) are owner-only with no
 administrator bypass. An `admin = true` client requesting another owner's

@@ -1802,12 +1802,14 @@ change the allocation charge.
   failures, including prepare timeout/truncation/exec error, are definitive
   rejections (`prepare_failed`) that release the reservation because no
   allocation can exist; bounded sanitized helper diagnostics (10 lines of 240
-  chars; ANSI/control stripped; bearer/token, sensitive header/colon and shell
-  assignment values, PEM/SSH key blocks and configured secrets redacted) are
-  kept as optional `failure_diagnostics` in `terminal.json` and
-  `submission.json` and surfaced to the owner or an administrator on job
-  views, the `job_not_started` logs envelope and unavailable diagnose results.
-  A nonzero `sbatch` is a definitive `scheduler_rejected`
+  chars; ANSI/control stripped; bearer/token, URL userinfo, exact sensitive
+  header/quoted-key and shell assignment values, PEM/SSH key blocks and
+  configured record tokens or sensitive-key settings values of at least 4
+  chars redacted) are kept as optional `failure_diagnostics` in
+  `terminal.json` and `submission.json` and surfaced to the owner or an
+  administrator on job views and unavailable diagnose results, and to the
+  owner only on the owner-only `job_not_started` logs envelope. A nonzero
+  `sbatch` is a definitive `scheduler_rejected`
   release only when its stderr proves a scheduler validation/admission
   rejection and stdout has no possible acknowledgement. A signal,
   timed-out/truncated/unavailable command, possible stdout acknowledgement or

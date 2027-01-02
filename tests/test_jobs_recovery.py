@@ -2938,6 +2938,47 @@ async def test_cancel_during_authorize_dispatch_releases_intent_and_lease(
     assert released.charged is False
 
 
+def test_late_ack_clears_rejected_failure_diagnostics(tmp_path):
+    store = JobStore(tmp_path / "reopened")
+    job_id = jobs.new_job_id()
+    record = JobRecord(
+        job_id=job_id,
+        request_id="late-ack-diagnostic",
+        owner_client_id="agent",
+        target="hal",
+        kind="private",
+        schema_version=3,
+        charged=True,
+        correlation_token="cmcp-late-ack",
+        scheduler_binding="cmcp-late-ack",
+    )
+    store.save_record(record)
+    store.record_rejection(
+        job_id,
+        "scheduler_rejected: prepare_failed",
+        now=20.0,
+        failure_diagnostics=["prepare failed diagnostic"],
+    )
+    assert store.load_failure_diagnostics(job_id) == [
+        "prepare failed diagnostic"
+    ]
+
+    reopened = store.record_ack(job_id, "8888", "cluster-1", now=21.0)
+    assert reopened.state == jobs.SUBMISSION_UNKNOWN
+    assert reopened.terminal_reason is None
+    submission = store.load_submission(job_id)
+    assert submission["status"] == "unknown"
+    assert "failure_diagnostics" not in submission
+    assert store.load_failure_diagnostics(job_id) == []
+
+    # Even a stale submission key on a non-rejected status is not served.
+    stale = dict(submission)
+    stale["status"] = "unknown"
+    stale["failure_diagnostics"] = ["stale diagnostic"]
+    store.save_submission(job_id, stale)
+    assert store.load_failure_diagnostics(job_id) == []
+
+
 @pytest.mark.asyncio
 async def test_rejected_failure_diagnostics_survive_restart_reconcile(tmp_path):
     manager, _scheduler, store, _quota = build(tmp_path)

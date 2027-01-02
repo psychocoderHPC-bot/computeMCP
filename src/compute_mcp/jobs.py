@@ -417,6 +417,7 @@ class SchedulerRejected(Exception):
 
 FAILURE_DIAGNOSTICS_MAX_LINES = 10
 FAILURE_DIAGNOSTICS_MAX_CHARS = 240
+FAILURE_DIAGNOSTIC_SECRET_MIN_CHARS = 4
 
 _ANSI_ESCAPE_RE = re.compile(
     r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])"
@@ -426,44 +427,74 @@ _CORRELATION_TOKEN_RE = re.compile(r"\bcmcp-[A-Za-z0-9._:-]+")
 _SESSION_TOKEN_RE = re.compile(r"\btok-[A-Za-z0-9._:-]+")
 _PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]+-----")
 _PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]+-----")
-_SENSITIVE_NAME_PATTERN = (
-    r"token|secret|password|passwd|credential|api[_-]?key|"
-    r"access[_-]?key|private[-_]?key|auth(?:orization)?|bearer|"
-    r"cookie|session|key"
+_URL_USERINFO_RE = re.compile(
+    r"(?i)\b([a-z][a-z0-9+.-]*://)([^/\s@]+)@"
+)
+_SENSITIVE_HEADER_NAMES = (
+    r"authorization|proxy-authorization|x-authorization|authentication|"
+    r"x[-_]api[-_]key|api[-_]?key|x[-_]auth[-_]token|"
+    r"x[-_]access[-_]token|x[-_]token|x[-_]secret|"
+    r"password|passwd|secret|token|private[-_]?key|credential|"
+    r"cookie|set[-_]cookie"
 )
 _SENSITIVE_HEADER_RE = re.compile(
-    r"(?i)\b[A-Za-z0-9_-]*(?:" + _SENSITIVE_NAME_PATTERN + r")\s*:\s*.*$"
+    r"(?i)\b(?:" + _SENSITIVE_HEADER_NAMES + r")\s*:\s*.*$"
 )
 _SHELL_ASSIGNMENT_RE = re.compile(
     r"(?i)\b(?:export|declare\s+-[xX]|typeset\s+-[xX])\s+"
     r"[A-Za-z_][A-Za-z0-9_]*=(?:\"[^\"]*\"|'[^']*'|[^\s]*)"
 )
-_UPPER_ENV_ASSIGNMENT_RE = re.compile(
-    r"\b[A-Z][A-Z0-9_]*=(?:\"[^\"]*\"|'[^']*'|[^\s]*)"
+_COMPUTEMCP_ENV_ASSIGNMENT_RE = re.compile(
+    r"\bCOMPUTEMCP_[A-Za-z0-9_]*=(?:\"[^\"]*\"|'[^']*'|[^\s]*)"
+)
+_SENSITIVE_ASSIGNMENT_NAMES = (
+    r"(?:[A-Za-z0-9_-]+[_-])?(?:token|secret|password|passwd|credential|"
+    r"api[-_]?key|access[-_]?key|private[-_]?key|auth(?:orization)?|"
+    r"authentication|bearer)"
 )
 _SENSITIVE_ASSIGNMENT_RE = re.compile(
-    r"(?i)\b[A-Za-z0-9_-]*(?:" + _SENSITIVE_NAME_PATTERN + r")="
-    r"(?:\"[^\"]*\"|'[^']*'|[^\s]*)"
+    r"(?i)\b" + _SENSITIVE_ASSIGNMENT_NAMES + r"\s*=\s*"
+    r"(?:\"[^\"]*\"|'[^']*'|[^\s,;}]+)"
+)
+_QUOTED_SENSITIVE_KEY_RE = re.compile(
+    r"(?i)([\"'])(?:token|secret|password|passwd|credential|"
+    r"api[-_]?key|access[-_]?key|private[-_]?key|authorization|"
+    r"authentication|auth|cookie|bearer|key)\1\s*:\s*"
+    r"(?:\"[^\"]*\"|'[^']*'|[^,}\s]+)"
 )
 _FAILURE_SECRET_KEY_RE = re.compile(
     r"(?i)(?:token|secret|password|passwd|credential|"
-    r"private[-_]?key|api[_-]?key|access[_-]?key|auth(?:orization)?)"
+    r"private[-_]?key|api[_-]?key|access[_-]?key|auth(?:orization)?|"
+    r"authentication|bearer|cookie|session|(?:^|[_-])key(?:$|[_-]))"
 )
 
 
 def record_may_have_failure_diagnostics(record: object) -> bool:
-    """Only terminal records can carry pre-dispatch rejection diagnostics."""
-    return getattr(record, "state", None) == TERMINAL
+    """Only rejected terminal records can carry pre-dispatch diagnostics."""
+    if getattr(record, "state", None) != TERMINAL:
+        return False
+    reason = getattr(record, "terminal_reason", None)
+    return isinstance(reason, str) and (
+        reason == "scheduler_rejected"
+        or reason.startswith("scheduler_rejected:")
+    )
 
 
 def failure_diagnostic_secrets(record: "JobRecord | None") -> tuple[str, ...]:
-    """Known secret values that must never appear in failure diagnostics."""
+    """Known secret values that must never appear in failure diagnostics.
+
+    Values shorter than :data:`FAILURE_DIAGNOSTIC_SECRET_MIN_CHARS` (4) are
+    ignored so short configuration values cannot mangle ordinary text.
+    """
     if record is None:
         return ()
     secrets: list[str] = []
     for attr in ("correlation_token", "scheduler_binding"):
         value = getattr(record, attr, None)
-        if isinstance(value, str) and value:
+        if (
+            isinstance(value, str)
+            and len(value) >= FAILURE_DIAGNOSTIC_SECRET_MIN_CHARS
+        ):
             secrets.append(value)
     settings = getattr(record, "settings", None)
     if isinstance(settings, Mapping):
@@ -471,7 +502,7 @@ def failure_diagnostic_secrets(record: "JobRecord | None") -> tuple[str, ...]:
             if (
                 isinstance(key, str)
                 and isinstance(value, str)
-                and value
+                and len(value) >= FAILURE_DIAGNOSTIC_SECRET_MIN_CHARS
                 and _FAILURE_SECRET_KEY_RE.search(key)
             ):
                 secrets.append(value)
@@ -491,12 +522,14 @@ def _sanitize_failure_diagnostic_line(
     for secret in secrets:
         if secret:
             text = text.replace(secret, "[redacted]")
+    text = _URL_USERINFO_RE.sub(r"\1[redacted]@", text)
     text = _SENSITIVE_HEADER_RE.sub("[redacted]", text)
+    text = _QUOTED_SENSITIVE_KEY_RE.sub("[redacted]", text)
     text = _BEARER_HEADER_RE.sub("Bearer [redacted]", text)
     text = _CORRELATION_TOKEN_RE.sub("[redacted-token]", text)
     text = _SESSION_TOKEN_RE.sub("[redacted-token]", text)
     text = _SHELL_ASSIGNMENT_RE.sub("[redacted]", text)
-    text = _UPPER_ENV_ASSIGNMENT_RE.sub("[redacted]", text)
+    text = _COMPUTEMCP_ENV_ASSIGNMENT_RE.sub("[redacted]", text)
     text = _SENSITIVE_ASSIGNMENT_RE.sub("[redacted]", text)
     text = " ".join(text.split())
     if not text:
@@ -516,8 +549,9 @@ def sanitize_failure_diagnostics(
     Keeps at most :data:`FAILURE_DIAGNOSTICS_MAX_LINES` printable lines of at
     most :data:`FAILURE_DIAGNOSTICS_MAX_CHARS` characters, removing ANSI and
     control characters and redacting bearer/session/correlation tokens,
-    sensitive header/colon and shell assignment values, PEM/SSH key blocks
-    and every configured secret value.
+    sensitive header/colon, quoted-key and shell assignment values, URL
+    userinfo, PEM/SSH key blocks and configured secret values of at least
+    :data:`FAILURE_DIAGNOSTIC_SECRET_MIN_CHARS` characters.
     """
     if isinstance(values, str):
         items: Sequence[object] = (values,)
@@ -530,7 +564,8 @@ def sanitize_failure_diagnostics(
             {
                 secret
                 for secret in secrets
-                if isinstance(secret, str) and secret
+                if isinstance(secret, str)
+                and len(secret) >= FAILURE_DIAGNOSTIC_SECRET_MIN_CHARS
             },
             key=len,
             reverse=True,
@@ -4997,17 +5032,20 @@ class JobStore:
                 record = self.try_load_record(job_id)
             except Exception:
                 record = None
-        if record is not None and not record_may_have_failure_diagnostics(
-            record
-        ):
+        if record is None or not record_may_have_failure_diagnostics(record):
             return []
         secrets = failure_diagnostic_secrets(record)
-        for loader in (self.load_terminal, self.load_submission):
+        for name, loader in (
+            ("terminal.json", self.load_terminal),
+            ("submission.json", self.load_submission),
+        ):
             try:
                 payload = loader(job_id)
             except Exception:
                 continue
             if not isinstance(payload, Mapping):
+                continue
+            if name == "submission.json" and payload.get("status") != "rejected":
                 continue
             raw = payload.get("failure_diagnostics")
             if not isinstance(raw, (list, tuple)):
@@ -5346,6 +5384,8 @@ class JobStore:
             }
         )
         payload.update(updates)
+        if "failure_diagnostics" in payload and payload.get("status") != "rejected":
+            payload.pop("failure_diagnostics", None)
         self.save_submission(record.job_id, payload)
 
     def _persist_new_job(

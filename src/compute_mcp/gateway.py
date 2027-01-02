@@ -6763,9 +6763,10 @@ class Gateway:
     ) -> list[str]:
         if not jobcore.record_may_have_failure_diagnostics(record):
             return []
+        if client is None:
+            return []
         if (
-            client is not None
-            and not client.is_admin
+            not client.is_admin
             and record.owner_client_id != client.client_id
         ):
             return []
@@ -15971,7 +15972,9 @@ class Gateway:
         confirm_absent = parsed.confirm_absent
         if record.state == jobcore.TERMINAL:
             if not jobcore.terminal_activation_cancel_pending(record):
-                return web.json_response(self._job_public(record))
+                return web.json_response(
+                    self._job_public(record, client=client)
+                )
             # Retained terminal charge: prove scheduler absence or accept the
             # explicit operator absence confirmation with evidence.
             scheduler_absent = False
@@ -16095,7 +16098,9 @@ class Gateway:
             record = store.load_record(record.job_id)
             if record.state == jobcore.TERMINAL:
                 self._wake_job_monitor()
-                return web.json_response(self._job_public(record))
+                return web.json_response(
+                    self._job_public(record, client=client)
+                )
             if record.slurm_job_id:
                 raise PolicyError(
                     "conflict",
@@ -18441,9 +18446,11 @@ class Gateway:
                 print(f"usage: {cmd} <job-id>")
                 return True
             if cmd == "job":
+                operator = self._operator_client()
                 print(
                     self._job_public(
-                        self._authorized_job(self._operator_client(), args[0])
+                        self._authorized_job(operator, args[0]),
+                        client=operator,
                     )
                 )
             else:

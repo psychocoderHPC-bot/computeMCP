@@ -1652,26 +1652,37 @@ def test_record_rejection_persists_bounded_sanitized_failure_diagnostics(
 def test_failure_diagnostics_sanitization_rules_are_isolated():
     from compute_mcp.jobs import sanitize_failure_diagnostics
 
-    # Configured secret values (including short ones) are redacted even when
-    # they appear bare and do not match any token-shaped rule.
+    # Configured secret values of at least 4 characters are redacted even
+    # when they appear bare; shorter values are ignored to avoid mangling.
     assert sanitize_failure_diagnostics(
         ["bare configured s3cr3t value"],
         secrets=("s3cr3t",),
     ) == ["bare configured [redacted] value"]
     assert sanitize_failure_diagnostics(
         ["short pw stays hidden"], secrets=("pw",)
-    ) == ["short [redacted] stays hidden"]
+    ) == ["short pw stays hidden"]
+    assert sanitize_failure_diagnostics(
+        ["four abcd value"], secrets=("abcd",)
+    ) == ["four [redacted] value"]
 
-    # Shell/env assignment forms are redacted including quoted tails.
+    # Shell/env assignment forms are redacted including quoted tails; only
+    # COMPUTEMCP_* env names are redacted, not arbitrary uppercase env vars.
     env_lines = sanitize_failure_diagnostics(
         [
             "COMPUTEMCP_QUEUE=debug",
             "export COMPUTEMCP_STORAGE_ROOT=/tmp/secretroot",
             'declare -x VAR="a b tail"',
             'export OTHER="quoted value"',
+            "SLURM_JOB_ID=12345 PATH=/usr/bin:/bin",
         ]
     )
-    assert env_lines == ["[redacted]", "[redacted]", "[redacted]", "[redacted]"]
+    assert env_lines == [
+        "[redacted]",
+        "[redacted]",
+        "[redacted]",
+        "[redacted]",
+        "SLURM_JOB_ID=12345 PATH=/usr/bin:/bin",
+    ]
 
     # Header/colon forms and PEM/SSH key blocks are redacted; surrounding
     # legitimate lines stay readable.
@@ -1706,6 +1717,176 @@ def test_failure_diagnostics_sanitization_rules_are_isolated():
             "still-secret",
         ]
     ) == ["before", "[redacted-key-block]"]
+
+
+def test_failure_diagnostics_residual_forms_and_benign_text():
+    from compute_mcp.jobs import sanitize_failure_diagnostics
+
+    cleaned = sanitize_failure_diagnostics(
+        [
+            "Authentication: Basic dXNlcjpwYXNz",
+            "password = spaced-secret",
+            '{"api_key": "json-secret"}',
+            "{'token': 'python-secret'}",
+            "https://user:url-secret@example.org/path",
+            "monkey: banana",
+            "session: 42 started",
+            "COMPUTEMCP_QUEUE=debug",
+        ]
+    )
+    joined = "\n".join(cleaned)
+    for marker in (
+        "dXNlcjpwYXNz",
+        "spaced-secret",
+        "json-secret",
+        "python-secret",
+        "user:url-secret",
+        "url-secret",
+        "COMPUTEMCP_QUEUE",
+        "debug",
+    ):
+        assert marker not in joined
+    assert cleaned[0] == "[redacted]"
+    assert cleaned[1] == "[redacted]"
+    assert cleaned[2] == "{[redacted]}"
+    assert cleaned[3] == "{[redacted]}"
+    assert cleaned[4] == "https://[redacted]@example.org/path"
+    assert cleaned[5] == "monkey: banana"
+    assert cleaned[6] == "session: 42 started"
+    assert cleaned[7] == "[redacted]"
+
+
+def test_failure_diagnostic_secrets_settings_names_and_minimum_length():
+    record = JobRecord(
+        job_id=jobs.new_job_id(),
+        request_id="secret-selection",
+        owner_client_id="agent",
+        target="rosi",
+        kind="private",
+        schema_version=7,
+        settings={
+            "COMPUTEMCP_API_KEY": "key-val",
+            "COMPUTEMCP_KEY": "bare-key",
+            "COMPUTEMCP_COOKIE": "cook-val",
+            "COMPUTEMCP_SESSION": "sess-val",
+            "COMPUTEMCP_BEARER": "bear-val",
+            "COMPUTEMCP_QUEUE": "queue-promiscuous",
+            "COMPUTEMCP_SHORT_TOKEN": "abc",
+        },
+        correlation_token="cmcp-corr",
+        scheduler_binding="cmcp-corr",
+    )
+    secrets = jobs.failure_diagnostic_secrets(record)
+    for expected in (
+        "key-val",
+        "bare-key",
+        "cook-val",
+        "sess-val",
+        "bear-val",
+        "cmcp-corr",
+    ):
+        assert expected in secrets
+    assert "queue-promiscuous" not in secrets
+    assert "abc" not in secrets
+
+
+def test_non_rejected_terminal_jobs_do_not_read_sidecars(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from compute_mcp.gateway import Gateway
+
+    store = JobStore(tmp_path / "state")
+    completed_id = jobs.new_job_id()
+    completed = JobRecord(
+        job_id=completed_id,
+        request_id="completed-no-read",
+        owner_client_id="agent",
+        target="rosi",
+        kind="private",
+        schema_version=7,
+        state=jobs.TERMINAL,
+        terminal_reason="scheduler_completed",
+        slurm_job_id="4321",
+        charged=False,
+    )
+    store.save_record(completed)
+    store.save_terminal(
+        completed_id,
+        {
+            "state": jobs.TERMINAL,
+            "reason": "scheduler_completed",
+            "failure_diagnostics": ["stale ignored diagnostic"],
+        },
+    )
+    reads: list[str] = []
+    original_terminal = store.load_terminal
+    original_submission = store.load_submission
+    monkeypatch.setattr(
+        store,
+        "load_terminal",
+        lambda jid: reads.append("terminal") or original_terminal(jid),
+    )
+    monkeypatch.setattr(
+        store,
+        "load_submission",
+        lambda jid: reads.append("submission") or original_submission(jid),
+    )
+    assert not jobs.record_may_have_failure_diagnostics(completed)
+    assert store.load_failure_diagnostics(completed_id, record=completed) == []
+    assert store.load_failure_diagnostics(completed_id) == []
+    assert reads == []
+
+    gateway_store = SimpleNamespace(
+        load_failure_diagnostics=lambda *args, **kwargs: ["served"]
+    )
+    gateway = SimpleNamespace(job_store=gateway_store)
+    rejected_id = jobs.new_job_id()
+    rejected = JobRecord(
+        job_id=rejected_id,
+        request_id="rejected-read",
+        owner_client_id="agent",
+        target="rosi",
+        kind="private",
+        schema_version=7,
+        state=jobs.TERMINAL,
+        terminal_reason="scheduler_rejected: prepare_failed",
+        charged=False,
+    )
+    assert Gateway._record_failure_diagnostics(gateway, rejected) == []
+    assert Gateway._record_failure_diagnostics(
+        gateway,
+        completed,
+        client=SimpleNamespace(is_admin=False, client_id="agent"),
+    ) == []
+    assert Gateway._record_failure_diagnostics(
+        gateway,
+        rejected,
+        client=SimpleNamespace(is_admin=False, client_id="other"),
+    ) == []
+    assert Gateway._record_failure_diagnostics(
+        gateway,
+        rejected,
+        client=SimpleNamespace(is_admin=False, client_id="agent"),
+    ) == ["served"]
+    assert Gateway._record_failure_diagnostics(
+        gateway,
+        rejected,
+        client=SimpleNamespace(is_admin=True, client_id="admin"),
+    ) == ["served"]
+
+    rejected_store = JobStore(tmp_path / "rejected-state")
+    rejected_store.save_record(rejected)
+    rejected_store.save_terminal(
+        rejected_id,
+        {
+            "state": jobs.TERMINAL,
+            "reason": "scheduler_rejected: prepare_failed",
+            "failure_diagnostics": ["kept diagnostic"],
+        },
+    )
+    assert rejected_store.load_failure_diagnostics(rejected_id) == [
+        "kept diagnostic"
+    ]
 
 
 def test_failure_diagnostics_rejects_malformed_input_and_long_lines_fast():

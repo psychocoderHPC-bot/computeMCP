@@ -2963,6 +2963,17 @@ async def test_prepare_failure_diagnostics_surface_owner_only(
             assert diag_body["failure_diagnostics"] == diagnostics
             assert "tok-a" not in json.dumps(diag_body)
 
+            admin_diag = await client.post(
+                f"/v1/jobs/{rejected.job_id}/diagnose",
+                headers=auth("tok-admin"),
+                json={},
+            )
+            assert admin_diag.status == 200, await admin_diag.text()
+            admin_diag_body = await admin_diag.json()
+            assert admin_diag_body["unavailable"] is True
+            assert admin_diag_body["failure_diagnostics"] == diagnostics
+            assert "tok-a" not in json.dumps(admin_diag_body)
+
             # Headless rejected jobs expose the same diagnostics on the
             # job_not_started logs envelope (legacy and paged).
             headless_id = jobs.new_job_id()
@@ -3005,6 +3016,18 @@ async def test_prepare_failure_diagnostics_surface_owner_only(
                     "[redacted]",
                 ]
                 assert token not in json.dumps(logs_body)
+
+            # Headless logs remain owner-only: admin gets 404 and no
+            # diagnostics even though the rejected record carries them.
+            for suffix in ("", "?offset=0&limit=16"):
+                admin_logs = await client.get(
+                    f"/v1/jobs/{headless_id}/logs{suffix}",
+                    headers=auth("tok-admin"),
+                )
+                assert admin_logs.status == 404
+                admin_logs_text = await admin_logs.text()
+                assert "failure_diagnostics" not in admin_logs_text
+                assert "prepare stderr" not in admin_logs_text
 
             # A job without diagnostics keeps the old response shape.
             plain_id = jobs.new_job_id()

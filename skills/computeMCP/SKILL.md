@@ -657,9 +657,10 @@ computeMCP_job_start(target="rosi", kind="shared", data_handles=["data_aaaaaaaaa
 ### Headless output (owner only, no admin bypass)
 
 - `job_logs` defaults to a sanitized 32 KiB tail per stream plus result
-  summary when available. Check `available` and `code`; a rejected pre-dispatch
-  job reports `job_not_started` with owner/admin-visible bounded sanitized
-  `failure_diagnostics` (10 lines of 240 chars) when captured. For complete logs,
+  summary when available. Check `available` and `code`; an owner-requested
+  rejected pre-dispatch job reports `job_not_started` with owner-only bounded
+  sanitized `failure_diagnostics` (10 lines of 240 chars; headless logs keep
+  no admin bypass) when captured. For complete logs,
   start at raw byte `offset=0`; optional `limit` (4–32768) requires offset.
   Follow each stream's own `next_offset` to EOF, not the length of returned
   text. Logs have no checksum.
