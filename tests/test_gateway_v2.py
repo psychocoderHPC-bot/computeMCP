@@ -2043,8 +2043,10 @@ async def test_gateway_account_precedence_clean_fakeroot_and_reattach(
         assert bench_body["provision_env"]["COMPUTEMCP_IMAGE_DIGEST"] == IMAGE_DIGEST
         assert CLEAN_IMAGE not in json.dumps(bench_body)
 
-        # A conflicting root_mode override cannot downgrade clean or relax
-        # fakeroot.
+        # A conflicting root_mode override cannot downgrade clean or select
+        # derived clean on development (explicit recipe image/build-location
+        # provenance and host pin); the eligible inherited-mode case is
+        # covered by test_request_clean_derived_preview_start_digest_consistency.
         for queue_env, override in (
             ("benchmark", "fakeroot"),
             ("development", "clean"),
@@ -7907,6 +7909,79 @@ async def test_gateway_placement_submit_fails_closed_without_helper_capability(
         assert resp.status == 409, await resp.text()
         assert (await resp.json())["code"] == "unsupported_capability"
         assert env.transport.submits == []
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+
+async def test_request_clean_derived_preview_start_digest_consistency(tmp_path):
+    raw = gateway_raw()
+    bench = raw["targets"]["rosi"]["queues"]["q-v100"]["environments"][
+        "benchmark"
+    ]
+    for key in (
+        "root_mode",
+        "clean-image",
+        "image-digest",
+        "host_key_sha256",
+    ):
+        bench.pop(key, None)
+    env = await open_gateway(tmp_path, raw=raw)
+    client = await http_client(env.gw, env.gw.create_app())
+    body = {
+        "queue": "q-v100",
+        "environment": "benchmark",
+        "root_mode": "clean",
+    }
+    try:
+        preview = await client.post(
+            "/v1/targets/rosi/preview",
+            headers=auth("tok-alpaka"),
+            json=body,
+        )
+        assert preview.status == 200, await preview.text()
+        preview_body = await preview.json()
+        assert preview_body["root_mode"] == "clean"
+        assert preview_body["effective_plan"]["clean_source"] == "derived"
+        derived_revision = preview_body["effective_plan"][
+            "derived_source_revision"
+        ]
+        assert derived_revision.startswith("sha256:")
+        assert preview_body["writable_concurrency"] is None
+        assert preview_body["queue_behavior"] == "parallel"
+        preview_env = preview_body["provision_env"]
+        assert preview_env["COMPUTEMCP_ROOT_MODE"] == "clean"
+        assert preview_env["COMPUTEMCP_CLEAN_SOURCE"] == "derived"
+        assert preview_env["COMPUTEMCP_DERIVED_SOURCE_REVISION"] == (
+            derived_revision
+        )
+        assert preview_env["COMPUTEMCP_CLEAN_IMAGE"] == ""
+        assert preview_env["COMPUTEMCP_IMAGE_DIGEST"] == ""
+
+        started = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers=auth("tok-alpaka"),
+            json={**body, "request_id": "derived-clean-1"},
+        )
+        assert started.status == 200, await started.text()
+        job = await started.json()
+        assert len(env.transport.submits) == 1
+        plan, settings, status, code = env.transport.submits[0]
+        assert (status, code) == ("ok", "accepted")
+        assert plan.plan_digest == preview_body["plan_digest"]
+        assert plan.root_mode == "clean"
+        assert plan.clean_source == "derived"
+        assert plan.derived_source_revision == derived_revision
+        assert settings["COMPUTEMCP_ROOT_MODE"] == "clean"
+        assert settings["COMPUTEMCP_CLEAN_SOURCE"] == "derived"
+        assert settings["COMPUTEMCP_DERIVED_SOURCE_REVISION"] == (
+            derived_revision
+        )
+        assert settings["COMPUTEMCP_CLEAN_IMAGE"] == ""
+        assert settings["COMPUTEMCP_IMAGE_DIGEST"] == ""
+        record = env.gw.job_store.load_record(job["job_id"])
+        assert record.plan_digest == preview_body["plan_digest"]
+        assert record.root_mode == "clean"
     finally:
         await client.close()
         await env.gw.stop()

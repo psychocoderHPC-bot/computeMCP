@@ -383,6 +383,8 @@ def test_render_config_gives_limits_only_without_slurm(tmp_path, runtime):
 def test_render_config_apptainer_host_key_off_includes_derived_environment(
     tmp_path,
 ):
+    import tomllib
+
     from compute_mcp.config import load_config
 
     command, config_file = _render_live_config(
@@ -405,6 +407,26 @@ def test_render_config_apptainer_host_key_off_includes_derived_environment(
     assert derived.image == "docker://ubuntu:24.04"
     assert derived.build_location == "login"
     assert environments["ubuntu"].root_mode == "fakeroot"
+    assert "ubuntu-inherited" in environments
+    inherited = environments["ubuntu-inherited"]
+    assert inherited.root_mode is None
+    assert inherited.clean_image is None
+    assert inherited.image_digest is None
+    assert inherited.host_key_sha256 is None
+    assert inherited.image == "docker://ubuntu:24.04"
+    assert inherited.build_location == "login"
+    assert "root_mode" not in inherited.defaults_origin
+    raw_config = tomllib.loads(config_file.read_text(encoding="utf-8"))
+    inherited_raw = raw_config["targets"]["live"]["queues"]["cpu"][
+        "environments"
+    ]["ubuntu-inherited"]
+    assert "root_mode" not in inherited_raw
+    assert "clean-image" not in inherited_raw
+    assert "image-digest" not in inherited_raw
+    assert "host_key_sha256" not in inherited_raw
+    assert (
+        raw_config["targets"]["live"]["root_mode"] == "fakeroot"
+    )
 
 
 def test_render_config_pins_live_direct_environment_only_when_secured(tmp_path):

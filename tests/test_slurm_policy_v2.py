@@ -3522,58 +3522,171 @@ def test_derived_clean_refuses_mixed_explicit_and_pinned_configs():
         deployment_identity_for(docker_target, profile, env)
 
 
-def test_derived_clean_requires_configured_root_mode_clean():
-    inherited = resolve_queue_environment(
-        "development",
-        container=CONTAINER,
-        recipe=None,
-        local={
-            "architecture": "x86_64",
-            "container_user": "runner",
-            "gpus-per-node": 1,
-            "walltime": "02:00:00",
-        },
+def _derived_override_env(root_mode=None, **extra):
+    local = {
+        "architecture": "x86_64",
+        "container_user": "runner",
+        "gpus-per-node": 1,
+        "walltime": "02:00:00",
+        **extra,
+    }
+    if root_mode is not None:
+        local["root_mode"] = root_mode
+    return resolve_queue_environment(
+        "development", container=CONTAINER, recipe=None, local=local
     )
-    assert inherited.root_mode is None
+
+
+def _derived_override_fixture(env, *, container=CONTAINER):
     policy = _complete_policy()
     v100 = policy.queues["gpu-v100"]
     profile = dataclasses.replace(
         v100,
         environments=MappingProxyType(
-            {**dict(v100.environments), "development": inherited}
+            {**dict(v100.environments), "development": env}
         ),
     )
     policy = _replace_queue(policy, "gpu-v100", profile)
-    target = _make_target(policy)
-    assert target.root_mode == "fakeroot"
+    target = _make_target(policy, container=container)
     _c, snap, _ = _fixture(target=target)
-    with pytest.raises(PlanInvalid, match="root_mode override conflicts"):
+    return target, profile, snap
+
+
+@pytest.mark.parametrize("configured_root", [None, "fakeroot"])
+def test_request_clean_derives_from_inherited_or_fakeroot_environment(
+    configured_root,
+):
+    env = _derived_override_env(configured_root)
+    assert env.root_mode == configured_root
+    assert env.clean_image is None and env.image_digest is None
+    assert env.host_key_sha256 is None
+    assert env.defaults_origin["image"] == "container"
+    assert env.defaults_origin["build_location"] == "container"
+    target, profile, snapshot = _derived_override_fixture(env)
+    expected_source = recipe_build_revision_for(
+        target, profile, env, root_mode="fakeroot", container_user="runner"
+    )
+    assert (
+        derived_source_revision_for(
+            target, profile, env, container_user="runner"
+        )
+        == expected_source
+    )
+
+    plans = {}
+    for mode in ("preview", "submit"):
+        plans[mode] = _plan(
+            snapshot,
+            queue="gpu-v100",
+            environment="development",
+            root_mode="clean",
+            mode=mode,
+        )
+    preview, submit = plans["preview"], plans["submit"]
+    for plan in (preview, submit):
+        assert plan.root_mode == "clean"
+        assert plan.clean_source == "derived"
+        assert plan.clean_image is None and plan.image_digest is None
+        assert plan.derived_source_revision == expected_source
+        assert plan.container_user == "runner"
+        expected_origin = "request" if configured_root is None else "local"
+        assert plan.defaults_origin["root_mode"] == expected_origin
+    assert preview.plan_digest == submit.plan_digest
+    assert preview.recipe_build_revision == submit.recipe_build_revision
+    assert preview.deployment_digest == submit.deployment_digest
+
+    manifest = build_manifest_inputs_for(
+        target, profile, env, root_mode="clean", container_user="runner"
+    )
+    assert manifest["root_mode"] == "clean"
+    assert manifest["clean_source"] == "derived"
+    assert manifest["derived_source_revision"] == expected_source
+    assert manifest["source_identity"] == {
+        "kind": "derived-sandbox",
+        "ref": expected_source,
+        "digest": None,
+        "verified": False,
+    }
+    identity = deployment_identity_for(
+        target, profile, env, root_mode="clean", container_user="runner"
+    )
+    assert identity["root_mode"] == "clean"
+    assert identity["clean_source"] == "derived"
+    assert identity["derived_source_revision"] == expected_source
+
+
+def test_request_clean_operator_environment_stays_operator_clean():
+    _cfg, snapshot, _target = _fixture()
+    plan = _plan(
+        snapshot,
+        queue="gpu-v100",
+        environment="benchmark",
+        root_mode="clean",
+    )
+    assert plan.root_mode == "clean"
+    assert plan.clean_source == "operator"
+    assert plan.clean_image == CLEAN_IMAGE
+    assert plan.image_digest == IMAGE_DIGEST
+    assert plan.derived_source_revision is None
+
+
+@pytest.mark.parametrize("configured_root", [None, "fakeroot"])
+def test_request_clean_refuses_pinned_host_key(configured_root):
+    env = _derived_override_env(configured_root, host_key_sha256=PIN_A)
+    target, _profile, snapshot = _derived_override_fixture(env)
+    assert target.root_mode == "fakeroot"
+    with pytest.raises(PlanInvalid, match="host_key_sha256 pin"):
         _plan(
-            snap,
+            snapshot,
             queue="gpu-v100",
             environment="development",
             root_mode="clean",
         )
-    with pytest.raises(PlanInvalid):
-        build_manifest_inputs_for(
-            target,
-            profile,
-            inherited,
+
+
+@pytest.mark.parametrize("configured_root", [None, "fakeroot"])
+def test_request_clean_refuses_non_apptainer_runtime(configured_root):
+    env = _derived_override_env(configured_root)
+    docker_container = dataclasses.replace(CONTAINER, runtime="docker")
+    _target, _profile, snapshot = _derived_override_fixture(
+        env, container=docker_container
+    )
+    with pytest.raises(PlanInvalid, match="apptainer"):
+        _plan(
+            snapshot,
+            queue="gpu-v100",
+            environment="development",
             root_mode="clean",
-            container_user="runner",
         )
-    with pytest.raises(PlanInvalid):
-        deployment_identity_for(
-            target,
-            profile,
-            inherited,
+
+
+@pytest.mark.parametrize(
+    ("extra", "message"),
+    [
+        ({"image": "docker://example.invalid/override:1"}, "explicit image"),
+        ({"build-location": "compute"}, "build-location"),
+    ],
+)
+def test_request_clean_refuses_explicit_image_or_build_location(
+    extra, message
+):
+    env = _derived_override_env(None, **extra)
+    _target, _profile, snapshot = _derived_override_fixture(env)
+    with pytest.raises(PlanInvalid, match=message):
+        _plan(
+            snapshot,
+            queue="gpu-v100",
+            environment="development",
             root_mode="clean",
-            container_user="runner",
         )
-    with pytest.raises(PlanInvalid):
-        derived_source_revision_for(
-            target, profile, inherited, container_user="runner"
+
+
+def test_request_fakeroot_against_clean_environment_is_refused():
+    _cfg, snapshot, _target = _fixture()
+    with pytest.raises(PlanInvalid, match="root_mode override conflicts"):
+        _plan(
+            snapshot,
+            queue="gpu-v100",
+            environment="benchmark",
+            root_mode="fakeroot",
         )
-    # Operator clean configuration keeps its unchanged derived-less behaviour.
-    _op_cfg, op_snap, _ = _fixture()
-    assert _plan(op_snap, queue="gpu-v100", environment="benchmark").clean_source == "operator"

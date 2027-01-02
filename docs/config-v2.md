@@ -278,9 +278,12 @@ snapshots the same environment's fakeroot image). One-key mixed settings fail.
 Derived mode requires an inherited `image` and `build-location` from the
 container or target, the `apptainer` runtime and no `host_key_sha256` pin;
 explicit local/recipe `image` or `build-location` overrides are rejected for
-both clean modes, and a request override of `root_mode = "clean"` on a
-fakeroot environment is refused. Derived clean also requires helper capability
-`derived_clean_v1`.
+both clean modes. A request override of `root_mode = "clean"` resolves to
+derived clean when the environment leaves `root_mode` unset or sets
+`root_mode = "fakeroot"` and both clean artifact keys are absent; an
+operator-configured clean environment keeps operator clean and a request
+`fakeroot` against it is refused. Derived clean also requires helper
+capability `derived_clean_v1`.
 
 ### 2.3 Environment selection and default
 

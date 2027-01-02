@@ -92,7 +92,7 @@ def render_config(args: argparse.Namespace) -> str:
     derived_env_enabled = runtime == "apptainer" and args.host_key_mode == "off"
     live_environments = ["ubuntu"]
     if derived_env_enabled:
-        live_environments.append("ubuntu-derived")
+        live_environments.extend(["ubuntu-derived", "ubuntu-inherited"])
     if clean_env_enabled:
         live_environments.append("ubuntu-clean")
     lines: list[str] = []
@@ -251,6 +251,15 @@ def render_config(args: argparse.Namespace) -> str:
         add("[targets.live.queues.cpu.environments.ubuntu-derived]")
         add('architecture = "x86_64"')
         add('root_mode = "clean"')
+        add("gpus = []")
+        add("")
+        # Inherited-mode derived clean: root_mode is omitted so the environment
+        # inherits the target fakeroot default; clean-image, image-digest and
+        # host_key_sha256 are absent.  A request with root_mode = "clean" must
+        # resolve to derived clean and build base.sif from this environment's
+        # fakeroot generation.
+        add("[targets.live.queues.cpu.environments.ubuntu-inherited]")
+        add('architecture = "x86_64"')
         add("gpus = []")
         add("")
     if clean_env_enabled:

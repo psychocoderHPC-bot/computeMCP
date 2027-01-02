@@ -209,14 +209,38 @@ def test_prepared_sandbox_rejected_for_clean_root_mode() -> None:
         )
 
 
-def test_derived_clean_plan_is_configured_lock_free_and_not_client_selected(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    ("bench_root_mode", "request_root_mode"),
+    [
+        (None, "clean"),
+        ("fakeroot", "clean"),
+        ("clean", None),
+        ("clean", "clean"),
+    ],
+)
+def test_derived_clean_plan_lock_free_and_prepared_sandbox_rejected(
+    tmp_path: Path, bench_root_mode, request_root_mode
 ) -> None:
+    label = f"{bench_root_mode or 'unset'}-{request_root_mode or 'none'}"
     _path, config, _target = bundle_fixture._load(
-        tmp_path, bench_derived=True, bench_pin=False
+        tmp_path / label,
+        bench_derived=True,
+        bench_pin=False,
+        bench_root_mode=bench_root_mode,
     )
     snapshot = config.policy_snapshot
-    derived = bundle_fixture._plan(config, queue="q1", environment="bench")
+    plan_kwargs = {
+        "principal": "alpaka",
+        "target": "site",
+        "kind": "private",
+        "queue": "q1",
+        "environment": "bench",
+    }
+    if request_root_mode is not None:
+        plan_kwargs["root_mode"] = request_root_mode
+    derived = policy_module.resolve_effective_plan(
+        snapshot, PlanInput(**plan_kwargs), mode="preview"
+    )
     assert derived.root_mode == "clean"
     assert derived.clean_source == "derived"
     assert derived.derived_source_revision is not None
@@ -225,18 +249,19 @@ def test_derived_clean_plan_is_configured_lock_free_and_not_client_selected(
     with pytest.raises(PolicyError, match=_FAKEROOT_ERROR):
         policy_module.resolve_effective_plan(
             snapshot,
-            PlanInput(
-                principal="alpaka",
-                target="site",
-                kind="private",
-                queue="q1",
-                environment="bench",
-                prepared_sandbox=True,
-            ),
+            PlanInput(**plan_kwargs, prepared_sandbox=True),
             mode="preview",
         )
-    # A fakeroot environment cannot opt into derived clean through a request
-    # root_mode override; derived mode must be configured on the environment.
+
+
+def test_request_clean_still_refused_for_explicit_provenance_or_pin(
+    tmp_path: Path,
+) -> None:
+    _path, config, _target = bundle_fixture._load(
+        tmp_path, bench_derived=True, bench_pin=False
+    )
+    snapshot = config.policy_snapshot
+    # dev carries an explicit recipe image/build-location and host pin.
     with pytest.raises(PolicyError):
         policy_module.resolve_effective_plan(
             snapshot,
@@ -250,7 +275,6 @@ def test_derived_clean_plan_is_configured_lock_free_and_not_client_selected(
             ),
             mode="preview",
         )
-
 
 @pytest.mark.parametrize("runtime", ["docker", "podman"])
 def test_prepared_sandbox_rejected_for_non_apptainer_runtime(
