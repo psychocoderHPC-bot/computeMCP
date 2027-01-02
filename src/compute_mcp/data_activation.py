@@ -46,7 +46,6 @@ class DataActivationCoordinator:
         self._task: asyncio.Task | None = None
         self._stopping = False
         self._sent_decisions: dict[str, tuple[str, bool]] = {}
-        self._cancel_retry_succeeded: set[str] = set()
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -346,11 +345,11 @@ class DataActivationCoordinator:
 
     @staticmethod
     def _pending_cancel_scheduler_id(record: Any) -> str | None:
-        if record.state != jobcore.TERMINAL:
+        if not jobcore.terminal_activation_cancel_pending(record):
             return None
         reason = getattr(record, "terminal_reason", None)
-        marker = ":uncancelled_scheduler:"
-        if not isinstance(reason, str) or marker not in reason:
+        marker = jobcore.ACTIVATION_CANCEL_MARKER
+        if not isinstance(reason, str):
             return None
         scheduler_id = reason.rsplit(marker, 1)[1]
         if (
@@ -368,8 +367,6 @@ class DataActivationCoordinator:
         gw = self.gateway
         manager = None
         for record in records:
-            if record.job_id in self._cancel_retry_succeeded:
-                continue
             scheduler_id = self._pending_cancel_scheduler_id(record)
             if scheduler_id is None:
                 continue
@@ -387,7 +384,24 @@ class DataActivationCoordinator:
                     error=type(exc).__name__,
                 )
                 continue
-            self._cancel_retry_succeeded.add(record.job_id)
+            if manager is None:
+                manager = gw._ensure_jobs()
+            try:
+                updated = manager.store.confirm_terminal_cancellation(
+                    record.job_id
+                )
+            except Exception as exc:  # noqa: BLE001 - retry persistence
+                gd.audit_data_event(
+                    operation="data-activation",
+                    actor="gateway",
+                    target=record.target,
+                    outcome="error",
+                    code="activation_cancel_confirm_failed",
+                    job_id=record.job_id,
+                    slurm_job_id=scheduler_id,
+                    error=type(exc).__name__,
+                )
+                continue
             gd.audit_data_event(
                 operation="data-activation",
                 actor="gateway",
@@ -396,9 +410,9 @@ class DataActivationCoordinator:
                 code="activation_cancel_retried",
                 job_id=record.job_id,
                 slurm_job_id=scheduler_id,
+                terminal_reason=updated.terminal_reason,
+                charged=updated.charged,
             )
-            if manager is None:
-                manager = gw._ensure_jobs()
             try:
                 await manager.quota.release(record.job_id, definitive=True)
             except Exception:  # noqa: BLE001 - best effort release
@@ -434,7 +448,10 @@ class DataActivationCoordinator:
         reason = (
             base_reason
             if cancelled
-            else f"{base_reason}:uncancelled_scheduler:{scheduler_id or 'none'}"
+            else (
+                f"{base_reason}{jobcore.ACTIVATION_CANCEL_MARKER}"
+                f"{scheduler_id or 'none'}"
+            )
         )
         if scheduler_id is not None and not cancelled:
             gd.audit_data_event(
@@ -451,13 +468,25 @@ class DataActivationCoordinator:
             )
         try:
             manager = gw._ensure_jobs()
-            manager.store.record_terminal(record.job_id, reason=reason)
+            manager.store.record_terminal(
+                record.job_id,
+                reason=reason,
+                retain_charge=not cancelled,
+            )
             if cancelled:
                 try:
                     await manager.quota.release(
                         record.job_id, definitive=True
                     )
                 except Exception:  # noqa: BLE001 - best effort release
+                    pass
+            elif not cancelled:
+                # Keep a tracked bucket charged until cancellation is proven.
+                try:
+                    await manager.quota.mark(
+                        record.job_id, jobcore.TERMINAL, definitive=False
+                    )
+                except Exception:  # noqa: BLE001 - charge is durable
                     pass
             try:
                 await gw._cleanup_job_resources(

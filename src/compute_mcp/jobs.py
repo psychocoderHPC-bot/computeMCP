@@ -3482,6 +3482,20 @@ def _plan_is_fakeroot_apptainer(plan: Any) -> bool:
     return True
 
 
+ACTIVATION_CANCEL_MARKER = ":uncancelled_scheduler:"
+
+
+def terminal_activation_cancel_pending(record: JobRecord) -> bool:
+    """Whether a terminal record still charges quota for a live allocation."""
+    if (
+        record.state != TERMINAL
+        or not record.charged
+        or not isinstance(record.terminal_reason, str)
+    ):
+        return False
+    return ACTIVATION_CANCEL_MARKER in record.terminal_reason
+
+
 def _writer_counts(
     snapshot: Any,
     records: list[JobRecord],
@@ -3505,7 +3519,10 @@ def _writer_counts(
         return {"active_writers": 0, "queued_writers": 0}
     scopes: dict[tuple[str, str | None, str | None, str | None], list[JobRecord]] = {}
     for record in records:
-        if record.state == TERMINAL or record.target != target:
+        if (
+            record.state == TERMINAL
+            and not terminal_activation_cancel_pending(record)
+        ) or record.target != target:
             continue
         if queue is not None and getattr(record, "queue", None) != queue:
             continue
@@ -3558,7 +3575,7 @@ def _active_private_records(
     return [
         record
         for record in records
-        if record.state != TERMINAL
+        if (record.state != TERMINAL or terminal_activation_cancel_pending(record))
         and record.kind == "private"
         and record.owner_client_id == principal
         and record.target == target
@@ -5811,6 +5828,8 @@ class JobStore:
             active_records: list[JobRecord] = []
             for record in records:
                 if record.state == TERMINAL:
+                    if terminal_activation_cancel_pending(record):
+                        active_records.append(record)
                     continue
                 if not record.charged:
                     return Admission(
@@ -6961,9 +6980,13 @@ class JobStore:
         with self._record_guard(outer):
             record = self.load_record(job_id)
             if record.state == TERMINAL:
-                if record.charged and not (
-                    _record_has_conflict_ids(record)
-                    and _unresolved_scheduler_ids(record)
+                if (
+                    record.charged
+                    and not terminal_activation_cancel_pending(record)
+                    and not (
+                        _record_has_conflict_ids(record)
+                        and _unresolved_scheduler_ids(record)
+                    )
                 ):
                     record.charged = False
                     record.updated_at = when
@@ -7014,6 +7037,7 @@ class JobStore:
         *,
         scheduler_state: str | None = None,
         slurm_job_id: str | None = None,
+        retain_charge: bool = False,
         now: float | None = None,
     ) -> JobRecord:
         """Persist authoritative terminal evidence and release the charge once.
@@ -7116,8 +7140,10 @@ class JobStore:
                 scheduler_state=record.scheduler_state,
                 now=when,
             )
-            record.charged = False
-            record.uncertainty_code = None
+            record.charged = bool(retain_charge)
+            record.uncertainty_code = (
+                "activation_cancel_pending" if retain_charge else None
+            )
             terminal_payload: dict[str, Any] = {
                 "state": record.state,
                 "reason": record.terminal_reason,
@@ -7150,6 +7176,62 @@ class JobStore:
             self._update_submission(record, now=when, **update_fields)
             record.revision += 1
             self.save_record(record)
+            return record
+
+    def confirm_terminal_cancellation(
+        self, job_id: str, *, now: float | None = None
+    ) -> JobRecord:
+        """Persist that a terminal job's scheduler cancellation is confirmed."""
+        when = _now() if now is None else float(now)
+        validate_job_id(job_id)
+        outer = self.load_record(job_id)
+        with self._record_guard(outer):
+            record = self.load_record(job_id)
+            if record.state != TERMINAL:
+                return record
+            reason = record.terminal_reason
+            marker = ACTIVATION_CANCEL_MARKER
+            if isinstance(reason, str) and marker in reason:
+                base = reason.rsplit(marker, 1)[0]
+                new_reason = (
+                    f"{base}:scheduler_cancelled"
+                    if base
+                    else "scheduler_cancelled"
+                )
+            else:
+                new_reason = reason
+            if not record.charged and new_reason == reason:
+                return record
+            record.terminal_reason = new_reason
+            record.charged = False
+            if record.uncertainty_code == "activation_cancel_pending":
+                record.uncertainty_code = None
+            record.updated_at = when
+            record.revision += 1
+            self.save_record(record)
+            existing = self.load_terminal(job_id)
+            payload = (
+                dict(existing) if isinstance(existing, Mapping) else {}
+            )
+            payload.update(
+                {
+                    "state": record.state,
+                    "reason": record.terminal_reason,
+                    "scheduler_state": record.scheduler_state,
+                    "slurm_job_id": record.slurm_job_id,
+                    "at": record.terminal_at,
+                    "authoritative": True,
+                }
+            )
+            self.save_terminal(job_id, payload)
+            self._update_submission(
+                record,
+                now=when,
+                status="terminal",
+                dispatch_state="terminal",
+                terminal_reason=record.terminal_reason,
+                dispatch_lease=None,
+            )
             return record
 
     @staticmethod
@@ -8307,7 +8389,11 @@ class QuotaManager:
             for record in records:
                 if record.kind != "private":
                     continue
-                category = QUOTA_CATEGORY_BY_STATE.get(record.state)
+                category = (
+                    "cancelling"
+                    if terminal_activation_cancel_pending(record)
+                    else QUOTA_CATEGORY_BY_STATE.get(record.state)
+                )
                 if category is None:
                     continue
                 self._entries.setdefault(self._bucket(record.owner_client_id, record.target), {})[

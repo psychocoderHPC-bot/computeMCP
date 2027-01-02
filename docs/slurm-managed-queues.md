@@ -3167,7 +3167,7 @@ exit 2, and bootstrap prints the shorthand `--access-target` approval command (c
 | `computeMCP_data_request_status` | `computeMCP_data_request_status(request_id)`. Own request detail including decision and approved resource/grant metadata; foreign/unknown share `data_not_found`. |
 | `computeMCP_data_request_cancel` | `computeMCP_data_request_cancel(request_id, reason=None)`. Cancel own pending request; approved returns `request_state_conflict`. |
 | `computeMCP_data_list` | `computeMCP_data_list(target, path=None, cursor=None, limit=None)`. Active accessible resources on target with native/container paths, effective access, handle, grant ID, revisions and live route-probed availability (`verified_on_route`/`missing`/`stale`/`unchecked`, last `verified_at`, `auto_created`). |
-| `computeMCP_data_resolve` | `computeMCP_data_resolve(target, path, access)`. Lexical metadata lookup under approved roots; component boundaries, no host file read, explicit ambiguity/no-match; `rw` cannot match `ro`. |
+| `computeMCP_data_resolve` | `computeMCP_data_resolve(target, path, access)`. Lookup under approved roots with component boundaries and a live route probe for availability (`verified_on_route`/`missing`/`stale`); explicit ambiguity/no-match; `rw` cannot match `ro`. |
 | `computeMCP_data_release` | `computeMCP_data_release(grant_id, reason=None)`. Relinquish own grant idempotently; returns grant, affected queued/in-flight/running jobs, notice and closed shared-session count; never deletes data or restarts containers. |
 | `computeMCP_job_stop` | `computeMCP_job_stop(job_id)`. Cancels via `POST /v1/jobs/{job_id}/cancel`; private owner or operator for the shared job; safe to repeat. |
 | `computeMCP_status` | Existing fields plus additive `slurm_capabilities` (visible queues, inspection operations, drafts/scheduler_test flags, shared policy, helper protocol, policy revision). Its closed input schema sets `additionalProperties: false`. |
@@ -3248,7 +3248,7 @@ JSON responses; unknown/foreign IDs share the same 404):
 | `POST /v1/data/requests/{id}/approve` | Admin approval; optional `access` (`ro`/`rw`), `path`, `mount_at`, `label`, `reason`; source verified on open route or 409 `route_required`. |
 | `POST /v1/data/requests/{id}/deny` | Admin denial; optional `reason`. |
 | `GET /v1/data/resources` | Caller's active accessible resources (`target`, optional exact `path`, `cursor`, `limit`). |
-| `POST /v1/data/resolve` | Authorized metadata lookup (`target`, `path`, `access`); no host file read. |
+| `POST /v1/data/resolve` | Authorized lookup (`target`, `path`, `access`) with live route probe for availability. |
 | `GET /v1/data/grants` | Caller's grants; admin filters all (`status` default `active`, same filters). |
 | `POST /v1/data/grants` | Admin proactive grant (`target`, `for_client`, `path`, `access`, optional `mount_at`, `label`, `reason`). |
 | `POST /v1/data/grants/{id}/revoke` | Admin or owner relinquishing (optional `reason`); returns `grant`, `affected: {queued, in_flight, running}`, a running-job `notice` and `closed_shared_sessions`. |

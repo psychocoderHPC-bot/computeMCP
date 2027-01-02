@@ -1206,6 +1206,7 @@ async def verify_grant_source(
     actor: str | None = "gateway",
     timeout: float = 15.0,
     job_id: str | None = None,
+    pre_create: Callable[[str, str | None], None] | None = None,
 ) -> dict[str, Any]:
     """Probe one granted source on the live route and classify the outcome.
 
@@ -1234,6 +1235,7 @@ async def verify_grant_source(
             timeout=timeout,
             access=access,
             create_missing=create_missing,
+            pre_create=pre_create,
         )
     except DataAccessError as exc:
         creation_attempted = bool(getattr(exc, "creation_attempted", False))
@@ -1293,8 +1295,12 @@ async def verify_grant_source(
         and not isinstance(auto_created_at, bool)
         and float(auto_created_at) >= started
     )
+    probe_metadata = dict(metadata)
     merged = dict(metadata)
-    if snapshot.get("auto_created_at") is not None:
+    if (
+        snapshot.get("auto_created_at") is not None
+        and "auto_created_at" not in merged
+    ):
         merged["auto_created_at"] = snapshot.get("auto_created_at")
     if not persist and snapshot.get("verified_at") is not None:
         # Read response probes do not rewrite durable verification evidence;
@@ -1325,6 +1331,7 @@ async def verify_grant_source(
     return {
         "canonical": canonical,
         "metadata": merged,
+        "probe_metadata": probe_metadata,
         "created": created,
         "availability": "verified_on_route",
         "availability_code": None,
@@ -1467,20 +1474,11 @@ async def probe_grant_sources_for_response(
     return results
 
 
-async def prepare_job_source_mounts(
-    gw: Any,
-    target_name: str,
-    plan: Any,
-    *,
-    actor: str | None,
-    job_id: str | None = None,
-    timeout: float = 15.0,
-) -> list[dict[str, Any]]:
-    """Verify granted sources before submit; auto-create missing rw sources."""
-    results: list[dict[str, Any]] = []
+def _plan_mount_entries(plan: Any) -> list[dict[str, Any]]:
     raw_mounts = getattr(plan, "mounts", None)
     if raw_mounts is None:
         raw_mounts = getattr(plan, "data_mounts", ())
+    entries: list[dict[str, Any]] = []
     for spec in raw_mounts or ():
         getter = (
             spec.get
@@ -1494,19 +1492,218 @@ async def prepare_job_source_mounts(
             raise DataAccessError(
                 "data_source_invalid", "invalid data mount selection", 422
             )
-        allow_create = access == "rw"
+        entries.append(
+            {
+                "handle": handle if isinstance(handle, str) else None,
+                "native_path": native_path,
+                "access": access,
+                "grant_id": getter("grant_id"),
+                "mount_path": getter("mount_path"),
+                "resource_revision": getter("resource_revision"),
+                "grant_revision": getter("grant_revision"),
+            }
+        )
+    return entries
+
+
+def _recheck_live_creation_authorization(
+    gw: Any,
+    target_name: str,
+    plan: Any,
+    *,
+    actor: str | None,
+) -> None:
+    """Recheck current grants/audience immediately before auto-creation."""
+    handles = tuple(
+        str(handle) for handle in (getattr(plan, "data_handles", ()) or ())
+    )
+    if not handles:
+        return
+    if not isinstance(actor, str) or not actor:
+        raise DataAccessError(
+            "data_access_denied",
+            "data creation requires an active client identity",
+            403,
+        )
+    shared = getattr(plan, "kind", None) == "shared" or bool(
+        getattr(plan, "shared", False)
+    )
+    frozen_audience = tuple(
+        str(item) for item in (getattr(plan, "data_audience", ()) or ())
+    )
+    audience = frozen_audience
+    if shared:
+        queue = getattr(plan, "queue", None)
+        environment = getattr(plan, "environment", None)
+        if (
+            not isinstance(queue, str)
+            or not queue
+            or not isinstance(environment, str)
+            or not environment
+        ):
+            raise DataAccessError(
+                "shared_data_access_conflict",
+                "shared job data audience cannot be determined",
+                409,
+            )
+        try:
+            live_audience = tuple(
+                sorted(
+                    set(
+                        str(item)
+                        for item in shared_data_audience(
+                            gw._policy_snapshot(),
+                            target_name,
+                            queue,
+                            environment,
+                        )
+                    )
+                )
+            )
+        except Exception:  # noqa: BLE001 - fail closed
+            raise DataAccessError(
+                "shared_data_access_conflict",
+                "shared job data audience is unavailable",
+                409,
+            ) from None
+        if live_audience != frozen_audience:
+            raise DataAccessError(
+                "shared_data_access_conflict",
+                "shared data audience changed before source creation",
+                409,
+            )
+        audience = live_audience
+    service = gw._data_access()
+    fresh = service.authorize_job_selection(
+        client=actor,
+        target=target_name,
+        handles=handles,
+        shared=shared,
+        audience=audience,
+    )
+    frozen_by_handle = {
+        entry["handle"]: entry
+        for entry in _plan_mount_entries(plan)
+        if entry["handle"]
+    }
+    if tuple(fresh.handles) != handles:
+        raise DataAccessError(
+            "shared_data_access_conflict"
+            if shared
+            else "data_access_denied",
+            "live data selection changed before source creation",
+            409,
+        )
+    for spec in fresh.mounts:
+        frozen = frozen_by_handle.get(spec.handle)
+        if frozen is None:
+            raise DataAccessError(
+                "shared_data_access_conflict"
+                if shared
+                else "data_access_denied",
+                "live data selection changed before source creation",
+                409,
+            )
+        for field in (
+            "grant_id",
+            "native_path",
+            "mount_path",
+            "access",
+            "resource_revision",
+            "grant_revision",
+        ):
+            if getattr(spec, field) != frozen.get(field):
+                code = (
+                    "shared_data_access_conflict"
+                    if shared
+                    else (
+                        "data_grant_revoked"
+                        if field == "grant_id"
+                        else "data_access_denied"
+                    )
+                )
+                raise DataAccessError(
+                    code,
+                    "live data grant or audience changed before source creation",
+                    409,
+                )
+
+
+async def prepare_job_source_mounts(
+    gw: Any,
+    target_name: str,
+    plan: Any,
+    *,
+    actor: str | None,
+    job_id: str | None = None,
+    timeout: float = 15.0,
+) -> list[dict[str, Any]]:
+    """Verify granted sources before submit; auto-create missing rw sources."""
+    entries = _plan_mount_entries(plan)
+    results: list[dict[str, Any] | None] = [None] * len(entries)
+    missing_rw: list[int] = []
+    service = (
+        gw._data_access() if entries and hasattr(gw, "_data_access") else None
+    )
+    for index, entry in enumerate(entries):
+        access = entry["access"]
+        handle = entry["handle"]
+        if access == "rw":
+            outcome = await verify_grant_source(
+                gw,
+                target_name,
+                entry["native_path"],
+                handle=handle,
+                access=access,
+                allow_create=False,
+                persist=False,
+                actor=actor,
+                timeout=timeout,
+                job_id=job_id,
+            )
+            error = outcome.get("error")
+            if error is None:
+                probe_metadata = outcome.get("probe_metadata")
+                if (
+                    service is not None
+                    and handle
+                    and isinstance(probe_metadata, dict)
+                ):
+                    try:
+                        merged = service.update_resource_probe(
+                            handle,
+                            state="verified",
+                            metadata=probe_metadata,
+                        )
+                        if isinstance(merged, dict):
+                            outcome = {**outcome, "metadata": merged}
+                    except Exception:  # noqa: BLE001 - evidence best effort
+                        pass
+                results[index] = outcome
+                continue
+            results[index] = outcome
+            if error.code == "data_source_missing":
+                missing_rw.append(index)
+                continue
+            if (
+                error.code == "data_source_protected"
+                and not outcome.get("creation_attempted")
+            ):
+                continue
+            raise error
         outcome = await verify_grant_source(
             gw,
             target_name,
-            native_path,
-            handle=handle if isinstance(handle, str) else None,
+            entry["native_path"],
+            handle=handle,
             access=access,
-            allow_create=allow_create,
+            allow_create=False,
+            persist=True,
             actor=actor,
             timeout=timeout,
             job_id=job_id,
         )
-        results.append(outcome)
+        results[index] = outcome
         error = outcome.get("error")
         if error is None:
             continue
@@ -1514,17 +1711,42 @@ async def prepare_job_source_mounts(
             error.code == "data_source_protected"
             and not outcome.get("creation_attempted")
         ):
-            # Legacy grants rejected by route protection are denied by the
-            # activation gate with a terminal diagnostic.
             continue
-        if allow_create:
-            raise error
         if error.code == "data_source_missing":
-            # A missing ro source is denied by the activation gate into a
-            # terminal failed job instead of leaving a hidden submission.
             continue
         raise error
-    return results
+    if missing_rw:
+        _recheck_live_creation_authorization(
+            gw, target_name, plan, actor=actor
+        )
+
+        def recheck_before_create(
+            _candidate: str, _account_home: str | None
+        ) -> None:
+            _recheck_live_creation_authorization(
+                gw, target_name, plan, actor=actor
+            )
+
+        for index in missing_rw:
+            entry = entries[index]
+            outcome = await verify_grant_source(
+                gw,
+                target_name,
+                entry["native_path"],
+                handle=entry["handle"],
+                access=entry["access"],
+                allow_create=True,
+                persist=True,
+                actor=actor,
+                timeout=timeout,
+                job_id=job_id,
+                pre_create=recheck_before_create,
+            )
+            results[index] = outcome
+            error = outcome.get("error")
+            if error is not None:
+                raise error
+    return [result for result in results if result is not None]
 
 
 def suggest_mount_conflict(error: DataAccessError, destination: str) -> DataAccessError:

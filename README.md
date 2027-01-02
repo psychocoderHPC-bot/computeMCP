@@ -1347,9 +1347,9 @@ or headless) and shared jobs. A request returns promptly with a pending ID and
 never blocks or probes the filesystem; tell the user, continue independent
 work, and poll status after the operator runs
 `computeMCP-gatewayctl data-approve ID`. Honor the effective path and mode.
-`data_resolve` is a lexical lookup using path-component boundaries (so
-`/input2` is not under `/input`) with no host file read; `rw` never matches a
-`ro` grant. `computeMCP_data_release` relinquishes the caller's own grant.
+`data_resolve` looks up paths using component boundaries (so `/input2` is not
+under `/input`) and probes the matched source on the live route for
+availability; `rw` never matches a `ro` grant. `computeMCP_data_release` relinquishes the caller's own grant.
 Job preview is strictly offline: it opens no route, contacts no helper, probes
 no filesystem and reports availability `unchecked`; shared preview projects
 the caller's own grant IDs and never another participant's grant identity.

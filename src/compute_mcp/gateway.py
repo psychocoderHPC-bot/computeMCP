@@ -6891,7 +6891,10 @@ class Gateway:
             for record in records
             if record.target == name
             and record.kind == "shared"
-            and record.state != jobcore.TERMINAL
+            and (
+                record.state != jobcore.TERMINAL
+                or jobcore.terminal_activation_cancel_pending(record)
+            )
         ]
         active.sort(key=lambda record: record.created_at)
         return active
