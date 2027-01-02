@@ -1858,8 +1858,10 @@ change the allocation charge.
 - **Operator release:** `POST /v1/jobs/{job_id}/release` and
   `computeMCP-gatewayctl job-release JOB_ID --reason TEXT
   [--scheduler-evidence TEXT] [--confirm-absent]` are explicit administrator
-  operations. They never release a record with a scheduler id and refuse a live
-  in-flight submission with a conflict (HTTP 409). Unsent reserved intents
+  operations. They refuse live scheduler records except a pending-cancel
+  terminal record cleared after a fresh terminal scheduler observation or
+  explicit confirmation plus evidence, and refuse a live in-flight submission
+  with a conflict (HTTP 409). Unsent reserved intents
   release directly, while a `submission_unknown` record requires
   `--confirm-absent`, non-empty scheduler evidence and a fresh binding check.
   Explicit `admin = true` synthesizes full target/queue/environment access
@@ -2177,7 +2179,7 @@ New or extended selectors:
 | `slurm-inspect TARGET OP` | adds `--environment ENV` to the existing `--queue`, `--job-id`, `--partition`, `--cursor`. |
 | `job-diagnose JOB_ID` | `--environment ENV` matches a schema-3 or schema-4 record (current reader also matches schema 5/6/7); schema-4 alias diagnosis requires current direct visibility or an active preset grant, and revoked/no-grant callers get the hidden 404. |
 | `approve REQUEST_ID` | Tree flags: `--access-json JSON` (alias `--access`) for complex trees, shorthand `--access-target TARGET` or comma-separated `TARGET,TARGET` (defaults: `max-jobs=1`, no queues/environments), or `--access-target TARGET=max-jobs=N,shared-create=BOOL`, `--access-environment TARGET:QUEUE:ENV`, `--access-queue-max-jobs TARGET:QUEUE=N`, `--access-queue-test TARGET:QUEUE=BOOL`, `--access-queue-associations TARGET:QUEUE=BOOL`, `--access-queue-shared-use TARGET:QUEUE=BOOL`, `--access-environment-limit TARGET:ENV=N`; optional `--resource-limit`. `--access-json` cannot be mixed with other access flags; `--job-limit` and legacy grant fields are removed. Approval requires a human operator and never sets `admin`. |
-| `job-release JOB_ID` | Administrator-only release of a proven-unsent intent (`--reason TEXT`) or confirmed-absent submission (`--reason`, `--scheduler-evidence`, `--confirm-absent`). Never releases a job with a scheduler id; writes reason, operator and evidence to the record and audit log. |
+| `job-release JOB_ID` | Administrator-only release of a proven-unsent intent (`--reason TEXT`), confirmed-absent submission, or pending-cancel terminal record (`--reason`, plus `--scheduler-evidence`/`--confirm-absent` unless a fresh terminal scheduler observation proves absence). Refuses live scheduler ids; writes reason, operator and evidence to the job/terminal record and audit log. |
 
 `--set gpus-per-node=0` is structurally valid for CPU-only presets; the
 gateway decides preset lock equality and range bounds. On a managed target
@@ -2424,8 +2426,8 @@ with a malformed body still returns the same 404 as an unknown target, while
 an authorized alias validates its body and returns 400 on a malformed payload.
 Alias job routes require a stored matching explicit `job_id`.
 `POST /v1/jobs/{job_id}/release` is an explicit
-administrator release operation with the same unsent/confirmed-absent rules as
-the CLI.
+administrator release operation with the same unsent/confirmed-absent and
+pending-cancel terminal recovery rules as the CLI.
 
 Malformed JSON or non-object request bodies, missing path/target parameters
 and non-integer query/body integers map to `invalid_request` (400) across exec,
@@ -2843,8 +2845,10 @@ protocol 2 and legacy mux aliases/actions are rejected or removed.
   not revoke the fixed alias grant, and shared aliases never inherit all target
   queues. Verification checks structured managed arguments and uniform per-node
   shape before dispatch. Schema-4 records fail closed on old readers; operator
-  release is explicit, audited administrator action limited to proven-unsent
-  or confirmed-absent records and never applies to a scheduled job id.
+  release is explicit, audited administrator action limited to proven-unsent,
+  confirmed-absent, or pending-cancel terminal records; a live scheduler id is
+  refused, while a pending-cancel terminal record requires terminal scheduler
+  proof or explicit confirmation/evidence.
 - Containerless native host access requires explicit `native_access = true`,
   is rejected for Slurm targets and is logged as unsandboxed host privileges on
   connect. It is not a container sandbox and must be used only for
@@ -3124,7 +3128,9 @@ accounting stays unavailable, not zero. A lost route is reopened with
 released automatically; a stuck `submission_unknown` record without a scheduler
 id can be released only by an explicit administrator `job-release` operation
 with `--confirm-absent`, scheduler evidence and a fresh binding check, which is
-recorded in the job and audit log. Never release a job with a scheduler id;
+recorded in the job and audit log. A pending-cancel terminal record (retained
+charge) is released after a fresh terminal scheduler observation or explicit
+confirmation plus evidence; never release a live scheduler record;
 escalate unclear records with target, managed job id and sanitized scheduler
 evidence, and never resubmit or relabel.
 

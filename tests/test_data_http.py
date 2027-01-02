@@ -6583,6 +6583,31 @@ async def test_operator_release_clears_pending_activation_cancel(tmp_path):
             released.terminal_reason or ""
         )
         assert "scheduler_cancelled" in (released.terminal_reason or "")
+        assert released.operator_released is True
+        assert released.operator == "admin"
+        assert released.release_reason == (
+            "operator confirmed scheduler absence"
+        )
+        assert released.scheduler_evidence == "sacct: job CANCELLED"
+        assert released.confirmed_absent is True
+        terminal_payload = gw.job_store.load_terminal(job_id)
+        assert terminal_payload is not None
+        assert terminal_payload["operator_released"] is True
+        assert terminal_payload["operator"] == "admin"
+        assert terminal_payload["release_reason"] == (
+            "operator confirmed scheduler absence"
+        )
+        assert terminal_payload["scheduler_evidence"] == (
+            "sacct: job CANCELLED"
+        )
+        assert terminal_payload["confirmed_absent"] is True
+        assert terminal_payload["cancel_confirmed"] is True
+        submission_payload = gw.job_store.load_submission(job_id)
+        assert submission_payload is not None
+        assert submission_payload["operator_released"] is True
+        assert submission_payload["release_reason"] == (
+            "operator confirmed scheduler absence"
+        )
 
         # A fresh scheduler observation proving terminal state also clears the
         # retained charge without operator evidence.
@@ -6623,7 +6648,7 @@ async def test_operator_release_clears_pending_activation_cancel(tmp_path):
         assert gw.job_store.load_record(job2).charged is True
 
         async def terminal_observation(rec):
-            return jobs.SchedulerObservation(state="CANCELLED", status="ok")
+            return jobs.SchedulerObservation(state="COMPLETED", status="ok")
 
         original_observe = gw._managed_observe_dispatch
         gw._managed_observe_dispatch = terminal_observation
@@ -6641,6 +6666,14 @@ async def test_operator_release_clears_pending_activation_cancel(tmp_path):
         assert "uncancelled_scheduler:" not in (
             released2.terminal_reason or ""
         )
+        assert ":scheduler_completed" in (released2.terminal_reason or "")
+        assert ":scheduler_cancelled" not in (released2.terminal_reason or "")
+        assert released2.operator_released is True
+        assert released2.operator == "admin"
+        terminal2 = gw.job_store.load_terminal(job2)
+        assert terminal2 is not None
+        assert terminal2["scheduler_absent"] is True
+        assert terminal2["operator_released"] is True
     finally:
         await close_gateway(gw, client)
 
@@ -6852,5 +6885,236 @@ async def test_activation_auto_create_rechecks_authorization_before_create(
         )
         assert metadata is not None
         assert metadata.get("availability") not in ("missing", "stale")
+    finally:
+        await close_gateway(gw, client)
+
+
+async def test_confirm_terminal_cancellation_race_blocks_quota_release(
+    tmp_path,
+):
+    gw, transport, client = await make_gateway(tmp_path)
+    try:
+        grant = await admin_grant(
+            transport, client, path="/project/cancel-race", access="ro"
+        )
+        start = await client.post(
+            "/v1/targets/site/sbatch",
+            headers=auth("tok-alice"),
+            json={
+                "queue": "q1",
+                "environment": "dev",
+                "request_id": "cancel-race",
+                "data_handles": [grant["handle"]],
+            },
+        )
+        assert start.status == 200, await start.text()
+        job_id = (await start.json())["job_id"]
+        record = gw.job_store.load_record(job_id)
+        transport.probe_responses["/project/cancel-race"] = _missing_probe(
+            transport, "/project/cancel-race"
+        )
+        transport.pending_activation = {
+            "job_id": job_id,
+            "deployment_generation": record.generation,
+            "nonce": "cancel-race-nonce",
+            "plan_digest": record.data_plan_digest,
+            "target": "site",
+            "shared": False,
+            "handles": list(record.data_handles),
+            "requested_at": time.time(),
+        }
+        transport.cancel_fail = "error"
+        denied = await gw.process_data_activations_once()
+        assert denied and denied[0]["outcome"] == "denied"
+        assert gw.job_store.load_record(job_id).charged is True
+
+        manager = gw._ensure_jobs()
+        release_calls: list[str] = []
+        original_release = manager.quota.release
+
+        async def tracked_release(call_job_id, *, definitive):
+            release_calls.append(call_job_id)
+            return await original_release(call_job_id, definitive=definitive)
+
+        manager.quota.release = tracked_release
+
+        # Simulate a late acknowledgement reopening the record concurrently
+        # with the retry cancellation confirmation.
+        transport.cancel_fail = None
+        original_cancel = transport.cancel_job
+
+        async def cancel_and_reopen(target, **kwargs):
+            def reopen(current):
+                return dataclasses.replace(
+                    current,
+                    state=jobs.SUBMISSION_UNKNOWN,
+                    terminal_reason=None,
+                    terminal_at=None,
+                    charged=True,
+                    uncertainty_code="accepted_after_terminal",
+                )
+
+            gw.job_store.mutate_record(
+                job_id,
+                expected_revision=None,
+                mutate=reopen,
+                now=time.time(),
+            )
+            return await original_cancel(target, **kwargs)
+
+        transport.cancel_job = cancel_and_reopen
+        from compute_mcp.data_activation import DataActivationCoordinator
+
+        gw._data_activation = DataActivationCoordinator(gw)
+        await gw.process_data_activations_once()
+        transport.cancel_job = original_cancel
+        reopened = gw.job_store.load_record(job_id)
+        assert reopened.state == jobs.SUBMISSION_UNKNOWN
+        assert reopened.charged is True
+        assert job_id not in release_calls
+
+        # The operator release path also refuses to release quota when the
+        # record is reopened before confirmation applies.
+        grant2 = await admin_grant(
+            transport, client, path="/project/operator-race", access="ro"
+        )
+        start2 = await client.post(
+            "/v1/targets/site/sbatch",
+            headers=auth("tok-alice"),
+            json={
+                "queue": "q1",
+                "environment": "dev",
+                "request_id": "operator-race",
+                "data_handles": [grant2["handle"]],
+            },
+        )
+        assert start2.status == 200, await start2.text()
+        job2 = (await start2.json())["job_id"]
+        record2 = gw.job_store.load_record(job2)
+        transport.probe_responses["/project/operator-race"] = _missing_probe(
+            transport, "/project/operator-race"
+        )
+        transport.pending_activation = {
+            "job_id": job2,
+            "deployment_generation": record2.generation,
+            "nonce": "operator-race-nonce",
+            "plan_digest": record2.data_plan_digest,
+            "target": "site",
+            "shared": False,
+            "handles": list(record2.data_handles),
+            "requested_at": time.time(),
+        }
+        transport.cancel_fail = "error"
+        denied2 = await gw.process_data_activations_once()
+        assert any(
+            item["job_id"] == job2 and item["outcome"] == "denied"
+            for item in denied2
+        )
+        assert gw.job_store.load_record(job2).charged is True
+
+        async def observe_and_reopen(rec):
+            def reopen(current):
+                return dataclasses.replace(
+                    current,
+                    state=jobs.SUBMISSION_UNKNOWN,
+                    terminal_reason=None,
+                    terminal_at=None,
+                    charged=True,
+                    uncertainty_code="accepted_after_terminal",
+                )
+
+            gw.job_store.mutate_record(
+                job2,
+                expected_revision=None,
+                mutate=reopen,
+                now=time.time(),
+            )
+            return jobs.SchedulerObservation(state="CANCELLED", status="ok")
+
+        original_observe = gw._managed_observe_dispatch
+        gw._managed_observe_dispatch = observe_and_reopen
+        try:
+            raced = await client.post(
+                f"/v1/jobs/{job2}/release",
+                headers=auth("tok-admin"),
+                json={
+                    "reason": "raced operator release",
+                    "confirm_absent": True,
+                    "scheduler_evidence": "sacct raced",
+                },
+            )
+        finally:
+            gw._managed_observe_dispatch = original_observe
+        assert raced.status != 200, await raced.text()
+        reopened2 = gw.job_store.load_record(job2)
+        assert reopened2.state == jobs.SUBMISSION_UNKNOWN
+        assert reopened2.charged is True
+        assert job2 not in release_calls
+    finally:
+        await close_gateway(gw, client)
+
+
+async def test_activation_auto_create_rechecks_fresh_shared_audience(
+    tmp_path, monkeypatch
+):
+    from compute_mcp import gateway_data as gd
+
+    gw, transport, client = await make_gateway(tmp_path)
+    try:
+        grants = {}
+        for name in ("alice", "bob", "carol"):
+            grants[name] = await admin_grant(
+                transport,
+                client,
+                for_client=name,
+                path="/shared/audience-race",
+                access="rw",
+            )
+        start = await client.post(
+            "/v1/targets/site/shared",
+            headers=auth("tok-alice"),
+            json={
+                "environment": "dev",
+                "data_handles": [grants["alice"]["handle"]],
+            },
+        )
+        assert start.status == 200, await start.text()
+        job_id = (await start.json())["job_id"]
+        record = gw.job_store.load_record(job_id)
+        transport.probe_responses["/shared/audience-race"] = _missing_probe(
+            transport, "/shared/audience-race"
+        )
+        transport.pending_activation = {
+            "job_id": job_id,
+            "deployment_generation": record.generation,
+            "nonce": "audience-race-nonce",
+            "plan_digest": record.data_plan_digest,
+            "target": "site",
+            "shared": True,
+            "handles": list(record.data_handles),
+            "requested_at": time.time(),
+        }
+        original_audience = gd.current_shared_audience
+        calls = {"count": 0}
+
+        def changed_audience(gw_arg, record_arg):
+            calls["count"] += 1
+            if calls["count"] >= 2:
+                return ("alice", "bob")
+            return original_audience(gw_arg, record_arg)
+
+        monkeypatch.setattr(gd, "current_shared_audience", changed_audience)
+        denied = await gw.process_data_activations_once()
+        assert any(
+            item["job_id"] == job_id and item["outcome"] == "denied"
+            for item in denied
+        )
+        assert transport.create_calls == []
+        assert transport.activate_calls[-1].allowed is False
+        assert transport.activate_calls[-1].reason_code == (
+            "shared_data_access_conflict"
+        )
+        final = gw.job_store.load_record(job_id)
+        assert final.state == jobs.TERMINAL
     finally:
         await close_gateway(gw, client)

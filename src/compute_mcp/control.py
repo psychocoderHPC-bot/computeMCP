@@ -1550,7 +1550,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser(
         "job-release",
-        help="operator-only release of a proven-unsent or confirmed-absent stuck job",
+        help="operator-only release of a proven-unsent, confirmed-absent, or pending-cancel terminal job",
     )
     p.add_argument("job_id")
     p.add_argument(
@@ -1559,13 +1559,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--scheduler-evidence", default=None, metavar="TEXT",
-        help="scheduler proof of absence (required for submission_unknown; "
+        help="scheduler proof of absence (required for submission_unknown or "
+        "a pending-cancel terminal job without fresh scheduler proof; "
         "e.g. squeue/sacct command output summary)",
     )
     p.add_argument(
         "--confirm-absent", action="store_true",
         help="explicitly confirm the scheduler has no record of this job "
-        "(required for submission_unknown)",
+        "(required for submission_unknown or a pending-cancel terminal job "
+        "without fresh scheduler proof)",
     )
 
     p = sub.add_parser(

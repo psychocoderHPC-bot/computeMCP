@@ -408,6 +408,22 @@ class DataActivationCoordinator:
                     error=type(exc).__name__,
                 )
                 continue
+            if (
+                updated.state != jobcore.TERMINAL
+                or updated.charged
+                or jobcore.terminal_activation_cancel_pending(updated)
+            ):
+                gd.audit_data_event(
+                    operation="data-activation",
+                    actor="gateway",
+                    target=record.target,
+                    outcome="unavailable",
+                    code="activation_cancel_confirm_deferred",
+                    job_id=record.job_id,
+                    slurm_job_id=scheduler_id,
+                    record_state=updated.state,
+                )
+                continue
             gd.audit_data_event(
                 operation="data-activation",
                 actor="gateway",
@@ -842,13 +858,18 @@ class DataActivationCoordinator:
                     def recheck_activation_create(
                         _candidate: str, _account_home: str | None
                     ) -> None:
+                        live_audience = (
+                            gd.current_shared_audience(gw, record)
+                            if record.kind == "shared"
+                            else ()
+                        )
                         allowed_now, reason_now = (
                             service.recheck_plan_for_activation(
                                 plan=plan,
                                 client=record.owner_client_id,
                                 target=record.target,
                                 shared=record.kind == "shared",
-                                audience=audience,
+                                audience=live_audience,
                             )
                         )
                         if not allowed_now:

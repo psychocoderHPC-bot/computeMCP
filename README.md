@@ -1184,8 +1184,9 @@ computeMCP-slurm --target rosi sacct --job-id job-example
   schedules lone managed no-id records while uncertain, wakes on
   `SubmissionUncertain`, and uses fast transitional / steady running polling
   (defaults 30 s / 120 s). An administrator (`admin = true`) can release a
-  proven-unsent or confirmed-absent job without a scheduler id through the
-  audited `job-release` API/CLI with reason, confirmation and scheduler
+  proven-unsent or confirmed-absent job without a scheduler id, or a
+  pending-cancel terminal record with retained charge, through the audited
+  `job-release` API/CLI with reason, confirmation/scheduler proof and scheduler
   evidence; full target/queue/environment access to all configured targets comes from the admin
   identity, a live in-flight dispatch lease returns 409, and a same-host live
   pid remains authoritative after lease expiry. Schema >= 3 records missing
@@ -1982,9 +1983,10 @@ partition.
   signaled/unknown non-zero `sbatch` results and out-of-window or zone-less
   accounting stay uncertain. Proven-unsent reserved intents auto-abort and
   release on dispatch failure, restart or cancel; an administrator can release
-  a proven-unsent or confirmed-absent record without a scheduler id through the
+  a proven-unsent or confirmed-absent record without a scheduler id, or a
+  terminal pending-activation-cancel record with retained charge, through the
   audited `computeMCP-gatewayctl job-release` command / release HTTP route with
-  reason, confirmation and scheduler evidence. Deployment identity and the
+  reason, confirmation/scheduler proof and scheduler evidence. Deployment identity and the
   policy revision include `container.host_home` and target `clean_home`;
   rotating either conflicts with an active shared job, and prior identities
   lacking those fields fail closed for shared reuse and reconstruction. Target
@@ -2153,8 +2155,9 @@ identity also lives outside writable layers (`<image-dir>/identity/dropbear_ed25
   cancelled. See [docs/troubleshooting.md](docs/troubleshooting.md) and
   [docs/slurm-managed-queues.md](docs/slurm-managed-queues.md).
 - **A stuck `submission_unknown` job**: reconcile with `target-open`; proven
-  unsent intents auto-release, while confirmed-absent no-id records need the
-  admin `job-release` command with reason, confirmation and scheduler evidence.
+  unsent intents auto-release, while confirmed-absent no-id records and
+  pending-cancel terminal records need the admin `job-release` command with
+  reason, confirmation/scheduler proof and scheduler evidence.
   Never resubmit or delete job state.
 - **Handshake or MCP cannot reach the gateway**: Terok Shield is default-deny.
    Add `localhost:2222` to `project.yml` `shield.allow` (the reserved

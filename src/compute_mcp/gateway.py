@@ -15902,6 +15902,7 @@ class Gateway:
             # Retained terminal charge: prove scheduler absence or accept the
             # explicit operator absence confirmation with evidence.
             scheduler_absent = False
+            observed_terminal_state: str | None = None
             if self._record_is_managed(record) and record.slurm_job_id:
                 try:
                     observation = await self._managed_observe_dispatch(
@@ -15912,6 +15913,7 @@ class Gateway:
                         state
                     ):
                         scheduler_absent = True
+                        observed_terminal_state = str(state)
                 except Exception:  # noqa: BLE001 - fall back to operator proof
                     scheduler_absent = False
             if not scheduler_absent:
@@ -15927,7 +15929,29 @@ class Gateway:
                         "operator release of a pending-cancel terminal job "
                         "requires scheduler_evidence",
                     )
-            released = store.confirm_terminal_cancellation(record.job_id)
+            cancel_outcome = (
+                f"scheduler_{observed_terminal_state.lower()}"
+                if observed_terminal_state is not None
+                else "scheduler_cancelled"
+            )
+            released = store.confirm_terminal_cancellation(
+                record.job_id,
+                cancel_outcome=cancel_outcome,
+                operator=client.client_id,
+                release_reason=reason,
+                scheduler_evidence=evidence,
+                confirmed_absent=bool(confirm_absent),
+                scheduler_absent=scheduler_absent,
+            )
+            if (
+                released.state != jobcore.TERMINAL
+                or released.charged
+                or jobcore.terminal_activation_cancel_pending(released)
+            ):
+                raise PolicyError(
+                    "conflict",
+                    "job record changed while releasing; reconcile instead",
+                )
             await manager.quota.release(released.job_id, definitive=True)
             self._wake_job_monitor()
             self._audit_success(
@@ -15941,6 +15965,7 @@ class Gateway:
                 confirm_absent=bool(confirm_absent),
                 scheduler_absent=scheduler_absent,
                 cancel_pending_resolved=True,
+                cancel_outcome=cancel_outcome,
             )
             return web.json_response(self._job_public(released, client=client))
         if record.slurm_job_id:

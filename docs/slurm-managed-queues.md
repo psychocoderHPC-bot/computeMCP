@@ -1730,11 +1730,14 @@ Managed submission uses one frozen per-job binding for the whole lifecycle:
   steady interval, and `SubmissionUncertain` wakes the monitor. Administrators
   may explicitly release a stuck record with
   `POST /v1/jobs/{job_id}/release` or `computeMCP-gatewayctl job-release
-  JOB_ID --reason TEXT [--scheduler-evidence TEXT] [--confirm-absent]`; a
-  record with a scheduler id is never released, an unsent intent releases
-  directly, and `submission_unknown` requires `--confirm-absent`, scheduler
-  evidence and a fresh binding check. Operator, reason, evidence and
-  confirmation are recorded in the job and audit log.
+  JOB_ID --reason TEXT [--scheduler-evidence TEXT] [--confirm-absent]`; a live
+  scheduler record is refused, except a terminal pending-activation-cancel
+  record whose cancellation is unconfirmed (released after fresh terminal
+  scheduler observation or explicit confirmation plus evidence). An unsent
+  intent releases directly, and `submission_unknown` requires
+  `--confirm-absent`, scheduler evidence and a fresh binding check. Operator,
+  reason, evidence and confirmation are recorded in the job, terminal payload
+  and audit log.
 
 ### 5.3.2 Headless private jobs and target-scoped workspace
 
@@ -3131,7 +3134,7 @@ New commands and flags:
 | `installer-preview CONFIG` | `--fragment FILE`, `--target NAME`, `--include-entry`, `--expected-revision`, `--expected-digest`, `--redacted` | Local read-only preview using the real loader. |
 | `installer-apply CONFIG` | same plus required `--expected-revision`, `--confirm-digest` | Explicit local apply with shared config lock, backups, owner-preserving writes and rollback; missing/empty `--expected-revision` fails `expected_revision_required`, busy lock fails `lock_busy`, and failed rollback retains referenced fragments/backups. |
 | `approve REQUEST_ID` | shorthand `--access-target TARGET[,TARGET...]` (defaults `max-jobs=1`, no queues/environments), `--access-target TARGET=OPTIONS`, `--access-json JSON`/`--access` for complex trees and `--access-*` tree flags plus optional `--resource-limit POOL:KEY=VALUE` | Approves enrollment and writes an explicit access tree plus optional pool limits; no `--job-limit` or legacy grant fields exist. `--resource-limit` accepts whole-MiB memory strings and rejects unknown dimensions, non-literal pool names, pool-maximum overruns and out-of-range counts; enrollment input is validated before any token/config mutation. |
-| `job-release JOB_ID` | `--reason TEXT`, `--scheduler-evidence TEXT`, `--confirm-absent` | Administrator-only explicit release of a proven-unsent intent or confirmed-absent `submission_unknown` record. Never releases a record with a scheduler id; refuses a live in-flight submission with 409 conflict, requires explicit `admin = true` (full target/queue/environment access across configured targets; no separate access-tree entry needed) before body validation, uses stored target identity for removed/retargeted targets, and records operator, reason and evidence. |
+| `job-release JOB_ID` | `--reason TEXT`, `--scheduler-evidence TEXT`, `--confirm-absent` | Administrator-only explicit release of a proven-unsent intent, confirmed-absent `submission_unknown`, or pending-cancel terminal record (fresh terminal scheduler observation or confirmation plus evidence required). Refuses live scheduler ids and a live in-flight submission with 409 conflict, requires explicit `admin = true` before body validation, uses stored target identity for removed/retargeted targets, and persists operator, reason and evidence in the job/terminal record and audit log. |
 | `data-requests` / `data-grants` | `--status`, `--target`, `--for-client` xor `--client-regex`, `--path` xor `--path-regex`, `--approved-by`, `--cursor`, `--limit` 1..200 | List requests (`pending` default) or grants (`active` default) over `GET /v1/data/requests` / `/v1/data/grants`; admin sees all, non-admin own; pending output prints suggested `data-approve ID` commands. |
 | `data-request ID` / `data-approve ID` | exact ID; approve optional `--read-only` xor `--read-write`, `--path`, `--mount-at`, `--label`, `--reason` | Inspect one request or approve it (admin); mode inheritance by default, explicit `ro`->`rw` elevation displayed/audited; source override without `--mount-at` sets destination. |
 | `data-request-cancel ID` / `data-deny ID` / `data-revoke ID` | exact ID, optional `--reason` | Cancel own/admin pending request, deny pending request (admin), or revoke/release grant (admin or owner); revoke idempotent and prints affected queued/in-flight/running job IDs. |
@@ -3428,8 +3431,10 @@ Pool charging and recovery:
   explicitly release a remaining `submission_unknown` record without a
   scheduler id through `POST /v1/jobs/{job_id}/release` or
   `computeMCP-gatewayctl job-release`, requiring `--confirm-absent`, scheduler
-  evidence and a fresh binding check; a record with a scheduler id is never
-  released, a live in-flight submission is refused with 409, and explicit
+  evidence and a fresh binding check; a live scheduler record is refused except
+  pending-cancel terminal recovery with terminal scheduler observation or
+  confirmation plus evidence, a live in-flight submission is refused with 409,
+  and explicit
   `admin = true` (which grants full target/queue/environment access across configured targets) is
   authorized before body validation or mutation. Schema >= 3 records missing
   legacy internal
@@ -4142,8 +4147,9 @@ Operator actions for stuck states: keep the state root; do not delete job
 records. Proven-unsent reserved intents release automatically. For a remaining
 `submission_unknown` record without a scheduler id, an explicit administrator
 `job-release` call with `--reason`, `--confirm-absent`, scheduler evidence and
-a fresh binding check records the release in the job and audit log; never
-release a record with a scheduler id. Otherwise reconcile by stable managed
+a fresh binding check records the release in the job and audit log; pending
+cancellation retries clear retained terminal charges, and never release a live
+scheduler record except that pending-cancel terminal recovery. Otherwise reconcile by stable managed
 identity and use trusted scheduler evidence. For missing accounting, keep
 cleanup available and treat results as unavailable rather than zero. For a lost
 route, reopen the route with `target-open` (with `--2fa` when required) and let

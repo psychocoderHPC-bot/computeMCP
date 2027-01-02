@@ -1502,13 +1502,15 @@ callers receive the hidden 404). The `job-wait` timeout is
 finite 0..86400 seconds (default 30; subcommand overrides global).
 
 `job-release` is an admin/operator-only command for a proven-unsent or
-confirmed-absent stuck job without a scheduler id:
+confirmed-absent stuck job without a scheduler id, and for a terminal
+pending-activation-cancel record with retained charge:
 `job-release <job_id> --reason TEXT [--confirm-absent] [--scheduler-evidence TEXT]`.
 Both `--confirm-absent` and bounded `--scheduler-evidence` are required for a
-non-unsent `submission_unknown` record; the command refuses records with a
-scheduler id, runs a fresh binding check and records the operator/reason/evidence
-in the terminal payload and audit log. The HTTP route is
-`POST /v1/jobs/{job_id}/release`.
+non-unsent `submission_unknown` record and for a pending-cancel terminal record
+unless a fresh terminal scheduler observation proves absence. The command
+refuses live scheduler ids, runs a fresh binding check and persists the
+operator/reason/evidence in the job and terminal payload plus audit log. The
+HTTP route is `POST /v1/jobs/{job_id}/release`.
 
 `approve` requires an explicit access tree and accepts `--access-json JSON`
 (alias `--access`) for complex trees, shorthand `--access-target TARGET` or
@@ -1994,7 +1996,7 @@ New `computeMCP-gatewayctl` commands:
 | `target-draft SOURCE` | `--partition`, `--name`, `--set`, `--walltime`, `--account`/`--use-site-account`, `--qos`/`--use-site-qos`, `--previous`, v2 `--environment`. |
 | `target-sbatch-test TARGET` | draft selector `--draft-id` + `--revision`, or queue selector `--queue` + optional `--environment`/`--walltime`/`--set`; `--timeout`. Exit 0 only for `status == "passed"`. |
 | `job-diagnose JOB_ID` | Owned managed job projection; `--environment` matches schema-3/schema-4 records and schema 5/6/7 records; schema-4 alias diagnosis requires current direct visibility or an active preset grant, and revoked/no-grant callers receive hidden 404. |
-| `job-release JOB_ID` | Admin/operator-only audited release of a proven-unsent or confirmed-absent job; `--reason` required, `--confirm-absent` and `--scheduler-evidence` required for a non-unsent `submission_unknown`; refuses scheduler ids and runs a fresh binding check. |
+| `job-release JOB_ID` | Admin/operator-only audited release of a proven-unsent, confirmed-absent, or pending-cancel terminal job; `--reason` required, `--confirm-absent`/`--scheduler-evidence` required for non-unsent `submission_unknown` or pending-cancel terminal without fresh terminal scheduler proof; refuses live scheduler ids, runs a fresh binding check, and persists provenance. |
 | `draft-export DRAFT_ID` | Local operator export; `--revision`, `--owner`, `--state-dir`, `--output-dir`. |
 | `installer-preview` / `installer-apply` | Local offline install; `--fragment`, `--target`, `--include-entry`, `--expected-revision`, `--expected-digest`; apply also requires `--confirm-digest`; optional `--redacted`. |
 

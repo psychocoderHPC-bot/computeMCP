@@ -889,8 +889,10 @@ instead of acting.
 - Only explicit `admin = true` grants administrative access; it is a property
   of the client token, never an MCP argument. Admin bypasses client limits, not
   site/pool caps. Operator `client-revoke` uses the client token fingerprint.
-  Operator `job-release` requires proof of scheduler absence and a reason;
-  never request it for a scheduler-ID record.
+  Operator `job-release` requires proof of scheduler absence and a reason; it
+  also clears a pending-cancel terminal retained charge after fresh terminal
+  scheduler proof or confirmation plus evidence, and never applies to a live
+  scheduler-ID job.
 
 ### Data failures
 

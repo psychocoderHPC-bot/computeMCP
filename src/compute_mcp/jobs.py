@@ -1189,6 +1189,12 @@ class JobRecord:
     uncertainty_code: str | None = None
     owner_bucket: str | None = None
     shared: bool = False
+    # -- additive operator release provenance fields ------------------------
+    operator_released: bool | None = None
+    operator: str | None = None
+    release_reason: str | None = None
+    scheduler_evidence: str | None = None
+    confirmed_absent: bool | None = None
     # -- additive frozen managed binding/settings fields -------------------
     settings: dict[str, str] = field(default_factory=dict)
     settings_path: str | None = None
@@ -1685,7 +1691,7 @@ class JobRecord:
     # -- serialisation ------------------------------------------------------
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "version": 2,
             "schema_version": self.schema_version,
             "job_id": self.job_id,
@@ -1777,6 +1783,17 @@ class JobRecord:
             "host_key_adopted_at": self.host_key_adopted_at,
             "prepared_sandbox": self.prepared_sandbox,
         }
+        for key in (
+            "operator_released",
+            "operator",
+            "release_reason",
+            "scheduler_evidence",
+            "confirmed_absent",
+        ):
+            value = getattr(self, key)
+            if value is not None:
+                payload[key] = value
+        return payload
 
     @classmethod
     def from_dict(cls, payload: Mapping[str, Any]) -> "JobRecord":
@@ -1889,6 +1906,11 @@ class JobRecord:
             "data_attached_clients": payload.get("data_attached_clients") or (),
             "data_activated_at": payload.get("data_activated_at"),
             "prepared_sandbox": bool(payload.get("prepared_sandbox", False)),
+            "operator_released": payload.get("operator_released"),
+            "operator": payload.get("operator"),
+            "release_reason": payload.get("release_reason"),
+            "scheduler_evidence": payload.get("scheduler_evidence"),
+            "confirmed_absent": payload.get("confirmed_absent"),
         }
         return cls(
             job_id=str(payload["job_id"]),
@@ -7182,11 +7204,83 @@ class JobStore:
             return record
 
     def confirm_terminal_cancellation(
-        self, job_id: str, *, now: float | None = None
+        self,
+        job_id: str,
+        *,
+        cancel_outcome: str = "scheduler_cancelled",
+        operator: str | None = None,
+        release_reason: str | None = None,
+        scheduler_evidence: str | None = None,
+        confirmed_absent: bool = False,
+        scheduler_absent: bool = False,
+        now: float | None = None,
     ) -> JobRecord:
-        """Persist that a terminal job's scheduler cancellation is confirmed."""
+        """Persist that a terminal job's scheduler cancellation is confirmed.
+
+        Returns the current record.  Callers must check that the record is
+        still TERMINAL and uncharged before releasing quota or reporting
+        success, because a concurrent late acknowledgement may have reopened
+        it.
+        """
         when = _now() if now is None else float(now)
         validate_job_id(job_id)
+        if (
+            not isinstance(cancel_outcome, str)
+            or not cancel_outcome
+            or len(cancel_outcome) > 128
+            or any(
+                ch in cancel_outcome
+                for ch in ("\x00", "\r", "\n", ":", " ")
+            )
+            or not cancel_outcome.replace("_", "").isalnum()
+        ):
+            raise JobError("invalid cancellation outcome")
+        clean_operator: str | None = None
+        clean_reason: str | None = None
+        clean_evidence: str | None = None
+        if operator is not None:
+            if (
+                not isinstance(operator, str)
+                or not operator.strip()
+                or len(operator) > 128
+            ):
+                raise JobError("operator release requires a valid operator")
+            if "\x00" in operator or "\r" in operator:
+                raise JobError("operator release operator is invalid")
+            clean_operator = operator.strip()
+            if (
+                not isinstance(release_reason, str)
+                or not release_reason.strip()
+                or len(release_reason) > 1024
+            ):
+                raise JobError(
+                    "operator release requires a bounded non-empty reason"
+                )
+            if "\x00" in release_reason or "\r" in release_reason:
+                raise JobError(
+                    "operator release reason contains a forbidden character"
+                )
+            clean_reason = release_reason.strip()
+            if scheduler_evidence is None:
+                clean_evidence = ""
+            else:
+                if (
+                    not isinstance(scheduler_evidence, str)
+                    or len(scheduler_evidence) > 2048
+                ):
+                    raise JobError(
+                        "operator release evidence is invalid or too large"
+                    )
+                if (
+                    "\x00" in scheduler_evidence
+                    or "\r" in scheduler_evidence
+                ):
+                    raise JobError(
+                        "operator release evidence contains a forbidden character"
+                    )
+                clean_evidence = scheduler_evidence.strip()
+            if not isinstance(confirmed_absent, bool):
+                raise JobError("confirmed_absent must be a boolean")
         outer = self.load_record(job_id)
         with self._record_guard(outer):
             record = self.load_record(job_id)
@@ -7197,18 +7291,46 @@ class JobStore:
             if isinstance(reason, str) and marker in reason:
                 base = reason.rsplit(marker, 1)[0]
                 new_reason = (
-                    f"{base}:scheduler_cancelled"
+                    f"{base}:{cancel_outcome}"
                     if base
-                    else "scheduler_cancelled"
+                    else cancel_outcome
                 )
             else:
                 new_reason = reason
-            if not record.charged and new_reason == reason:
+            provenance_changed = False
+            if clean_operator is not None:
+                if (
+                    record.operator_released is not True
+                    or record.operator != clean_operator
+                    or record.release_reason != clean_reason
+                    or record.scheduler_evidence != clean_evidence
+                    or record.confirmed_absent != bool(confirmed_absent)
+                ):
+                    provenance_changed = True
+            if (
+                not record.charged
+                and new_reason == reason
+                and not provenance_changed
+            ):
                 return record
             record.terminal_reason = new_reason
             record.charged = False
             if record.uncertainty_code == "activation_cancel_pending":
                 record.uncertainty_code = None
+            submission_extra: dict[str, Any] = {}
+            if clean_operator is not None:
+                record.operator_released = True
+                record.operator = clean_operator
+                record.release_reason = clean_reason
+                record.scheduler_evidence = clean_evidence
+                record.confirmed_absent = bool(confirmed_absent)
+                submission_extra = {
+                    "operator_released": True,
+                    "operator": clean_operator,
+                    "release_reason": clean_reason,
+                    "scheduler_evidence": clean_evidence,
+                    "confirmed_absent": bool(confirmed_absent),
+                }
             record.updated_at = when
             record.revision += 1
             self.save_record(record)
@@ -7224,16 +7346,23 @@ class JobStore:
                     "slurm_job_id": record.slurm_job_id,
                     "at": record.terminal_at,
                     "authoritative": True,
+                    "cancel_confirmed": True,
+                    "scheduler_absent": bool(scheduler_absent),
                 }
             )
+            if clean_operator is not None:
+                payload.update(submission_extra)
             self.save_terminal(job_id, payload)
             self._update_submission(
                 record,
                 now=when,
-                status="terminal",
-                dispatch_state="terminal",
+                status="released" if clean_operator is not None else "terminal",
+                dispatch_state=(
+                    "released" if clean_operator is not None else "terminal"
+                ),
                 terminal_reason=record.terminal_reason,
                 dispatch_lease=None,
+                **submission_extra,
             )
             return record
 

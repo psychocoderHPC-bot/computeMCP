@@ -1100,9 +1100,10 @@ accepts new submissions. Reconciliation never calls `sbatch`.
 - When recovery finds nothing, the job stays `submission_unknown` and keeps
   its slot until operator reconciliation. An administrator can release only a
   proven-unsent or confirmed-absent record without a scheduler id through the
-  audited `job-release` API/CLI; the route refuses scheduler ids, requires
-  scheduler evidence and confirmation for non-unsent uncertain records, and
-  runs a fresh binding check. The gateway never resubmits automatically.
+  audited `job-release` API/CLI; the route refuses live scheduler ids except a
+  pending-cancel terminal record cleared after terminal scheduler proof or
+  explicit confirmation/evidence, requires scheduler evidence and confirmation
+  for non-unsent uncertain records, and runs a fresh binding check. The gateway never resubmits automatically.
 - A missing `squeue` entry alone does not prove that a submission failed.
 - Unreadable state fails closed for preview/status (HTTP 200 with
   `quota_available: false` and sanitized `unavailable`/`state_corrupt`) and
