@@ -1740,7 +1740,8 @@ Managed submission uses one frozen per-job binding for the whole lifecycle:
   and audit log. A terminal scheduler observation records the observed outcome
   (`scheduler_completed`, `scheduler_failed`, `scheduler_timeout`, ...) while
   operator-confirmed absence without observation records
-  `scheduler_absent_confirmed`.
+  `scheduler_absent_confirmed`; `scheduler_absent` is observation-only and
+  `confirmed_absent` records the operator confirmation separately.
 
 ### 5.3.2 Headless private jobs and target-scoped workspace
 

@@ -15958,7 +15958,7 @@ class Gateway:
                 release_reason=reason,
                 scheduler_evidence=evidence,
                 confirmed_absent=bool(confirm_absent),
-                scheduler_absent=bool(scheduler_absent or confirm_absent),
+                scheduler_absent=bool(scheduler_absent),
             )
             if (
                 released.state != jobcore.TERMINAL
@@ -15987,7 +15987,7 @@ class Gateway:
                 operator=client.client_id,
                 scheduler_evidence=evidence,
                 confirm_absent=bool(confirm_absent),
-                scheduler_absent=bool(scheduler_absent or confirm_absent),
+                scheduler_absent=bool(scheduler_absent),
                 cancel_pending_resolved=True,
                 cancel_outcome=cancel_outcome,
             )

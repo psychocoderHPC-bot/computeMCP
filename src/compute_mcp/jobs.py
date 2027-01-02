@@ -10697,20 +10697,46 @@ class JobManager:
     async def release_confirmed_terminal_quota(self, job_id: str) -> bool:
         """Atomically release quota if the durable record is still confirmed."""
         validate_job_id(job_id)
-        record = self.store.load_record(job_id)
         confirmed = {"value": False}
 
         @contextlib.contextmanager
         def confirm():
-            with self.store._record_guard(record):
-                current = self.store.load_record(job_id)
-                ok = (
-                    current.state == TERMINAL
-                    and not current.charged
-                    and not terminal_activation_cancel_pending(current)
-                )
-                confirmed["value"] = ok
-                yield ok
+            stack = contextlib.ExitStack()
+            try:
+                for _attempt in range(4):
+                    record = self.store.try_load_record(job_id)
+                    if record is None:
+                        confirmed["value"] = False
+                        yield False
+                        return
+                    if record.pool_id:
+                        stack.enter_context(
+                            self.store.pool_lock(record.pool_id).hold()
+                        )
+                    stack.enter_context(
+                        self.store.acquire_lock(job_id, timeout=10.0)
+                    )
+                    current = self.store.try_load_record(job_id)
+                    if current is None:
+                        confirmed["value"] = False
+                        yield False
+                        return
+                    if current.pool_id != record.pool_id:
+                        stack.close()
+                        stack = contextlib.ExitStack()
+                        continue
+                    ok = (
+                        current.state == TERMINAL
+                        and not current.charged
+                        and not terminal_activation_cancel_pending(current)
+                    )
+                    confirmed["value"] = ok
+                    yield ok
+                    return
+                confirmed["value"] = False
+                yield False
+            finally:
+                stack.close()
 
         await self.quota.release(job_id, definitive=True, confirm=confirm)
         return bool(confirmed["value"])

@@ -1059,7 +1059,8 @@ operator release. Operator action when a job stays uncertain:
    record and audit log. A terminal scheduler observation records the observed
    outcome (`scheduler_completed`, `scheduler_failed`, `scheduler_timeout`, ...)
    while operator-confirmed absence without an observation records
-   `scheduler_absent_confirmed`. Administrator identity (`admin = true`)
+   `scheduler_absent_confirmed`; `scheduler_absent` is observation-only and
+   `confirmed_absent` records the operator confirmation separately. Administrator identity (`admin = true`)
    synthesizes full target/queue/environment access across configured targets,
    so no separate access-tree entry is required; cleanup of a removed or
    retargeted target uses the stored deployment identity rather than a sibling

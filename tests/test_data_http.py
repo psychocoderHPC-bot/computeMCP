@@ -6616,6 +6616,7 @@ async def test_operator_release_clears_pending_activation_cancel(tmp_path):
             "sacct: job CANCELLED"
         )
         assert terminal_payload["confirmed_absent"] is True
+        assert terminal_payload["scheduler_absent"] is False
         assert terminal_payload["cancel_confirmed"] is True
         submission_payload = gw.job_store.load_submission(job_id)
         assert submission_payload is not None
