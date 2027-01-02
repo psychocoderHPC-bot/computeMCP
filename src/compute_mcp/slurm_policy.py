@@ -24,7 +24,7 @@ import re
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Literal, Mapping, NewType
+from typing import Any, Literal, Mapping, NewType, cast
 
 from . import allocation as allocation_module
 from . import presets as presets_module
@@ -7379,13 +7379,14 @@ def resolve_effective_plan(
     derived_source_revision = fields.get("derived_source_revision")
     if not isinstance(derived_source_revision, str):
         derived_source_revision = None
-    available_root_modes_value = fields.get("available_root_modes")
-    if isinstance(available_root_modes_value, Mapping):
-        available_root_modes_value = MappingProxyType(
-            dict(available_root_modes_value)
+    available_root_modes_raw = fields.get("available_root_modes")
+    available_root_modes: Mapping[str, str]
+    if isinstance(available_root_modes_raw, Mapping):
+        available_root_modes = MappingProxyType(
+            dict(cast(Mapping[str, str], available_root_modes_raw))
         )
     else:
-        available_root_modes_value = MappingProxyType({})
+        available_root_modes = MappingProxyType({})
     home_base = fields["home_base"]
     defaults_origin = fields["defaults_origin"]
     requested_selectors = _requested_selectors_for(effective_request)
@@ -7530,7 +7531,7 @@ def resolve_effective_plan(
         image_digest=image_digest,
         clean_source=clean_source,
         derived_source_revision=derived_source_revision,
-        available_root_modes=available_root_modes_value,
+        available_root_modes=available_root_modes,
         home_base=home_base,
         defaults_origin=defaults_origin,
         requested_selectors=requested_selectors,
