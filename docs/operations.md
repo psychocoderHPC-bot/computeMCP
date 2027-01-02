@@ -432,9 +432,11 @@ States and entities:
   report availability `unchecked`, `verified_on_route`, `missing` or `stale`
   (missing/stale retain the last successful `verified_at` and include
   `availability_code`; successful auto-creation reports `auto_created` and
-  `auto_created_at`). Previews report `unchecked`; job `data_mounts` may report
-  `verified_at_start` after activation. Availability is reported separately
-  from grant state.
+  `auto_created_at`). Resource listings/resolve use a bounded concurrent probe
+  budget and do not rewrite durable verification metadata; same-request handle
+  probes are deduplicated. Previews report `unchecked`; job `data_mounts` may
+  report `verified_at_start` after activation. Availability is reported
+  separately from grant state.
 - Grants (`dgrant_<opaque>`): `active`/`revoked`, bound to client identity
   generation, access mode (`ro`/`rw`) and resource revision. Revocation is
   idempotent. V1 has no automatic expiry; responses carry

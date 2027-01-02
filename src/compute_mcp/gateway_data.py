@@ -12,6 +12,7 @@ gateway module.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -1063,16 +1064,20 @@ async def probe_source_directory(
             and record.get("exists") is not True
             and record.get("is_symlink") is not True
         ):
-            return await _create_missing_source_directory(
-                gw,
-                target,
-                target_name,
-                requested,
-                timeout=timeout,
-                access=access,
-                record=record,
-                pre_create=pre_create,
-            )
+            try:
+                return await _create_missing_source_directory(
+                    gw,
+                    target,
+                    target_name,
+                    requested,
+                    timeout=timeout,
+                    access=access,
+                    record=record,
+                    pre_create=pre_create,
+                )
+            except DataAccessError as exc:
+                exc.creation_attempted = True
+                raise
         message = (
             "source directory does not exist"
             if record_code == "data_source_missing"
@@ -1154,6 +1159,41 @@ async def probe_source_directory(
     return canonical, metadata
 
 
+DATA_REQUEST_PROBE_BUDGET_SECONDS = 3.0
+DATA_REQUEST_PROBE_ITEM_TIMEOUT_SECONDS = 2.0
+DATA_REQUEST_PROBE_CONCURRENCY = 8
+
+
+def availability_from_metadata(metadata: Mapping[str, Any] | None) -> str:
+    if isinstance(metadata, Mapping):
+        availability = metadata.get("availability")
+        if availability in ("missing", "stale"):
+            return availability
+        if metadata.get("verified_on_route") is True:
+            return "verified_on_route"
+    return "unchecked"
+
+
+def _not_probed_outcome(
+    metadata: Mapping[str, Any] | None, code: str
+) -> dict[str, Any]:
+    merged = dict(metadata) if isinstance(metadata, Mapping) else {}
+    return {
+        "canonical": None,
+        "metadata": merged,
+        "created": False,
+        "availability": availability_from_metadata(merged),
+        "availability_code": code,
+        "creation_attempted": False,
+        "error": DataAccessError(
+            code,
+            "data source could not be probed over the route",
+            422,
+            transient=True,
+        ),
+    }
+
+
 async def verify_grant_source(
     gw: Any,
     target_name: str,
@@ -1162,18 +1202,30 @@ async def verify_grant_source(
     handle: str | None = None,
     access: str | None = None,
     allow_create: bool = False,
+    persist: bool = True,
     actor: str | None = "gateway",
     timeout: float = 15.0,
     job_id: str | None = None,
 ) -> dict[str, Any]:
-    """Probe one granted source on the live route and persist fresh evidence.
+    """Probe one granted source on the live route and classify the outcome.
 
-    Missing sources are created only when ``allow_create`` is set and the
-    effective access mode is ``rw``.  The durable resource metadata is updated
-    to ``verified``/``missing``/``stale`` without bumping its revision.
+    Transient/no-route/no-capability failures keep the durable metadata
+    untouched and report the previous availability.  Genuine source-state
+    failures classify as ``missing`` or ``stale``; ``persist`` controls whether
+    durable metadata is updated (GET listings pass ``False``).  Missing sources
+    are created only when ``allow_create`` is set and access is ``rw``.
     """
     started = float(time.time())
     create_missing = bool(allow_create) and access == "rw"
+    service = None
+    snapshot: dict[str, Any] = {}
+    if handle and hasattr(gw, "_data_access"):
+        try:
+            service = gw._data_access()
+            snapshot = dict(service.resource_source_metadata(handle) or {})
+        except Exception:  # noqa: BLE001 - probe still reports availability
+            service = None
+            snapshot = {}
     try:
         canonical, metadata = await probe_source_directory(
             gw,
@@ -1184,21 +1236,55 @@ async def verify_grant_source(
             create_missing=create_missing,
         )
     except DataAccessError as exc:
+        creation_attempted = bool(getattr(exc, "creation_attempted", False))
+        if creation_attempted:
+            audit_data_event(
+                operation="data-source-create",
+                actor=actor,
+                target=target_name,
+                outcome="failed",
+                code=exc.code,
+                handle=handle,
+                native_path=requested_path,
+                job_id=job_id,
+                creation_attempted=True,
+            )
+        if (
+            exc.code in ("route_required", "data_capability_missing")
+            or exc.transient
+        ):
+            merged = dict(snapshot)
+            return {
+                "canonical": None,
+                "metadata": merged,
+                "created": False,
+                "availability": availability_from_metadata(merged),
+                "availability_code": exc.code,
+                "creation_attempted": creation_attempted,
+                "error": exc,
+            }
         state = "missing" if exc.code == "data_source_missing" else "stale"
-        merged = None
-        if handle:
+        merged = dict(snapshot)
+        if persist and handle and service is not None:
             try:
-                merged = gw._data_access().update_resource_probe(
-                    handle, state=state, code=exc.code
+                merged = (
+                    service.update_resource_probe(
+                        handle, state=state, code=exc.code
+                    )
+                    or merged
                 )
             except Exception:  # noqa: BLE001 - availability never masks error
-                merged = None
+                pass
+        else:
+            merged["availability"] = state
+            merged["availability_code"] = exc.code
         return {
             "canonical": None,
-            "metadata": merged or {},
+            "metadata": merged,
             "created": False,
             "availability": state,
             "availability_code": exc.code,
+            "creation_attempted": creation_attempted,
             "error": exc,
         }
     auto_created_at = metadata.get("auto_created_at")
@@ -1207,17 +1293,23 @@ async def verify_grant_source(
         and not isinstance(auto_created_at, bool)
         and float(auto_created_at) >= started
     )
-    merged = metadata
-    if handle:
+    merged = dict(metadata)
+    if snapshot.get("auto_created_at") is not None:
+        merged["auto_created_at"] = snapshot.get("auto_created_at")
+    if not persist and snapshot.get("verified_at") is not None:
+        # Read response probes do not rewrite durable verification evidence;
+        # report the last persisted verified_at consistently across responses.
+        merged["verified_at"] = snapshot.get("verified_at")
+    if persist and handle and service is not None:
         try:
             merged = (
-                gw._data_access().update_resource_probe(
+                service.update_resource_probe(
                     handle, state="verified", metadata=metadata
                 )
-                or metadata
+                or merged
             )
         except Exception:  # noqa: BLE001 - probe result still returned
-            merged = metadata
+            pass
     if created:
         audit_data_event(
             operation="data-source-create",
@@ -1236,8 +1328,143 @@ async def verify_grant_source(
         "created": created,
         "availability": "verified_on_route",
         "availability_code": None,
+        "creation_attempted": False,
         "error": None,
     }
+
+
+async def probe_grant_sources_for_response(
+    gw: Any,
+    target_name: str,
+    requests: Sequence[Mapping[str, Any]],
+    *,
+    actor: str | None = None,
+    budget_seconds: float | None = None,
+    item_timeout: float | None = None,
+    concurrency: int | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Probe a bounded batch of granted sources for a read response.
+
+    Probes run with bounded concurrency and an overall deadline, deduplicated
+    by key, and never mutate durable metadata.
+    """
+    budget = float(
+        DATA_REQUEST_PROBE_BUDGET_SECONDS
+        if budget_seconds is None
+        else budget_seconds
+    )
+    per_item = float(
+        DATA_REQUEST_PROBE_ITEM_TIMEOUT_SECONDS
+        if item_timeout is None
+        else item_timeout
+    )
+    limit = max(
+        1,
+        int(
+            DATA_REQUEST_PROBE_CONCURRENCY
+            if concurrency is None
+            else concurrency
+        ),
+    )
+    unique: dict[str, Mapping[str, Any]] = {}
+    for request in requests:
+        key = str(request.get("key", request.get("handle", "")))
+        if not key:
+            continue
+        unique.setdefault(key, request)
+    if not unique:
+        return {}
+    snapshots: dict[str, dict[str, Any]] = {}
+    handles = sorted(
+        {
+            str(request.get("handle"))
+            for request in unique.values()
+            if isinstance(request.get("handle"), str)
+        }
+    )
+    if handles and hasattr(gw, "_data_access"):
+        try:
+            snapshots = gw._data_access().resource_source_metadata_many(
+                handles
+            )
+        except Exception:  # noqa: BLE001 - fallback metadata is optional
+            snapshots = {}
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + max(0.05, budget)
+    semaphore = asyncio.Semaphore(limit)
+
+    def fallback(key: str, code: str) -> tuple[str, dict[str, Any]]:
+        request = unique[key]
+        handle = request.get("handle")
+        metadata = (
+            snapshots.get(str(handle))
+            if isinstance(handle, str)
+            else None
+        )
+        return key, _not_probed_outcome(metadata, code)
+
+    async def probe_one(key: str) -> tuple[str, dict[str, Any]]:
+        request = unique[key]
+        async with semaphore:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return fallback(key, "data_source_unavailable")
+            timeout = max(0.05, min(per_item, remaining))
+            native_path = request.get("native_path")
+            access = request.get("access")
+            handle = request.get("handle")
+            if not isinstance(native_path, str) or access not in ("ro", "rw"):
+                return fallback(key, "data_source_invalid")
+            try:
+                outcome = await asyncio.wait_for(
+                    verify_grant_source(
+                        gw,
+                        target_name,
+                        native_path,
+                        handle=handle if isinstance(handle, str) else None,
+                        access=access,
+                        allow_create=False,
+                        persist=False,
+                        actor=actor,
+                        timeout=timeout,
+                    ),
+                    timeout=timeout,
+                )
+            except asyncio.TimeoutError:
+                return fallback(key, "data_source_unavailable")
+            except Exception:  # noqa: BLE001 - bounded response never fails
+                return fallback(key, "data_source_unavailable")
+            return key, outcome
+
+    tasks = {
+        asyncio.create_task(probe_one(key)): key
+        for key in unique
+    }
+    results: dict[str, dict[str, Any]] = {}
+    try:
+        done, _pending = await asyncio.wait(
+            tasks, timeout=max(0.05, deadline - loop.time())
+        )
+    finally:
+        for task in list(tasks):
+            if not task.done():
+                task.cancel()
+    for task, key in tasks.items():
+        if task in done and not task.cancelled():
+            try:
+                result_key, outcome = task.result()
+            except Exception:  # noqa: BLE001
+                result_key = key
+                _, outcome = fallback(key, "data_source_unavailable")
+            results[result_key] = outcome
+        else:
+            _, results[key] = fallback(key, "data_source_unavailable")
+    if tasks:
+        try:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        except Exception:  # noqa: BLE001
+            pass
+    return results
 
 
 async def prepare_job_source_mounts(
@@ -1283,14 +1510,19 @@ async def prepare_job_source_mounts(
         error = outcome.get("error")
         if error is None:
             continue
-        if error.code in ("data_source_missing", "data_source_protected"):
-            # Missing sources that cannot be created here and legacy grants
-            # rejected by route protection are denied by the activation gate
-            # with a terminal diagnostic rather than leaving a hidden or hung
-            # submission.
+        if (
+            error.code == "data_source_protected"
+            and not outcome.get("creation_attempted")
+        ):
+            # Legacy grants rejected by route protection are denied by the
+            # activation gate with a terminal diagnostic.
             continue
         if allow_create:
             raise error
+        if error.code == "data_source_missing":
+            # A missing ro source is denied by the activation gate into a
+            # terminal failed job instead of leaving a hidden submission.
+            continue
         raise error
     return results
 
@@ -2042,7 +2274,10 @@ __all__ = [
     "other_binds_for_target_approval",
     "parse_data_handles_field",
     "parse_query_model",
+    "DATA_REQUEST_PROBE_BUDGET_SECONDS",
+    "availability_from_metadata",
     "prepare_job_source_mounts",
+    "probe_grant_sources_for_response",
     "probe_source_directory",
     "project_grant_view",
     "project_preview_data_mounts",

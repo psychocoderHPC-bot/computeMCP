@@ -2554,7 +2554,11 @@ Availability is `unchecked`, `verified_on_route`, `missing` or `stale`
 successful `verified_at`; resource metadata carries `verified_at`, observed
 uid/gid/mode when available, and `auto_created`/`auto_created_at` after
 gateway creation) or `verified_at_start`, and is reported separately from grant
-state; route visibility is not compute-node proof. Preview is offline and reports availability `unchecked`
+state; route visibility is not compute-node proof. Read-only listings/resolve
+run a bounded, deduplicated, concurrent probe budget and do not rewrite durable
+verification metadata; plan mount availability remains restricted to
+`unchecked`/`verified_on_route`/`verified_at_start` while resource responses
+also report `missing`/`stale`. Preview is offline and reports availability `unchecked`
 without opening a route, contacting the helper or probing filesystem storage;
 helper capability and source checks run at submission/startup. Shared preview
 and job status/list/diagnose/start metadata expose the caller's own grant IDs

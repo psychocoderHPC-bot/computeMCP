@@ -61,7 +61,8 @@ _SAFE_JOB_ID_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-
 DataAccessMode = Literal["ro", "rw"]
 DataRequestState = Literal["pending", "approved", "denied", "cancelled"]
 DataGrantState = Literal["active", "revoked"]
-DataAvailability = Literal[
+DataAvailability = Literal["unchecked", "verified_on_route", "verified_at_start"]
+DataResourceAvailability = Literal[
     "unchecked", "verified_on_route", "verified_at_start", "missing", "stale"
 ]
 
@@ -1108,6 +1109,7 @@ __all__ = [
     "DataActivationRequest",
     "DataApproveRequest",
     "DataAvailability",
+    "DataResourceAvailability",
     "DataDenyRequest",
     "DataGrantCreateRequest",
     "DataGrantListRequest",

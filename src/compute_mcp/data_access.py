@@ -111,6 +111,7 @@ class DataAccessError(Exception):
         resolved = status if status is not None else STATUS_BY_CODE.get(code, 400)
         self.status = resolved
         self.transient = transient
+        self.creation_attempted = False
         super().__init__(message)
 
 
@@ -1653,6 +1654,43 @@ class DataAccessService:
                 [_TxEntry(kind="grant", data=updated.to_dict())],
             )
             return updated
+
+    def resource_source_metadata(
+        self, resource_id: str
+    ) -> dict[str, JsonValue] | None:
+        """Return a copy of one resource's durable source metadata."""
+        with self._locked():
+            return self._resource_source_metadata_locked(resource_id)
+
+    def resource_source_metadata_many(
+        self, resource_ids: Sequence[str]
+    ) -> dict[str, dict[str, JsonValue]]:
+        """Return copies of durable source metadata for existing resources."""
+        with self._locked():
+            result: dict[str, dict[str, JsonValue]] = {}
+            for resource_id in resource_ids:
+                metadata = self._resource_source_metadata_locked(resource_id)
+                if metadata is not None:
+                    result[resource_id] = metadata
+            return result
+
+    def _resource_source_metadata_locked(
+        self, resource_id: str
+    ) -> dict[str, JsonValue] | None:
+        if (
+            not isinstance(resource_id, str)
+            or not resource_id
+            or "/" in resource_id
+        ):
+            return None
+        loaded = self._load_record_locked("resource", resource_id)
+        if not isinstance(loaded, DataResourceRecord):
+            return None
+        return (
+            dict(loaded.source_metadata)
+            if isinstance(loaded.source_metadata, dict)
+            else {}
+        )
 
     def update_resource_probe(
         self,
