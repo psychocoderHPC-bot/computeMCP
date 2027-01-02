@@ -1724,9 +1724,10 @@ Managed submission uses one frozen per-job binding for the whole lifecycle:
   `failure_diagnostics` (at most 10 lines of 240 characters; ANSI/control
   characters stripped; bearer, `cmcp-*`/`tok-*`, URL userinfo, exact sensitive
   header/colon and quoted-key values such as `Authorization:`,
-  `Authentication:`, `*api-key:`, `password:` and `credential:`, spaced
-  `key = value`, shell `export`/`declare -x` and `COMPUTEMCP_*` assignments
-  including quoted values, complete PEM/SSH key blocks, and configured
+  `Authentication:`, `*api-key:`, `password:` and `credential:`, prefixed
+  quoted keys such as `access_token`/`client_secret`, spaced
+  `sensitive_key = value`, shell `export`/`declare -x` and `COMPUTEMCP_*`
+  assignments including quoted values, complete PEM/SSH key blocks, and configured
   record correlation/binding tokens plus sensitive-key settings values of at
   least 4 characters redacted; shorter configured values are ignored to avoid
   mangling text, and ordinary paths/digests remain readable) in `terminal.json`

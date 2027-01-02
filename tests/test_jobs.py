@@ -1756,6 +1756,40 @@ def test_failure_diagnostics_residual_forms_and_benign_text():
     assert cleaned[7] == "[redacted]"
 
 
+def test_failure_diagnostics_prefixed_quoted_keys_and_assignment_forms():
+    from compute_mcp.jobs import sanitize_failure_diagnostics
+
+    cleaned = sanitize_failure_diagnostics(
+        [
+            '{"access_token": "abc123"}',
+            "{'client_secret': 'xyz987'}",
+            '{"refresh_token": "ref123"}',
+            '{"password": "pw123"}',
+            "COOKIE=cookieval",
+            "SESSION=sessval",
+            "mytoken=tokval",
+            "password = my secret",
+        ]
+    )
+    assert cleaned == [
+        "{[redacted]}",
+        "{[redacted]}",
+        "{[redacted]}",
+        "{[redacted]}",
+        "[redacted]",
+        "[redacted]",
+        "[redacted]",
+        "[redacted]",
+    ]
+    assert sanitize_failure_diagnostics(
+        [
+            "monkey=banana",
+            "key = value",
+            "sensitive_key = another secret",
+        ]
+    ) == ["monkey=banana", "key = value", "[redacted]"]
+
+
 def test_failure_diagnostic_secrets_settings_names_and_minimum_length():
     record = JobRecord(
         job_id=jobs.new_job_id(),
