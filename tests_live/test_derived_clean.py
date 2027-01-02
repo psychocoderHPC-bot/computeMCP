@@ -315,9 +315,9 @@ async def _restore_config(ctx: LiveStack, original: str) -> None:
 async def _preview(
     http: LiveHttp,
     token: str,
-    environment: str = DERIVED_ENV,
     *,
-    root_mode: str | None = None,
+    environment: str,
+    root_mode: str | None,
 ) -> dict[str, Any]:
     body: dict[str, Any] = {
         "kind": "private",
@@ -435,7 +435,12 @@ async def _shared_writer(
         await _apply_config(
             ctx, _fakeroot_writer_config(original_config, environment)
         )
-        preview = await _preview(http, live)
+        preview = await _preview(
+            http,
+            live,
+            environment=environment,
+            root_mode="fakeroot",
+        )
         planned = _preview_plan(preview)
         assert preview.get("root_mode") == "fakeroot", preview
         assert planned.get("root_mode") == "fakeroot", planned
@@ -546,7 +551,9 @@ async def test_derived_clean_workflow(
         profile = caps["queue_profiles"]["cpu"]
         assert DERIVED_ENV in profile["environments"], profile["environments"]
         assert profile["environments"][DERIVED_ENV]["gpus_per_node"] == 0
-        preview = await _preview(http, live)
+        preview = await _preview(
+            http, live, environment=DERIVED_ENV, root_mode=None
+        )
         planned = _preview_plan(preview)
         assert preview.get("root_mode") == "clean", preview
         assert planned.get("root_mode") == "clean", planned
@@ -607,7 +614,9 @@ async def test_derived_clean_workflow(
             previous_stamp=None,
         )
         assert source_image_dir.is_dir(), source_image_dir
-        restored_preview = await _preview(http, live)
+        restored_preview = await _preview(
+            http, live, environment=DERIVED_ENV, root_mode=None
+        )
         restored_plan = _preview_plan(restored_preview)
         assert restored_preview.get("root_mode") == "clean", restored_preview
         assert restored_plan.get("clean_source") == "derived", restored_plan
@@ -957,7 +966,7 @@ async def test_inherited_fakeroot_request_clean_workflow(
 
         # Without an override the environment inherits fakeroot serialization.
         inherited_preview = await _preview(
-            http, live, environment=INHERITED_ENV
+            http, live, environment=INHERITED_ENV, root_mode=None
         )
         inherited_plan = _preview_plan(inherited_preview)
         assert inherited_preview.get("root_mode") == "fakeroot", (
