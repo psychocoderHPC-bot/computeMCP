@@ -1159,6 +1159,14 @@ async def probe_source_directory(
     return canonical, metadata
 
 
+DATA_AUTHORIZATION_ERROR_CODES = frozenset(
+    {
+        "data_grant_revoked",
+        "shared_data_access_conflict",
+        "data_access_denied",
+        "data_not_found",
+    }
+)
 DATA_REQUEST_PROBE_BUDGET_SECONDS = 3.0
 DATA_REQUEST_PROBE_ITEM_TIMEOUT_SECONDS = 2.0
 DATA_REQUEST_PROBE_CONCURRENCY = 8
@@ -1254,7 +1262,10 @@ async def verify_grant_source(
         if (
             exc.code in ("route_required", "data_capability_missing")
             or exc.transient
+            or exc.code in DATA_AUTHORIZATION_ERROR_CODES
         ):
+            # Authorization denial and transient/no-route failures are not
+            # source-state evidence; keep durable metadata untouched.
             merged = dict(snapshot)
             return {
                 "canonical": None,
@@ -1581,6 +1592,40 @@ def _recheck_live_creation_authorization(
         shared=shared,
         audience=audience,
     )
+    if shared:
+        evidence_map = getattr(gw, "_data_evidence_by_digest", None)
+        plan_digest = getattr(plan, "data_plan_digest", None)
+        frozen_evidence_raw: Sequence[Any] = ()
+        if isinstance(evidence_map, dict) and isinstance(plan_digest, str):
+            frozen_evidence_raw = evidence_map.get(plan_digest) or ()
+
+        def _evidence_key(item: object) -> tuple[object, ...]:
+            getter = (
+                item.get
+                if isinstance(item, Mapping)
+                else lambda key, _item=item: getattr(_item, key, None)
+            )
+            return (
+                getter("handle"),
+                getter("client"),
+                getter("grant_id"),
+                getter("grant_revision"),
+                getter("access"),
+                getter("resource_revision"),
+            )
+
+        frozen_evidence = sorted(
+            _evidence_key(item) for item in frozen_evidence_raw
+        )
+        fresh_evidence = sorted(
+            _evidence_key(item) for item in fresh.audience_grants
+        )
+        if fresh_evidence != frozen_evidence:
+            raise DataAccessError(
+                "shared_data_access_conflict",
+                "shared data grant evidence changed before source creation",
+                409,
+            )
     frozen_by_handle = {
         entry["handle"]: entry
         for entry in _plan_mount_entries(plan)

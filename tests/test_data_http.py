@@ -5875,8 +5875,8 @@ async def test_activation_cancel_failure_diagnostic_quota_and_retry(
                     retried.append(payload)
         assert retried and retried[-1]["slurm_job_id"] == record.slurm_job_id
 
-        # Missing slurm_job_id still records terminal failed diagnostic and
-        # retains quota because no cancellation was proven.
+        # Missing slurm_job_id means no scheduler allocation exists; quota is
+        # released immediately with no pending-cancel marker.
         grant2 = await admin_grant(
             transport, client, path="/project/no-sid", access="ro"
         )
@@ -5904,10 +5904,9 @@ async def test_activation_cancel_failure_diagnostic_quota_and_retry(
         )
         final2 = gw.job_store.load_record(job2)
         assert final2.state == jobs.TERMINAL
-        assert "uncancelled_scheduler:none" in (final2.terminal_reason or "")
-        assert not any(
-            call_job_id == job2 for call_job_id, _ in release_calls
-        )
+        assert "uncancelled_scheduler" not in (final2.terminal_reason or "")
+        assert final2.charged is False
+        assert (job2, True) in release_calls
 
         # A helper without a cancel transport also records the uncancelled
         # scheduler diagnostic instead of releasing quota silently.
@@ -6260,6 +6259,16 @@ async def test_uncancelled_activation_failure_retains_charge_across_restart(
         assert restored.usage("alice", "site").counted == 1
         assert restored.category_of(job_id) == "cancelling"
 
+        # poll/accounting must never release retained quota without confirmed
+        # cancellation.
+        manager = gw._ensure_jobs()
+        await manager.quota.restore(gw.job_store.scan())
+        assert manager.quota.category_of(job_id) == "cancelling"
+        polled = await manager.poll(job_id)
+        assert polled.charged is True
+        assert manager.quota.category_of(job_id) == "cancelling"
+        assert gw.job_store.load_record(job_id).charged is True
+
         # Reservation arithmetic also charges the pending-cancel terminal job.
         transport.probe_responses.pop("/project/retain-charge", None)
         second = await client.post(
@@ -6342,6 +6351,11 @@ async def test_submit_auto_create_rechecks_live_grant_and_audience(
         )
         assert transport.create_calls == []
         assert transport.submits == []
+        revoked_meta = gw._data_access().resource_source_metadata(
+            revoked["handle"]
+        )
+        assert revoked_meta is not None
+        assert revoked_meta.get("availability") not in ("missing", "stale")
 
         # Shared participant loses rw after authorization but before creation.
         grants = {}
@@ -6383,6 +6397,61 @@ async def test_submit_auto_create_rechecks_live_grant_and_audience(
         )
         assert shared.status != 200, await shared.text()
         assert (await shared.json())["code"] == (
+            "shared_data_access_conflict"
+        )
+        assert transport.create_calls == []
+        assert transport.submits == []
+        shared_meta = gw._data_access().resource_source_metadata(
+            grants["alice"]["handle"]
+        )
+        assert shared_meta is not None
+        assert shared_meta.get("availability") not in ("missing", "stale")
+
+        # Non-anchor participant grant id/revision change with unchanged rw
+        # mode must be detected through full audience grant evidence.
+        id_grants = {}
+        for name in ("alice", "bob", "carol"):
+            id_grants[name] = await admin_grant(
+                transport,
+                client,
+                for_client=name,
+                path="/shared/window-evidence",
+                access="rw",
+            )
+        transport.probe_responses["/shared/window-evidence"] = _missing_probe(
+            transport, "/shared/window-evidence"
+        )
+        fired["done"] = False
+
+        async def replace_participant_grant(name):
+            if not fired["done"]:
+                fired["done"] = True
+                service = gw._data_access()
+                service.revoke_grant(
+                    id_grants["bob"]["grant_id"], actor="admin"
+                )
+                service.create_grant(
+                    actor="admin",
+                    target="site",
+                    path="/shared/window-evidence",
+                    client="bob",
+                    access="rw",
+                )
+            return await original_check(name)
+
+        monkeypatch.setattr(
+            gw, "_require_stdout_stderr_capability", replace_participant_grant
+        )
+        changed = await client.post(
+            "/v1/targets/site/shared",
+            headers=auth("tok-alice"),
+            json={
+                "environment": "dev",
+                "data_handles": [id_grants["alice"]["handle"]],
+            },
+        )
+        assert changed.status != 200, await changed.text()
+        assert (await changed.json())["code"] == (
             "shared_data_access_conflict"
         )
         assert transport.create_calls == []
@@ -6445,5 +6514,343 @@ async def test_second_auto_creation_keeps_fresh_auto_created_at(tmp_path):
         assert second_metadata is not None
         assert second_metadata["auto_created_at"] > first_created_at
         assert second_metadata["verified_on_route"] is True
+    finally:
+        await close_gateway(gw, client)
+
+
+async def test_operator_release_clears_pending_activation_cancel(tmp_path):
+    gw, transport, client = await make_gateway(tmp_path)
+    try:
+        grant = await admin_grant(
+            transport, client, path="/project/operator-release", access="ro"
+        )
+        start = await client.post(
+            "/v1/targets/site/sbatch",
+            headers=auth("tok-alice"),
+            json={
+                "queue": "q1",
+                "environment": "dev",
+                "request_id": "operator-release",
+                "data_handles": [grant["handle"]],
+            },
+        )
+        assert start.status == 200, await start.text()
+        job_id = (await start.json())["job_id"]
+        record = gw.job_store.load_record(job_id)
+        transport.probe_responses["/project/operator-release"] = _missing_probe(
+            transport, "/project/operator-release"
+        )
+        transport.pending_activation = {
+            "job_id": job_id,
+            "deployment_generation": record.generation,
+            "nonce": "operator-release-nonce",
+            "plan_digest": record.data_plan_digest,
+            "target": "site",
+            "shared": False,
+            "handles": list(record.data_handles),
+            "requested_at": time.time(),
+        }
+        transport.cancel_fail = "error"
+        denied = await gw.process_data_activations_once()
+        assert denied and denied[0]["outcome"] == "denied"
+        pending = gw.job_store.load_record(job_id)
+        assert pending.state == jobs.TERMINAL
+        assert pending.charged is True
+        assert "uncancelled_scheduler:" in (pending.terminal_reason or "")
+
+        # Without scheduler proof or explicit operator confirmation, release
+        # fails closed.
+        refused = await client.post(
+            f"/v1/jobs/{job_id}/release",
+            headers=auth("tok-admin"),
+            json={"reason": "operator release"},
+        )
+        assert refused.status != 200, await refused.text()
+
+        confirmed = await client.post(
+            f"/v1/jobs/{job_id}/release",
+            headers=auth("tok-admin"),
+            json={
+                "reason": "operator confirmed scheduler absence",
+                "confirm_absent": True,
+                "scheduler_evidence": "sacct: job CANCELLED",
+            },
+        )
+        assert confirmed.status == 200, await confirmed.text()
+        released = gw.job_store.load_record(job_id)
+        assert released.charged is False
+        assert "uncancelled_scheduler:" not in (
+            released.terminal_reason or ""
+        )
+        assert "scheduler_cancelled" in (released.terminal_reason or "")
+
+        # A fresh scheduler observation proving terminal state also clears the
+        # retained charge without operator evidence.
+        grant2 = await admin_grant(
+            transport, client, path="/project/operator-release-observed", access="ro"
+        )
+        start2 = await client.post(
+            "/v1/targets/site/sbatch",
+            headers=auth("tok-alice"),
+            json={
+                "queue": "q1",
+                "environment": "dev",
+                "request_id": "operator-release-observed",
+                "data_handles": [grant2["handle"]],
+            },
+        )
+        assert start2.status == 200, await start2.text()
+        job2 = (await start2.json())["job_id"]
+        record2 = gw.job_store.load_record(job2)
+        transport.probe_responses[
+            "/project/operator-release-observed"
+        ] = _missing_probe(transport, "/project/operator-release-observed")
+        transport.pending_activation = {
+            "job_id": job2,
+            "deployment_generation": record2.generation,
+            "nonce": "operator-release-observed-nonce",
+            "plan_digest": record2.data_plan_digest,
+            "target": "site",
+            "shared": False,
+            "handles": list(record2.data_handles),
+            "requested_at": time.time(),
+        }
+        denied2 = await gw.process_data_activations_once()
+        assert any(
+            item["job_id"] == job2 and item["outcome"] == "denied"
+            for item in denied2
+        )
+        assert gw.job_store.load_record(job2).charged is True
+
+        async def terminal_observation(rec):
+            return jobs.SchedulerObservation(state="CANCELLED", status="ok")
+
+        original_observe = gw._managed_observe_dispatch
+        gw._managed_observe_dispatch = terminal_observation
+        try:
+            observed = await client.post(
+                f"/v1/jobs/{job2}/release",
+                headers=auth("tok-admin"),
+                json={"reason": "scheduler terminal observation"},
+            )
+        finally:
+            gw._managed_observe_dispatch = original_observe
+        assert observed.status == 200, await observed.text()
+        released2 = gw.job_store.load_record(job2)
+        assert released2.charged is False
+        assert "uncancelled_scheduler:" not in (
+            released2.terminal_reason or ""
+        )
+    finally:
+        await close_gateway(gw, client)
+
+
+async def test_pending_cancel_capacity_reporting_matches_admission(tmp_path):
+    gw, transport, client = await make_gateway(tmp_path)
+    try:
+        install_preset_alias(
+            gw,
+            alias="site-short",
+            target="site",
+            queue="q1",
+            environment="dev",
+            client_id="alice",
+            max_jobs=2,
+        )
+        grant = await admin_grant(
+            transport, client, path="/project/capacity", access="ro"
+        )
+        before = await client.post(
+            "/v1/targets/site-short/preview",
+            headers=auth("tok-alice"),
+            json={"data_handles": [grant["handle"]]},
+        )
+        assert before.status == 200, await before.text()
+        before_remaining = (await before.json())["quota_remaining"]
+        before_report = jobs.usage_report(
+            gw._policy_snapshot(), gw.job_store.scan(), "alice", "site"
+        )
+        assert before_remaining["preset_slots"]["used"] == 0
+        assert before_report["preset_slots"]["site-short"]["used"] == 0
+
+        start = await client.post(
+            "/v1/targets/site-short/sbatch",
+            headers=auth("tok-alice"),
+            json={
+                "request_id": "capacity-pending-cancel",
+                "data_handles": [grant["handle"]],
+            },
+        )
+        assert start.status == 200, await start.text()
+        job_id = (await start.json())["job_id"]
+        record = gw.job_store.load_record(job_id)
+        transport.probe_responses["/project/capacity"] = _missing_probe(
+            transport, "/project/capacity"
+        )
+        transport.pending_activation = {
+            "job_id": job_id,
+            "deployment_generation": record.generation,
+            "nonce": "capacity-nonce",
+            "plan_digest": record.data_plan_digest,
+            "target": "site",
+            "shared": False,
+            "handles": list(record.data_handles),
+            "requested_at": time.time(),
+        }
+        transport.cancel_fail = "error"
+        denied = await gw.process_data_activations_once()
+        assert denied and denied[0]["outcome"] == "denied"
+        assert gw.job_store.load_record(job_id).charged is True
+
+        after = await client.post(
+            "/v1/targets/site-short/preview",
+            headers=auth("tok-alice"),
+            json={"data_handles": [grant["handle"]]},
+        )
+        assert after.status == 200, await after.text()
+        after_remaining = (await after.json())["quota_remaining"]
+        assert after_remaining["job_slots"] == (
+            before_remaining["job_slots"] - 1
+        )
+        assert after_remaining["queue_slots"] == (
+            before_remaining["queue_slots"] - 1
+        )
+        assert after_remaining["preset_slots"]["used"] == 1
+        assert after_remaining["preset_slots"]["remaining"] == 1
+        after_report = jobs.usage_report(
+            gw._policy_snapshot(), gw.job_store.scan(), "alice", "site"
+        )
+        assert after_report["target"]["used"] == (
+            before_report["target"]["used"] + 1
+        )
+        assert after_report["preset_slots"]["site-short"] == {
+            "alias": "site-short",
+            "max_jobs": 2,
+            "used": 1,
+            "remaining": 1,
+        }
+    finally:
+        await close_gateway(gw, client)
+
+
+async def test_pre_create_authorization_denial_not_persisted_as_stale(
+    tmp_path, monkeypatch
+):
+    gw, transport, client = await make_gateway(tmp_path)
+    try:
+        grant = await admin_grant(
+            transport, client, path="/project/precreate-auth", access="rw"
+        )
+        transport.probe_responses["/project/precreate-auth"] = _missing_probe(
+            transport, "/project/precreate-auth"
+        )
+        original_probe = transport.data_probe
+        calls = {"count": 0}
+
+        async def revoke_on_creation_probe(target, request, **kwargs):
+            calls["count"] += 1
+            if calls["count"] == 2:
+                gw._data_access().revoke_grant(
+                    grant["grant_id"], actor="admin"
+                )
+            return await original_probe(target, request, **kwargs)
+
+        transport.data_probe = revoke_on_creation_probe
+        start = await client.post(
+            "/v1/targets/site/sbatch",
+            headers=auth("tok-alice"),
+            json={
+                "queue": "q1",
+                "environment": "dev",
+                "request_id": "precreate-auth",
+                "data_handles": [grant["handle"]],
+            },
+        )
+        transport.data_probe = original_probe
+        assert start.status != 200, await start.text()
+        assert (await start.json())["code"] in (
+            "data_grant_revoked",
+            "data_access_denied",
+        )
+        assert transport.create_calls == []
+        metadata = gw._data_access().resource_source_metadata(
+            grant["handle"]
+        )
+        assert metadata is not None
+        assert metadata.get("availability") not in ("missing", "stale")
+        assert metadata.get("availability_code") in (
+            None,
+            "data_grant_revoked",
+            "data_access_denied",
+        )
+    finally:
+        await close_gateway(gw, client)
+
+
+async def test_activation_auto_create_rechecks_authorization_before_create(
+    tmp_path,
+):
+    gw, transport, client = await make_gateway(tmp_path)
+    try:
+        grant = await admin_grant(
+            transport, client, path="/project/activation-race", access="rw"
+        )
+        start = await client.post(
+            "/v1/targets/site/sbatch",
+            headers=auth("tok-alice"),
+            json={
+                "queue": "q1",
+                "environment": "dev",
+                "request_id": "activation-race",
+                "data_handles": [grant["handle"]],
+            },
+        )
+        assert start.status == 200, await start.text()
+        job_id = (await start.json())["job_id"]
+        record = gw.job_store.load_record(job_id)
+        transport.probe_responses["/project/activation-race"] = _missing_probe(
+            transport, "/project/activation-race"
+        )
+        transport.pending_activation = {
+            "job_id": job_id,
+            "deployment_generation": record.generation,
+            "nonce": "activation-race-nonce",
+            "plan_digest": record.data_plan_digest,
+            "target": "site",
+            "shared": False,
+            "handles": list(record.data_handles),
+            "requested_at": time.time(),
+        }
+        original_probe = transport.data_probe
+        calls = {"count": 0}
+
+        async def revoke_on_activation_probe(target, request, **kwargs):
+            calls["count"] += 1
+            if calls["count"] == 2:
+                gw._data_access().revoke_grant(
+                    grant["grant_id"], actor="admin"
+                )
+            return await original_probe(target, request, **kwargs)
+
+        transport.data_probe = revoke_on_activation_probe
+        denied = await gw.process_data_activations_once()
+        transport.data_probe = original_probe
+        assert any(
+            item["job_id"] == job_id and item["outcome"] == "denied"
+            for item in denied
+        )
+        assert transport.create_calls == []
+        assert transport.activate_calls[-1].allowed is False
+        assert transport.activate_calls[-1].reason_code in (
+            "data_grant_revoked",
+            "data_access_denied",
+        )
+        final = gw.job_store.load_record(job_id)
+        assert final.state == jobs.TERMINAL
+        metadata = gw._data_access().resource_source_metadata(
+            grant["handle"]
+        )
+        assert metadata is not None
+        assert metadata.get("availability") not in ("missing", "stale")
     finally:
         await close_gateway(gw, client)

@@ -279,6 +279,7 @@ class DataActivationCoordinator:
         record: Any,
         *,
         allow_create: bool = False,
+        pre_create: Any = None,
     ) -> tuple[str | None, list[tuple[str, dict[str, Any]]]]:
         results: list[tuple[str, dict[str, Any]]] = []
         for item in getattr(record, "data_mounts", ()) or ():
@@ -303,6 +304,7 @@ class DataActivationCoordinator:
                     actor="gateway",
                     timeout=self._activation_timeout(record),
                     job_id=record.job_id,
+                    pre_create=pre_create,
                 )
             except Exception:  # noqa: BLE001 - transient transport failure
                 return None, []
@@ -318,6 +320,10 @@ class DataActivationCoordinator:
                     "data_source_protected",
                     "data_source_invalid",
                     "data_capability_missing",
+                    "data_grant_revoked",
+                    "shared_data_access_conflict",
+                    "data_access_denied",
+                    "data_not_found",
                 ):
                     return exc.code, []
                 return "data_source_unavailable", []
@@ -444,16 +450,19 @@ class DataActivationCoordinator:
                 cancelled = True
             except Exception as exc:  # noqa: BLE001 - terminal still recorded
                 cancel_error = type(exc).__name__
+        # No scheduler id ever assigned means no live Slurm allocation exists;
+        # only a present-but-uncancelled id requires retained quota and retry.
+        cancel_pending = scheduler_id is not None and not cancelled
         base_reason = f"data_activation_failed:{reason_code}"
         reason = (
             base_reason
-            if cancelled
+            if not cancel_pending
             else (
                 f"{base_reason}{jobcore.ACTIVATION_CANCEL_MARKER}"
-                f"{scheduler_id or 'none'}"
+                f"{scheduler_id}"
             )
         )
-        if scheduler_id is not None and not cancelled:
+        if cancel_pending:
             gd.audit_data_event(
                 operation="data-activation",
                 actor="gateway",
@@ -471,22 +480,22 @@ class DataActivationCoordinator:
             manager.store.record_terminal(
                 record.job_id,
                 reason=reason,
-                retain_charge=not cancelled,
+                retain_charge=cancel_pending,
             )
-            if cancelled:
-                try:
-                    await manager.quota.release(
-                        record.job_id, definitive=True
-                    )
-                except Exception:  # noqa: BLE001 - best effort release
-                    pass
-            elif not cancelled:
+            if cancel_pending:
                 # Keep a tracked bucket charged until cancellation is proven.
                 try:
                     await manager.quota.mark(
                         record.job_id, jobcore.TERMINAL, definitive=False
                     )
                 except Exception:  # noqa: BLE001 - charge is durable
+                    pass
+            else:
+                try:
+                    await manager.quota.release(
+                        record.job_id, definitive=True
+                    )
+                except Exception:  # noqa: BLE001 - best effort release
                     pass
             try:
                 await gw._cleanup_job_resources(
@@ -518,7 +527,7 @@ class DataActivationCoordinator:
             scheduler_cancelled=cancelled,
             slurm_job_id=scheduler_id,
             cancel_error=cancel_error,
-            cancellation_pending=bool(scheduler_id and not cancelled),
+            cancellation_pending=cancel_pending,
         )
 
     async def process_data_activations_once(self) -> list[dict[str, Any]]:
@@ -830,8 +839,31 @@ class DataActivationCoordinator:
                 if source_failure == "data_source_missing":
                     # Live authorization is valid; creation follows the freshly
                     # effective plan mode (only rw mounts can create).
+                    def recheck_activation_create(
+                        _candidate: str, _account_home: str | None
+                    ) -> None:
+                        allowed_now, reason_now = (
+                            service.recheck_plan_for_activation(
+                                plan=plan,
+                                client=record.owner_client_id,
+                                target=record.target,
+                                shared=record.kind == "shared",
+                                audience=audience,
+                            )
+                        )
+                        if not allowed_now:
+                            raise DataAccessError(
+                                reason_now or "data_access_denied",
+                                "live data authorization changed before "
+                                "source creation",
+                                409,
+                            )
+
                     source_failure, source_results = await self._probe_sources(
-                        target, record, allow_create=True
+                        target,
+                        record,
+                        allow_create=True,
+                        pre_create=recheck_activation_create,
                     )
                     if source_failure is None:
                         continue

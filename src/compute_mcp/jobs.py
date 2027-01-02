@@ -3685,7 +3685,10 @@ def usage_report(
                 if record.schema_version in (4, 5, 6, 7)
                 and record.preset_alias == alias
                 and record.kind == "private"
-                and record.state != TERMINAL
+                and (
+                    record.state != TERMINAL
+                    or terminal_activation_cancel_pending(record)
+                )
                 and record.owner_client_id == principal
                 and record.target == target
             )
@@ -9973,6 +9976,12 @@ class JobManager:
     async def _account_quota(self, record: JobRecord) -> None:
         """Apply quota accounting for a terminal or state-changing result."""
         if record.state == TERMINAL:
+            if terminal_activation_cancel_pending(record):
+                # Retained charge is released only after confirmed cancel.
+                await self.quota.mark(
+                    record.job_id, record.state, definitive=False
+                )
+                return
             await self.quota.release(record.job_id, definitive=True)
         else:
             await self.quota.mark(record.job_id, record.state)

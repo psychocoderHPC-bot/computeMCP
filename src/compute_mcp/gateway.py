@@ -4346,6 +4346,8 @@ class Gateway:
         active: list[Any] = []
         for record in records:
             if record.state == jobcore.TERMINAL:
+                if jobcore.terminal_activation_cancel_pending(record):
+                    active.append(record)
                 continue
             if not getattr(record, "charged", True):
                 # Mirror admission: an active-but-uncharged record is state
@@ -15895,7 +15897,52 @@ class Gateway:
         evidence = parsed.scheduler_evidence
         confirm_absent = parsed.confirm_absent
         if record.state == jobcore.TERMINAL:
-            return web.json_response(self._job_public(record))
+            if not jobcore.terminal_activation_cancel_pending(record):
+                return web.json_response(self._job_public(record))
+            # Retained terminal charge: prove scheduler absence or accept the
+            # explicit operator absence confirmation with evidence.
+            scheduler_absent = False
+            if self._record_is_managed(record) and record.slurm_job_id:
+                try:
+                    observation = await self._managed_observe_dispatch(
+                        record
+                    )
+                    state = jobcore.scheduler_observation_state(observation)
+                    if state is not None and jobcore.scheduler_state_is_terminal(
+                        state
+                    ):
+                        scheduler_absent = True
+                except Exception:  # noqa: BLE001 - fall back to operator proof
+                    scheduler_absent = False
+            if not scheduler_absent:
+                if not confirm_absent:
+                    raise PolicyError(
+                        "invalid_request",
+                        "operator release of a pending-cancel terminal job "
+                        "requires confirm_absent=true",
+                    )
+                if not isinstance(evidence, str) or not evidence.strip():
+                    raise PolicyError(
+                        "invalid_request",
+                        "operator release of a pending-cancel terminal job "
+                        "requires scheduler_evidence",
+                    )
+            released = store.confirm_terminal_cancellation(record.job_id)
+            await manager.quota.release(released.job_id, definitive=True)
+            self._wake_job_monitor()
+            self._audit_success(
+                request,
+                outcome="success",
+                code="released",
+                job_id=released.job_id,
+                reason=reason.strip(),
+                operator=client.client_id,
+                scheduler_evidence=evidence,
+                confirm_absent=bool(confirm_absent),
+                scheduler_absent=scheduler_absent,
+                cancel_pending_resolved=True,
+            )
+            return web.json_response(self._job_public(released, client=client))
         if record.slurm_job_id:
             raise PolicyError(
                 "conflict",
