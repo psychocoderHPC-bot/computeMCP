@@ -3589,8 +3589,7 @@ def test_request_clean_derives_from_inherited_or_fakeroot_environment(
         assert plan.clean_image is None and plan.image_digest is None
         assert plan.derived_source_revision == expected_source
         assert plan.container_user == "runner"
-        expected_origin = "request" if configured_root is None else "local"
-        assert plan.defaults_origin["root_mode"] == expected_origin
+        assert plan.defaults_origin["root_mode"] == "request"
     assert preview.plan_digest == submit.plan_digest
     assert preview.recipe_build_revision == submit.recipe_build_revision
     assert preview.deployment_digest == submit.deployment_digest

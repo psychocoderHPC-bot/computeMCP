@@ -373,7 +373,9 @@ class QueueEnvironment:
     ``defaults_origin`` records which source supplied each field.  Target-level
     ``container_user``/``root_mode`` defaults are intentionally not folded in
     here so a request override remains possible when neither recipe nor local
-    setting fixes the mode.
+    setting fixes the mode.  A request override that changes the effective
+    ``root_mode`` (including request clean over explicit fakeroot) reports
+    ``defaults_origin["root_mode"] = "request"``.
     """
 
     name: str
@@ -6819,7 +6821,10 @@ def _canonical_environment_fields(
             else "queue"
         )
     )
-    if request_root_mode is not None and environment.root_mode is None:
+    if (
+        request_root_mode is not None
+        and environment.root_mode != request_root_mode
+    ):
         origins["root_mode"] = "request"
     elif environment.root_mode is not None:
         origins["root_mode"] = environment.defaults_origin.get(

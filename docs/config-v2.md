@@ -1537,7 +1537,9 @@ Each deployment identity stores the actual frozen fields: target, queue,
 environment, selected physical partition, generation, runtime, image/GPU/build
 and architecture inputs, resolved container account/root mode, clean
 image/digest, storage/home roots and resolved paths, recipe build revision,
-container key and the queue-local host pin. It does not include the requested
+container key and the queue-local host pin. Clean modes normalize the effective
+build location to `login` in settings, deployment identities and manifests
+even when `container.build_location = "compute"`. It does not include the requested
 effective resource vector. `container.host_home` and target `clean_home` are
 normalized policy inputs included in the queue-local deployment fingerprint and
 prior identities lacking them fail closed. The

@@ -414,6 +414,8 @@ def test_manifest_environment_support_required(monkeypatch):
 def test_derived_clean_capability_in_manifest_and_helper_capabilities():
     manifest = load_bundle_manifest("computemcp-container")
     assert manifest.derived_clean_v1 is True
+    assert CapabilitySet(derived_clean_v1=True).to_dict()["derived_clean_v1"] is True
+    assert CapabilitySet().to_dict()["derived_clean_v1"] is False
     bundle_dir = (
         Path(bundle_module.__file__).resolve().parent
         / "bundles"
@@ -2041,16 +2043,23 @@ def test_plan_and_settings_determinism_preview_start_derived_and_operator(tmp_pa
         assert not (tmp_path / name / "homes").exists()
 
 
+@pytest.mark.parametrize(
+    ("bench_derived", "bench_pin", "bench_root_mode", "expected_source"),
+    [
+        (True, False, None, "derived"),
+        (False, True, "clean", None),
+    ],
+)
 def test_request_clean_bundle_identity_matches_policy_with_compute_container(
-    tmp_path,
+    tmp_path, bench_derived, bench_pin, bench_root_mode, expected_source
 ):
     from compute_mcp.slurm_policy import deployment_identity_for
 
     _path, config, target = _load(
-        tmp_path,
-        bench_derived=True,
-        bench_pin=False,
-        bench_root_mode=None,
+        tmp_path / (expected_source or "operator"),
+        bench_derived=bench_derived,
+        bench_pin=bench_pin,
+        bench_root_mode=bench_root_mode,
         container_build_location="compute",
     )
     profile = config.policy_snapshot.targets["site"].queues["q1"]
@@ -2065,6 +2074,12 @@ def test_request_clean_bundle_identity_matches_policy_with_compute_container(
     )
     assert bundle_identity["root_mode"] == "clean"
     assert policy_identity["root_mode"] == "clean"
+    if expected_source == "derived":
+        assert bundle_identity["clean_source"] == "derived"
+        assert policy_identity["clean_source"] == "derived"
+    else:
+        assert "clean_source" not in bundle_identity
+        assert "clean_source" not in policy_identity
     assert bundle_identity["build_location"] == "login"
     assert policy_identity["build_location"] == "login"
     common_keys = sorted(set(bundle_identity) & set(policy_identity))

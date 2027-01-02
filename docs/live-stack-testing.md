@@ -331,7 +331,9 @@ drives the public HTTP API and asserts:
   shared fakeroot writer seeds its shared sandbox/stamp, the first requested
   clean job builds `base.sif` from that fakeroot generation, and two concurrent
   requested-clean jobs overlap through a workspace barrier after
-  materialization. A concurrent first-time derived build is intentionally not
+  materialization. The same live test also asserts that the explicitly
+  configured `ubuntu` fakeroot environment accepts request `root_mode="clean"`
+  as lock-free derived clean in the Apptainer off cell. A concurrent first-time derived build is intentionally not
   asserted as parallel because the generation lock serializes the initial
   build; the parallel assertion covers lock-free start of the immutable SIF.
 - Apptainer fakeroot writable-sandbox lock serialization on one node: one

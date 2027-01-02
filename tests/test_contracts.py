@@ -150,6 +150,7 @@ def test_transport_capability_flags_match_capability_set() -> None:
         data_source_create_v1=True,
         placement_overrides_v1=True,
         test_only_placement_verify_v1=True,
+        derived_clean_v1=True,
     )
     flags: TransportCapabilityFlags = {
         "environment_support": caps.environment_support,
@@ -163,6 +164,7 @@ def test_transport_capability_flags_match_capability_set() -> None:
         "data_source_create_v1": caps.data_source_create_v1,
         "placement_overrides_v1": caps.placement_overrides_v1,
         "test_only_placement_verify_v1": caps.test_only_placement_verify_v1,
+        "derived_clean_v1": caps.derived_clean_v1,
     }
     assert set(flags) == set(TransportCapabilityFlags.__required_keys__)
     assert all(value is True for value in flags.values())

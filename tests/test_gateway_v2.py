@@ -214,9 +214,11 @@ class FakeTransport:
         delay: float = 0.0,
         fail_submit: object = None,
         placement_overrides_v1: bool = True,
+        derived_clean_v1: bool = True,
     ) -> None:
         self.env_support = env_support
         self.placement_overrides_v1 = placement_overrides_v1
+        self.derived_clean_v1 = derived_clean_v1
         self.delay = delay
         self.fail_submit = fail_submit
         self.submits: list[tuple[object, object, str, str]] = []
@@ -263,6 +265,7 @@ class FakeTransport:
             "job_artifacts_v1": True,
             "placement_overrides_v1": self.placement_overrides_v1,
             "test_only_placement_verify_v1": True,
+            "derived_clean_v1": self.derived_clean_v1,
             "renderer_revision": "computemcp-slurm-renderer-v3",
             "parser_version": "computemcp-slurm-ops-parser-v8",
             "bundle_revision": 8,
@@ -504,6 +507,8 @@ async def test_gateway_capabilities_status_default_env_and_hidden_names(
         assert body["config_versions"] == [2]
         assert body["environment_support"] is True
         assert body["helper_protocol_capabilities"]["placement_overrides_v1"] is True
+        assert body["helper_protocol_capabilities"]["derived_clean_v1"] is True
+        assert body["helper"]["derived_clean_v1"] is True
         assert set(body["queue_profiles"]) == {
             "q-v100",
             "q-h100",
@@ -7926,7 +7931,15 @@ async def test_request_clean_derived_preview_start_digest_consistency(tmp_path):
         "host_key_sha256",
     ):
         bench.pop(key, None)
-    env = await open_gateway(tmp_path, raw=raw)
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(_render_generic_toml(raw), encoding="utf-8")
+    config_path.chmod(0o600)
+    env = await open_gateway(
+        tmp_path,
+        cfg=load_config(config_path),
+        transport=FakeTransport(),
+        config_path=config_path,
+    )
     client = await http_client(env.gw, env.gw.create_app())
     body = {
         "queue": "q-v100",
@@ -7982,6 +7995,132 @@ async def test_request_clean_derived_preview_start_digest_consistency(tmp_path):
         record = env.gw.job_store.load_record(job["job_id"])
         assert record.plan_digest == preview_body["plan_digest"]
         assert record.root_mode == "clean"
+        profile = env.cfg.policy_snapshot.targets["rosi"].queues["q-v100"]
+        identity = dict(
+            deployment_identity_for(
+                env.cfg.targets["rosi"],
+                profile,
+                "benchmark",
+                root_mode="clean",
+            )
+        )
+        assert dict(record.deployment_identity) == identity
+        assert (
+            Gateway._frozen_identity_mismatch(record, identity) is False
+        )
+        drifted = {
+            **identity,
+            "derived_source_revision": "sha256:" + "f" * 64,
+        }
+        assert Gateway._frozen_identity_mismatch(record, drifted) is True
+        tampered_settings = dataclasses.replace(
+            record,
+            settings={
+                **record.settings,
+                "COMPUTEMCP_DERIVED_SOURCE_REVISION": "sha256:" + "e" * 64,
+            },
+        )
+        assert (
+            Gateway._frozen_identity_mismatch(
+                tampered_settings, identity
+            )
+            is True
+        )
+        job_id = job["job_id"]
+    finally:
+        await client.close()
+        await env.gw.stop()
+
+    restarted = await open_gateway(
+        tmp_path,
+        cfg=load_config(config_path),
+        transport=FakeTransport(),
+        state_name="state",
+        config_path=config_path,
+    )
+    try:
+        restarted.gw._ensure_jobs()
+        restored = restarted.gw.job_store.load_record(job_id)
+        rebuilt = restarted.gw._reconstruct_managed_plan_from_record(restored)
+        assert rebuilt is not None
+        assert rebuilt.root_mode == "clean"
+        assert rebuilt.clean_source == "derived"
+        assert rebuilt.derived_source_revision == derived_revision
+        assert rebuilt.plan_digest == restored.plan_digest
+        assert rebuilt.plan_digest == preview_body["plan_digest"]
+        assert rebuilt.deployment_digest == (
+            preview_body["effective_plan"]["deployment_digest"]
+        )
+        assert rebuilt.recipe_build_revision == restored.recipe_build_revision
+        tampered = restarted.gw.job_store.load_record(job_id)
+        tampered.deployment_identity["derived_source_revision"] = (
+            "sha256:" + "f" * 64
+        )
+        assert (
+            restarted.gw._reconstruct_managed_plan_from_record(tampered)
+            is None
+        )
+    finally:
+        await restarted.gw.stop()
+
+
+async def test_derived_clean_submit_fails_closed_without_helper_capability(
+    tmp_path,
+):
+    raw = gateway_raw()
+    bench = raw["targets"]["rosi"]["queues"]["q-v100"]["environments"][
+        "benchmark"
+    ]
+    for key in (
+        "root_mode",
+        "clean-image",
+        "image-digest",
+        "host_key_sha256",
+    ):
+        bench.pop(key, None)
+    env = await open_gateway(
+        tmp_path,
+        raw=raw,
+        transport=FakeTransport(derived_clean_v1=False),
+    )
+    client = await http_client(env.gw, env.gw.create_app())
+    try:
+        caps = await client.get(
+            "/v1/targets/rosi/slurm-capabilities", headers=auth("tok-alpaka")
+        )
+        assert caps.status == 200, await caps.text()
+        caps_body = await caps.json()
+        assert (
+            caps_body["helper_protocol_capabilities"]["derived_clean_v1"]
+            is False
+        )
+        assert caps_body["helper"]["derived_clean_v1"] is False
+        preview = await client.post(
+            "/v1/targets/rosi/preview",
+            headers=auth("tok-alpaka"),
+            json={
+                "queue": "q-v100",
+                "environment": "benchmark",
+                "root_mode": "clean",
+            },
+        )
+        assert preview.status == 200, await preview.text()
+        assert (await preview.json())["effective_plan"]["clean_source"] == (
+            "derived"
+        )
+        rejected = await client.post(
+            "/v1/targets/rosi/sbatch",
+            headers=auth("tok-alpaka"),
+            json={
+                "queue": "q-v100",
+                "environment": "benchmark",
+                "root_mode": "clean",
+                "request_id": "derived-old-helper",
+            },
+        )
+        assert rejected.status == 409, await rejected.text()
+        assert (await rejected.json())["code"] == "unsupported_capability"
+        assert env.transport.submits == []
     finally:
         await client.close()
         await env.gw.stop()

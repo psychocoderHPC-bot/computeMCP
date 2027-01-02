@@ -156,6 +156,8 @@ async def test_deployed_manifest_remote_read_and_valid_new_helper_accepted(
     assert deployed.stdout_stderr_separated is True
     assert deployed.test_only_estimate is True
     assert deployed.build_manifest_v2 is True
+    assert deployed.derived_clean_v1 is True
+    assert deployed.to_dict()["derived_clean_v1"] is True
     assert deployed.parser_versions["sbatch"] == "sbatch-delimited-v1"
     assert deployed.parser_versions["squeue_binding"] == "squeue-binding-v4"
 
@@ -1071,3 +1073,43 @@ async def test_manifest_equality_gate_rejects_old_helper_and_old_gateway(
 
 async def _async_value_copy(manifest):
     return manifest, True
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda raw: raw.pop("derived_clean_v1"),
+        lambda raw: raw.__setitem__("derived_clean_v1", False),
+    ],
+)
+async def test_deployed_manifest_missing_derived_clean_capability_rejected(
+    tmp_path, mutate
+):
+    deploy_dir = _deploy_dir(tmp_path, mutate)
+    cfg = _target_config(tmp_path, deploy_dir)
+    target = cfg.targets["rosi"]
+    transport = SlurmOpsTransport(
+        target, helper_runner=_noop_runner, deploy_dir=str(deploy_dir)
+    )
+    deployed = await transport.deployed_capabilities(target)
+    assert deployed.available is True
+    assert deployed.derived_clean_v1 is False
+    assert deployed.to_dict()["derived_clean_v1"] is False
+    gw = Gateway(
+        cfg, state_root=tmp_path / "state", slurm_transport=transport
+    )
+    try:
+        with pytest.raises(PolicyError) as excinfo:
+            await gw._require_derived_clean_capability(
+                "rosi", SimpleNamespace(clean_source="derived")
+            )
+        assert excinfo.value.code == "unsupported_capability"
+        # Operator clean and fakeroot plans do not require the capability.
+        await gw._require_derived_clean_capability(
+            "rosi", SimpleNamespace(clean_source="operator")
+        )
+        await gw._require_derived_clean_capability(
+            "rosi", SimpleNamespace(clean_source=None)
+        )
+    finally:
+        await gw.stop()

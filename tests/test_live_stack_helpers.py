@@ -429,6 +429,75 @@ def test_render_config_apptainer_host_key_off_includes_derived_environment(
     )
 
 
+def test_render_config_secured_and_unauthorized_clients_omit_inherited_env(
+    tmp_path,
+):
+    import tomllib
+
+    live_pin = "SHA256:" + "L" * 43
+    direct_pin = "SHA256:" + "D" * 43
+    off_command, off_config = _render_live_config(
+        tmp_path / "off",
+        host_key_mode="off",
+        runtime="apptainer",
+    )
+    off = subprocess.run(
+        off_command, check=False, capture_output=True, text=True, timeout=30
+    )
+    assert off.returncode == 0, off.stderr
+    off_data = tomllib.loads(off_config.read_text(encoding="utf-8"))
+    off_envs = off_data["targets"]["live"]["queues"]["cpu"]["environments"]
+    assert "ubuntu-inherited" in off_envs
+    assert "ubuntu-derived" in off_envs
+    for client_id in (
+        "late",
+        "quota",
+        "conc1",
+        "conc2",
+        "viewer",
+        "operator",
+    ):
+        queue_access = off_data["clients"][client_id]["access"]["live"][
+            "queues"
+        ]["cpu"]
+        granted = queue_access.get("environments", [])
+        assert "ubuntu-inherited" not in granted, client_id
+        assert "ubuntu-derived" not in granted, client_id
+    for client_id in ("live", "live2"):
+        granted = off_data["clients"][client_id]["access"]["live"][
+            "queues"
+        ]["cpu"]["environments"]
+        assert "ubuntu-inherited" in granted, client_id
+        assert "ubuntu-derived" in granted, client_id
+
+    secured_command, secured_config = _render_live_config(
+        tmp_path / "secured",
+        host_key_mode="secured",
+        runtime="apptainer",
+        container_pin=live_pin,
+        direct_pin=direct_pin,
+        extra_args=[
+            "--clean-image",
+            "/tmp/cmcp-live-stack/clean/ubuntu-clean.sif",
+            "--clean-image-digest",
+            "sha256:" + "0" * 64,
+            "--clean-host-key-pin",
+            "SHA256:" + "C" * 43,
+        ],
+    )
+    secured = subprocess.run(
+        secured_command, check=False, capture_output=True, text=True, timeout=30
+    )
+    assert secured.returncode == 0, secured.stderr
+    secured_data = tomllib.loads(secured_config.read_text(encoding="utf-8"))
+    secured_envs = secured_data["targets"]["live"]["queues"]["cpu"][
+        "environments"
+    ]
+    assert "ubuntu-inherited" not in secured_envs
+    assert "ubuntu-derived" not in secured_envs
+    assert "ubuntu-clean" in secured_envs
+
+
 def test_render_config_pins_live_direct_environment_only_when_secured(tmp_path):
     import tomllib
 

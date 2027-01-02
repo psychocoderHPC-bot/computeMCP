@@ -1773,7 +1773,8 @@ template manifest; start verifies only its own derived manifest
 `derived-sandbox`, `sif_digest`), requires the shared-sandbox stamp to match
 and never builds. Settings emit `COMPUTEMCP_CLEAN_SOURCE` and
 `COMPUTEMCP_DERIVED_SOURCE_REVISION`; helper capability `derived_clean_v1`
-gates derived clean. A shared-sandbox writer stamp bump rebuilds on the next
+gates derived clean (the gateway fails closed before dispatch with 409
+`unsupported_capability` when the deployed helper manifest lacks it). A shared-sandbox writer stamp bump rebuilds on the next
 clean configure or prepare while existing clean jobs keep their SIF, and every
 derived rebuild generates a fresh in-SIF Dropbear key at
 `/etc/dropbear/dropbear_ed25519_host_key`. Example:

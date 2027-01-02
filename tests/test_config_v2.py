@@ -4134,9 +4134,7 @@ def test_v2_request_clean_on_inherited_or_fakeroot_environment(
         assert plan.image_digest is None
         assert plan.derived_source_revision is not None
         assert plan.derived_source_revision.startswith("sha256:")
-        assert plan.defaults_origin["root_mode"] == (
-            "request" if configured_root_mode is None else "local"
-        )
+        assert plan.defaults_origin["root_mode"] == "request"
     assert preview.plan_digest == submit.plan_digest
     assert preview.recipe_build_revision == submit.recipe_build_revision
     assert preview.deployment_digest == submit.deployment_digest

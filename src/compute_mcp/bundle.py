@@ -1199,8 +1199,11 @@ def environment_deployment_identity(
         "shared_home": layout.shared_home,
         "container_key": environment_container_key(deployment_id),
     }
-    # Derived clean identity is additive only: an explicit operator clean image
-    # keeps its previous deployment identity/digest byte-for-byte.
+    # Clean modes normalize build_location to login in settings, deployment
+    # identity and manifests (slurm_policy._effective_build_location); bundle
+    # and policy identities therefore agree for operator and derived clean even
+    # when container.build_location is compute.  Derived clean additionally
+    # adds the source identity fields below.
     if values.get("clean_source") == "derived":
         identity["clean_source"] = "derived"
         identity["derived_source_revision"] = values.get(
@@ -1553,11 +1556,10 @@ def environment_settings_for_plan(
         raise DeploymentLayoutError(
             "resolved plan deployment_id does not match the environment"
         )
-    if plan_root is not None and plan_root != values["root_mode"]:
-        raise DeploymentLayoutError(
-            "resolved root_mode conflicts with the configured environment"
-        )
-    eff_root = plan_root or values["root_mode"]
+    # _effective_recipe_values already applied the plan root override or
+    # rejected an incompatible mode, so values["root_mode"] is the effective
+    # root mode.
+    eff_root = values["root_mode"]
     plan_user = getattr(plan, "container_user", None)
     if plan_user is not None and plan_user != values["container_user"]:
         raise DeploymentLayoutError(
@@ -3451,6 +3453,7 @@ class CapabilitySet:
     data_source_create_v1: bool = False
     placement_overrides_v1: bool = False
     test_only_placement_verify_v1: bool = False
+    derived_clean_v1: bool = False
     parser_versions: Mapping[str, str] = field(default_factory=dict)
 
     @property
@@ -3493,6 +3496,7 @@ class CapabilitySet:
             "data_source_create_v1": self.data_source_create_v1,
             "placement_overrides_v1": self.placement_overrides_v1,
             "test_only_placement_verify_v1": self.test_only_placement_verify_v1,
+            "derived_clean_v1": self.derived_clean_v1,
             "parser_versions": {
                 str(key): str(value)
                 for key, value in sorted(self.parser_versions.items())
@@ -5395,6 +5399,7 @@ class TransportClient:
             test_only_placement_verify_v1=(
                 manifest.test_only_placement_verify_v1
             ),
+            derived_clean_v1=manifest.derived_clean_v1,
             parser_versions=dict(manifest.parser_versions),
         )
         session = self._resolve_session(target)
@@ -5796,6 +5801,7 @@ class TransportClient:
                 test_only_placement_verify_v1=(
                     view.test_only_placement_verify_v1
                 ),
+                derived_clean_v1=view.derived_clean_v1,
                 parser_versions=dict(view.parser_versions),
             )
         return view

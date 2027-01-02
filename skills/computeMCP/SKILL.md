@@ -450,8 +450,9 @@ Concurrent plain fakeroot writers use the node-local shared-sandbox flock,
 not a cross-node guard; never present them as parallel work. Clean is
 lock-free concurrent: operator keys configured, or derived with both keys
 absent and `derived_clean_v1`. An older deployment without that capability
-refuses derived clean with the old `plan_invalid` message and remains final;
-never retry, request keys or work around it; run sequentially or escalate.
+fails closed at gateway preflight with `unsupported_capability` and remains
+final; never retry, request keys or work around it; run sequentially or
+escalate.
 
 Never pack independent simulations into one multi-GPU job or raise
 `cpus-per-node`/`gpus-per-node` above real need to shorten queueing; both are

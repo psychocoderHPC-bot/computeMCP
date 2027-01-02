@@ -5528,6 +5528,7 @@ class Gateway:
                 await self._require_build_manifest_support(
                     record.target, plan
                 )
+            await self._require_derived_clean_capability(record.target, plan)
             if tuple(getattr(plan, "data_handles", ()) or ()) or tuple(
                 getattr(record, "data_handles", ()) or ()
             ):
@@ -12403,6 +12404,7 @@ class Gateway:
                 )
                 await self._require_environment_support(name, plan)
                 await self._require_build_manifest_support(name, plan)
+                await self._require_derived_clean_capability(name, plan)
                 await self._require_stdout_stderr_capability(name)
                 await self._require_headless_workspace_capability(name)
                 key = self._managed_plan_key(
@@ -12610,6 +12612,7 @@ class Gateway:
             await self._require_environment_support(physical_name, plan)
             await self._require_placement_capability(physical_name, plan)
             await self._require_build_manifest_support(physical_name, plan)
+            await self._require_derived_clean_capability(physical_name, plan)
             await self._require_stdout_stderr_capability(physical_name)
             if (
                 getattr(plan, "run_mode", None) == "headless"
@@ -13739,6 +13742,7 @@ class Gateway:
             "data_source_create_v1": False,
             "placement_overrides_v1": False,
             "test_only_placement_verify_v1": False,
+            "derived_clean_v1": False,
             "parser_version": "",
             "parser_versions": {},
         }
@@ -13818,6 +13822,8 @@ class Gateway:
                     caps, "test_only_placement_verify_v1", False
                 )
                 is True,
+                "derived_clean_v1": getattr(caps, "derived_clean_v1", False)
+                is True,
                 "parser_version": getattr(caps, "parser_version", ""),
                 "renderer_revision": getattr(caps, "renderer_revision", ""),
                 "bundle_revision": getattr(caps, "bundle_revision", ""),
@@ -13855,6 +13861,7 @@ class Gateway:
             "data_source_create_v1",
             "placement_overrides_v1",
             "test_only_placement_verify_v1",
+            "derived_clean_v1",
         ):
             if capability_key not in raw:
                 raw[capability_key] = (
@@ -13923,6 +13930,26 @@ class Gateway:
                 "unsupported_capability",
                 "target helper does not support build manifest v2; "
                 "update the installed helper before starting new builds",
+            )
+
+    async def _require_derived_clean_capability(
+        self, name: str, plan: Any
+    ) -> None:
+        """Reject derived clean when the deployed helper lacks the capability."""
+        if getattr(plan, "clean_source", None) != "derived":
+            return
+        target = self.config.targets.get(name)
+        if target is None:
+            raise PolicyError(
+                "stale_policy",
+                "target is no longer configured; reload and retry",
+            )
+        helper = await self._transport_capability_dict(target)
+        if not self._helper_supports(helper, "derived_clean_v1"):
+            raise PolicyError(
+                "unsupported_capability",
+                "target helper does not support derived clean; "
+                "update the installed helper before starting derived clean jobs",
             )
 
     async def _require_stdout_stderr_capability(self, name: str) -> None:
@@ -14258,6 +14285,7 @@ class Gateway:
             "test_only_placement_verify_v1": bool(
                 helper.get("test_only_placement_verify_v1")
             ),
+            "derived_clean_v1": bool(helper.get("derived_clean_v1")),
         }
         payload["data"] = {
             "supported": bool(

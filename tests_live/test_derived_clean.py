@@ -918,6 +918,32 @@ async def test_inherited_fakeroot_request_clean_workflow(
         assert "host_key_sha256" not in inherited_cfg, inherited_cfg
         assert config["targets"][LIVE]["root_mode"] == "fakeroot"
 
+        # The same live cell also renders ubuntu with explicit root_mode
+        # "fakeroot" on Apptainer; a request clean override there must be
+        # accepted as derived clean and lock-free without seeding a new cell.
+        ubuntu_cfg = config["targets"][LIVE]["queues"]["cpu"][
+            "environments"
+        ]["ubuntu"]
+        assert ubuntu_cfg.get("root_mode") == "fakeroot", ubuntu_cfg
+        assert "clean-image" not in ubuntu_cfg, ubuntu_cfg
+        assert "image-digest" not in ubuntu_cfg, ubuntu_cfg
+        assert "host_key_sha256" not in ubuntu_cfg, ubuntu_cfg
+        ubuntu_preview = await _preview(
+            http, live, environment="ubuntu", root_mode="clean"
+        )
+        ubuntu_plan = _preview_plan(ubuntu_preview)
+        assert ubuntu_preview.get("root_mode") == "clean", ubuntu_preview
+        assert ubuntu_plan.get("root_mode") == "clean", ubuntu_plan
+        assert ubuntu_plan.get("clean_source") == "derived", ubuntu_plan
+        ubuntu_source_revision = ubuntu_plan.get("derived_source_revision")
+        assert isinstance(ubuntu_source_revision, str) and re.fullmatch(
+            r"sha256:[0-9a-f]{8,128}", ubuntu_source_revision
+        ), ubuntu_plan
+        assert ubuntu_preview.get("writable_concurrency") is None, (
+            ubuntu_preview
+        )
+        assert ubuntu_preview.get("queue_behavior") == "parallel"
+
         status = require_ok(
             await http.request("GET", f"/v1/targets/{LIVE}", token=live),
             "target status",
