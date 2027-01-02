@@ -4346,6 +4346,8 @@ class Gateway:
         active: list[Any] = []
         for record in records:
             if record.state == jobcore.TERMINAL:
+                if jobcore.terminal_activation_cancel_pending(record):
+                    active.append(record)
                 continue
             if not getattr(record, "charged", True):
                 # Mirror admission: an active-but-uncharged record is state
@@ -6891,7 +6893,10 @@ class Gateway:
             for record in records
             if record.target == name
             and record.kind == "shared"
-            and record.state != jobcore.TERMINAL
+            and (
+                record.state != jobcore.TERMINAL
+                or jobcore.terminal_activation_cancel_pending(record)
+            )
         ]
         active.sort(key=lambda record: record.created_at)
         return active
@@ -12410,6 +12415,13 @@ class Gateway:
                 await self._require_derived_clean_capability(name, plan)
                 await self._require_stdout_stderr_capability(name)
                 await self._require_headless_workspace_capability(name)
+                if tuple(getattr(plan, "data_handles", ()) or ()):
+                    await gd.prepare_job_source_mounts(
+                        self,
+                        name,
+                        plan,
+                        actor=client.client_id,
+                    )
                 key = self._managed_plan_key(
                     target=name,
                     principal=client.client_id,
@@ -12622,6 +12634,13 @@ class Gateway:
                 or getattr(plan, "workspace_scope", None) is not None
             ):
                 await self._require_headless_workspace_capability(physical_name)
+            if tuple(getattr(plan, "data_handles", ()) or ()):
+                await gd.prepare_job_source_mounts(
+                    self,
+                    physical_name,
+                    plan,
+                    actor=client.client_id,
+                )
         manager = self._ensure_jobs()
         key = self._managed_plan_key(
             target=name,
@@ -15878,7 +15897,101 @@ class Gateway:
         evidence = parsed.scheduler_evidence
         confirm_absent = parsed.confirm_absent
         if record.state == jobcore.TERMINAL:
-            return web.json_response(self._job_public(record))
+            if not jobcore.terminal_activation_cancel_pending(record):
+                return web.json_response(self._job_public(record))
+            # Retained terminal charge: prove scheduler absence or accept the
+            # explicit operator absence confirmation with evidence.
+            scheduler_absent = False
+            observed_terminal_state: str | None = None
+            observation_unavailable = True
+            if self._record_is_managed(record) and record.slurm_job_id:
+                try:
+                    observation = await self._managed_observe_dispatch(
+                        record
+                    )
+                    state = jobcore.scheduler_observation_state(observation)
+                except Exception:  # noqa: BLE001 - unavailable/inconclusive
+                    state = None
+                if state is None:
+                    observation_unavailable = True
+                elif jobcore.scheduler_state_is_terminal(state):
+                    scheduler_absent = True
+                    observation_unavailable = False
+                    observed_terminal_state = str(state)
+                else:
+                    raise PolicyError(
+                        "conflict",
+                        "scheduler reports the job still active "
+                        f"({state}); cancel or reconcile instead",
+                    )
+            else:
+                observation_unavailable = True
+            if not scheduler_absent:
+                if not observation_unavailable:
+                    raise PolicyError(
+                        "conflict",
+                        "scheduler observation did not prove job absence",
+                    )
+                if not confirm_absent:
+                    raise PolicyError(
+                        "invalid_request",
+                        "operator release of a pending-cancel terminal job "
+                        "without a terminal scheduler observation requires "
+                        "confirm_absent=true",
+                    )
+                if not isinstance(evidence, str) or not evidence.strip():
+                    raise PolicyError(
+                        "invalid_request",
+                        "operator release of a pending-cancel terminal job "
+                        "without a terminal scheduler observation requires "
+                        "scheduler_evidence",
+                    )
+            cancel_outcome = (
+                f"scheduler_{observed_terminal_state.lower()}"
+                if observed_terminal_state is not None
+                else "scheduler_absent_confirmed"
+            )
+            released = store.confirm_terminal_cancellation(
+                record.job_id,
+                cancel_outcome=cancel_outcome,
+                operator=client.client_id,
+                release_reason=reason,
+                scheduler_evidence=evidence,
+                confirmed_absent=bool(confirm_absent),
+                scheduler_absent=bool(scheduler_absent),
+            )
+            if (
+                released.state != jobcore.TERMINAL
+                or released.charged
+                or jobcore.terminal_activation_cancel_pending(released)
+            ):
+                raise PolicyError(
+                    "conflict",
+                    "job record changed while releasing; reconcile instead",
+                )
+            released_quota = await manager.release_confirmed_terminal_quota(
+                record.job_id
+            )
+            if not released_quota:
+                raise PolicyError(
+                    "conflict",
+                    "job record changed while releasing; reconcile instead",
+                )
+            self._wake_job_monitor()
+            self._audit_success(
+                request,
+                outcome="success",
+                code="released",
+                job_id=released.job_id,
+                reason=reason.strip(),
+                operator=client.client_id,
+                scheduler_evidence=evidence,
+                confirm_absent=bool(confirm_absent),
+                scheduler_absent=bool(scheduler_absent),
+                cancel_pending_resolved=True,
+                cancel_outcome=cancel_outcome,
+            )
+            return web.json_response(self._job_public(released, client=client))
         if record.slurm_job_id:
             raise PolicyError(
                 "conflict",
@@ -17609,12 +17722,64 @@ class Gateway:
             cursor=parsed.cursor,
             limit=parsed.limit,
         )
+        raw_items = [
+            item
+            for item in result.get("items", ())
+            if isinstance(item, dict)
+        ]
+        probe_requests: list[dict[str, Any]] = []
+        for item in raw_items:
+            item_target = item.get("target")
+            native_path = item.get("native_path")
+            handle = item.get("handle")
+            access = item.get("access")
+            if (
+                isinstance(item_target, str)
+                and isinstance(native_path, str)
+                and isinstance(handle, str)
+            ):
+                probe_requests.append(
+                    {
+                        "key": handle,
+                        "handle": handle,
+                        "native_path": native_path,
+                        "access": access if access in ("ro", "rw") else "ro",
+                    }
+                )
+        probe_target = (
+            raw_items[0].get("target")
+            if raw_items and isinstance(raw_items[0].get("target"), str)
+            else physical
+        )
+        outcomes = await gd.probe_grant_sources_for_response(
+            self,
+            probe_target,
+            probe_requests,
+            actor=client.client_id,
+            budget_seconds=gd.DATA_REQUEST_PROBE_BUDGET_SECONDS,
+        )
         items = []
-        for item in result.get("items", ()):
-            if not isinstance(item, dict):
-                continue
+        for item in raw_items:
+            projected = dict(item)
+            handle = item.get("handle")
+            outcome = outcomes.get(handle) if isinstance(handle, str) else None
+            if outcome is not None:
+                projected["availability"] = outcome["availability"]
+                metadata = outcome.get("metadata")
+                if isinstance(metadata, dict):
+                    if metadata.get("verified_at") is not None:
+                        projected["verified_at"] = metadata.get("verified_at")
+                    if metadata.get("auto_created_at") is not None:
+                        projected["auto_created"] = True
+                        projected["auto_created_at"] = metadata.get(
+                            "auto_created_at"
+                        )
+                if outcome.get("availability_code"):
+                    projected["availability_code"] = outcome[
+                        "availability_code"
+                    ]
             projected = self._project_data_item_target(
-                client, dict(item), selector_hint=selector_hint
+                client, projected, selector_hint=selector_hint
             )
             if client.is_admin and isinstance(item.get("target"), str):
                 projected["physical_target"] = item.get("target")
@@ -17641,6 +17806,46 @@ class Gateway:
                 access=parsed.access,
             )
         )
+        if result.get("matched") is True:
+            handle = result.get("handle")
+            native_path = result.get("native_path")
+            access = result.get("access")
+            if isinstance(handle, str) and isinstance(native_path, str):
+                resolved_access = (
+                    access if access in ("ro", "rw") else parsed.access
+                )
+                outcomes = await gd.probe_grant_sources_for_response(
+                    self,
+                    physical,
+                    [
+                        {
+                            "key": handle,
+                            "handle": handle,
+                            "native_path": native_path,
+                            "access": resolved_access,
+                        }
+                    ],
+                    actor=client.client_id,
+                    budget_seconds=gd.DATA_REQUEST_PROBE_BUDGET_SECONDS,
+                )
+                outcome = outcomes.get(handle)
+                if outcome is not None:
+                    result["availability"] = outcome["availability"]
+                    metadata = outcome.get("metadata")
+                    if isinstance(metadata, dict):
+                        if metadata.get("verified_at") is not None:
+                            result["verified_at"] = metadata.get(
+                                "verified_at"
+                            )
+                        if metadata.get("auto_created_at") is not None:
+                            result["auto_created"] = True
+                            result["auto_created_at"] = metadata.get(
+                                "auto_created_at"
+                            )
+                    if outcome.get("availability_code"):
+                        result["availability_code"] = outcome[
+                            "availability_code"
+                        ]
         result["target"] = gd.project_target_selector(
             self, client, physical, admin=client.is_admin
         )

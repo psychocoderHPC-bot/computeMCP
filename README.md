@@ -1184,8 +1184,9 @@ computeMCP-slurm --target rosi sacct --job-id job-example
   schedules lone managed no-id records while uncertain, wakes on
   `SubmissionUncertain`, and uses fast transitional / steady running polling
   (defaults 30 s / 120 s). An administrator (`admin = true`) can release a
-  proven-unsent or confirmed-absent job without a scheduler id through the
-  audited `job-release` API/CLI with reason, confirmation and scheduler
+  proven-unsent or confirmed-absent job without a scheduler id, or a
+  pending-cancel terminal record with retained charge, through the audited
+  `job-release` API/CLI with reason, confirmation/scheduler proof and scheduler
   evidence; full target/queue/environment access to all configured targets comes from the admin
   identity, a live in-flight dispatch lease returns 409, and a same-host live
   pid remains authoritative after lease expiry. Schema >= 3 records missing
@@ -1274,9 +1275,10 @@ Data model and flow:
   schema-7) job
   records. Operator diagnostics may expose full audience evidence while
   callers see only their own grant IDs in previews and job metadata. Resource
-  listings and previews report availability `unchecked` or `verified_on_route`;
-  job `data_mounts` may report `verified_at_start` after activation.
-  Availability is reported separately from grant state. Submission
+  listings report `unchecked`, `verified_on_route`, `missing` or `stale`
+  (live route probe; missing/stale keep the last successful `verified_at`);
+  previews report `unchecked`; job `data_mounts` may report `verified_at_start`
+  after activation. Availability is reported separately from grant state. Submission
   idempotency includes the selection: reordered identical handles replay the
   same job; the same `request_id` with different mounts conflicts.
 
@@ -1313,12 +1315,19 @@ including a symlink resolving to one, follows normal existing-source approval;
 an existing file or other non-directory returns `data_source_not_directory`; a
 dangling symlink is never created (`data_source_missing`). The
 `DATA_CREATE_SOURCE` operation itself refuses any existing target (file,
-directory or symlink) with `data_source_changed`. Only pending request
-approval may create a missing source, and it requires
-helper capability `data_source_create_v1` (older helpers fail closed with
+directory or symlink) with `data_source_changed`. A missing source may also be
+recreated before use (job submission/startup and activation preflight) when the
+active grant is `rw` and the helper supports `data_source_create_v1`; creation
+is audited, is limited to the exact granted single-level path under its
+validated parent, and does not bypass protected-path, identity or capability
+checks. Pending request approval remains the path for missing sources without
+an authorized `rw` grant. Both paths require helper capability
+`data_source_create_v1` (older helpers fail closed with
 `data_capability_missing` or an unsupported capability error and require
-redeploy). Proactive `data-grant`, repeat-approval retries, `DATA_PROBE`,
-activation and job startup never create or repair missing sources.
+redeploy). Proactive `data-grant` and repeat-approval retries never create or
+repair missing sources; missing `ro` sources or failed creation fail
+activation closed and drive the job to a terminal failed state with a
+diagnostic.
 `data-request-cancel`, `data-deny` and `data-revoke` require exact IDs
 (no regex or bulk mutation); cancelling an approved request returns
 `request_state_conflict`. Lists default to `pending` for requests and `active`
@@ -1339,9 +1348,9 @@ or headless) and shared jobs. A request returns promptly with a pending ID and
 never blocks or probes the filesystem; tell the user, continue independent
 work, and poll status after the operator runs
 `computeMCP-gatewayctl data-approve ID`. Honor the effective path and mode.
-`data_resolve` is a lexical lookup using path-component boundaries (so
-`/input2` is not under `/input`) with no host file read; `rw` never matches a
-`ro` grant. `computeMCP_data_release` relinquishes the caller's own grant.
+`data_resolve` looks up paths using component boundaries (so `/input2` is not
+under `/input`) and probes the matched source on the live route for
+availability; `rw` never matches a `ro` grant. `computeMCP_data_release` relinquishes the caller's own grant.
 Job preview is strictly offline: it opens no route, contacts no helper, probes
 no filesystem and reports availability `unchecked`; shared preview projects
 the caller's own grant IDs and never another participant's grant identity.
@@ -1412,10 +1421,12 @@ Validation and runtime enforcement:
 - Sources must be existing absolute canonical directories that are readable
   and searchable (`R_OK`/`X_OK`) by the actual remote account; `rw` approval and
   grants additionally require actual final-directory write access (`W_OK`/`X_OK`),
-  while `ro` accepts readable non-writable directories; runtime activation and
-  job startup never create or repair missing sources (only pending-request
-  approval may create the single missing directory as described above), and
-  permissions the account lacks are never granted. `DATA_PROBE` stays
+  while `ro` accepts readable non-writable directories; runtime preflight and
+  activation recreate a deleted `rw` source only through the authorized
+  single-level `DATA_CREATE_SOURCE` path described above, while missing `ro`
+  sources or unauthorized/unsupported creation fail activation closed into a
+  terminal failed job with a diagnostic, and permissions the account lacks are
+  never granted. `DATA_PROBE` stays
   read-only; missing-directory records include `parent_canonical_path`,
   `parent_exists`, `parent_is_directory` and `parent_writable` on the route.
   Intermediate ancestors may be owned by other users, have any permissions and
@@ -1972,9 +1983,10 @@ partition.
   signaled/unknown non-zero `sbatch` results and out-of-window or zone-less
   accounting stay uncertain. Proven-unsent reserved intents auto-abort and
   release on dispatch failure, restart or cancel; an administrator can release
-  a proven-unsent or confirmed-absent record without a scheduler id through the
+  a proven-unsent or confirmed-absent record without a scheduler id, or a
+  terminal pending-activation-cancel record with retained charge, through the
   audited `computeMCP-gatewayctl job-release` command / release HTTP route with
-  reason, confirmation and scheduler evidence. Deployment identity and the
+  reason, confirmation/scheduler proof and scheduler evidence. Deployment identity and the
   policy revision include `container.host_home` and target `clean_home`;
   rotating either conflicts with an active shared job, and prior identities
   lacking those fields fail closed for shared reuse and reconstruction. Target
@@ -2143,8 +2155,9 @@ identity also lives outside writable layers (`<image-dir>/identity/dropbear_ed25
   cancelled. See [docs/troubleshooting.md](docs/troubleshooting.md) and
   [docs/slurm-managed-queues.md](docs/slurm-managed-queues.md).
 - **A stuck `submission_unknown` job**: reconcile with `target-open`; proven
-  unsent intents auto-release, while confirmed-absent no-id records need the
-  admin `job-release` command with reason, confirmation and scheduler evidence.
+  unsent intents auto-release, while confirmed-absent no-id records and
+  pending-cancel terminal records need the admin `job-release` command with
+  reason, confirmation/scheduler proof and scheduler evidence.
   Never resubmit or delete job state.
 - **Handshake or MCP cannot reach the gateway**: Terok Shield is default-deny.
    Add `localhost:2222` to `project.yml` `shield.allow` (the reserved

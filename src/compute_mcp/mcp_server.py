@@ -2020,7 +2020,10 @@ def build_server(client: GatewayClient) -> MCPServer:
 
         Returns `{"items": [...], "next_cursor": ...}` where each item includes
         the native path, container `mount_path`, effective `access`, resource
-        `handle`, `grant_id`, revisions and availability. Optional exact
+        `handle`, `grant_id`, revisions and live route-probed availability
+        (`verified_on_route`, `missing`, `stale` or `unchecked`, with last
+        `verified_at` and `auto_created` when the gateway created the source).
+        Optional exact
         native `path` filters the listing; use `cursor` and `limit` (1..200)
         for pagination. A handle is a selection token, not authorization:
         mounting still requires selecting it explicitly for a job.
@@ -2047,10 +2050,11 @@ def build_server(client: GatewayClient) -> MCPServer:
     ) -> dict:
         """Resolve a native path beneath an approved data root.
 
-        Performs a lexical metadata lookup without reading host files. Returns
-        a match object with `matched`, `handle`, `grant_id`, `native_path`,
-        `mount_path`, `container_path`, `relative_suffix`, `access`,
-        revisions and availability; ambiguity or no match returns
+        Resolves metadata under approved roots and probes the matched source
+        on the live route for availability (`verified_on_route`, `missing` or
+        `stale`). Returns a match object with `matched`, `handle`, `grant_id`,
+        `native_path`, `mount_path`, `container_path`, `relative_suffix`,
+        `access`, revisions and availability; ambiguity or no match returns
         `matched: false` with a stable `reason` and `choices`. Access must be
         explicit `"ro"` or `"rw"`; an `"rw"` lookup cannot match a read-only
         grant. Path matching uses component boundaries so `/input2` is not

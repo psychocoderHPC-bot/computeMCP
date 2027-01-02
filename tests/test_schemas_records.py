@@ -112,6 +112,11 @@ EXPECTED_RECORD_KEYS: frozenset[str] = frozenset(
         "uncertainty_code",
         "owner_bucket",
         "shared",
+        "operator_released",
+        "operator",
+        "release_reason",
+        "scheduler_evidence",
+        "confirmed_absent",
         "settings",
         "settings_path",
         "rendered_sbatch_argv",
@@ -352,6 +357,41 @@ def test_job_record_versions_round_trip_exact_keys(
     reloaded = load_record_model(dumped)
     assert reloaded == model
     assert dump_record_model(reloaded) == dumped
+
+
+def test_job_record_operator_release_provenance_round_trips_exactly() -> None:
+    payload = _valid_v6_payload()
+    payload.update(
+        {
+            "state": "terminal",
+            "charged": False,
+            "terminal_reason": "data_activation_failed:data_source_missing:scheduler_completed",
+            "operator_released": True,
+            "operator": "admin",
+            "release_reason": "scheduler proved terminal",
+            "scheduler_evidence": "sacct COMPLETED",
+            "confirmed_absent": False,
+        }
+    )
+    model = load_record_model(payload)
+    assert model.operator_released is True
+    assert model.operator == "admin"
+    assert model.release_reason == "scheduler proved terminal"
+    assert model.scheduler_evidence == "sacct COMPLETED"
+    assert model.confirmed_absent is False
+    dumped = dump_record_model(model)
+    assert dumped["operator_released"] is True
+    assert dumped["operator"] == "admin"
+    assert dumped["release_reason"] == "scheduler proved terminal"
+    assert dumped["scheduler_evidence"] == "sacct COMPLETED"
+    assert dumped["confirmed_absent"] is False
+    assert load_record_model(dumped) == model
+    assert dump_record_model(load_record_model(dumped)) == dumped
+    record = jobs.JobRecord.from_dict(payload)
+    loaded = jobs.JobRecord.from_dict(record.to_dict())
+    assert loaded.to_dict() == record.to_dict()
+    assert loaded.operator_released is True
+    assert loaded.release_reason == "scheduler proved terminal"
 
 
 def test_load_envelope_decodes_bytes_and_str() -> None:

@@ -821,8 +821,8 @@ instead of acting.
 
 | Tool | When to use it and what to check |
 | --- | --- |
-| `computeMCP_data_list(target, path?, cursor?, limit?)` | Active grants: native path, `mount_path`, `access`, `handle`, `grant_id`, `label`, resource/grant revisions and `availability` (`verified_on_route`/`unchecked`). Optional exact-root `path`; `limit` 1..200 (default 50). Follow `next_cursor`. |
-| `computeMCP_data_resolve(target, path, access)` | Lexical lookup under approved roots for `ro` or `rw` (no existence test). Returns `matched`, `handle`, `container_path`, `grant_id`, `relative_suffix`, `availability`; else `reason` `no_match` (empty choices) or `ambiguous` (choices). `rw` never matches an `ro` grant. |
+| `computeMCP_data_list(target, path?, cursor?, limit?)` | Active grants: native path, `mount_path`, `access`, `handle`, `grant_id`, `label`, resource/grant revisions and live-probed `availability` (`verified_on_route`/`missing`/`stale`/`unchecked`, with last `verified_at` and `auto_created`). Optional exact-root `path`; `limit` 1..200 (default 50). Follow `next_cursor`. |
+| `computeMCP_data_resolve(target, path, access)` | Lookup under approved roots for `ro` or `rw` with live source probe for availability. Returns `matched`, `handle`, `container_path`, `grant_id`, `relative_suffix`, `availability`; else `reason` `no_match` (empty choices) or `ambiguous` (choices). `rw` never matches an `ro` grant. |
 | `computeMCP_data_requests(target?, status?, cursor?, limit?)` | Status `pending` (default), `approved`, `denied`, `cancelled` or `all`; `limit` 1..200 (default 50). Page through `items` using `next_cursor`. |
 | `computeMCP_data_request(target, path, access, reason, label?, request_id?)` | Request a native directory, explicit `ro` or `rw` and reason; returns a pending request, not access. `request_id` is a 1..128 char idempotency key distinct from the issued `dreq_` ID; same key with different parameters returns `request_state_conflict`; identical pending requests deduplicate. |
 | `computeMCP_data_request_status(request_id)` | Poll with the issued `dreq_` ID. Check `state`, decision, approved path and mode, and linked grant state before proceeding. |
@@ -844,7 +844,7 @@ instead of acting.
 | `computeMCP_job_preview(target, kind?, queue?, environment?, walltime?, overrides?, root_mode?, clean_home?, run_mode?, prepared_sandbox?, command?, env?, cwd?, workspace?, data_handles?)` | Offline private (default) or shared plan; reports `quota_available` (`state_corrupt` means unavailable, not zero usage), reserves nothing, and reports selected `root_mode` plus `available_root_modes` selectability/origin map. `run_mode` is `interactive` or `headless`. Check resources, quota and mounts; reuse settings and explicit `data_handles` at start. A `prepared_sandbox: true` private fakeroot plan reports `writable_concurrency: null` and `queue_behavior: parallel`; plain fakeroot reports `1` and `serialized`. |
 | `computeMCP_job_start(target, kind?, overrides?, root_mode?, clean_home?, request_id?, queue?, environment?, walltime?, run_mode?, prepared_sandbox?, command?, env?, cwd?, workspace?, data_handles?)` | On an open route, submit private work (default) with a stable `request_id`, or get/create the pinned `kind="shared"` job. Private `run_mode="headless"` requires `command`; interactive jobs reject it. Save `job_id` even if pending. `prepared_sandbox: true` starts a read-only reader off a prepared writable sandbox; see Prepare once, then run parallel readers. |
 | `computeMCP_job_list(target?)` | Find your private jobs and visible shared jobs, optionally by target. Check here after a lost submission response before retrying. |
-| `computeMCP_job_status(job_id)` | Inspect `state`, `scheduler_state`, `terminal_reason`, `slurm_job_id` and readiness; scheduler-observed terminal states use `terminal_reason` `scheduler_<state>` (e.g. `scheduler_failed`, `scheduler_completed`, `scheduler_cancelled`). Scheduler execution alone does not mean an interactive endpoint is ready. |
+| `computeMCP_job_status(job_id)` | Inspect `state`, `scheduler_state`, `terminal_reason`, `slurm_job_id` and readiness; scheduler-observed terminal states use `terminal_reason` `scheduler_<state>` (e.g. `scheduler_failed`, `scheduler_completed`, `scheduler_cancelled`); operator-confirmed absence without a terminal observation uses `scheduler_absent_confirmed`. Scheduler execution alone does not mean an interactive endpoint is ready. |
 | `computeMCP_job_wait(job_id, timeout?)` | Wait for ready or terminal (headless: terminal only). Timeout 0..86400 s (default 30) leaves the job intact. Check state and wait again if needed. |
 | `computeMCP_job_diagnose(job_id, environment?)` | Get an owned job's reason, optional start estimate and suggestion without changing it. Check `stale` and `unavailable`. A supplied environment must match. |
 | `computeMCP_job_stop(job_id)` | Request cancellation of your private job; normally `stopping`, but an already-terminal job, aborted unsent submission or fast terminal CAS may return `terminal`, and an unsent submission with no scheduler id returns a conflict. `stopping` is not completion: always confirm terminal state via `job_status` or terminal `job_wait`. Safe to repeat; only an operator may replace or stop an active shared job, and clients stop only their own private jobs. |
@@ -889,8 +889,10 @@ instead of acting.
 - Only explicit `admin = true` grants administrative access; it is a property
   of the client token, never an MCP argument. Admin bypasses client limits, not
   site/pool caps. Operator `client-revoke` uses the client token fingerprint.
-  Operator `job-release` requires proof of scheduler absence and a reason;
-  never request it for a scheduler-ID record.
+  Operator `job-release` requires proof of scheduler absence and a reason; it
+  also clears a pending-cancel terminal retained charge after fresh terminal
+  scheduler proof or confirmation plus evidence, and never applies to a live
+  scheduler-ID job.
 
 ### Data failures
 
@@ -901,11 +903,13 @@ instead of acting.
   `/computemcp/workspace`, `/computemcp-identity`, `/computemcp-runtime`,
   `/proc`, `/sys`, `/dev`, `/etc`, `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`,
   `/lib32`, `/libx32`, `/run`, `/tmp`, `/boot`, `/var`, `/opt` and `/root`.
-- Pending-request approval of a missing source directory creates that
-  single-level directory only after validation with an existing writable,
+- Pending-request approval of a missing source directory, and authorized
+  pre-use recovery when a granted `rw` directory vanished before mount, create
+  that single-level directory only after validation with an existing writable,
   searchable parent and `data_source_create_v1` (`DATA_CREATE_SOURCE`).
-  Proactive grants and startup never create missing sources. Do not retry
-  around a rejection or change permissions.
+  Proactive grants and read-only operations never create missing sources;
+  missing `ro` sources fail activation closed into a terminal failed job with a
+  diagnostic. Do not retry around a rejection or change permissions.
 - Activation rechecks grants, shared audience, source identity and access.
   Shared plan digests use client-independent mount facts and frozen audience.
   With selected data, a missing, malformed or digest-mismatched plan file

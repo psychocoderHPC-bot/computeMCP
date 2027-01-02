@@ -1409,8 +1409,14 @@ approval, an existing file or other non-directory returns
 (`data_source_missing`). `DATA_CREATE_SOURCE` itself refuses any existing
 target (file, directory or symlink) with `data_source_changed`.
 Approval never changes host permissions and never creates for proactive
-`data-grant`, repeat-approval retries, probe, activation or runtime startup.
-Missing-source approval requires helper capability `data_source_create_v1`;
+`data-grant`, repeat-approval retries or read-only `DATA_PROBE`. Job
+submission/startup and activation preflight also recreate a missing single-level
+source when the active grant is `rw` and helper capability
+`data_source_create_v1` is present (audited, same parent/protected/capability
+checks); missing `ro` sources or unsupported creation fail closed with a clear
+error and activation failures drive the managed job to terminal failed with a
+diagnostic. Missing-source approval and authorized pre-use creation require
+helper capability `data_source_create_v1`;
 old helpers fail closed with `data_capability_missing` or an unsupported
 capability error and require redeploy. Pending listings print a suggested
 `data-approve ID` command. There are no new TOML keys for data grants: grants
@@ -1496,13 +1502,15 @@ callers receive the hidden 404). The `job-wait` timeout is
 finite 0..86400 seconds (default 30; subcommand overrides global).
 
 `job-release` is an admin/operator-only command for a proven-unsent or
-confirmed-absent stuck job without a scheduler id:
+confirmed-absent stuck job without a scheduler id, and for a terminal
+pending-activation-cancel record with retained charge:
 `job-release <job_id> --reason TEXT [--confirm-absent] [--scheduler-evidence TEXT]`.
 Both `--confirm-absent` and bounded `--scheduler-evidence` are required for a
-non-unsent `submission_unknown` record; the command refuses records with a
-scheduler id, runs a fresh binding check and records the operator/reason/evidence
-in the terminal payload and audit log. The HTTP route is
-`POST /v1/jobs/{job_id}/release`.
+non-unsent `submission_unknown` record and for a pending-cancel terminal record
+unless a fresh terminal scheduler observation proves absence. The command
+refuses live scheduler ids, runs a fresh binding check and persists the
+operator/reason/evidence in the job and terminal payload plus audit log. The
+HTTP route is `POST /v1/jobs/{job_id}/release`.
 
 `approve` requires an explicit access tree and accepts `--access-json JSON`
 (alias `--access`) for complex trees, shorthand `--access-target TARGET` or
@@ -1705,9 +1713,11 @@ helper operation `DATA_PROBE` observes a directory on the route node without
 shell interpolation and remains read-only; its missing-directory records add
 `parent_canonical_path`, `parent_exists`, `parent_is_directory` and
 `parent_writable` on the route. `DATA_CREATE_SOURCE` creates one missing
-single-level source directory for pending data-request approval under the
-canonical `expected_parent` as the route account and only after the gateway
-pre-validates the canonical candidate against protected paths. Only a path
+single-level source directory for pending data-request approval or authorized
+`rw` pre-use recovery before job mount under the canonical `expected_parent` as
+the route account and only after the gateway pre-validates the canonical
+candidate against protected paths; pre-use recovery is restricted to an active
+`rw` grant with `data_source_create_v1` and is audited. Only a path
 reported missing by `DATA_PROBE` is created; an existing directory (including a
 symlink resolving to one) follows normal existing-source approval, an existing
 file or other non-directory returns `data_source_not_directory`, and a dangling
@@ -1986,7 +1996,7 @@ New `computeMCP-gatewayctl` commands:
 | `target-draft SOURCE` | `--partition`, `--name`, `--set`, `--walltime`, `--account`/`--use-site-account`, `--qos`/`--use-site-qos`, `--previous`, v2 `--environment`. |
 | `target-sbatch-test TARGET` | draft selector `--draft-id` + `--revision`, or queue selector `--queue` + optional `--environment`/`--walltime`/`--set`; `--timeout`. Exit 0 only for `status == "passed"`. |
 | `job-diagnose JOB_ID` | Owned managed job projection; `--environment` matches schema-3/schema-4 records and schema 5/6/7 records; schema-4 alias diagnosis requires current direct visibility or an active preset grant, and revoked/no-grant callers receive hidden 404. |
-| `job-release JOB_ID` | Admin/operator-only audited release of a proven-unsent or confirmed-absent job; `--reason` required, `--confirm-absent` and `--scheduler-evidence` required for a non-unsent `submission_unknown`; refuses scheduler ids and runs a fresh binding check. |
+| `job-release JOB_ID` | Admin/operator-only audited release of a proven-unsent, confirmed-absent, or pending-cancel terminal job; `--reason` required, `--confirm-absent`/`--scheduler-evidence` required for non-unsent `submission_unknown` or pending-cancel terminal without fresh terminal scheduler proof; refuses live scheduler ids, runs a fresh binding check, and persists provenance. |
 | `draft-export DRAFT_ID` | Local operator export; `--revision`, `--owner`, `--state-dir`, `--output-dir`. |
 | `installer-preview` / `installer-apply` | Local offline install; `--fragment`, `--target`, `--include-entry`, `--expected-revision`, `--expected-digest`; apply also requires `--confirm-digest`; optional `--redacted`. |
 
@@ -2093,7 +2103,9 @@ Data-directory tools and fields are additive to the managed surface:
 `computeMCP_job_start` and `computeMCP_job_preview` for both private
 (interactive/headless) and shared jobs. Job responses and previews add
 bounded `data_handles`/`data_mounts` metadata with handle, grant ID, native and
-mount path, mode, revisions and availability. Preview is offline (no route,
+mount path, mode, revisions and availability (`unchecked`, `verified_on_route`,
+`missing` or `stale` on live resource listings/resolve, with `auto_created`
+after gateway creation). Preview is offline (no route,
 helper contact or filesystem probe) and shared preview exposes caller-specific
 grant IDs, never another participant's. Approval rejects `/`, protected
 credential/control/state/bundle/image/writable/identity storage, whole-home

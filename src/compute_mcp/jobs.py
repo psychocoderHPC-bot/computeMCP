@@ -1189,6 +1189,12 @@ class JobRecord:
     uncertainty_code: str | None = None
     owner_bucket: str | None = None
     shared: bool = False
+    # -- additive operator release provenance fields ------------------------
+    operator_released: bool | None = None
+    operator: str | None = None
+    release_reason: str | None = None
+    scheduler_evidence: str | None = None
+    confirmed_absent: bool | None = None
     # -- additive frozen managed binding/settings fields -------------------
     settings: dict[str, str] = field(default_factory=dict)
     settings_path: str | None = None
@@ -1685,7 +1691,7 @@ class JobRecord:
     # -- serialisation ------------------------------------------------------
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "version": 2,
             "schema_version": self.schema_version,
             "job_id": self.job_id,
@@ -1733,6 +1739,11 @@ class JobRecord:
             "uncertainty_code": self.uncertainty_code,
             "owner_bucket": self.owner_bucket,
             "shared": self.shared,
+            "operator_released": self.operator_released,
+            "operator": self.operator,
+            "release_reason": self.release_reason,
+            "scheduler_evidence": self.scheduler_evidence,
+            "confirmed_absent": self.confirmed_absent,
             "settings": dict(self.settings),
             "settings_path": self.settings_path,
             "rendered_sbatch_argv": list(self.rendered_sbatch_argv),
@@ -1777,6 +1788,7 @@ class JobRecord:
             "host_key_adopted_at": self.host_key_adopted_at,
             "prepared_sandbox": self.prepared_sandbox,
         }
+        return payload
 
     @classmethod
     def from_dict(cls, payload: Mapping[str, Any]) -> "JobRecord":
@@ -1889,6 +1901,11 @@ class JobRecord:
             "data_attached_clients": payload.get("data_attached_clients") or (),
             "data_activated_at": payload.get("data_activated_at"),
             "prepared_sandbox": bool(payload.get("prepared_sandbox", False)),
+            "operator_released": payload.get("operator_released"),
+            "operator": payload.get("operator"),
+            "release_reason": payload.get("release_reason"),
+            "scheduler_evidence": payload.get("scheduler_evidence"),
+            "confirmed_absent": payload.get("confirmed_absent"),
         }
         return cls(
             job_id=str(payload["job_id"]),
@@ -3482,6 +3499,20 @@ def _plan_is_fakeroot_apptainer(plan: Any) -> bool:
     return True
 
 
+ACTIVATION_CANCEL_MARKER = ":uncancelled_scheduler:"
+
+
+def terminal_activation_cancel_pending(record: JobRecord) -> bool:
+    """Whether a terminal record still charges quota for a live allocation."""
+    if (
+        record.state != TERMINAL
+        or not record.charged
+        or not isinstance(record.terminal_reason, str)
+    ):
+        return False
+    return ACTIVATION_CANCEL_MARKER in record.terminal_reason
+
+
 def _writer_counts(
     snapshot: Any,
     records: list[JobRecord],
@@ -3505,7 +3536,10 @@ def _writer_counts(
         return {"active_writers": 0, "queued_writers": 0}
     scopes: dict[tuple[str, str | None, str | None, str | None], list[JobRecord]] = {}
     for record in records:
-        if record.state == TERMINAL or record.target != target:
+        if (
+            record.state == TERMINAL
+            and not terminal_activation_cancel_pending(record)
+        ) or record.target != target:
             continue
         if queue is not None and getattr(record, "queue", None) != queue:
             continue
@@ -3558,7 +3592,7 @@ def _active_private_records(
     return [
         record
         for record in records
-        if record.state != TERMINAL
+        if (record.state != TERMINAL or terminal_activation_cancel_pending(record))
         and record.kind == "private"
         and record.owner_client_id == principal
         and record.target == target
@@ -3668,7 +3702,10 @@ def usage_report(
                 if record.schema_version in (4, 5, 6, 7)
                 and record.preset_alias == alias
                 and record.kind == "private"
-                and record.state != TERMINAL
+                and (
+                    record.state != TERMINAL
+                    or terminal_activation_cancel_pending(record)
+                )
                 and record.owner_client_id == principal
                 and record.target == target
             )
@@ -5811,6 +5848,8 @@ class JobStore:
             active_records: list[JobRecord] = []
             for record in records:
                 if record.state == TERMINAL:
+                    if terminal_activation_cancel_pending(record):
+                        active_records.append(record)
                     continue
                 if not record.charged:
                     return Admission(
@@ -6961,9 +7000,13 @@ class JobStore:
         with self._record_guard(outer):
             record = self.load_record(job_id)
             if record.state == TERMINAL:
-                if record.charged and not (
-                    _record_has_conflict_ids(record)
-                    and _unresolved_scheduler_ids(record)
+                if (
+                    record.charged
+                    and not terminal_activation_cancel_pending(record)
+                    and not (
+                        _record_has_conflict_ids(record)
+                        and _unresolved_scheduler_ids(record)
+                    )
                 ):
                     record.charged = False
                     record.updated_at = when
@@ -7013,7 +7056,9 @@ class JobStore:
         reason: str = "terminal",
         *,
         scheduler_state: str | None = None,
+        scheduler_absent: bool | None = None,
         slurm_job_id: str | None = None,
+        retain_charge: bool = False,
         now: float | None = None,
     ) -> JobRecord:
         """Persist authoritative terminal evidence and release the charge once.
@@ -7116,8 +7161,10 @@ class JobStore:
                 scheduler_state=record.scheduler_state,
                 now=when,
             )
-            record.charged = False
-            record.uncertainty_code = None
+            record.charged = bool(retain_charge)
+            record.uncertainty_code = (
+                "activation_cancel_pending" if retain_charge else None
+            )
             terminal_payload: dict[str, Any] = {
                 "state": record.state,
                 "reason": record.terminal_reason,
@@ -7126,6 +7173,8 @@ class JobStore:
                 "at": record.terminal_at,
                 "authoritative": True,
             }
+            if scheduler_absent is not None:
+                terminal_payload["scheduler_absent"] = bool(scheduler_absent)
             if record.conflicting_slurm_job_ids or record.resolved_slurm_job_ids:
                 terminal_payload["conflicting_slurm_job_ids"] = list(
                     record.conflicting_slurm_job_ids
@@ -7150,6 +7199,169 @@ class JobStore:
             self._update_submission(record, now=when, **update_fields)
             record.revision += 1
             self.save_record(record)
+            return record
+
+    def confirm_terminal_cancellation(
+        self,
+        job_id: str,
+        *,
+        cancel_outcome: str = "scheduler_cancelled",
+        operator: str | None = None,
+        release_reason: str | None = None,
+        scheduler_evidence: str | None = None,
+        confirmed_absent: bool = False,
+        scheduler_absent: bool = False,
+        now: float | None = None,
+    ) -> JobRecord:
+        """Persist that a terminal job's scheduler cancellation is confirmed.
+
+        Returns the current record.  Callers must check that the record is
+        still TERMINAL and uncharged before releasing quota or reporting
+        success, because a concurrent late acknowledgement may have reopened
+        it.
+        """
+        when = _now() if now is None else float(now)
+        validate_job_id(job_id)
+        if (
+            not isinstance(cancel_outcome, str)
+            or not cancel_outcome
+            or len(cancel_outcome) > 128
+            or any(
+                ch in cancel_outcome
+                for ch in ("\x00", "\r", "\n", ":", " ")
+            )
+            or not cancel_outcome.replace("_", "").isalnum()
+        ):
+            raise JobError("invalid cancellation outcome")
+        clean_operator: str | None = None
+        clean_reason: str | None = None
+        clean_evidence: str | None = None
+        if operator is not None:
+            if (
+                not isinstance(operator, str)
+                or not operator.strip()
+                or len(operator) > 128
+            ):
+                raise JobError("operator release requires a valid operator")
+            if "\x00" in operator or "\r" in operator:
+                raise JobError("operator release operator is invalid")
+            clean_operator = operator.strip()
+            if (
+                not isinstance(release_reason, str)
+                or not release_reason.strip()
+                or len(release_reason) > 1024
+            ):
+                raise JobError(
+                    "operator release requires a bounded non-empty reason"
+                )
+            if "\x00" in release_reason or "\r" in release_reason:
+                raise JobError(
+                    "operator release reason contains a forbidden character"
+                )
+            clean_reason = release_reason.strip()
+            if scheduler_evidence is None:
+                clean_evidence = ""
+            else:
+                if (
+                    not isinstance(scheduler_evidence, str)
+                    or len(scheduler_evidence) > 2048
+                ):
+                    raise JobError(
+                        "operator release evidence is invalid or too large"
+                    )
+                if (
+                    "\x00" in scheduler_evidence
+                    or "\r" in scheduler_evidence
+                ):
+                    raise JobError(
+                        "operator release evidence contains a forbidden character"
+                    )
+                clean_evidence = scheduler_evidence.strip()
+            if not isinstance(confirmed_absent, bool):
+                raise JobError("confirmed_absent must be a boolean")
+        outer = self.load_record(job_id)
+        with self._record_guard(outer):
+            record = self.load_record(job_id)
+            if record.state != TERMINAL:
+                return record
+            reason = record.terminal_reason
+            marker = ACTIVATION_CANCEL_MARKER
+            if isinstance(reason, str) and marker in reason:
+                base = reason.rsplit(marker, 1)[0]
+                new_reason = (
+                    f"{base}:{cancel_outcome}"
+                    if base
+                    else cancel_outcome
+                )
+            else:
+                new_reason = reason
+            provenance_changed = False
+            if clean_operator is not None:
+                if (
+                    record.operator_released is not True
+                    or record.operator != clean_operator
+                    or record.release_reason != clean_reason
+                    or record.scheduler_evidence != clean_evidence
+                    or record.confirmed_absent != bool(confirmed_absent)
+                ):
+                    provenance_changed = True
+            if (
+                not record.charged
+                and new_reason == reason
+                and not provenance_changed
+            ):
+                return record
+            record.terminal_reason = new_reason
+            record.charged = False
+            if record.uncertainty_code == "activation_cancel_pending":
+                record.uncertainty_code = None
+            submission_extra: dict[str, Any] = {}
+            if clean_operator is not None:
+                record.operator_released = True
+                record.operator = clean_operator
+                record.release_reason = clean_reason
+                record.scheduler_evidence = clean_evidence
+                record.confirmed_absent = bool(confirmed_absent)
+                submission_extra = {
+                    "operator_released": True,
+                    "operator": clean_operator,
+                    "release_reason": clean_reason,
+                    "scheduler_evidence": clean_evidence,
+                    "confirmed_absent": bool(confirmed_absent),
+                }
+            record.updated_at = when
+            record.revision += 1
+            self.save_record(record)
+            existing = self.load_terminal(job_id)
+            payload = (
+                dict(existing) if isinstance(existing, Mapping) else {}
+            )
+            payload.update(
+                {
+                    "state": record.state,
+                    "reason": record.terminal_reason,
+                    "scheduler_state": record.scheduler_state,
+                    "slurm_job_id": record.slurm_job_id,
+                    "at": record.terminal_at,
+                    "authoritative": True,
+                    "cancel_confirmed": True,
+                    "scheduler_absent": bool(scheduler_absent),
+                }
+            )
+            if clean_operator is not None:
+                payload.update(submission_extra)
+            self.save_terminal(job_id, payload)
+            self._update_submission(
+                record,
+                now=when,
+                status="released" if clean_operator is not None else "terminal",
+                dispatch_state=(
+                    "released" if clean_operator is not None else "terminal"
+                ),
+                terminal_reason=record.terminal_reason,
+                dispatch_lease=None,
+                **submission_extra,
+            )
             return record
 
     @staticmethod
@@ -8277,11 +8489,26 @@ class QuotaManager:
             return category
         return None
 
-    async def release(self, job_id: str, *, definitive: bool) -> bool:
-        """Release a slot only for a definitive outcome; otherwise keep it."""
+    async def release(
+        self,
+        job_id: str,
+        *,
+        definitive: bool,
+        confirm: Callable[[], ContextManager[bool]] | None = None,
+    ) -> bool:
+        """Release a slot only for a definitive outcome; otherwise keep it.
+
+        With ``confirm``, the slot is removed only while the supplied guarded
+        context confirms the durable record is still definitively releasable.
+        """
         if not definitive:
             return False
         async with self._lock:
+            if confirm is not None:
+                with confirm() as confirmed:
+                    if not confirmed:
+                        return False
+                    return self._release_locked(job_id)
             return self._release_locked(job_id)
 
     def _release_locked(self, job_id: str) -> bool:
@@ -8307,7 +8534,11 @@ class QuotaManager:
             for record in records:
                 if record.kind != "private":
                     continue
-                category = QUOTA_CATEGORY_BY_STATE.get(record.state)
+                category = (
+                    "cancelling"
+                    if terminal_activation_cancel_pending(record)
+                    else QUOTA_CATEGORY_BY_STATE.get(record.state)
+                )
                 if category is None:
                     continue
                 self._entries.setdefault(self._bucket(record.owner_client_id, record.target), {})[
@@ -9887,6 +10118,12 @@ class JobManager:
     async def _account_quota(self, record: JobRecord) -> None:
         """Apply quota accounting for a terminal or state-changing result."""
         if record.state == TERMINAL:
+            if terminal_activation_cancel_pending(record):
+                # Retained charge is released only after confirmed cancel.
+                await self.quota.mark(
+                    record.job_id, record.state, definitive=False
+                )
+                return
             await self.quota.release(record.job_id, definitive=True)
         else:
             await self.quota.mark(record.job_id, record.state)
@@ -10459,6 +10696,53 @@ class JobManager:
         else:
             await self.quota.mark(job_id, current.state)
         return current
+
+    async def release_confirmed_terminal_quota(self, job_id: str) -> bool:
+        """Atomically release quota if the durable record is still confirmed."""
+        validate_job_id(job_id)
+        confirmed = {"value": False}
+
+        @contextlib.contextmanager
+        def confirm():
+            stack = contextlib.ExitStack()
+            try:
+                for _attempt in range(4):
+                    record = self.store.try_load_record(job_id)
+                    if record is None:
+                        confirmed["value"] = False
+                        yield False
+                        return
+                    if record.pool_id:
+                        stack.enter_context(
+                            self.store.pool_lock(record.pool_id).hold()
+                        )
+                    stack.enter_context(
+                        self.store.acquire_lock(job_id, timeout=10.0)
+                    )
+                    current = self.store.try_load_record(job_id)
+                    if current is None:
+                        confirmed["value"] = False
+                        yield False
+                        return
+                    if current.pool_id != record.pool_id:
+                        stack.close()
+                        stack = contextlib.ExitStack()
+                        continue
+                    ok = (
+                        current.state == TERMINAL
+                        and not current.charged
+                        and not terminal_activation_cancel_pending(current)
+                    )
+                    confirmed["value"] = ok
+                    yield ok
+                    return
+                confirmed["value"] = False
+                yield False
+            finally:
+                stack.close()
+
+        await self.quota.release(job_id, definitive=True, confirm=confirm)
+        return bool(confirmed["value"])
 
     async def operator_release(
         self,

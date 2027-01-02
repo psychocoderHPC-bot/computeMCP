@@ -1858,8 +1858,10 @@ change the allocation charge.
 - **Operator release:** `POST /v1/jobs/{job_id}/release` and
   `computeMCP-gatewayctl job-release JOB_ID --reason TEXT
   [--scheduler-evidence TEXT] [--confirm-absent]` are explicit administrator
-  operations. They never release a record with a scheduler id and refuse a live
-  in-flight submission with a conflict (HTTP 409). Unsent reserved intents
+  operations. They refuse live scheduler records except a pending-cancel
+  terminal record cleared after a fresh terminal scheduler observation or
+  explicit confirmation plus evidence, and refuse a live in-flight submission
+  with a conflict (HTTP 409). Unsent reserved intents
   release directly, while a `submission_unknown` record requires
   `--confirm-absent`, non-empty scheduler evidence and a fresh binding check.
   Explicit `admin = true` synthesizes full target/queue/environment access
@@ -2177,7 +2179,7 @@ New or extended selectors:
 | `slurm-inspect TARGET OP` | adds `--environment ENV` to the existing `--queue`, `--job-id`, `--partition`, `--cursor`. |
 | `job-diagnose JOB_ID` | `--environment ENV` matches a schema-3 or schema-4 record (current reader also matches schema 5/6/7); schema-4 alias diagnosis requires current direct visibility or an active preset grant, and revoked/no-grant callers get the hidden 404. |
 | `approve REQUEST_ID` | Tree flags: `--access-json JSON` (alias `--access`) for complex trees, shorthand `--access-target TARGET` or comma-separated `TARGET,TARGET` (defaults: `max-jobs=1`, no queues/environments), or `--access-target TARGET=max-jobs=N,shared-create=BOOL`, `--access-environment TARGET:QUEUE:ENV`, `--access-queue-max-jobs TARGET:QUEUE=N`, `--access-queue-test TARGET:QUEUE=BOOL`, `--access-queue-associations TARGET:QUEUE=BOOL`, `--access-queue-shared-use TARGET:QUEUE=BOOL`, `--access-environment-limit TARGET:ENV=N`; optional `--resource-limit`. `--access-json` cannot be mixed with other access flags; `--job-limit` and legacy grant fields are removed. Approval requires a human operator and never sets `admin`. |
-| `job-release JOB_ID` | Administrator-only release of a proven-unsent intent (`--reason TEXT`) or confirmed-absent submission (`--reason`, `--scheduler-evidence`, `--confirm-absent`). Never releases a job with a scheduler id; writes reason, operator and evidence to the record and audit log. |
+| `job-release JOB_ID` | Administrator-only release of a proven-unsent intent (`--reason TEXT`), confirmed-absent submission, or pending-cancel terminal record (`--reason`, plus `--scheduler-evidence`/`--confirm-absent` unless a fresh terminal scheduler observation proves absence). Refuses live scheduler ids; writes reason, operator and evidence to the job/terminal record and audit log. |
 
 `--set gpus-per-node=0` is structurally valid for CPU-only presets; the
 gateway decides preset lock equality and range bounds. On a managed target
@@ -2424,8 +2426,8 @@ with a malformed body still returns the same 404 as an unknown target, while
 an authorized alias validates its body and returns 400 on a malformed payload.
 Alias job routes require a stored matching explicit `job_id`.
 `POST /v1/jobs/{job_id}/release` is an explicit
-administrator release operation with the same unsent/confirmed-absent rules as
-the CLI.
+administrator release operation with the same unsent/confirmed-absent and
+pending-cancel terminal recovery rules as the CLI.
 
 Malformed JSON or non-object request bodies, missing path/target parameters
 and non-integer query/body integers map to `invalid_request` (400) across exec,
@@ -2550,11 +2552,15 @@ read-only and its missing-directory records include `parent_canonical_path`,
 `parent_exists`, `parent_is_directory` and `parent_writable` on the route.
 Revision 4 added
 capability `data_source_create_v1` (included in current bundle revision 8) and typed operation
-`DATA_CREATE_SOURCE` (remote cost 0): only admin approval of a pending data
-request whose source directory is missing creates that single-level directory
+`DATA_CREATE_SOURCE` (remote cost 0): admin approval of a pending data request
+whose source directory is missing, and authorized pre-use recovery before job
+mount at submission/startup or activation, create that single-level directory
 on the target over the already-open route as the route account, after
 pre-validating the canonical parent-derived candidate against protected paths,
-then re-probes and approves normally. Approval validates destination/mount
+then re-probe; pre-use recovery applies only to an active `rw` grant with
+`data_source_create_v1` and is audited, while missing `ro` sources or failed
+creation deny activation and terminate the managed job failed with a
+diagnostic and scheduler cancellation. Approval validates destination/mount
 selection and request state before calling `DATA_CREATE_SOURCE`, so
 deterministic approval rejection (for example protected mount-at or
 label/identity/bind conflict) leaves the target filesystem unchanged, and
@@ -2566,9 +2572,10 @@ follows normal existing-source approval, an existing file or other
 non-directory returns `data_source_not_directory`, and a dangling symlink is
 never created (`data_source_missing`). `DATA_CREATE_SOURCE` itself refuses any
 existing target (file, directory or symlink) with `data_source_changed`.
-Proactive `data-grant`, repeat-approval retries, probe,
-activation, compute-node/container startup and the data gate never create or
-repair missing sources. Older helpers without the capabilities reject data
+Proactive `data-grant`, repeat-approval retries and read-only `DATA_PROBE`
+never create or repair missing sources; submission/startup and activation
+preflight recreate a missing `rw` source only through the authorized
+single-level `DATA_CREATE_SOURCE` path. Older helpers without the capabilities reject data
 payloads/operations and fail closed; the gateway sends data fields and
 operations only after capability negotiation, and approval of a missing source
 fails closed with `data_capability_missing`/unsupported capability without
@@ -2838,8 +2845,10 @@ protocol 2 and legacy mux aliases/actions are rejected or removed.
   not revoke the fixed alias grant, and shared aliases never inherit all target
   queues. Verification checks structured managed arguments and uniform per-node
   shape before dispatch. Schema-4 records fail closed on old readers; operator
-  release is explicit, audited administrator action limited to proven-unsent
-  or confirmed-absent records and never applies to a scheduled job id.
+  release is explicit, audited administrator action limited to proven-unsent,
+  confirmed-absent, or pending-cancel terminal records; a live scheduler id is
+  refused, while a pending-cancel terminal record requires terminal scheduler
+  proof or explicit confirmation/evidence.
 - Containerless native host access requires explicit `native_access = true`,
   is rejected for Slurm targets and is logged as unsandboxed host privileges on
   connect. It is not a container sandbox and must be used only for
@@ -2956,8 +2965,11 @@ returns `data_source_not_directory`, and a dangling symlink is never created
 target (file, directory or symlink) with `data_source_changed`. Deterministic
 approval rejection leaves the target filesystem unchanged and same-request
 decisions are serialized in the gateway. Proactive grants, repeat
-approvals, `DATA_PROBE`, activation and runtime startup never create or repair
-missing sources. Protected container
+approvals and read-only `DATA_PROBE` never create or repair missing sources;
+authorized `rw` pre-use recreation before mount at submission/startup or
+activation uses the same single-level creation path and is audited, while
+missing `ro` or failed creation fails activation closed into a terminal failed
+job. Protected container
 destinations include `/computemcp`, `/computemcp/workspace`,
 `/computemcp-identity`, `/computemcp-runtime`, `/proc`, `/sys`, `/dev`, `/etc`,
 `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/lib32`, `/libx32`, `/run`, `/tmp`,
@@ -3021,7 +3033,7 @@ data contents or credentials.
 | `clean_source` / derived source | Clean-only settings keys `COMPUTEMCP_CLEAN_SOURCE` (`operator` or `derived`) and `COMPUTEMCP_DERIVED_SOURCE_REVISION` (fakeroot recipe revision, derived only); legacy clean settings infer operator when `clean-image` and `image-digest` are present; derived requires inherited image/build-location provenance, Apptainer runtime, no host pin and a shared-sandbox/template source; derived manifest source identity kind `derived-sandbox` with `verified = false` and content check via `sif_digest`; configure verifies the source stamp or template manifest and start verifies only its own derived manifest, `sif_digest` and shared-sandbox stamp without building or taking the generation/writer lock |
 | `prepared_sandbox` | Job field, private Apptainer fakeroot jobs only, boolean; no TOML key; settings key `COMPUTEMCP_PREPARED_SANDBOX` `1`/`0`; shared rejected (MCP local; HTTP 400 `invalid_request` `prepared_sandbox is only permitted for private jobs`); non-boolean 400 `invalid_request` (`prepared_sandbox must be a boolean`); clean or non-Apptainer 422 `plan_invalid`; admission conflict 409 `sandbox_busy`; helper exit 2/75/1 (validation/headless marker, busy or duplicate marker, overlay probe or sandbox verification); markers `<sandbox>.writer` (0600, `O_CREAT\|O_EXCL`) and `<sandbox>.readers/<job_id>` (0600); reader preview `writable_concurrency: null`, `queue_behavior: parallel`; one private job slot, excluded from writer counts; bundle manifest capability `prepared_sandbox_v1` |
 | Job record schema | Readable canonical records are schema 3 (frozen environment/deployment identity), schema 4 (locked-preset selector/alias/binding lock digests/parent chain), schema 5 (headless/workspace fields), schema 6 (explicit data mounts/shared attach ledger) and schema 7 (canonical agent placement overrides); schema 1/2 records are rejected, never relabeled. All readable schemas require non-empty legacy internal `correlation_token` and matching `scheduler_binding` at load; schema-4+ preset records require matching `requested_selectors.target` and deployment identity target/deployment_id/queue/environment/partition metadata. Additive fields include `revision` (CAS), `auth_verified`/`auth_verified_at`, `scheduler_running_at`, `scheduler_status`/`scheduler_code`, `deployment_binding_digest`, `dispatch_lease`, `prepared_sandbox`, and one-time host-key adoption marker/timestamp. Schema 6 adds frozen `data_handles`, `data_mounts`, `data_audience`, `data_audience_grants`, `data_plan_digest`, `data_attached_clients` and `data_activated_at`; schema 7 adds frozen canonical `placement_overrides` (`constraint`/`exclude`/`nodelist`) and rejects nonempty placement overrides under schema 3/4/5/6; schema 3/4/5/6 records remain readable with empty data/placement defaults, and old readers reject newer schema versions including schema 6 fail closed; schema 7 likewise fails closed on older readers |
-| Data-directory grants | State under `<state-root>/data/`; record schema `schema_version = 1`; 32 pending requests per client/target (`rate_limited` 422); list limit 1..200 default 50; bounded regex <= 256 chars / <= 50000 scanned records; malformed/tampered/wrong-context cursor returns `invalid_cursor` 400; 32 unique handles per job sorted normalized; plan digest `sha256:<64hex>` (private includes full mount spec; shared uses client-independent mount facts/audience, excluding per-client grant IDs/revisions); activation decision window 60 s; `COMPUTEMCP_DATA_ACTIVATION_TIMEOUT` default 600 s range 1..3600 s; paths <= 1024 UTF-8 bytes and bind-safe (no `,`/`:`), protected destinations/roots (`/computemcp-runtime`, `/libx32`, managed homes/workspace) rejected; no expiry in v1 (`expires_at: null`); no TOML keys; helper capabilities `data_mounts_v1` and `data_source_create_v1`; only pending-request approval creates a missing single-level source via `DATA_CREATE_SOURCE` (parent must exist and be writable, canonical candidate protected-checked, `0755` masked by umask; only paths reported missing by `DATA_PROBE` are created, existing directory follows existing-source approval, existing file returns `data_source_not_directory`, dangling symlink returns `data_source_missing`, `DATA_CREATE_SOURCE` refuses any existing target with `data_source_changed`; approval validates destination/mount selection and request state before creating and same-request decisions are serialized in the gateway); probe, activation and runtime startup never create or repair missing sources; no implicit mounts, no automatic remount/restart/delete, single-node container launch scope; headless retrieval rechecks grants/shared-use pre/post helper with the recorded plan digest |
+| Data-directory grants | State under `<state-root>/data/`; record schema `schema_version = 1`; 32 pending requests per client/target (`rate_limited` 422); list limit 1..200 default 50; bounded regex <= 256 chars / <= 50000 scanned records; malformed/tampered/wrong-context cursor returns `invalid_cursor` 400; 32 unique handles per job sorted normalized; plan digest `sha256:<64hex>` (private includes full mount spec; shared uses client-independent mount facts/audience, excluding per-client grant IDs/revisions); activation decision window 60 s; `COMPUTEMCP_DATA_ACTIVATION_TIMEOUT` default 600 s range 1..3600 s; paths <= 1024 UTF-8 bytes and bind-safe (no `,`/`:`), protected destinations/roots (`/computemcp-runtime`, `/libx32`, managed homes/workspace) rejected; no expiry in v1 (`expires_at: null`); no TOML keys; helper capabilities `data_mounts_v1` and `data_source_create_v1`; pending-request approval and authorized `rw` pre-use recreation before mount at submission/startup or activation create a missing single-level source via `DATA_CREATE_SOURCE` (parent must exist and be writable, canonical candidate protected-checked, `0755` masked by umask; only paths reported missing by `DATA_PROBE` are created, existing directory follows existing-source approval, existing file returns `data_source_not_directory`, dangling symlink returns `data_source_missing`, `DATA_CREATE_SOURCE` refuses any existing target with `data_source_changed`; creation validates destination/mount selection and request state before creating, pre-use recovery requires an active `rw` grant and `data_source_create_v1`, is audited, and same-request decisions are serialized in the gateway); proactive grants, repeat approvals and read-only `DATA_PROBE` never create or repair missing sources, and activation failure terminates the managed job failed with diagnostic and scheduler cancellation; no implicit mounts, no automatic remount/restart/delete, single-node container launch scope; headless retrieval rechecks grants/shared-use pre/post helper with the recorded plan digest |
 | Headless artifact and log retrieval | Tools `computeMCP_job_artifacts`/`computeMCP_job_artifact_download` and paged `computeMCP_job_logs`; routes `GET /v1/jobs/{job_id}/artifacts`, `/artifacts/read` and extended `/logs`; recorded `workspace` or `data_[A-Za-z0-9_-]{16,64}` mount only; relative POSIX paths <= 1024 UTF-8 bytes, components <= 255 bytes; list limit 1..100 default 50, streaming scan cap 5000 examined entries (including skipped entries), depth cap 8, canonical base64url cursor <= 4096 chars; read page 1..65536 default 65536; log paging offset >= 0 raw bytes, limit 4..32768 default 32768, bounded ANSI CSI 1024 bytes (`limit + 1024` raw page only for a CSI starting at the page offset); page text <= 65536 chars; helper response 256 KiB, gateway 262144 bytes; `sha256`/`artifact_version` 64 lowercase hex; atomic local download temp+replace with symlink/directory refusal and no partial output; current-bytes only, no snapshot/TTL/gateway copy/retention cleanup; owner-only headless logs and artifacts (no admin bypass), non-headless logs unchanged; bundle revision 3 capability `job_artifacts_v1`, gateway-first deploy |
 | State/draft permissions | State/draft dirs 0700, files 0600; protected deployment templates/manifests are read-only during jobs |
 
@@ -3116,7 +3128,9 @@ accounting stays unavailable, not zero. A lost route is reopened with
 released automatically; a stuck `submission_unknown` record without a scheduler
 id can be released only by an explicit administrator `job-release` operation
 with `--confirm-absent`, scheduler evidence and a fresh binding check, which is
-recorded in the job and audit log. Never release a job with a scheduler id;
+recorded in the job and audit log. A pending-cancel terminal record (retained
+charge) is released after a fresh terminal scheduler observation or explicit
+confirmation plus evidence; never release a live scheduler record;
 escalate unclear records with target, managed job id and sanitized scheduler
 evidence, and never resubmit or relabel.
 
@@ -3140,9 +3154,12 @@ Operator-only site validation, separate from repository tests:
   collisions rejected; real Docker/Podman/Apptainer read-only enforcement and
   output persistence with spaces in paths; activation gate denial/expiry/revocation
   before startup and one-use decision consumption; no automatic runtime source
-  creation or remount/restart (only pending-request approval creates a missing
-  single-level source via `DATA_CREATE_SOURCE` when the parent exists and is
-  writable and the canonical candidate passes protected validation); shared
+  creation or remount/restart (pending-request approval and authorized `rw`
+  pre-use recreation before mount at submission/startup or activation create a
+  missing single-level source via `DATA_CREATE_SOURCE` when the parent exists
+  and is writable and the canonical candidate passes protected validation);
+  activation denial/missing-source failure terminates the managed job failed
+  with a diagnostic and scheduler cancellation; shared
   audience/exact-reuse/jobless attach checks and session closure on revocation;
   and document the mutable-storage threat boundary and single-node container
   launch scope. Helper capabilities `data_mounts_v1` and

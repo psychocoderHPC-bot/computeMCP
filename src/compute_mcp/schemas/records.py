@@ -756,6 +756,11 @@ class _JobRecordBase(ForwardResponse, Generic[SchemaVersionT]):
     uncertainty_code: JsonValue = None
     owner_bucket: StrictStr | None = None
     shared: bool = False
+    operator_released: StrictBool | None = None
+    operator: StrictStr | None = None
+    release_reason: StrictStr | None = None
+    scheduler_evidence: StrictStr | None = None
+    confirmed_absent: StrictBool | None = None
     settings: dict[StrictStr, StrictStr] = Field(default_factory=dict)
     settings_path: StrictStr | None = None
     rendered_sbatch_argv: list[str] = Field(default_factory=list)
@@ -1564,6 +1569,11 @@ def dump_record_model(model: JobRecordModel) -> dict[str, object]:
         "uncertainty_code": model.uncertainty_code,
         "owner_bucket": model.owner_bucket,
         "shared": model.shared,
+        "operator_released": model.operator_released,
+        "operator": model.operator,
+        "release_reason": model.release_reason,
+        "scheduler_evidence": model.scheduler_evidence,
+        "confirmed_absent": model.confirmed_absent,
         "settings": dict(model.settings),
         "settings_path": model.settings_path,
         "rendered_sbatch_argv": list(model.rendered_sbatch_argv),
@@ -1745,6 +1755,8 @@ class TerminalSidecar(ForwardResponse):
     scheduler_evidence: JsonValue = None
     confirmed_absent: JsonValue = None
     unsent_before_dispatch: JsonValue = None
+    scheduler_absent: JsonValue = None
+    cancel_confirmed: JsonValue = None
 
 
 def load_submission_model(data: object) -> SubmissionSidecar:

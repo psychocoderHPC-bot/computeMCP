@@ -793,15 +793,17 @@ def test_job_gate_invalid_plan_fails_before_request_or_container(tmp_path):
     assert not log.exists()
 
 
-def test_job_gate_missing_source_fails_and_never_creates_it(tmp_path):
+def test_job_gate_missing_source_publishes_request_then_revalidates(tmp_path):
     source = tmp_path / "missing" / "data"
     result, _state, request, log = _run_job_with_writer(
-        tmp_path, _plan(_mount(1, source, "/mnt/computemcp/data"))
+        tmp_path,
+        _plan(_mount(1, source, "/mnt/computemcp/data")),
+        make_decision=lambda req: _decision_for(req),
     )
     assert result.returncode != 0
     assert "data_source_missing" in result.stderr
     assert not source.exists()
-    assert not request.exists()
+    assert request.exists()
     assert not log.exists()
 
 
@@ -875,11 +877,12 @@ def test_activation_gate_rejects_non_writable_rw_source(tmp_path):
         result, _state, request, log = _run_job_with_writer(
             tmp_path,
             _plan(_mount(1, source, "/mnt/computemcp/data", "rw")),
+            make_decision=lambda req: _decision_for(req),
         )
         assert result.returncode != 0
         assert "data_source_unavailable" in result.stderr
         assert "not writable" in result.stderr
-        assert not request.exists()
+        assert request.exists()
         assert not log.exists()
     finally:
         source.chmod(0o755)
@@ -947,6 +950,23 @@ def test_job_gate_rejects_bad_or_denied_decision(tmp_path, make_decision):
     assert not log.exists()
 
 
+def test_job_gate_denied_decision_preserves_missing_source_diagnostic(tmp_path):
+    source = tmp_path / "missing" / "data"
+    result, _state, request, log = _run_job_with_writer(
+        tmp_path,
+        _plan(_mount(1, source, "/mnt/computemcp/data")),
+        make_decision=lambda request: _decision_for(
+            request, allowed=False, reason_code="data_source_missing"
+        ),
+    )
+    assert result.returncode != 0
+    assert "data activation gate failed [data_source_missing]" in result.stderr
+    assert "source directory is missing" in result.stderr
+    assert str(source) in result.stderr
+    assert request.exists()
+    assert not log.exists()
+
+
 def test_job_gate_times_out_without_decision(tmp_path):
     source = tmp_path / "data"
     source.mkdir()
@@ -987,9 +1007,10 @@ def test_job_gate_fails_before_writable_sandbox_lock_contention(tmp_path):
     with lock_path.open("a+") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         try:
-            result, _state, _request, log = _run_job_with_writer(
+            result, _state, request, log = _run_job_with_writer(
                 tmp_path,
                 _plan(_mount(1, source, "/mnt/computemcp/data")),
+                make_decision=lambda req: _decision_for(req),
                 extra_env={
                     "COMPUTEMCP_DEPLOYMENT_ID": "site/queues/q1/environments/dev",
                     "COMPUTEMCP_ROOT_MODE": "fakeroot",
@@ -1001,6 +1022,7 @@ def test_job_gate_fails_before_writable_sandbox_lock_contention(tmp_path):
             fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
     assert result.returncode != 0
     assert "data_source_missing" in result.stderr
+    assert request.exists()
     assert "Writable sandbox" not in result.stderr
     assert not log.exists()
 

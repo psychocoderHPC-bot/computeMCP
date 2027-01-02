@@ -1730,11 +1730,18 @@ Managed submission uses one frozen per-job binding for the whole lifecycle:
   steady interval, and `SubmissionUncertain` wakes the monitor. Administrators
   may explicitly release a stuck record with
   `POST /v1/jobs/{job_id}/release` or `computeMCP-gatewayctl job-release
-  JOB_ID --reason TEXT [--scheduler-evidence TEXT] [--confirm-absent]`; a
-  record with a scheduler id is never released, an unsent intent releases
-  directly, and `submission_unknown` requires `--confirm-absent`, scheduler
-  evidence and a fresh binding check. Operator, reason, evidence and
-  confirmation are recorded in the job and audit log.
+  JOB_ID --reason TEXT [--scheduler-evidence TEXT] [--confirm-absent]`; a live
+  scheduler record is refused, except a terminal pending-activation-cancel
+  record whose cancellation is unconfirmed (released after fresh terminal
+  scheduler observation or explicit confirmation plus evidence). An unsent
+  intent releases directly, and `submission_unknown` requires
+  `--confirm-absent`, scheduler evidence and a fresh binding check. Operator,
+  reason, evidence and confirmation are recorded in the job, terminal payload
+  and audit log. A terminal scheduler observation records the observed outcome
+  (`scheduler_completed`, `scheduler_failed`, `scheduler_timeout`, ...) while
+  operator-confirmed absence without observation records
+  `scheduler_absent_confirmed`; `scheduler_absent` is observation-only and
+  `confirmed_absent` records the operator confirmation separately.
 
 ### 5.3.2 Headless private jobs and target-scoped workspace
 
@@ -2489,7 +2496,7 @@ mount overrides.
 | `computeMCP_data_request_status` | `request_id`; caller's request with decision and approved resource/grant metadata or denial; foreign/unknown share `data_not_found`. |
 | `computeMCP_data_request_cancel` | `request_id`, optional `reason`; pending only; approved returns `request_state_conflict`. |
 | `computeMCP_data_list` | `target`, optional exact native `path`, `cursor`, `limit`; active accessible resources only, including native/container paths, granted mode, handle and grant ID. |
-| `computeMCP_data_resolve` | `target`, native `path`, `access` (`ro`/`rw`); lexical metadata lookup under approved roots, component boundaries (`/input2` is not under `/input`) and no host file read. Returns handle, relative suffix, prospective container path and availability, or explicit `ambiguous`/`no_match` choices; `rw` cannot match `ro`. |
+| `computeMCP_data_resolve` | `target`, native `path`, `access` (`ro`/`rw`); lookup under approved roots with component boundaries (`/input2` is not under `/input`) and live route probe for availability (`verified_on_route`/`missing`/`stale`). Returns handle, relative suffix, prospective container path and availability, or explicit `ambiguous`/`no_match` choices; `rw` cannot match `ro`. |
 | `computeMCP_data_release` | `grant_id`, optional `reason`; relinquish caller's own grant idempotently, returning `grant`, `affected`, `notice` and `closed_shared_sessions` with the same running-job caveat as operator revocation. |
 
 `computeMCP_job_start` and `computeMCP_job_preview` gain
@@ -2549,10 +2556,16 @@ bounded `data_mounts` list to authorized callers:
 }
 ```
 
-Availability is `unchecked`, `verified_on_route` (resource metadata carries
-`verified_at` and observed uid/gid/mode when available) or `verified_at_start`
-and is reported separately from grant state; route visibility is not
-compute-node proof. Preview is offline and reports availability `unchecked`
+Availability is `unchecked`, `verified_on_route`, `missing` or `stale`
+(resource listings/resolve probe the live route; missing/stale keep the last
+successful `verified_at`; resource metadata carries `verified_at`, observed
+uid/gid/mode when available, and `auto_created`/`auto_created_at` after
+gateway creation) or `verified_at_start`, and is reported separately from grant
+state; route visibility is not compute-node proof. Read-only listings/resolve
+run a bounded, deduplicated, concurrent probe budget and do not rewrite durable
+verification metadata; plan mount availability remains restricted to
+`unchecked`/`verified_on_route`/`verified_at_start` while resource responses
+also report `missing`/`stale`. Preview is offline and reports availability `unchecked`
 without opening a route, contacting the helper or probing filesystem storage;
 helper capability and source checks run at submission/startup. Shared preview
 and job status/list/diagnose/start metadata expose the caller's own grant IDs
@@ -2614,11 +2627,17 @@ without shell interpolation. `DATA_PROBE` is read-only; missing-directory
 records include `parent_canonical_path`, `parent_exists`,
 `parent_is_directory` and `parent_writable` on the route.
 ComputeMCP never chmods/chowns a source or grants UNIX permissions the account
-lacks. Runtime paths never create or repair a missing source: proactive
-`data-grant`, repeat-approval retries, `DATA_PROBE`, `DATA_ACTIVATE`,
-compute-node and container job startup and the data activation gate fail closed
-on a missing directory. Admin approval of a pending data request is the only
-path that creates a missing source directory. When the source path being
+lacks. Runtime preflight (job submission/startup) and the data activation gate probe
+sources fresh and may create one missing source directory when the active grant
+is `rw` and the helper supports `data_source_create_v1`, after the same
+canonical-parent and protected-path validation, single-level `mkdir` semantics
+and capability checks; creation is audited. Missing `ro` sources, missing
+authorization or missing helper capability fail closed; activation denial
+drives the managed job to terminal failed with a diagnostic and scheduler
+cancellation. Proactive `data-grant`, repeat-approval retries and read-only
+`DATA_PROBE` never create or repair a missing source. Admin approval of a
+pending data request remains the creation path when no authorized `rw` grant
+exists. When the source path being
 approved does not exist, approval validates destination/mount selection and
 request state before calling `DATA_CREATE_SOURCE`, so deterministic approval
 rejection (for example protected mount-at or label/identity/bind conflict)
@@ -2847,14 +2866,17 @@ use a pre-container activation gate:
   plan digests use client-independent mount facts plus the frozen audience and
   keep per-client grant IDs/revisions as separate audience evidence.
 - On the first allocated compute node, `computemcp-job.sh` validates the plan
-  and sources before any container runtime build/start/headless run/user
+  shape/digest before any container runtime build/start/headless run/user
   command, publishes `<job_state_dir>/data-activation-request.json` (mode 0600)
   with job ID, `deployment_generation` (`COMPUTEMCP_DEPLOYMENT_GENERATION`),
   random nonce, `plan_digest`, target (`COMPUTEMCP_SYSTEM`), shared flag,
   handles and `requested_at`, then polls
-  `<job_state_dir>/data-activation-decision.json`. This uses the existing
-  route/helper/mux channel: no new public gateway port, Matrix credentials,
-  client token in the job or arbitrary shell API exists.
+  `<job_state_dir>/data-activation-decision.json`. Sources are validated after
+  the gateway decision and immediately before any mount so an authorized
+  gateway preflight can recreate a missing `rw` directory first; denied or
+  invalid decisions fail before source validation or mount. This uses the
+  existing route/helper/mux channel: no new public gateway port, Matrix
+  credentials, client token in the job or arbitrary shell API exists.
 - The gateway observes the request through typed `OBSERVE`, rechecks current
   grants and shared audience, persists an atomic one-use decision bound to job
   ID/generation/nonce/digest and sends it via typed `DATA_ACTIVATE`; the
@@ -2867,7 +2889,10 @@ use a pre-container activation gate:
   decisions fail nonzero before any container or user command; there is no
   silent fallback to the submission-time snapshot. An accepted decision is
   consumed atomically (rename + inode check + unlink) before continuing, and
-  source validation runs again immediately before mount/runtime construction.
+  source validation runs immediately before mount/runtime construction.
+  Activation denial/missing-source failure drives the managed job to a terminal
+  failed state with `terminal_reason` and best-effort scheduler cancellation so
+  no live Slurm allocation remains stuck without an endpoint.
   Gateway outage or restart resumes safely; no duplicate container or `sbatch`
   is created. Accepted activation is the start-authorization linearization
   point: revocation before it blocks launch; revocation after it may race with
@@ -2892,8 +2917,10 @@ terminal; a mount/startup failure never early-uncharges. Already-mounted
 private jobs may retain their original mounts until they end or an operator
 explicitly cancels them, and access to an existing mount is not a new grant.
 No automatic remount, chmod, data deletion or container restart happens; a
-source that disappears or changes identity causes a clear startup failure and
-is never auto-created or repaired by runtime activation or startup. Mount
+source that disappears is recreated only through the audited authorized `rw`
+single-level `DATA_CREATE_SOURCE` pre-use path, while missing `ro` sources or
+identity/permission changes cause a clear terminal activation failure with
+scheduler cancellation. Mount
 selections cannot be changed in a running container;
 request a new job/container only with the intended authorization rather than
 stopping a running simulation to add a mount. Detach/reattach to the same
@@ -3111,7 +3138,7 @@ New commands and flags:
 | `installer-preview CONFIG` | `--fragment FILE`, `--target NAME`, `--include-entry`, `--expected-revision`, `--expected-digest`, `--redacted` | Local read-only preview using the real loader. |
 | `installer-apply CONFIG` | same plus required `--expected-revision`, `--confirm-digest` | Explicit local apply with shared config lock, backups, owner-preserving writes and rollback; missing/empty `--expected-revision` fails `expected_revision_required`, busy lock fails `lock_busy`, and failed rollback retains referenced fragments/backups. |
 | `approve REQUEST_ID` | shorthand `--access-target TARGET[,TARGET...]` (defaults `max-jobs=1`, no queues/environments), `--access-target TARGET=OPTIONS`, `--access-json JSON`/`--access` for complex trees and `--access-*` tree flags plus optional `--resource-limit POOL:KEY=VALUE` | Approves enrollment and writes an explicit access tree plus optional pool limits; no `--job-limit` or legacy grant fields exist. `--resource-limit` accepts whole-MiB memory strings and rejects unknown dimensions, non-literal pool names, pool-maximum overruns and out-of-range counts; enrollment input is validated before any token/config mutation. |
-| `job-release JOB_ID` | `--reason TEXT`, `--scheduler-evidence TEXT`, `--confirm-absent` | Administrator-only explicit release of a proven-unsent intent or confirmed-absent `submission_unknown` record. Never releases a record with a scheduler id; refuses a live in-flight submission with 409 conflict, requires explicit `admin = true` (full target/queue/environment access across configured targets; no separate access-tree entry needed) before body validation, uses stored target identity for removed/retargeted targets, and records operator, reason and evidence. |
+| `job-release JOB_ID` | `--reason TEXT`, `--scheduler-evidence TEXT`, `--confirm-absent` | Administrator-only explicit release of a proven-unsent intent, confirmed-absent `submission_unknown`, or pending-cancel terminal record (fresh terminal scheduler observation or confirmation plus evidence required). Refuses live scheduler ids and a live in-flight submission with 409 conflict, requires explicit `admin = true` before body validation, uses stored target identity for removed/retargeted targets, and persists operator, reason and evidence in the job/terminal record and audit log. |
 | `data-requests` / `data-grants` | `--status`, `--target`, `--for-client` xor `--client-regex`, `--path` xor `--path-regex`, `--approved-by`, `--cursor`, `--limit` 1..200 | List requests (`pending` default) or grants (`active` default) over `GET /v1/data/requests` / `/v1/data/grants`; admin sees all, non-admin own; pending output prints suggested `data-approve ID` commands. |
 | `data-request ID` / `data-approve ID` | exact ID; approve optional `--read-only` xor `--read-write`, `--path`, `--mount-at`, `--label`, `--reason` | Inspect one request or approve it (admin); mode inheritance by default, explicit `ro`->`rw` elevation displayed/audited; source override without `--mount-at` sets destination. |
 | `data-request-cancel ID` / `data-deny ID` / `data-revoke ID` | exact ID, optional `--reason` | Cancel own/admin pending request, deny pending request (admin), or revoke/release grant (admin or owner); revoke idempotent and prints affected queued/in-flight/running job IDs. |
@@ -3146,8 +3173,8 @@ exit 2, and bootstrap prints the shorthand `--access-target` approval command (c
 | `computeMCP_data_requests` | `computeMCP_data_requests(target=None, status="pending", cursor=None, limit=None)`. Own requests; status `pending`/`approved`/`denied`/`cancelled`/`all`; limit 1..200; returns `{"items","next_cursor"}`. |
 | `computeMCP_data_request_status` | `computeMCP_data_request_status(request_id)`. Own request detail including decision and approved resource/grant metadata; foreign/unknown share `data_not_found`. |
 | `computeMCP_data_request_cancel` | `computeMCP_data_request_cancel(request_id, reason=None)`. Cancel own pending request; approved returns `request_state_conflict`. |
-| `computeMCP_data_list` | `computeMCP_data_list(target, path=None, cursor=None, limit=None)`. Active accessible resources on target with native/container paths, effective access, handle, grant ID, revisions and availability. |
-| `computeMCP_data_resolve` | `computeMCP_data_resolve(target, path, access)`. Lexical metadata lookup under approved roots; component boundaries, no host file read, explicit ambiguity/no-match; `rw` cannot match `ro`. |
+| `computeMCP_data_list` | `computeMCP_data_list(target, path=None, cursor=None, limit=None)`. Active accessible resources on target with native/container paths, effective access, handle, grant ID, revisions and live route-probed availability (`verified_on_route`/`missing`/`stale`/`unchecked`, last `verified_at`, `auto_created`). |
+| `computeMCP_data_resolve` | `computeMCP_data_resolve(target, path, access)`. Lookup under approved roots with component boundaries and a live route probe for availability (`verified_on_route`/`missing`/`stale`); explicit ambiguity/no-match; `rw` cannot match `ro`. |
 | `computeMCP_data_release` | `computeMCP_data_release(grant_id, reason=None)`. Relinquish own grant idempotently; returns grant, affected queued/in-flight/running jobs, notice and closed shared-session count; never deletes data or restarts containers. |
 | `computeMCP_job_stop` | `computeMCP_job_stop(job_id)`. Cancels via `POST /v1/jobs/{job_id}/cancel`; private owner or operator for the shared job; safe to repeat. |
 | `computeMCP_status` | Existing fields plus additive `slurm_capabilities` (visible queues, inspection operations, drafts/scheduler_test flags, shared policy, helper protocol, policy revision). Its closed input schema sets `additionalProperties: false`. |
@@ -3228,7 +3255,7 @@ JSON responses; unknown/foreign IDs share the same 404):
 | `POST /v1/data/requests/{id}/approve` | Admin approval; optional `access` (`ro`/`rw`), `path`, `mount_at`, `label`, `reason`; source verified on open route or 409 `route_required`. |
 | `POST /v1/data/requests/{id}/deny` | Admin denial; optional `reason`. |
 | `GET /v1/data/resources` | Caller's active accessible resources (`target`, optional exact `path`, `cursor`, `limit`). |
-| `POST /v1/data/resolve` | Authorized metadata lookup (`target`, `path`, `access`); no host file read. |
+| `POST /v1/data/resolve` | Authorized lookup (`target`, `path`, `access`) with live route probe for availability. |
 | `GET /v1/data/grants` | Caller's grants; admin filters all (`status` default `active`, same filters). |
 | `POST /v1/data/grants` | Admin proactive grant (`target`, `for_client`, `path`, `access`, optional `mount_at`, `label`, `reason`). |
 | `POST /v1/data/grants/{id}/revoke` | Admin or owner relinquishing (optional `reason`); returns `grant`, `affected: {queued, in_flight, running}`, a running-job `notice` and `closed_shared_sessions`. |
@@ -3275,7 +3302,7 @@ Error mapping for new interfaces:
 | Submission rate state is unavailable/corrupt, or inspection/draft rate state is unavailable | 503 `rate_state_unavailable` (submission admission) or 503 `rate_limit_unavailable` (inspection/draft/test); fail closed without partial state; repair the pool rate state before retrying. |
 | Scheduler submit outcome is lost/ambiguous | 503 with audit code `submission_uncertain` and record `uncertainty_code = submit_uncertain`; charge retained for reconciliation, never automatically retried; use `target-open` to reconcile or admin `job-release` only when confirmed absent. |
 | Alias on a denied surface or job route without matching explicit job id | 403 `operation_denied` for an authorized alias; 404 `not_found` for unknown/ungranted aliases; never falls back to direct target access. |
-| Data directory source/destination, approval missing-source creation or shared selection conflict | 422 `data_source_protected`/`data_source_invalid`/`data_source_missing`/`data_source_not_directory`/`data_source_changed`/`data_source_unavailable`/`rate_limited` (pending cap); 409 `mount_path_conflict`/`shared_data_access_conflict`/`data_grant_revoked`/`request_state_conflict`/`route_required`; 403 `data_access_denied`; 404 `data_not_found` (identical for foreign/unknown); 400 `invalid_regex`/`invalid_cursor`; 504 `data_activation_timeout`; 409 `data_capability_missing`; 503 `state_corrupt`. Approval of a missing source creates one directory via `DATA_CREATE_SOURCE` only when the parent exists and is writable/searchable and the canonical candidate passes protected-path validation; only paths reported missing by `DATA_PROBE` are created, an existing directory follows existing-source approval, an existing file returns `data_source_not_directory`, a dangling symlink returns `data_source_missing`, and `DATA_CREATE_SOURCE` itself refuses any existing target with `data_source_changed`; invalid parents, canonical-parent mismatch, mkdir failure, protected candidates and missing `data_source_create_v1` fail closed with these existing codes. Approval validates destination/mount selection and request state before calling `DATA_CREATE_SOURCE`, so deterministic approval rejection leaves the target filesystem unchanged; same-request decisions are serialized in the gateway. No path/grant existence leakage; never fall back to raw mounts or implicit selection. |
+| Data directory source/destination, approval missing-source creation or shared selection conflict | 422 `data_source_protected`/`data_source_invalid`/`data_source_missing`/`data_source_not_directory`/`data_source_changed`/`data_source_unavailable`/`rate_limited` (pending cap); 409 `mount_path_conflict`/`shared_data_access_conflict`/`data_grant_revoked`/`request_state_conflict`/`route_required`; 403 `data_access_denied`; 404 `data_not_found` (identical for foreign/unknown); 400 `invalid_regex`/`invalid_cursor`; 504 `data_activation_timeout`; 409 `data_capability_missing`; 503 `state_corrupt`. Approval of a missing source and authorized `rw` pre-use recreation before mount at submission/startup or activation create one directory via `DATA_CREATE_SOURCE` only when the parent exists and is writable/searchable and the canonical candidate passes protected-path validation; only paths reported missing by `DATA_PROBE` are created, an existing directory follows existing-source approval, an existing file returns `data_source_not_directory`, a dangling symlink returns `data_source_missing`, and `DATA_CREATE_SOURCE` itself refuses any existing target with `data_source_changed`; invalid parents, canonical-parent mismatch, mkdir failure, protected candidates and missing `data_source_create_v1` fail closed with these existing codes. Approval validates destination/mount selection and request state before calling `DATA_CREATE_SOURCE`, so deterministic approval rejection leaves the target filesystem unchanged; same-request decisions are serialized in the gateway. No path/grant existence leakage; never fall back to raw mounts or implicit selection. |
 | Headless artifact/log retrieval conditions | 404 `not_found` (unknown/foreign/admin non-owner headless), 400 `invalid_request` (non-headless/shared/non-private, traversal/absolute/control/wrong type), 409 `incomplete_binding`, 409 `job_not_started` (artifact non-terminal or paged/slurm-pending logs envelope), 409 `job_expired` (terminal owned record missing cluster state/settings/plan; paging logs envelope), 503 `job_unavailable` (route closed, helper unavailable/timeout/malformed/transport, unreadable/unsafe/corrupt helper state/settings/plan/mount root) or 503 `state_corrupt` (corrupt persisted data plan in record), 409 `unsupported_capability` (missing deployed `job_artifacts_v1` or old helper `unknown_field`/`unsupported_operation`; paging logs envelope post-dispatch), 409 `mount_not_selected`, 403 `data_access_denied` (shared workspace shared-use absent/revoked or data denied), `data_grant_revoked`/`data_not_found`/`data_source_changed`/`shared_data_access_conflict`, 400 `symlink_rejected`, 404 `artifact_not_found`, 409 `artifact_changed`, 400 `invalid_cursor`. Legacy log tail keeps its existing codes and requires no `job_artifacts_v1`. List scan/depth caps and offset >= size are HTTP 200 success envelopes with `truncated=true`/empty EOF page. |
 | Unsupported helper/site feature, transport loss, timeout, stale/truncated/unavailable data | Explicit `unsupported`, `unavailable` or timeout/inconclusive code; never try a less restricted command or fall back to a direct submit path. Helpers without `environment_support` fail closed with 409 `unsupported` on managed environment plans; helpers without `data_mounts_v1` fail closed on nonempty data selections with `data_capability_missing`/unsupported capability. Helpers without `data_source_create_v1` reject `DATA_CREATE_SOURCE` and fail approval of a missing source closed with `data_capability_missing`/unsupported capability (existing-source approvals and runtime paths keep working). Helpers without `job_artifacts_v1` reject artifact and log-paging requests with `unsupported_capability` (legacy logs stay functional). |
 
@@ -3408,8 +3435,10 @@ Pool charging and recovery:
   explicitly release a remaining `submission_unknown` record without a
   scheduler id through `POST /v1/jobs/{job_id}/release` or
   `computeMCP-gatewayctl job-release`, requiring `--confirm-absent`, scheduler
-  evidence and a fresh binding check; a record with a scheduler id is never
-  released, a live in-flight submission is refused with 409, and explicit
+  evidence and a fresh binding check; a live scheduler record is refused except
+  pending-cancel terminal recovery with terminal scheduler observation or
+  confirmation plus evidence, a live in-flight submission is refused with 409,
+  and explicit
   `admin = true` (which grants full target/queue/environment access across configured targets) is
   authorized before body validation or mutation. Schema >= 3 records missing
   legacy internal
@@ -3822,12 +3851,13 @@ helper reject `/`, protected credential/control paths, computeMCP
 state/bundle/image/writable/identity storage, protected container destinations
 and managed homes/workspaces; approval uses `DATA_PROBE` over an existing
 authenticated route without shell interpolation and requires an already-open
-route (no silent 2FA acquisition). Only admin approval of a pending data
-request whose source is missing creates that single-level directory through
-typed `DATA_CREATE_SOURCE` after canonical-parent and protected-path
-validation; probe, proactive `data-grant`, repeat-approval retries, activation,
-startup and runtime gates never create or repair missing sources, and
-computeMCP never chmods or chowns sources. The
+route (no silent 2FA acquisition). Admin approval of a pending data request
+whose source is missing and authorized pre-use recovery for an active `rw`
+grant at submission/startup and activation create that single-level directory
+through typed `DATA_CREATE_SOURCE` after canonical-parent and protected-path
+validation and are audited; missing `ro` sources or failed/unsupported creation
+fail activation closed into a terminal failed job with a diagnostic and
+scheduler cancellation, and computeMCP never chmods or chowns sources. The
 compute-node gate revalidates source directories and canonical plan paths,
 writes a bounded one-use activation request and starts no container or user
 command until the gateway answers through typed `DATA_ACTIVATE` with a decision bound to job ID,
@@ -4121,8 +4151,9 @@ Operator actions for stuck states: keep the state root; do not delete job
 records. Proven-unsent reserved intents release automatically. For a remaining
 `submission_unknown` record without a scheduler id, an explicit administrator
 `job-release` call with `--reason`, `--confirm-absent`, scheduler evidence and
-a fresh binding check records the release in the job and audit log; never
-release a record with a scheduler id. Otherwise reconcile by stable managed
+a fresh binding check records the release in the job and audit log; pending
+cancellation retries clear retained terminal charges, and never release a live
+scheduler record except that pending-cancel terminal recovery. Otherwise reconcile by stable managed
 identity and use trusted scheduler evidence. For missing accounting, keep
 cleanup available and treat results as unavailable rather than zero. For a lost
 route, reopen the route with `target-open` (with `--2fa` when required) and let

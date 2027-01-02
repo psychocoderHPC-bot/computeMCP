@@ -111,6 +111,7 @@ class DataAccessError(Exception):
         resolved = status if status is not None else STATUS_BY_CODE.get(code, 400)
         self.status = resolved
         self.transient = transient
+        self.creation_attempted = False
         super().__init__(message)
 
 
@@ -1654,6 +1655,101 @@ class DataAccessService:
             )
             return updated
 
+    def resource_source_metadata(
+        self, resource_id: str
+    ) -> dict[str, JsonValue] | None:
+        """Return a copy of one resource's durable source metadata."""
+        with self._locked():
+            return self._resource_source_metadata_locked(resource_id)
+
+    def resource_source_metadata_many(
+        self, resource_ids: Sequence[str]
+    ) -> dict[str, dict[str, JsonValue]]:
+        """Return copies of durable source metadata for existing resources."""
+        with self._locked():
+            result: dict[str, dict[str, JsonValue]] = {}
+            for resource_id in resource_ids:
+                metadata = self._resource_source_metadata_locked(resource_id)
+                if metadata is not None:
+                    result[resource_id] = metadata
+            return result
+
+    def _resource_source_metadata_locked(
+        self, resource_id: str
+    ) -> dict[str, JsonValue] | None:
+        if (
+            not isinstance(resource_id, str)
+            or not resource_id
+            or "/" in resource_id
+        ):
+            return None
+        loaded = self._load_record_locked("resource", resource_id)
+        if not isinstance(loaded, DataResourceRecord):
+            return None
+        return (
+            dict(loaded.source_metadata)
+            if isinstance(loaded.source_metadata, dict)
+            else {}
+        )
+
+    def update_resource_probe(
+        self,
+        resource_id: str,
+        *,
+        state: str,
+        metadata: dict[str, JsonValue] | None = None,
+        code: str | None = None,
+    ) -> dict[str, JsonValue] | None:
+        """Persist fresh route probe evidence without bumping the revision."""
+        if state not in ("verified", "missing", "stale"):
+            raise ValueError("invalid resource probe state")
+        with self._locked():
+            if (
+                not isinstance(resource_id, str)
+                or not resource_id
+                or "/" in resource_id
+            ):
+                return None
+            loaded = self._load_record_locked("resource", resource_id)
+            if not isinstance(loaded, DataResourceRecord):
+                return None
+            old = (
+                dict(loaded.source_metadata)
+                if isinstance(loaded.source_metadata, dict)
+                else {}
+            )
+            now = self._now()
+            if state == "verified":
+                merged = dict(metadata or {})
+                if (
+                    old.get("auto_created_at") is not None
+                    and "auto_created_at" not in merged
+                ):
+                    merged["auto_created_at"] = old["auto_created_at"]
+                merged.pop("availability", None)
+                merged.pop("availability_code", None)
+                merged.pop("missing_at", None)
+                merged["verified_on_route"] = True
+                if "verified_at" not in merged:
+                    merged["verified_at"] = now
+            else:
+                merged = old
+                merged["verified_on_route"] = False
+                merged["availability"] = state
+                if code is not None:
+                    merged["availability_code"] = code
+                merged["checked_at"] = now
+                if state == "missing":
+                    merged["missing_at"] = now
+            updated = loaded.model_copy(
+                update={"source_metadata": merged, "updated_at": now}
+            )
+            self._commit_transaction_locked(
+                "probe_resource",
+                [_TxEntry(kind="resource", data=updated.to_dict())],
+            )
+            return merged
+
     def effective_grant_for(
         self, client: str, grant_id: str
     ) -> tuple[DataGrantRecord, DataResourceRecord] | None:
@@ -2780,8 +2876,12 @@ def classify_grant_state(
 
 def _resource_availability(resource: DataResourceRecord) -> str:
     metadata = resource.source_metadata
-    if isinstance(metadata, dict) and metadata.get("verified_on_route") is True:
-        return "verified_on_route"
+    if isinstance(metadata, dict):
+        availability = metadata.get("availability")
+        if availability in ("missing", "stale"):
+            return availability
+        if metadata.get("verified_on_route") is True:
+            return "verified_on_route"
     return "unchecked"
 
 
@@ -2855,6 +2955,12 @@ def public_resource(
     resource: DataResourceRecord,
     grant: DataGrantRecord | None = None,
 ) -> dict[str, Any]:
+    metadata = (
+        resource.source_metadata
+        if isinstance(resource.source_metadata, dict)
+        else {}
+    )
+    auto_created_at = metadata.get("auto_created_at")
     return {
         "handle": resource.resource_id,
         "resource_id": resource.resource_id,
@@ -2868,11 +2974,9 @@ def public_resource(
         ),
         "grant_revision": grant.revision if grant is not None else None,
         "availability": _resource_availability(resource),
-        "verified_at": (
-            resource.source_metadata.get("verified_at")
-            if isinstance(resource.source_metadata, dict)
-            else None
-        ),
+        "verified_at": metadata.get("verified_at"),
+        "auto_created": auto_created_at is not None,
+        "auto_created_at": auto_created_at,
         "label": resource.label,
         "expires_at": None,
     }

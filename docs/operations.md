@@ -428,10 +428,15 @@ States and entities:
   directory and destination reuse the resource handle internally across
   clients/grant IDs without exposing other clients' grants. Moving a
   source/destination requires an explicit new approval/grant revision.
-  Resource listings report availability `unchecked` or `verified_on_route`;
-  previews report `unchecked`; job `data_mounts` may report
-  `verified_at_start` after activation. Availability is reported separately
-  from grant state.
+  Resource listings and resolve probe the granted source on the live route and
+  report availability `unchecked`, `verified_on_route`, `missing` or `stale`
+  (missing/stale retain the last successful `verified_at` and include
+  `availability_code`; successful auto-creation reports `auto_created` and
+  `auto_created_at`). Resource listings/resolve use a bounded concurrent probe
+  budget and do not rewrite durable verification metadata; same-request handle
+  probes are deduplicated. Previews report `unchecked`; job `data_mounts` may
+  report `verified_at_start` after activation. Availability is reported
+  separately from grant state.
 - Grants (`dgrant_<opaque>`): `active`/`revoked`, bound to client identity
   generation, access mode (`ro`/`rw`) and resource revision. Revocation is
   idempotent. V1 has no automatic expiry; responses carry
@@ -535,9 +540,14 @@ Command rules:
   recursive parents. This requires helper capability `data_source_create_v1`;
   older helpers fail closed
   with `data_capability_missing` or an unsupported capability error and require
-  redeploy. Proactive `data-grant`, repeat-approval retries, probe, activation
-  and runtime startup never create or repair missing sources, and approval
-  never chmods or chowns sources.
+  redeploy. Authorized pre-use recovery at job submission/startup and
+  activation also creates a vanished single-level source only when the grant is
+  `rw` and `data_source_create_v1` is supported, using the same parent,
+  protected-path and capability checks and audited creation; missing `ro`
+  sources or failed/unsupported creation deny activation and drive the managed
+  job to a terminal failed state with a diagnostic and scheduler cleanup.
+  Proactive `data-grant` and repeat-approval retries never create or repair
+  missing sources, and approval never chmods or chowns sources.
 - `data-grant TARGET` requires `--for-client`, `--path` and exactly one of
   `--read-only`/`--read-write` (no request exists to inherit), plus optional
   `--mount-at`, `--label`, `--reason`. `TARGET` is normally a physical target; an
@@ -622,8 +632,9 @@ plan digest and fails a nonempty data job closed when `data-plan.json` is
 missing, malformed or mismatched. `DATA_PROBE` remains read-only and its
 missing-directory records include `parent_canonical_path`, `parent_exists`,
 `parent_is_directory` and `parent_writable` on the route; runtime activation
-and startup still fail closed on a missing source and never create or repair
-it.
+and startup probe the source fresh, auto-create a missing `rw` source when
+authorized and supported, and otherwise fail closed with a terminal failed job
+and diagnostic.
 
 For job selection, `target-sbatch TARGET` and `target-shared TARGET` accept
 repeatable `--data-handle HANDLE` (including with `--dry-run`). Handles are
@@ -1038,11 +1049,18 @@ operator release. Operator action when a job stays uncertain:
    it with `computeMCP-gatewayctl job-release <job_id> --reason TEXT
    --confirm-absent --scheduler-evidence TEXT` (HTTP
    `POST /v1/jobs/{job_id}/release`). The command requires an explicit
-   `admin = true` identity, refuses any record with a scheduler id, runs a
-   fresh binding check, refuses a live in-flight submission with 409 conflict,
-   requires confirmation and bounded scheduler evidence for `submission_unknown`,
-   releases the slot once, and records the reason, operator and evidence in the
-   terminal payload and audit log. Administrator identity (`admin = true`)
+   `admin = true` identity, refuses live scheduler records except a terminal
+   pending-activation-cancel record whose cancellation is unconfirmed (released
+   only after a fresh terminal scheduler observation or explicit confirmation
+   and bounded scheduler evidence), runs a fresh binding check, refuses a live
+   in-flight submission with 409 conflict, requires confirmation and bounded
+   scheduler evidence for `submission_unknown`, releases the slot once, and
+   records the reason, operator and evidence in the terminal payload, job
+   record and audit log. A terminal scheduler observation records the observed
+   outcome (`scheduler_completed`, `scheduler_failed`, `scheduler_timeout`, ...)
+   while operator-confirmed absence without an observation records
+   `scheduler_absent_confirmed`; `scheduler_absent` is observation-only and
+   `confirmed_absent` records the operator confirmation separately. Administrator identity (`admin = true`)
    synthesizes full target/queue/environment access across configured targets,
    so no separate access-tree entry is required; cleanup of a removed or
    retargeted target uses the stored deployment identity rather than a sibling
@@ -1598,8 +1616,10 @@ per pool per bucket (overflow evicts the oldest excess waiting principals first 
 waiters retain priority and simultaneous denials share the oldest tier. The
 operator bucket is reserved separately. Rate decisions (including both draft TEST_ONLY consume paths) bind
 the explicit locked policy snapshot. Operator cancellation, reconciliation and audited
-`job-release` of a proven-unsent or confirmed-absent record remain available
-after grant revocation; never use release on a record with a scheduler id.
+`job-release` of a proven-unsent, confirmed-absent, or pending-cancel terminal
+record remain available after grant revocation; never release a live scheduler
+record except the pending-cancel terminal case with scheduler proof or explicit
+operator confirmation/evidence.
 `job-release` requires an explicit administrator (`admin = true`, which covers
 full target/queue/environment access to configured targets) and refuses a live in-flight
 dispatch lease with 409 conflict. Route start/reopen/refresh/stop on an
@@ -1730,7 +1750,7 @@ plaintext token in the tokens file).
 | `job-status <job_id>` | Show one job, its scheduler state, effective settings, readiness booleans (`scheduler_running`/`endpoint_published`/`authenticated_ready`) when returned, and `multi_node_scope` for multi-node jobs |
 | `job-wait <job_id>` | Wait until ready or terminal, or the timeout; timeout is finite in 0..86400 seconds (default 30; subcommand `--timeout` overrides global), and the job stays intact |
 | `job-stop <job_id>` | Cancel one job; repeated requests are safe |
-| `job-release <job_id>` | Admin/operator-only audited release of a proven-unsent or confirmed-absent job; `--reason` required, `--confirm-absent` and `--scheduler-evidence` required for non-unsent `submission_unknown`; refuses scheduler ids, refuses a live in-flight submission with 409 conflict, uses the admin identity's full target/queue/environment access (all configured targets; no access-tree entry required) and runs a fresh binding check |
+| `job-release <job_id>` | Admin/operator-only audited release of a proven-unsent, confirmed-absent, or pending-cancel terminal job; `--reason` required, `--confirm-absent` and `--scheduler-evidence` required for non-unsent `submission_unknown` or pending-cancel terminal records without fresh terminal scheduler observation; refuses live scheduler ids (pending-cancel terminal exception), refuses a live in-flight submission with 409 conflict, uses the admin identity's full target/queue/environment access (all configured targets; no access-tree entry required), runs a fresh binding check, and persists operator/reason/evidence |
 | `job-diagnose <job_id>` | Diagnose an owned managed job without cancelling or resubmitting; v2 `--environment` must match a readable record (schema-3 or schema-4 records remain supported, and schema-3 and schema-4 records plus schema 5/6/7 are readable); an operator/admin with `admin = true` (full target/queue/environment access to configured targets) may diagnose a revoked owner's job while the revoked owner still receives 404 |
 | `draft-export <draft_id>` | Local operator-only full artifact export from the draft store; `--revision`, `--owner`, `--state-dir`, `--output-dir`; uses `--state-dir`/`COMPUTEMCP_STATE_DIR` or the configured gateway state root with no temporary fallback, and rechecks the current source revision (`stale_policy`) |
 | `installer-preview` / `installer-apply` | Local offline preview/apply of a reviewed draft target fragment; apply needs non-empty `--expected-revision` (`expected_revision_required` when absent) and `--confirm-digest`, shares `<config>.lock`, validates/preserves config owner UID/GID, uses TOML-aware include insertion, and retains referenced fragments/backups on failed rollback |
@@ -2321,8 +2341,10 @@ shield:
   available capacity; the remaining suffix flags mark nodes unavailable. Mux
   honors validated `timeout_s` for every typed operation.
 - Operator job release is admin-only, audited with operator, reason and
-  scheduler evidence, refuses records with a scheduler id, and runs a fresh
-  binding check before releasing a confirmed-absent `submission_unknown` record.
+  scheduler evidence, refuses live scheduler records except a pending-cancel
+  terminal record cleared after terminal scheduler proof or explicit operator
+  confirmation/evidence, and runs a fresh binding check before releasing a
+  confirmed-absent `submission_unknown` record.
 - Config v2 drafts omit host pins, hooks, secrets and protected paths; client-proposed associations are provisional until an administrator confirms them (clients cannot self-confirm; export/installer reject unresolved artifacts; legacy drafts fail `stale_draft`); pending
   trust is explicit and unresolved until operator pin enrollment, and an
   already-submitted pinless job requires the operator-only one-time
@@ -2543,9 +2565,11 @@ plus operation-specific `queue`, `job_id`, `partition`, `cursor` or
 `{draft_id, revision}` or `{queue, walltime?, overrides?, environment?}`;
 `POST /v1/jobs/{job_id}/diagnose` returns the owned job projection.
 `POST /v1/jobs/{job_id}/release` is admin-only (`admin = true`), accepts
-`{reason, confirm_absent?, scheduler_evidence?}`, refuses records with a
-scheduler id, requires confirmation and scheduler evidence for a non-unsent
-`submission_unknown`, runs a fresh binding check, and records an audit event.
+`{reason, confirm_absent?, scheduler_evidence?}`, refuses live scheduler ids
+except pending-cancel terminal recovery (fresh terminal scheduler observation or
+confirmation plus evidence), requires confirmation and scheduler evidence for a
+non-unsent `submission_unknown`, runs a fresh binding check, and records
+operator/reason/evidence plus an audit event.
 `POST /v1/jobs/{job_id}/detach` detaches the job relay without cancelling it.
 New routes use structured error bodies and `Retry-After` on 429;
 `test_attempts_exhausted` is 409 (not 429, no `Retry-After`), admin/ACL denial

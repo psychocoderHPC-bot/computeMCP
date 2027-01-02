@@ -2246,3 +2246,53 @@ def test_snapshot_prunes_only_stale_tmp_staging_dirs(tmp_path):
     assert snapshot.complete is True
     assert not stale.exists()
     assert fresh.exists()
+
+
+async def test_release_confirmed_terminal_quota_rederives_guard_and_handles_removal(
+    tmp_path, monkeypatch
+):
+    from dataclasses import replace
+
+    manager, _scheduler, store, _quota = make_manager(tmp_path)
+    record = JobRecord(
+        job_id=jobs.new_job_id(),
+        request_id="guard-race",
+        owner_client_id="agent",
+        target="hal",
+        kind="private",
+        state=jobs.TERMINAL,
+        terminal_reason="done",
+        charged=False,
+        correlation_token="cmcp-guard-race",
+        remote_state="target",
+    )
+    store.save_new_job(record)
+    original_try_load = store.try_load_record
+    calls = {"count": 0}
+
+    def changing_pool(job_id):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            return replace(record, pool_id="pool-a")
+        if calls["count"] <= 4:
+            return replace(record, pool_id="pool-b")
+        return original_try_load(job_id)
+
+    pool_guards: list[str] = []
+    original_pool_lock = store.pool_lock
+
+    def tracked_pool_lock(pool_id):
+        pool_guards.append(pool_id)
+        return original_pool_lock(pool_id)
+
+    monkeypatch.setattr(store, "try_load_record", changing_pool)
+    monkeypatch.setattr(store, "pool_lock", tracked_pool_lock)
+    assert await manager.release_confirmed_terminal_quota(record.job_id) is True
+    assert pool_guards[:2] == ["pool-a", "pool-b"]
+    assert calls["count"] >= 3
+
+    # A record removed before the guarded release is a confirmed no-op.
+    assert (
+        await manager.release_confirmed_terminal_quota(jobs.new_job_id())
+        is False
+    )
