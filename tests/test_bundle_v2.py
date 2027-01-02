@@ -79,6 +79,9 @@ def _config_text(
     bench_derived: bool = False,
     bench_pin: bool = True,
     bench_root_mode: str | None = "clean",
+    bench_extra_lines: str = "",
+    bench_recipe_provenance: bool = False,
+    container_build_location: str = "login",
 ) -> str:
     tmp = tmp_path
     clean_sif = tmp / "prepared" / "benchmark.sif"
@@ -117,6 +120,13 @@ def _config_text(
         if bench_root_mode is not None
         else ""
     )
+    bench_recipe_block = (
+        '[targets.site.environments.bench]\n'
+        'image = "docker://ubuntu:24.04"\n'
+        'build-location = "login"\n\n'
+        if bench_recipe_provenance
+        else ""
+    )
     bench_block = (
         '[targets.site.queues.q1.environments.bench]\n'
         'architecture = "x86_64"\n'
@@ -124,6 +134,7 @@ def _config_text(
         + bench_root_line
         + bench_artifacts
         + bench_pin_line
+        + bench_extra_lines
         + 'nodes = 1\n'
         'gpus-per-node = 4\n'
         'walltime = "06:00:00"\n'
@@ -175,7 +186,7 @@ runtime = "apptainer"
 storage-root = "{tmp / "storage"}"
 image = "docker://ubuntu:24.04"
 gpus = ["nvidia"]
-build-location = "login"
+build-location = "{container_build_location}"
 
 [targets.site.allocation]
 single-node = "gpu-proportional"
@@ -214,7 +225,7 @@ gpus = ["nvidia"]
 container_user = "{dev_user}"
 build-location = "login"
 
-[targets.site.queues.q1]
+{bench_recipe_block}[targets.site.queues.q1]
 partition = "gpu-q1"
 account = "project123"
 qos = "normal"
@@ -2028,3 +2039,101 @@ def test_plan_and_settings_determinism_preview_start_derived_and_operator(tmp_pa
         )
         assert after_settings == settings_by_mode["preview"]
         assert not (tmp_path / name / "homes").exists()
+
+
+def test_request_clean_bundle_identity_matches_policy_with_compute_container(
+    tmp_path,
+):
+    from compute_mcp.slurm_policy import deployment_identity_for
+
+    _path, config, target = _load(
+        tmp_path,
+        bench_derived=True,
+        bench_pin=False,
+        bench_root_mode=None,
+        container_build_location="compute",
+    )
+    profile = config.policy_snapshot.targets["site"].queues["q1"]
+    env = profile.environments["bench"]
+    assert env.build_location == "compute"
+    assert env.defaults_origin["build_location"] == "container"
+    bundle_identity = environment_deployment_identity(
+        target, "q1", "bench", requested_root_mode="clean"
+    )
+    policy_identity = deployment_identity_for(
+        target, profile, env, root_mode="clean"
+    )
+    assert bundle_identity["root_mode"] == "clean"
+    assert policy_identity["root_mode"] == "clean"
+    assert bundle_identity["build_location"] == "login"
+    assert policy_identity["build_location"] == "login"
+    common_keys = sorted(set(bundle_identity) & set(policy_identity))
+    for key in common_keys:
+        assert bundle_identity[key] == policy_identity[key], key
+
+
+@pytest.mark.parametrize("bench_root_mode", [None, "fakeroot"])
+def test_request_clean_bundle_refuses_conflicting_provenance_pin_and_runtime(
+    tmp_path, bench_root_mode
+):
+    label = bench_root_mode or "unset"
+    for name, kwargs, message in (
+        (
+            "explicit-image",
+            {"bench_extra_lines": 'image = "docker://example.invalid/clean:1"\n'},
+            "conflicts with an explicit image setting",
+        ),
+        (
+            "explicit-build-location",
+            {"bench_extra_lines": 'build-location = "compute"\n'},
+            "clean root_mode conflicts with an explicit build-location setting",
+        ),
+        (
+            "recipe-provenance",
+            {"bench_recipe_provenance": True},
+            "conflicts with an explicit image setting",
+        ),
+    ):
+        _path, _config, target = _load(
+            tmp_path / label / name,
+            bench_derived=True,
+            bench_pin=False,
+            bench_root_mode=bench_root_mode,
+            **kwargs,
+        )
+        with pytest.raises(
+            bundle_module.DeploymentLayoutError, match=message
+        ):
+            environment_deployment_identity(
+                target, "q1", "bench", requested_root_mode="clean"
+            )
+
+    _path, _config, pinned_target = _load(
+        tmp_path / label / "host-pin",
+        bench_derived=True,
+        bench_pin=True,
+        bench_root_mode=bench_root_mode,
+    )
+    with pytest.raises(
+        bundle_module.DeploymentLayoutError, match="host_key_sha256 pin"
+    ):
+        environment_deployment_identity(
+            pinned_target, "q1", "bench", requested_root_mode="clean"
+        )
+
+    _path, _config, docker_target = _load(
+        tmp_path / label / "non-apptainer",
+        bench_derived=True,
+        bench_pin=False,
+        bench_root_mode=bench_root_mode,
+    )
+    docker_container = dataclasses.replace(
+        docker_target.container, runtime="docker"
+    )
+    docker_target = dataclasses.replace(
+        docker_target, container=docker_container
+    )
+    with pytest.raises(bundle_module.DeploymentLayoutError, match="apptainer"):
+        environment_deployment_identity(
+            docker_target, "q1", "bench", requested_root_mode="clean"
+        )

@@ -1176,6 +1176,7 @@ async def test_inherited_fakeroot_request_clean_workflow(
         )
         assert digest_after == first_digest, (first_digest, digest_after)
         assert manifest_after["sif_digest"] == first_manifest["sif_digest"]
+        _assert_no_staging(images_dir)
     finally:
         await _cancel_jobs(http, operator, jobs)
         if ctx.config_file.read_text(encoding="utf-8") != original_config:

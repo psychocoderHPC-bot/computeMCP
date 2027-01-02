@@ -3660,6 +3660,7 @@ def test_request_clean_refuses_non_apptainer_runtime(configured_root):
         )
 
 
+@pytest.mark.parametrize("configured_root", [None, "fakeroot"])
 @pytest.mark.parametrize(
     ("extra", "message"),
     [
@@ -3668,9 +3669,9 @@ def test_request_clean_refuses_non_apptainer_runtime(configured_root):
     ],
 )
 def test_request_clean_refuses_explicit_image_or_build_location(
-    extra, message
+    configured_root, extra, message
 ):
-    env = _derived_override_env(None, **extra)
+    env = _derived_override_env(configured_root, **extra)
     _target, _profile, snapshot = _derived_override_fixture(env)
     with pytest.raises(PlanInvalid, match=message):
         _plan(

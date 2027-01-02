@@ -1174,7 +1174,11 @@ def environment_deployment_identity(
         "image": values["image"],
         "gpus": list(values["gpus"]),
         "sandbox": values["sandbox"],
-        "build_location": values["build_location"],
+        "build_location": (
+            str(values["build_location"])
+            if values["root_mode"] == "fakeroot"
+            else "login"
+        ),
         "container_user": values["container_user"],
         "root_mode": values["root_mode"],
         "clean_image": values["clean_image"],

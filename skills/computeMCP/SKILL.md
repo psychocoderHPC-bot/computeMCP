@@ -467,7 +467,7 @@ change is involved.
 | --- | --- | --- |
 | Install or edit inside the persistent sandbox | one private Apptainer fakeroot job, `root_mode="fakeroot"` (interactive or `run_mode="headless"`) as the prepare job | preview `writable_concurrency: 1`, `queue_behavior: serialized`; wait for terminal state |
 | N parallel jobs from one prepared sandbox | N private Apptainer fakeroot jobs with `prepared_sandbox: true` | prepare job terminal; `active_writers` and `queued_writers` 0; reader preview `writable_concurrency: null`, `queue_behavior: parallel` |
-| Environment allows `root_mode="clean"` | `root_mode="clean"` only when the operator configured operator keys or derived mode; an agent never adds `root_mode`, `clean-image` or `image-digest` | operator clean has `clean-image` and `image-digest`; derived clean has both absent and helper capability `derived_clean_v1`; lock-free concurrent mode |
+| Environment allows `root_mode="clean"` | `root_mode="clean"` for operator clean, configured derived clean, or a request on an environment whose configured `root_mode` is unset or explicitly `fakeroot` when the derived-clean rules hold; adding `root_mode` to config remains operator-only and an agent never adds `root_mode`, `clean-image` or `image-digest` | operator clean has `clean-image` and `image-digest`; derived clean has both absent and helper capability `derived_clean_v1`; request clean on inherited/fakeroot requires both keys absent, Apptainer, inherited image/build-location and no `host_key_sha256` pin; lock-free concurrent mode |
 | One job legitimately needs several GPUs or one allocation | one private job with `overrides={"gpus-per-node": N}` | multi-node results carry `multi_node_scope` |
 
 Steps:
@@ -565,11 +565,15 @@ Refusals and recovery:
 `root_mode="clean"` is the lock-free concurrent mode when the environment
 allows it: operator clean has `clean-image` and `image-digest` configured,
 derived clean has both keys absent and needs helper capability
-`derived_clean_v1`, and an agent never adds `root_mode`, `clean-image` or
-`image-digest`. Clean start never builds or takes a generation lock; a
-missing or stale snapshot fails closed until the operator runs configure or
-prepare. Use `prepared_sandbox: true` readers instead only after proving them
-concurrent, otherwise run sequentially or escalate.
+`derived_clean_v1`. A request `root_mode="clean"` on an environment whose
+configured `root_mode` is unset or explicitly `fakeroot` is also valid when
+both clean keys are absent, the runtime is Apptainer, image/build-location are
+inherited and no `host_key_sha256` pin is set; adding `root_mode` to
+configuration remains operator-only and an agent never adds `root_mode`,
+`clean-image` or `image-digest`. Clean start never builds or takes a
+generation lock; a missing or stale snapshot fails closed until the operator
+runs configure or prepare. Use `prepared_sandbox: true` readers instead only
+after proving them concurrent, otherwise run sequentially or escalate.
 
 ### Preview, submit once, then wait
 
