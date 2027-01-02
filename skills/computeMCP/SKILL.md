@@ -374,7 +374,13 @@ than preventing external writers.
   adds `root_mode`, `clean-image` or `image-digest`.
   `writable_concurrency` and `queue_behavior` are in preview and `budgets`;
   `active_writers` and `queued_writers` only in `usage` (nested in preview);
-  none are in `slurm_capabilities`.
+  none are in `slurm_capabilities`. Preview/plan summaries expose the selected
+  `root_mode` plus `available_root_modes` (ordered map from selectable mode to
+  origin/source: `fakeroot` -> `local`/`recipe`/`target`, `clean` ->
+  `operator`/`derived`); an inherited fakeroot Apptainer environment lists
+  both `fakeroot` and `clean` even when the current preview selects one, while
+  non-Apptainer, pinned host keys or explicit provenance list only `fakeroot`
+  and operator clean lists only `clean: operator`.
 - **Private interactive** (default): no `command`, `env` or `cwd` in the
   submission. Use endpoint tools once ready.
 - **Private headless**: set `run_mode="headless"` with `command` as a shell
@@ -835,7 +841,7 @@ instead of acting.
 
 | Tool | When to use it and what to check |
 | --- | --- |
-| `computeMCP_job_preview(target, kind?, queue?, environment?, walltime?, overrides?, root_mode?, clean_home?, run_mode?, prepared_sandbox?, command?, env?, cwd?, workspace?, data_handles?)` | Offline private (default) or shared plan; reports `quota_available` (`state_corrupt` means unavailable, not zero usage), reserves nothing. `run_mode` is `interactive` or `headless`. Check resources, quota and mounts; reuse settings and explicit `data_handles` at start. A `prepared_sandbox: true` private fakeroot plan reports `writable_concurrency: null` and `queue_behavior: parallel`; plain fakeroot reports `1` and `serialized`. |
+| `computeMCP_job_preview(target, kind?, queue?, environment?, walltime?, overrides?, root_mode?, clean_home?, run_mode?, prepared_sandbox?, command?, env?, cwd?, workspace?, data_handles?)` | Offline private (default) or shared plan; reports `quota_available` (`state_corrupt` means unavailable, not zero usage), reserves nothing, and reports selected `root_mode` plus `available_root_modes` selectability/origin map. `run_mode` is `interactive` or `headless`. Check resources, quota and mounts; reuse settings and explicit `data_handles` at start. A `prepared_sandbox: true` private fakeroot plan reports `writable_concurrency: null` and `queue_behavior: parallel`; plain fakeroot reports `1` and `serialized`. |
 | `computeMCP_job_start(target, kind?, overrides?, root_mode?, clean_home?, request_id?, queue?, environment?, walltime?, run_mode?, prepared_sandbox?, command?, env?, cwd?, workspace?, data_handles?)` | On an open route, submit private work (default) with a stable `request_id`, or get/create the pinned `kind="shared"` job. Private `run_mode="headless"` requires `command`; interactive jobs reject it. Save `job_id` even if pending. `prepared_sandbox: true` starts a read-only reader off a prepared writable sandbox; see Prepare once, then run parallel readers. |
 | `computeMCP_job_list(target?)` | Find your private jobs and visible shared jobs, optionally by target. Check here after a lost submission response before retrying. |
 | `computeMCP_job_status(job_id)` | Inspect `state`, `scheduler_state`, `terminal_reason`, `slurm_job_id` and readiness; scheduler-observed terminal states use `terminal_reason` `scheduler_<state>` (e.g. `scheduler_failed`, `scheduler_completed`, `scheduler_cancelled`). Scheduler execution alone does not mean an interactive endpoint is ready. |

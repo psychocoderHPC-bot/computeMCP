@@ -8124,3 +8124,159 @@ async def test_derived_clean_submit_fails_closed_without_helper_capability(
     finally:
         await client.close()
         await env.gw.stop()
+
+
+async def test_preview_available_root_modes_surface(tmp_path):
+    async def request_preview(name, raw, payload):
+        env = await open_gateway(
+            tmp_path / name, raw=raw, transport=FakeTransport()
+        )
+        client = await http_client(env.gw, env.gw.create_app())
+        try:
+            resp = await client.post(
+                "/v1/targets/rosi/preview",
+                headers=auth("tok-alpaka"),
+                json=payload,
+            )
+            try:
+                body = await resp.json()
+            except Exception:  # noqa: BLE001 - non-JSON error body
+                body = await resp.text()
+            return resp.status, body
+        finally:
+            await client.close()
+            await env.gw.stop()
+
+    inherited_raw = gateway_raw()
+    bench = inherited_raw["targets"]["rosi"]["queues"]["q-v100"][
+        "environments"
+    ]["benchmark"]
+    for key in (
+        "root_mode",
+        "clean-image",
+        "image-digest",
+        "host_key_sha256",
+    ):
+        bench.pop(key, None)
+    payload = {"queue": "q-v100", "environment": "benchmark"}
+    status, body = await request_preview(
+        "inherited-fakeroot", inherited_raw, payload
+    )
+    assert status == 200, body
+    assert body["root_mode"] == "fakeroot"
+    assert body["available_root_modes"] == {
+        "fakeroot": "target",
+        "clean": "derived",
+    }
+    assert body["effective_plan"]["available_root_modes"] == {
+        "fakeroot": "target",
+        "clean": "derived",
+    }
+    assert body["defaults_origin"]["root_mode"] == "target"
+    status, body = await request_preview(
+        "inherited-clean",
+        inherited_raw,
+        {**payload, "root_mode": "clean"},
+    )
+    assert status == 200, body
+    assert body["root_mode"] == "clean"
+    assert body["available_root_modes"] == {
+        "fakeroot": "target",
+        "clean": "derived",
+    }
+    assert body["effective_plan"]["available_root_modes"] == {
+        "fakeroot": "target",
+        "clean": "derived",
+    }
+    assert body["defaults_origin"]["root_mode"] == "request"
+
+    pinned_raw = gateway_raw()
+    pinned_bench = pinned_raw["targets"]["rosi"]["queues"]["q-v100"][
+        "environments"
+    ]["benchmark"]
+    for key in ("clean-image", "image-digest"):
+        pinned_bench.pop(key, None)
+    pinned_bench["root_mode"] = "fakeroot"
+    pinned_bench["host_key_sha256"] = PIN_B
+    status, body = await request_preview(
+        "pinned", pinned_raw, payload
+    )
+    assert status == 200, body
+    assert body["root_mode"] == "fakeroot"
+    assert body["available_root_modes"] == {"fakeroot": "local"}
+    assert body["effective_plan"]["available_root_modes"] == {
+        "fakeroot": "local"
+    }
+    status, body = await request_preview(
+        "pinned-clean", pinned_raw, {**payload, "root_mode": "clean"}
+    )
+    assert status == 422, body
+    assert body["code"] == "plan_invalid"
+
+    provenance_raw = gateway_raw()
+    provenance_bench = provenance_raw["targets"]["rosi"]["queues"][
+        "q-v100"
+    ]["environments"]["benchmark"]
+    for key in (
+        "clean-image",
+        "image-digest",
+        "host_key_sha256",
+    ):
+        provenance_bench.pop(key, None)
+    provenance_bench["root_mode"] = "fakeroot"
+    provenance_bench["build-location"] = "compute"
+    status, body = await request_preview(
+        "provenance", provenance_raw, payload
+    )
+    assert status == 200, body
+    assert body["available_root_modes"] == {"fakeroot": "local"}
+    assert body["effective_plan"]["available_root_modes"] == {
+        "fakeroot": "local"
+    }
+
+    status, body = await request_preview(
+        "operator", gateway_raw(), payload
+    )
+    assert status == 200, body
+    assert body["root_mode"] == "clean"
+    assert body["available_root_modes"] == {"clean": "operator"}
+    assert body["effective_plan"]["available_root_modes"] == {
+        "clean": "operator"
+    }
+
+    docker_raw = gateway_raw()
+    docker_target = docker_raw["targets"]["rosi"]
+    docker_target["container"]["runtime"] = "docker"
+    for queue_name in ("q-h100", "cpu-new", "next"):
+        docker_target["queues"].pop(queue_name, None)
+    for client in docker_raw["clients"].values():
+        queue_access = (
+            client.get("access", {}).get("rosi", {}).get("queues", {})
+        )
+        for queue_name in ("q-h100", "cpu-new", "next"):
+            queue_access.pop(queue_name, None)
+    docker_dev = docker_target["queues"]["q-v100"]["environments"][
+        "development"
+    ]
+    docker_dev.pop("root_mode", None)
+    for key in (
+        "root_mode",
+        "clean-image",
+        "image-digest",
+        "host_key_sha256",
+    ):
+        docker_target["queues"]["q-v100"]["environments"]["benchmark"].pop(
+            key, None
+        )
+    status, body = await request_preview("docker", docker_raw, payload)
+    assert status == 200, body
+    assert body["root_mode"] == "fakeroot"
+    assert body["available_root_modes"] == {"fakeroot": "target"}
+    assert body["effective_plan"]["available_root_modes"] == {
+        "fakeroot": "target"
+    }
+    status, body = await request_preview(
+        "docker-clean", docker_raw, {**payload, "root_mode": "clean"}
+    )
+    assert status == 422, body
+    assert body["code"] == "plan_invalid"

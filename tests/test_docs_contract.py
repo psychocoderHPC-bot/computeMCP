@@ -2135,6 +2135,7 @@ def test_derived_clean_docs_and_skill_contract():
         "derived clean has both keys absent",
         "never adds `root_mode`, `clean-image` or `image-digest`",
         "clean start never builds",
+        "available_root_modes",
     ):
         assert phrase in skill, f"SKILL.md omits derived clean contract: {phrase!r}"
     for stale in (
@@ -2161,6 +2162,7 @@ def test_derived_clean_docs_and_skill_contract():
                 "fresh dropbear host key per derived rebuild",
                 "a request override of `root_mode = \"clean\"` resolves to "
                 "derived clean",
+                "available_root_modes",
             ),
             "stale": (
                 "the identity path is always `<image-dir>/identity/"

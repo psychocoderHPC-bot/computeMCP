@@ -3681,6 +3681,110 @@ def test_request_clean_refuses_explicit_image_or_build_location(
         )
 
 
+def test_available_root_modes_policy_surface():
+    inherited_env = _derived_override_env(None)
+    _target, _profile, snapshot = _derived_override_fixture(inherited_env)
+    default_plan = _plan(
+        snapshot, queue="gpu-v100", environment="development"
+    )
+    assert default_plan.root_mode == "fakeroot"
+    assert dict(default_plan.available_root_modes) == {
+        "fakeroot": "target",
+        "clean": "derived",
+    }
+    clean_plan = _plan(
+        snapshot,
+        queue="gpu-v100",
+        environment="development",
+        root_mode="clean",
+    )
+    assert clean_plan.root_mode == "clean"
+    assert dict(clean_plan.available_root_modes) == {
+        "fakeroot": "target",
+        "clean": "derived",
+    }
+    assert clean_plan.defaults_origin["root_mode"] == "request"
+    assert plan_summary(clean_plan)["available_root_modes"] == {
+        "fakeroot": "target",
+        "clean": "derived",
+    }
+
+    explicit_env = _derived_override_env("fakeroot")
+    _target, _profile, snapshot = _derived_override_fixture(explicit_env)
+    explicit_plan = _plan(
+        snapshot, queue="gpu-v100", environment="development"
+    )
+    assert dict(explicit_plan.available_root_modes) == {
+        "fakeroot": "local",
+        "clean": "derived",
+    }
+
+    configured_derived_env = _derived_benchmark_env()
+    _target, _profile, snapshot = _derived_override_fixture(
+        configured_derived_env
+    )
+    configured_derived_plan = _plan(
+        snapshot, queue="gpu-v100", environment="development"
+    )
+    assert configured_derived_plan.root_mode == "clean"
+    assert dict(configured_derived_plan.available_root_modes) == {
+        "clean": "derived"
+    }
+
+    _cfg, snapshot, _target = _fixture()
+    operator_plan = _plan(
+        snapshot, queue="gpu-v100", environment="benchmark"
+    )
+    assert operator_plan.root_mode == "clean"
+    assert dict(operator_plan.available_root_modes) == {
+        "clean": "operator"
+    }
+    assert plan_summary(operator_plan)["available_root_modes"] == {
+        "clean": "operator"
+    }
+
+
+def test_available_root_modes_excludes_unavailable_clean():
+    docker_env = _derived_override_env(None)
+    docker_container = dataclasses.replace(CONTAINER, runtime="docker")
+    _target, _profile, snapshot = _derived_override_fixture(
+        docker_env, container=docker_container
+    )
+    docker_plan = _plan(
+        snapshot, queue="gpu-v100", environment="development"
+    )
+    assert docker_plan.root_mode == "fakeroot"
+    assert dict(docker_plan.available_root_modes) == {
+        "fakeroot": "target"
+    }
+
+    pinned_env = _derived_override_env(None, host_key_sha256=PIN_A)
+    _target, _profile, snapshot = _derived_override_fixture(pinned_env)
+    pinned_plan = _plan(
+        snapshot, queue="gpu-v100", environment="development"
+    )
+    assert pinned_plan.root_mode == "fakeroot"
+    assert dict(pinned_plan.available_root_modes) == {
+        "fakeroot": "target"
+    }
+
+    for extra in (
+        {"image": "docker://example.invalid/override:1"},
+        {"build-location": "compute"},
+    ):
+        provenance_env = _derived_override_env("fakeroot", **extra)
+        _target, _profile, snapshot = _derived_override_fixture(
+            provenance_env
+        )
+        provenance_plan = _plan(
+            snapshot, queue="gpu-v100", environment="development"
+        )
+        assert provenance_plan.root_mode == "fakeroot"
+        assert dict(provenance_plan.available_root_modes) == {
+            "fakeroot": "local"
+        }
+
+
 def test_request_fakeroot_against_clean_environment_is_refused():
     _cfg, snapshot, _target = _fixture()
     with pytest.raises(PlanInvalid, match="root_mode override conflicts"):

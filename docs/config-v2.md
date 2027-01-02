@@ -1335,7 +1335,17 @@ identity, so old jobs keep their original account/pin/policy and newly
 submitted jobs use the new configuration.
 
 Root mode resolves local environment, then recipe, then target default. An
-explicit local/recipe mode rejects conflicting request overrides.
+explicit local/recipe mode rejects conflicting request overrides. Preview and
+plan summaries expose both the selected `root_mode` and
+`available_root_modes`, an ordered mapping from each selectable mode to its
+origin/source: `fakeroot` maps to `local`, `recipe` or `target`, while `clean`
+maps to `operator` (configured `clean-image` + `image-digest`) or `derived`
+(both keys absent and derived-clean rules hold). Non-Apptainer runtimes,
+pinned `host_key_sha256` and explicit image/build-location provenance list only
+`fakeroot`; operator clean environments list only `clean: operator`; configured
+derived clean environments list only `clean: derived`. The selected mode
+remains `root_mode` with its request/config provenance in
+`defaults_origin.root_mode`.
 
 - **`fakeroot`** uses a persistent writable sandbox. The protected generation
   template is built once under a generation lock and never modified. Each

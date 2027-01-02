@@ -9634,6 +9634,9 @@ class Gateway:
                 "deployment_id": plan.deployment_id,
                 "deployment_digest": plan.deployment_digest,
                 "recipe_build_revision": plan.recipe_build_revision,
+                "available_root_modes": dict(
+                    getattr(plan, "available_root_modes", {}) or {}
+                ),
                 "defaults_origin": dict(plan.defaults_origin),
                 "requested_selectors": summary.get(
                     "requested_selectors", {}
