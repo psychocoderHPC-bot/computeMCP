@@ -15903,36 +15903,53 @@ class Gateway:
             # explicit operator absence confirmation with evidence.
             scheduler_absent = False
             observed_terminal_state: str | None = None
+            observation_unavailable = True
             if self._record_is_managed(record) and record.slurm_job_id:
                 try:
                     observation = await self._managed_observe_dispatch(
                         record
                     )
                     state = jobcore.scheduler_observation_state(observation)
-                    if state is not None and jobcore.scheduler_state_is_terminal(
-                        state
-                    ):
-                        scheduler_absent = True
-                        observed_terminal_state = str(state)
-                except Exception:  # noqa: BLE001 - fall back to operator proof
-                    scheduler_absent = False
+                except Exception:  # noqa: BLE001 - unavailable/inconclusive
+                    state = None
+                if state is None:
+                    observation_unavailable = True
+                elif jobcore.scheduler_state_is_terminal(state):
+                    scheduler_absent = True
+                    observation_unavailable = False
+                    observed_terminal_state = str(state)
+                else:
+                    raise PolicyError(
+                        "conflict",
+                        "scheduler reports the job still active "
+                        f"({state}); cancel or reconcile instead",
+                    )
+            else:
+                observation_unavailable = True
             if not scheduler_absent:
+                if not observation_unavailable:
+                    raise PolicyError(
+                        "conflict",
+                        "scheduler observation did not prove job absence",
+                    )
                 if not confirm_absent:
                     raise PolicyError(
                         "invalid_request",
                         "operator release of a pending-cancel terminal job "
-                        "requires confirm_absent=true",
+                        "without a terminal scheduler observation requires "
+                        "confirm_absent=true",
                     )
                 if not isinstance(evidence, str) or not evidence.strip():
                     raise PolicyError(
                         "invalid_request",
                         "operator release of a pending-cancel terminal job "
-                        "requires scheduler_evidence",
+                        "without a terminal scheduler observation requires "
+                        "scheduler_evidence",
                     )
             cancel_outcome = (
                 f"scheduler_{observed_terminal_state.lower()}"
                 if observed_terminal_state is not None
-                else "scheduler_cancelled"
+                else "scheduler_absent_confirmed"
             )
             released = store.confirm_terminal_cancellation(
                 record.job_id,
@@ -15941,7 +15958,7 @@ class Gateway:
                 release_reason=reason,
                 scheduler_evidence=evidence,
                 confirmed_absent=bool(confirm_absent),
-                scheduler_absent=scheduler_absent,
+                scheduler_absent=bool(scheduler_absent or confirm_absent),
             )
             if (
                 released.state != jobcore.TERMINAL
@@ -15952,7 +15969,14 @@ class Gateway:
                     "conflict",
                     "job record changed while releasing; reconcile instead",
                 )
-            await manager.quota.release(released.job_id, definitive=True)
+            released_quota = await manager.release_confirmed_terminal_quota(
+                record.job_id
+            )
+            if not released_quota:
+                raise PolicyError(
+                    "conflict",
+                    "job record changed while releasing; reconcile instead",
+                )
             self._wake_job_monitor()
             self._audit_success(
                 request,
@@ -15963,7 +15987,7 @@ class Gateway:
                 operator=client.client_id,
                 scheduler_evidence=evidence,
                 confirm_absent=bool(confirm_absent),
-                scheduler_absent=scheduler_absent,
+                scheduler_absent=bool(scheduler_absent or confirm_absent),
                 cancel_pending_resolved=True,
                 cancel_outcome=cancel_outcome,
             )

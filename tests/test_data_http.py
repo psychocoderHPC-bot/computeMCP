@@ -5827,9 +5827,11 @@ async def test_activation_cancel_failure_diagnostic_quota_and_retry(
         release_calls: list[tuple[str, bool]] = []
         original_release = manager.quota.release
 
-        async def tracked_release(call_job_id, *, definitive):
+        async def tracked_release(call_job_id, *, definitive, **kwargs):
             release_calls.append((call_job_id, definitive))
-            return await original_release(call_job_id, definitive=definitive)
+            return await original_release(
+                call_job_id, definitive=definitive, **kwargs
+            )
 
         manager.quota.release = tracked_release
         transport.cancel_fail = "error"
@@ -6558,31 +6560,44 @@ async def test_operator_release_clears_pending_activation_cancel(tmp_path):
         assert pending.charged is True
         assert "uncancelled_scheduler:" in (pending.terminal_reason or "")
 
-        # Without scheduler proof or explicit operator confirmation, release
-        # fails closed.
-        refused = await client.post(
-            f"/v1/jobs/{job_id}/release",
-            headers=auth("tok-admin"),
-            json={"reason": "operator release"},
-        )
-        assert refused.status != 200, await refused.text()
+        async def unavailable_observation(rec):
+            return jobs.SchedulerObservation(
+                state=None, status="unavailable", code="route_unavailable"
+            )
 
-        confirmed = await client.post(
-            f"/v1/jobs/{job_id}/release",
-            headers=auth("tok-admin"),
-            json={
-                "reason": "operator confirmed scheduler absence",
-                "confirm_absent": True,
-                "scheduler_evidence": "sacct: job CANCELLED",
-            },
-        )
+        original_observe = gw._managed_observe_dispatch
+        gw._managed_observe_dispatch = unavailable_observation
+        try:
+            # Without scheduler proof or explicit operator confirmation,
+            # release fails closed.
+            refused = await client.post(
+                f"/v1/jobs/{job_id}/release",
+                headers=auth("tok-admin"),
+                json={"reason": "operator release"},
+            )
+            assert refused.status != 200, await refused.text()
+
+            confirmed = await client.post(
+                f"/v1/jobs/{job_id}/release",
+                headers=auth("tok-admin"),
+                json={
+                    "reason": "operator confirmed scheduler absence",
+                    "confirm_absent": True,
+                    "scheduler_evidence": "sacct: job CANCELLED",
+                },
+            )
+        finally:
+            gw._managed_observe_dispatch = original_observe
         assert confirmed.status == 200, await confirmed.text()
         released = gw.job_store.load_record(job_id)
         assert released.charged is False
         assert "uncancelled_scheduler:" not in (
             released.terminal_reason or ""
         )
-        assert "scheduler_cancelled" in (released.terminal_reason or "")
+        assert "scheduler_absent_confirmed" in (
+            released.terminal_reason or ""
+        )
+        assert "scheduler_cancelled" not in (released.terminal_reason or "")
         assert released.operator_released is True
         assert released.operator == "admin"
         assert released.release_reason == (
@@ -6647,10 +6662,31 @@ async def test_operator_release_clears_pending_activation_cancel(tmp_path):
         )
         assert gw.job_store.load_record(job2).charged is True
 
+        async def live_observation(rec):
+            return jobs.SchedulerObservation(state="RUNNING", status="ok")
+
+        original_observe = gw._managed_observe_dispatch
+        gw._managed_observe_dispatch = live_observation
+        try:
+            live_refused = await client.post(
+                f"/v1/jobs/{job2}/release",
+                headers=auth("tok-admin"),
+                json={
+                    "reason": "operator confirms absence despite live job",
+                    "confirm_absent": True,
+                    "scheduler_evidence": "operator text",
+                },
+            )
+        finally:
+            gw._managed_observe_dispatch = original_observe
+        assert live_refused.status == 409, await live_refused.text()
+        still_live = gw.job_store.load_record(job2)
+        assert still_live.charged is True
+        assert "uncancelled_scheduler:" in (still_live.terminal_reason or "")
+
         async def terminal_observation(rec):
             return jobs.SchedulerObservation(state="COMPLETED", status="ok")
 
-        original_observe = gw._managed_observe_dispatch
         gw._managed_observe_dispatch = terminal_observation
         try:
             observed = await client.post(
@@ -6932,9 +6968,11 @@ async def test_confirm_terminal_cancellation_race_blocks_quota_release(
         release_calls: list[str] = []
         original_release = manager.quota.release
 
-        async def tracked_release(call_job_id, *, definitive):
+        async def tracked_release(call_job_id, *, definitive, **kwargs):
             release_calls.append(call_job_id)
-            return await original_release(call_job_id, definitive=definitive)
+            return await original_release(
+                call_job_id, definitive=definitive, **kwargs
+            )
 
         manager.quota.release = tracked_release
 
@@ -7116,5 +7154,93 @@ async def test_activation_auto_create_rechecks_fresh_shared_audience(
         )
         final = gw.job_store.load_record(job_id)
         assert final.state == jobs.TERMINAL
+    finally:
+        await close_gateway(gw, client)
+
+
+async def test_post_confirm_reopen_blocks_atomic_quota_release(tmp_path):
+    gw, transport, client = await make_gateway(tmp_path)
+    try:
+        grant = await admin_grant(
+            transport, client, path="/project/post-confirm-race", access="ro"
+        )
+        start = await client.post(
+            "/v1/targets/site/sbatch",
+            headers=auth("tok-alice"),
+            json={
+                "queue": "q1",
+                "environment": "dev",
+                "request_id": "post-confirm-race",
+                "data_handles": [grant["handle"]],
+            },
+        )
+        assert start.status == 200, await start.text()
+        job_id = (await start.json())["job_id"]
+        record = gw.job_store.load_record(job_id)
+        transport.probe_responses["/project/post-confirm-race"] = _missing_probe(
+            transport, "/project/post-confirm-race"
+        )
+        transport.pending_activation = {
+            "job_id": job_id,
+            "deployment_generation": record.generation,
+            "nonce": "post-confirm-race-nonce",
+            "plan_digest": record.data_plan_digest,
+            "target": "site",
+            "shared": False,
+            "handles": list(record.data_handles),
+            "requested_at": time.time(),
+        }
+        transport.cancel_fail = "error"
+        denied = await gw.process_data_activations_once()
+        assert denied and denied[0]["outcome"] == "denied"
+        assert gw.job_store.load_record(job_id).charged is True
+
+        manager = gw._ensure_jobs()
+        original_release = manager.quota.release
+        release_results: list[bool] = []
+
+        async def reopen_on_release(call_job_id, *, definitive, **kwargs):
+            def reopen(current):
+                return dataclasses.replace(
+                    current,
+                    state=jobs.SUBMISSION_UNKNOWN,
+                    terminal_reason=None,
+                    terminal_at=None,
+                    charged=True,
+                    uncertainty_code="accepted_after_terminal",
+                )
+
+            gw.job_store.mutate_record(
+                job_id,
+                expected_revision=None,
+                mutate=reopen,
+                now=time.time(),
+            )
+            result = await original_release(
+                call_job_id, definitive=definitive, **kwargs
+            )
+            release_results.append(result)
+            return result
+
+        manager.quota.release = reopen_on_release
+        async def terminal_observation(rec):
+            return jobs.SchedulerObservation(state="CANCELLED", status="ok")
+
+        original_observe = gw._managed_observe_dispatch
+        gw._managed_observe_dispatch = terminal_observation
+        try:
+            raced = await client.post(
+                f"/v1/jobs/{job_id}/release",
+                headers=auth("tok-admin"),
+                json={"reason": "racing post-confirm release"},
+            )
+        finally:
+            gw._managed_observe_dispatch = original_observe
+            manager.quota.release = original_release
+        assert raced.status == 409, await raced.text()
+        reopened = gw.job_store.load_record(job_id)
+        assert reopened.state == jobs.SUBMISSION_UNKNOWN
+        assert reopened.charged is True
+        assert release_results and release_results[-1] is False
     finally:
         await close_gateway(gw, client)

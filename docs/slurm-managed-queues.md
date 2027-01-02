@@ -1737,7 +1737,10 @@ Managed submission uses one frozen per-job binding for the whole lifecycle:
   intent releases directly, and `submission_unknown` requires
   `--confirm-absent`, scheduler evidence and a fresh binding check. Operator,
   reason, evidence and confirmation are recorded in the job, terminal payload
-  and audit log.
+  and audit log. A terminal scheduler observation records the observed outcome
+  (`scheduler_completed`, `scheduler_failed`, `scheduler_timeout`, ...) while
+  operator-confirmed absence without observation records
+  `scheduler_absent_confirmed`.
 
 ### 5.3.2 Headless private jobs and target-scoped workspace
 

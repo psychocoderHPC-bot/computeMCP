@@ -1739,6 +1739,11 @@ class JobRecord:
             "uncertainty_code": self.uncertainty_code,
             "owner_bucket": self.owner_bucket,
             "shared": self.shared,
+            "operator_released": self.operator_released,
+            "operator": self.operator,
+            "release_reason": self.release_reason,
+            "scheduler_evidence": self.scheduler_evidence,
+            "confirmed_absent": self.confirmed_absent,
             "settings": dict(self.settings),
             "settings_path": self.settings_path,
             "rendered_sbatch_argv": list(self.rendered_sbatch_argv),
@@ -1783,16 +1788,6 @@ class JobRecord:
             "host_key_adopted_at": self.host_key_adopted_at,
             "prepared_sandbox": self.prepared_sandbox,
         }
-        for key in (
-            "operator_released",
-            "operator",
-            "release_reason",
-            "scheduler_evidence",
-            "confirmed_absent",
-        ):
-            value = getattr(self, key)
-            if value is not None:
-                payload[key] = value
         return payload
 
     @classmethod
@@ -8491,11 +8486,26 @@ class QuotaManager:
             return category
         return None
 
-    async def release(self, job_id: str, *, definitive: bool) -> bool:
-        """Release a slot only for a definitive outcome; otherwise keep it."""
+    async def release(
+        self,
+        job_id: str,
+        *,
+        definitive: bool,
+        confirm: Callable[[], ContextManager[bool]] | None = None,
+    ) -> bool:
+        """Release a slot only for a definitive outcome; otherwise keep it.
+
+        With ``confirm``, the slot is removed only while the supplied guarded
+        context confirms the durable record is still definitively releasable.
+        """
         if not definitive:
             return False
         async with self._lock:
+            if confirm is not None:
+                with confirm() as confirmed:
+                    if not confirmed:
+                        return False
+                    return self._release_locked(job_id)
             return self._release_locked(job_id)
 
     def _release_locked(self, job_id: str) -> bool:
@@ -10683,6 +10693,27 @@ class JobManager:
         else:
             await self.quota.mark(job_id, current.state)
         return current
+
+    async def release_confirmed_terminal_quota(self, job_id: str) -> bool:
+        """Atomically release quota if the durable record is still confirmed."""
+        validate_job_id(job_id)
+        record = self.store.load_record(job_id)
+        confirmed = {"value": False}
+
+        @contextlib.contextmanager
+        def confirm():
+            with self.store._record_guard(record):
+                current = self.store.load_record(job_id)
+                ok = (
+                    current.state == TERMINAL
+                    and not current.charged
+                    and not terminal_activation_cancel_pending(current)
+                )
+                confirmed["value"] = ok
+                yield ok
+
+        await self.quota.release(job_id, definitive=True, confirm=confirm)
+        return bool(confirmed["value"])
 
     async def operator_release(
         self,

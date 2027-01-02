@@ -1056,7 +1056,10 @@ operator release. Operator action when a job stays uncertain:
    in-flight submission with 409 conflict, requires confirmation and bounded
    scheduler evidence for `submission_unknown`, releases the slot once, and
    records the reason, operator and evidence in the terminal payload, job
-   record and audit log. Administrator identity (`admin = true`)
+   record and audit log. A terminal scheduler observation records the observed
+   outcome (`scheduler_completed`, `scheduler_failed`, `scheduler_timeout`, ...)
+   while operator-confirmed absence without an observation records
+   `scheduler_absent_confirmed`. Administrator identity (`admin = true`)
    synthesizes full target/queue/environment access across configured targets,
    so no separate access-tree entry is required; cleanup of a removed or
    retargeted target uses the stored deployment identity rather than a sibling

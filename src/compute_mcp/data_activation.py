@@ -424,6 +424,33 @@ class DataActivationCoordinator:
                     record_state=updated.state,
                 )
                 continue
+            try:
+                released_quota = await manager.release_confirmed_terminal_quota(
+                    record.job_id
+                )
+            except Exception as exc:  # noqa: BLE001 - release deferred
+                gd.audit_data_event(
+                    operation="data-activation",
+                    actor="gateway",
+                    target=record.target,
+                    outcome="error",
+                    code="activation_cancel_release_failed",
+                    job_id=record.job_id,
+                    slurm_job_id=scheduler_id,
+                    error=type(exc).__name__,
+                )
+                continue
+            if not released_quota:
+                gd.audit_data_event(
+                    operation="data-activation",
+                    actor="gateway",
+                    target=record.target,
+                    outcome="unavailable",
+                    code="activation_cancel_confirm_deferred",
+                    job_id=record.job_id,
+                    slurm_job_id=scheduler_id,
+                )
+                continue
             gd.audit_data_event(
                 operation="data-activation",
                 actor="gateway",
@@ -435,10 +462,6 @@ class DataActivationCoordinator:
                 terminal_reason=updated.terminal_reason,
                 charged=updated.charged,
             )
-            try:
-                await manager.quota.release(record.job_id, definitive=True)
-            except Exception:  # noqa: BLE001 - best effort release
-                pass
 
     async def _fail_job_activation(
         self, record: Any, reason_code: str
@@ -508,8 +531,8 @@ class DataActivationCoordinator:
                     pass
             else:
                 try:
-                    await manager.quota.release(
-                        record.job_id, definitive=True
+                    await manager.release_confirmed_terminal_quota(
+                        record.job_id
                     )
                 except Exception:  # noqa: BLE001 - best effort release
                     pass
