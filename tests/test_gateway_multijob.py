@@ -2679,9 +2679,17 @@ async def test_job9_proven_rejection_and_prepare_failure_release_once(
     try:
         http = await managed_client(env.gw)
         try:
-            for code, reason in (
-                ("scheduler_rejected", "scheduler_rejected"),
-                ("prepare_failed", "prepare_failed"),
+            for code, reason, expected in (
+                (
+                    "scheduler_rejected",
+                    "scheduler_rejected",
+                    "sbatch: error: Invalid partition",
+                ),
+                (
+                    "prepare_failed",
+                    "prepare_failed",
+                    "injected prepare failure",
+                ),
             ):
                 request_id = f"reject-{code}"
                 env.helper.set_result(
@@ -2693,11 +2701,7 @@ async def test_job9_proven_rejection_and_prepare_failure_release_once(
                             "exit_status": 1,
                             "plan_digest": "sha256:" + "a" * 64,
                             "renderer_revision": "computemcp-slurm-renderer-v3",
-                            "diagnostics": [
-                                "sbatch: error: Invalid partition"
-                                if code == "scheduler_rejected"
-                                else "injected prepare failure"
-                            ],
+                            "diagnostics": [expected],
                         }
                     ],
                 )
@@ -2717,7 +2721,10 @@ async def test_job9_proven_rejection_and_prepare_failure_release_once(
                 assert record.charged is False
                 assert reason in record.terminal_reason
                 terminal = env.gw.job_store.load_terminal(record.job_id)
+                submission = env.gw.job_store.load_submission(record.job_id)
                 assert terminal["rejected"] is True
+                assert terminal["failure_diagnostics"] == [expected]
+                assert submission["failure_diagnostics"] == [expected]
                 assert env.helper.submission_requests == before + 1
 
                 # Replay returns the terminal record and never resubmits.
@@ -2729,6 +2736,41 @@ async def test_job9_proven_rejection_and_prepare_failure_release_once(
                 assert replay.status == 200, await replay.text()
                 assert (await replay.json())["state"] == "terminal"
                 assert env.helper.submission_requests == before + 1
+
+            # Helper "unsupported" submit rejections also carry diagnostics.
+            env.helper.set_result(
+                "SUBMIT",
+                status="unsupported",
+                code="unsupported_capability",
+                records=[
+                    {
+                        "exit_status": 1,
+                        "diagnostics": ["unsupported helper diagnostic"],
+                    }
+                ],
+            )
+            before = env.helper.submission_requests
+            resp = await http.post(
+                "/v1/targets/rosi/sbatch",
+                headers=auth("tok-a"),
+                json={"queue": "short", "request_id": "reject-unsupported"},
+            )
+            assert resp.status == 409, await resp.text()
+            unsupported = next(
+                item
+                for item in env.gw.job_store.scan()
+                if item.request_id == "reject-unsupported"
+            )
+            assert unsupported.state == jobs.TERMINAL
+            assert unsupported.charged is False
+            assert "unsupported_capability" in unsupported.terminal_reason
+            assert env.gw.job_store.load_terminal(
+                unsupported.job_id
+            )["failure_diagnostics"] == ["unsupported helper diagnostic"]
+            assert env.gw.job_store.load_submission(
+                unsupported.job_id
+            )["failure_diagnostics"] == ["unsupported helper diagnostic"]
+            assert env.helper.submission_requests == before + 1
 
             # The released single slot is reusable (no double charge/release).
             env.helper.set_result(
@@ -2774,6 +2816,7 @@ class _LocalSessionProcess:
         self.sizes = []
         self.exit_status = None
 
+
     @property
     def stdout(self):
         return self
@@ -2803,6 +2846,337 @@ class _LocalSessionProcess:
 
     async def wait_closed(self):
         await self._closed.wait()
+
+
+async def test_prepare_failure_diagnostics_surface_owner_only(
+    tmp_path, caplog
+):
+    env = await open_managed_gateway(tmp_path)
+    try:
+        env.helper.set_result(
+            "SUBMIT",
+            status="rejected",
+            code="prepare_failed",
+            records=[
+                {
+                    "exit_status": 1,
+                    "diagnostics": [
+                        "Prepared clean image lacks /computemcp/workspace/input",
+                        "Reused derived clean base /scratch/base; digest sha256:"
+                        + "b" * 64
+                        + " recorded.",
+                        "Bearer tok-a COMPUTEMCP_AUTH_TOKEN=env-secret",
+                        "sbatch: error: Invalid partition \x1b[31mred\x07",
+                        "Authorization: Basic dXNlcjpwYXNz X-Api-Key: abc123secret",
+                        "password: hunter2 declare -x VAR=\"a b tail\"",
+                        "-----BEGIN OPENSSH PRIVATE KEY-----",
+                        "secretkeybody",
+                        "-----END OPENSSH PRIVATE KEY-----",
+                        "x" * 400,
+                    ],
+                }
+            ],
+        )
+        client = await managed_client(env.gw)
+        try:
+            caplog.clear()
+            with caplog.at_level(logging.DEBUG):
+                resp = await client.post(
+                    "/v1/targets/rosi/sbatch",
+                    headers=auth("tok-a"),
+                    json={"queue": "short", "request_id": "prep-diagnostic"},
+                )
+                body_502 = await resp.text()
+            assert resp.status == 502, body_502
+            for marker in (
+                "tok-a",
+                "env-secret",
+                "dXNlcjpwYXNz",
+                "abc123secret",
+                "hunter2",
+                "a b tail",
+                "secretkeybody",
+            ):
+                assert marker not in body_502
+                assert marker not in caplog.text
+            assert "failure_diagnostics" not in body_502
+            rejected = next(
+                item
+                for item in env.gw.job_store.scan()
+                if item.request_id == "prep-diagnostic"
+            )
+            assert rejected.terminal_reason == (
+                "scheduler_rejected: prepare_failed"
+            )
+            terminal = env.gw.job_store.load_terminal(rejected.job_id)
+            submission = env.gw.job_store.load_submission(rejected.job_id)
+            diagnostics = terminal["failure_diagnostics"]
+            assert diagnostics == submission["failure_diagnostics"]
+            assert 1 <= len(diagnostics) <= 10
+            assert all(len(line) <= 240 for line in diagnostics)
+            joined = "\n".join(diagnostics)
+            for marker in (
+                "tok-a",
+                "env-secret",
+                "\x1b",
+                "\x07",
+                "dXNlcjpwYXNz",
+                "abc123secret",
+                "hunter2",
+                "a b tail",
+                "secretkeybody",
+            ):
+                assert marker not in joined
+            assert "Prepared clean image lacks /computemcp/workspace/input" in joined
+            assert "Reused derived clean base /scratch/base; digest sha256:" in joined
+            assert "sbatch: error: Invalid partition red" in joined
+            assert "[redacted-key-block]" in diagnostics
+            assert len(diagnostics[-1]) == 240
+
+            status_resp = await client.get(
+                f"/v1/jobs/{rejected.job_id}", headers=auth("tok-a")
+            )
+            assert status_resp.status == 200, await status_resp.text()
+            status_body = await status_resp.json()
+            assert status_body["failure_diagnostics"] == diagnostics
+            assert "tok-a" not in json.dumps(status_body)
+
+            list_resp = await client.get(
+                "/v1/jobs", headers=auth("tok-a")
+            )
+            assert list_resp.status == 200, await list_resp.text()
+            listed = next(
+                item
+                for item in (await list_resp.json())["jobs"]
+                if item["job_id"] == rejected.job_id
+            )
+            assert listed["failure_diagnostics"] == diagnostics
+
+            diag_resp = await client.post(
+                f"/v1/jobs/{rejected.job_id}/diagnose",
+                headers=auth("tok-a"),
+                json={},
+            )
+            assert diag_resp.status == 200, await diag_resp.text()
+            diag_body = await diag_resp.json()
+            assert diag_body["unavailable"] is True
+            assert diag_body["failure_diagnostics"] == diagnostics
+            assert "tok-a" not in json.dumps(diag_body)
+
+            admin_diag = await client.post(
+                f"/v1/jobs/{rejected.job_id}/diagnose",
+                headers=auth("tok-admin"),
+                json={},
+            )
+            assert admin_diag.status == 200, await admin_diag.text()
+            admin_diag_body = await admin_diag.json()
+            assert admin_diag_body["unavailable"] is True
+            assert admin_diag_body["failure_diagnostics"] == diagnostics
+            assert "tok-a" not in json.dumps(admin_diag_body)
+
+            # Headless rejected jobs expose the same diagnostics on the
+            # job_not_started logs envelope (legacy and paged).
+            headless_id = jobs.new_job_id()
+            token = jobs.job_name_token(headless_id)
+            headless = jobs.JobRecord(
+                job_id=headless_id,
+                request_id="prep-headless",
+                owner_client_id="A",
+                target="rosi",
+                kind="private",
+                schema_version=7,
+                queue="short",
+                environment="development",
+                charged=True,
+                correlation_token=token,
+                scheduler_binding=token,
+                run_mode="headless",
+                run_command=("/bin/true",),
+            )
+            env.gw.job_store.save_record(headless)
+            env.gw.job_store.record_rejection(
+                headless_id,
+                "scheduler_rejected: prepare_failed",
+                failure_diagnostics=[
+                    "prepare stderr: missing image",
+                    "token=" + token,
+                ],
+            )
+            for suffix in ("", "?offset=0&limit=16", "?offset=3&limit=16"):
+                logs_resp = await client.get(
+                    f"/v1/jobs/{headless_id}/logs{suffix}",
+                    headers=auth("tok-a"),
+                )
+                assert logs_resp.status == 200, await logs_resp.text()
+                logs_body = await logs_resp.json()
+                assert logs_body["available"] is False
+                assert logs_body["code"] == "job_not_started"
+                assert logs_body["failure_diagnostics"] == [
+                    "prepare stderr: missing image",
+                    "[redacted]",
+                ]
+                assert token not in json.dumps(logs_body)
+
+            # Headless logs remain owner-only: admin gets 404 and no
+            # diagnostics even though the rejected record carries them.
+            for suffix in ("", "?offset=0&limit=16"):
+                admin_logs = await client.get(
+                    f"/v1/jobs/{headless_id}/logs{suffix}",
+                    headers=auth("tok-admin"),
+                )
+                assert admin_logs.status == 404
+                admin_logs_text = await admin_logs.text()
+                assert "failure_diagnostics" not in admin_logs_text
+                assert "prepare stderr" not in admin_logs_text
+
+            # A job without diagnostics keeps the old response shape.
+            plain_id = jobs.new_job_id()
+            plain = jobs.JobRecord(
+                job_id=plain_id,
+                request_id="plain-pending",
+                owner_client_id="A",
+                target="rosi",
+                kind="private",
+                schema_version=7,
+                queue="short",
+                environment="development",
+                charged=True,
+            )
+            env.gw.job_store.save_record(plain)
+            plain_resp = await client.get(
+                f"/v1/jobs/{plain_id}", headers=auth("tok-a")
+            )
+            assert plain_resp.status == 200, await plain_resp.text()
+            assert "failure_diagnostics" not in await plain_resp.json()
+
+            # Foreign and unknown jobs stay indistinguishable with no data.
+            for job_id in (rejected.job_id, "job-" + "0" * 32):
+                foreign = await client.get(
+                    f"/v1/jobs/{job_id}", headers=auth("tok-b")
+                )
+                assert foreign.status == 404
+                foreign_diag = await client.post(
+                    f"/v1/jobs/{job_id}/diagnose",
+                    headers=auth("tok-b"),
+                    json={},
+                )
+                assert foreign_diag.status == 404
+                foreign_logs = await client.get(
+                    f"/v1/jobs/{job_id}/logs", headers=auth("tok-b")
+                )
+                assert foreign_logs.status == 404
+                for body in (
+                    await foreign.text(),
+                    await foreign_diag.text(),
+                    await foreign_logs.text(),
+                ):
+                    assert "failure_diagnostics" not in body
+                    assert "Prepared clean image" not in body
+        finally:
+            await client.close()
+    finally:
+        await env.gw.stop()
+        await env.harness.close()
+
+
+async def test_shared_failure_diagnostics_owner_and_admin_only(tmp_path):
+    raw = managed_raw()
+    raw["clients"]["B"]["access"]["rosi"]["queues"]["short"][
+        "shared-use"
+    ] = True
+    env = await open_managed_gateway(tmp_path, raw=raw)
+    try:
+        client = await managed_client(env.gw)
+        try:
+            env.gw._ensure_jobs()
+            store = env.gw.job_store
+            shared_id = jobs.new_job_id()
+            token = jobs.job_name_token(shared_id)
+            shared = jobs.JobRecord(
+                job_id=shared_id,
+                request_id="shared-prep-failed",
+                owner_client_id="A",
+                target="rosi",
+                kind="shared",
+                schema_version=7,
+                queue="short",
+                environment="development",
+                charged=False,
+                correlation_token=token,
+                scheduler_binding=token,
+            )
+            store.save_record(shared)
+            store.record_rejection(
+                shared_id,
+                "scheduler_rejected: prepare_failed",
+                failure_diagnostics=["shared prepare diagnostic"],
+            )
+
+            owner = await client.get(
+                f"/v1/jobs/{shared_id}", headers=auth("tok-a")
+            )
+            assert owner.status == 200, await owner.text()
+            assert (await owner.json())["failure_diagnostics"] == [
+                "shared prepare diagnostic"
+            ]
+            non_owner = await client.get(
+                f"/v1/jobs/{shared_id}", headers=auth("tok-b")
+            )
+            assert non_owner.status == 200, await non_owner.text()
+            non_owner_body = await non_owner.json()
+            assert "failure_diagnostics" not in non_owner_body
+            admin = await client.get(
+                f"/v1/jobs/{shared_id}", headers=auth("tok-admin")
+            )
+            assert admin.status == 200, await admin.text()
+            assert (await admin.json())["failure_diagnostics"] == [
+                "shared prepare diagnostic"
+            ]
+
+            non_owner_list = await client.get(
+                "/v1/jobs", headers=auth("tok-b")
+            )
+            assert non_owner_list.status == 200
+            listed = next(
+                item
+                for item in (await non_owner_list.json())["jobs"]
+                if item["job_id"] == shared_id
+            )
+            assert "failure_diagnostics" not in listed
+            admin_list = await client.get(
+                "/v1/jobs", headers=auth("tok-admin")
+            )
+            assert admin_list.status == 200
+            admin_listed = next(
+                item
+                for item in (await admin_list.json())["jobs"]
+                if item["job_id"] == shared_id
+            )
+            assert admin_listed["failure_diagnostics"] == [
+                "shared prepare diagnostic"
+            ]
+
+            non_owner_diag = await client.post(
+                f"/v1/jobs/{shared_id}/diagnose",
+                headers=auth("tok-b"),
+                json={},
+            )
+            assert non_owner_diag.status == 200, await non_owner_diag.text()
+            assert "failure_diagnostics" not in await non_owner_diag.json()
+            owner_diag = await client.post(
+                f"/v1/jobs/{shared_id}/diagnose",
+                headers=auth("tok-a"),
+                json={},
+            )
+            assert owner_diag.status == 200, await owner_diag.text()
+            assert (await owner_diag.json())["failure_diagnostics"] == [
+                "shared prepare diagnostic"
+            ]
+        finally:
+            await client.close()
+    finally:
+        await env.gw.stop()
+        await env.harness.close()
 
 
 async def test_paused_session_create_revocation_during_backend_create(

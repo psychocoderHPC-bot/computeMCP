@@ -3673,6 +3673,10 @@ def test_submit_prepare_failure_never_invokes_sbatch(scheduler):
     assert result["status"] == "rejected", result
     assert result["code"] == "prepare_failed"
     assert result["records"][0]["exit_status"] == 7
+    diagnostics = result["records"][0]["diagnostics"]
+    assert "injected prepare failure" in diagnostics
+    assert len(diagnostics) <= 10
+    assert all(len(line) <= 240 for line in diagnostics)
     assert scheduler.invocations() == []
     assert not Path(request["settings_path"]).exists()
 

@@ -657,7 +657,10 @@ computeMCP_job_start(target="rosi", kind="shared", data_handles=["data_aaaaaaaaa
 ### Headless output (owner only, no admin bypass)
 
 - `job_logs` defaults to a sanitized 32 KiB tail per stream plus result
-  summary when available. Check `available` and `code`. For complete logs,
+  summary when available. Check `available` and `code`; an owner-requested
+  rejected pre-dispatch job reports `job_not_started` with owner-only bounded
+  sanitized `failure_diagnostics` (10 lines of 240 chars; headless logs keep
+  no admin bypass) when captured. For complete logs,
   start at raw byte `offset=0`; optional `limit` (4–32768) requires offset.
   Follow each stream's own `next_offset` to EOF, not the length of returned
   text. Logs have no checksum.
@@ -844,9 +847,9 @@ instead of acting.
 | `computeMCP_job_preview(target, kind?, queue?, environment?, walltime?, overrides?, root_mode?, clean_home?, run_mode?, prepared_sandbox?, command?, env?, cwd?, workspace?, data_handles?)` | Offline private (default) or shared plan; reports `quota_available` (`state_corrupt` means unavailable, not zero usage), reserves nothing, and reports selected `root_mode` plus `available_root_modes` selectability/origin map. `run_mode` is `interactive` or `headless`. Check resources, quota and mounts; reuse settings and explicit `data_handles` at start. A `prepared_sandbox: true` private fakeroot plan reports `writable_concurrency: null` and `queue_behavior: parallel`; plain fakeroot reports `1` and `serialized`. |
 | `computeMCP_job_start(target, kind?, overrides?, root_mode?, clean_home?, request_id?, queue?, environment?, walltime?, run_mode?, prepared_sandbox?, command?, env?, cwd?, workspace?, data_handles?)` | On an open route, submit private work (default) with a stable `request_id`, or get/create the pinned `kind="shared"` job. Private `run_mode="headless"` requires `command`; interactive jobs reject it. Save `job_id` even if pending. `prepared_sandbox: true` starts a read-only reader off a prepared writable sandbox; see Prepare once, then run parallel readers. |
 | `computeMCP_job_list(target?)` | Find your private jobs and visible shared jobs, optionally by target. Check here after a lost submission response before retrying. |
-| `computeMCP_job_status(job_id)` | Inspect `state`, `scheduler_state`, `terminal_reason`, `slurm_job_id` and readiness; scheduler-observed terminal states use `terminal_reason` `scheduler_<state>` (e.g. `scheduler_failed`, `scheduler_completed`, `scheduler_cancelled`); operator-confirmed absence without a terminal observation uses `scheduler_absent_confirmed`. Scheduler execution alone does not mean an interactive endpoint is ready. |
+| `computeMCP_job_status(job_id)` | Inspect `state`, `scheduler_state`, `terminal_reason`, `slurm_job_id`, readiness and, when present, owner/admin-visible bounded sanitized `failure_diagnostics` (10 lines of 240 chars) from a rejected pre-dispatch submit; scheduler-observed terminal states use `terminal_reason` `scheduler_<state>` (e.g. `scheduler_failed`, `scheduler_completed`, `scheduler_cancelled`); operator-confirmed absence without a terminal observation uses `scheduler_absent_confirmed`. Scheduler execution alone does not mean an interactive endpoint is ready. |
 | `computeMCP_job_wait(job_id, timeout?)` | Wait for ready or terminal (headless: terminal only). Timeout 0..86400 s (default 30) leaves the job intact. Check state and wait again if needed. |
-| `computeMCP_job_diagnose(job_id, environment?)` | Get an owned job's reason, optional start estimate and suggestion without changing it. Check `stale` and `unavailable`. A supplied environment must match. |
+| `computeMCP_job_diagnose(job_id, environment?)` | Get an owned job's reason, optional start estimate and suggestion without changing it. Check `stale` and `unavailable`; an unavailable pre-dispatch rejection may include owner/admin-visible bounded sanitized `failure_diagnostics` (10 lines of 240 chars). A supplied environment must match. |
 | `computeMCP_job_stop(job_id)` | Request cancellation of your private job; normally `stopping`, but an already-terminal job, aborted unsent submission or fast terminal CAS may return `terminal`, and an unsent submission with no scheduler id returns a conflict. `stopping` is not completion: always confirm terminal state via `job_status` or terminal `job_wait`. Safe to repeat; only an operator may replace or stop an active shared job, and clients stop only their own private jobs. |
 
 ### Headless results (owner only)

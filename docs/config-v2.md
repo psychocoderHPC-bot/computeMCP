@@ -1801,7 +1801,15 @@ change the allocation charge.
   without waiting for another job with a scheduler id. Pre-sbatch prepare
   failures, including prepare timeout/truncation/exec error, are definitive
   rejections (`prepare_failed`) that release the reservation because no
-  allocation can exist. A nonzero `sbatch` is a definitive `scheduler_rejected`
+  allocation can exist; bounded sanitized helper diagnostics (10 lines of 240
+  chars; ANSI/control stripped; bearer/token, URL userinfo, exact sensitive
+  header/quoted-key and shell assignment values, PEM/SSH key blocks and
+  configured record tokens or sensitive-key settings values of at least 4
+  chars redacted) are kept as optional `failure_diagnostics` in
+  `terminal.json` and `submission.json` and surfaced to the owner or an
+  administrator on job views and unavailable diagnose results, and to the
+  owner only on the owner-only `job_not_started` logs envelope. A nonzero
+  `sbatch` is a definitive `scheduler_rejected`
   release only when its stderr proves a scheduler validation/admission
   rejection and stdout has no possible acknowledgement. A signal,
   timed-out/truncated/unavailable command, possible stdout acknowledgement or
@@ -2272,7 +2280,10 @@ pre/post grant and shared-workspace shared-use rechecks, and no new job,
 endpoint, container, activation or mutation. Safe codes include
 `job_not_started`, `job_expired`, `job_unavailable`, `mount_not_selected`,
 `artifact_not_found`, `artifact_changed`, `symlink_rejected`, `invalid_cursor`
-and `unsupported_capability`. Non-headless logs keep existing admin behavior;
+and `unsupported_capability`. On `job_status`/`job_list`, the `job_not_started`
+logs envelope and unavailable `job_diagnose` results, jobs rejected before
+dispatch may also carry optional bounded sanitized `failure_diagnostics`.
+Non-headless logs keep existing admin behavior;
 legacy log tails keep the 32 KiB default and need no `job_artifacts_v1`.
 
 ### 7.2 MCP tools

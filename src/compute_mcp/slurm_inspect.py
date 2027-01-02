@@ -5244,6 +5244,7 @@ class SlurmInspectionService:
         *,
         stale: bool = False,
         code: str | None = None,
+        failure_diagnostics: Sequence[str] | None = None,
     ) -> dict[str, object]:
         payload: dict[str, object] = {
             "job_id": getattr(record, "job_id", None),
@@ -5260,6 +5261,8 @@ class SlurmInspectionService:
         }
         if code is not None:
             payload["code"] = code
+        if failure_diagnostics:
+            payload["failure_diagnostics"] = list(failure_diagnostics)
         return payload
 
     async def diagnose(
@@ -5319,6 +5322,17 @@ class SlurmInspectionService:
             and authoritative.owner_client_id != caller_principal
         ):
             raise _not_found()
+        failure_diagnostics: list[str] = []
+        if (
+            operator_request
+            or authoritative.owner_client_id == caller_principal
+        ):
+            try:
+                failure_diagnostics = store.load_failure_diagnostics(
+                    authoritative.job_id, record=authoritative
+                )
+            except Exception:
+                failure_diagnostics = []
         try:
             prepared = self._prepare_diagnose_record(
                 snapshot,
@@ -5328,11 +5342,16 @@ class SlurmInspectionService:
                 operator_request=operator_request,
             )
         except _LocalUnavailable:
-            return self._unavailable_diagnosis(authoritative)
+            return self._unavailable_diagnosis(
+                authoritative,
+                failure_diagnostics=failure_diagnostics,
+            )
         view = await self._execute(prepared, snapshot, when)
         if view.unavailable or not view.rows:
             return self._unavailable_diagnosis(
-                authoritative, code=view.code
+                authoritative,
+                code=view.code,
+                failure_diagnostics=failure_diagnostics,
             )
         mapping = dict(_copy_rows(view.rows[:1])[0])
         mapping["stale"] = view.stale

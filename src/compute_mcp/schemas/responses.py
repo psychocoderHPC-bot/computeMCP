@@ -410,6 +410,7 @@ class JobView(_ResponseModel):
     container_endpoint: str | None = None
     generation: int = 0
     terminal_reason: str | None = None
+    failure_diagnostics: list[str] = Field(default_factory=list)
     parameters: JsonObject = Field(default_factory=dict)
     created_at: Timestamp | None = None
     updated_at: Timestamp | None = None
@@ -729,6 +730,7 @@ class JobLogsView(_ResponseModel):
     slurm_job_id: str | None = None
     available: bool = False
     code: str = ""
+    failure_diagnostics: list[str] = Field(default_factory=list)
     stdout: str | None = None
     stderr: str | None = None
     stdout_present: bool | None = None
