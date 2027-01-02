@@ -572,6 +572,12 @@ while True:
             if decision["plan_digest"] != plan_digest:
                 die("data_activation_mismatch", "activation decision plan digest does not match")
             if not decision["allowed"]:
+                # Preserve specific source-gate diagnostics (code and path)
+                # that pre-request validation reported before the activation
+                # ordering change; authorization denials on valid sources keep
+                # the generic data_activation_denied wrapper.
+                for mount in mounts:
+                    validate_source(mount["native_path"], mount["access"])
                 die(
                     "data_activation_denied",
                     "activation denied: %s" % (reason_code or "denied"),

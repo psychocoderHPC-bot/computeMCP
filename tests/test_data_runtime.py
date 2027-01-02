@@ -950,6 +950,23 @@ def test_job_gate_rejects_bad_or_denied_decision(tmp_path, make_decision):
     assert not log.exists()
 
 
+def test_job_gate_denied_decision_preserves_missing_source_diagnostic(tmp_path):
+    source = tmp_path / "missing" / "data"
+    result, _state, request, log = _run_job_with_writer(
+        tmp_path,
+        _plan(_mount(1, source, "/mnt/computemcp/data")),
+        make_decision=lambda request: _decision_for(
+            request, allowed=False, reason_code="data_source_missing"
+        ),
+    )
+    assert result.returncode != 0
+    assert "data activation gate failed [data_source_missing]" in result.stderr
+    assert "source directory is missing" in result.stderr
+    assert str(source) in result.stderr
+    assert request.exists()
+    assert not log.exists()
+
+
 def test_job_gate_times_out_without_decision(tmp_path):
     source = tmp_path / "data"
     source.mkdir()
