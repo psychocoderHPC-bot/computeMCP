@@ -405,6 +405,122 @@ class SchedulerRejected(Exception):
     ``submit`` is ambiguous and keeps both the record and the slot.
     """
 
+    def __init__(
+        self,
+        message: str = "scheduler_rejected",
+        *,
+        failure_diagnostics: Sequence[object] = (),
+    ) -> None:
+        super().__init__(message)
+        self.failure_diagnostics = tuple(failure_diagnostics or ())
+
+
+FAILURE_DIAGNOSTICS_MAX_LINES = 10
+FAILURE_DIAGNOSTICS_MAX_CHARS = 240
+
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])"
+)
+_BEARER_HEADER_RE = re.compile(r"(?i)\bbearer\s+\S+")
+_CORRELATION_TOKEN_RE = re.compile(r"\bcmcp-[A-Za-z0-9._:-]+")
+_SESSION_TOKEN_RE = re.compile(r"\btok-[A-Za-z0-9._:-]+")
+_UPPER_ENV_ASSIGNMENT_RE = re.compile(
+    r"\b(?:export\s+)?[A-Z][A-Z0-9_]{1,}=\S+"
+)
+_SENSITIVE_ASSIGNMENT_RE = re.compile(
+    r"(?i)\b(?:export\s+)?[A-Za-z0-9_-]*"
+    r"(?:token|secret|password|passwd|credential|api[_-]?key|"
+    r"access[_-]?key|private[_-]?key|auth(?:orization)?|bearer|"
+    r"cookie|session|key)=\S+"
+)
+_FAILURE_SECRET_KEY_RE = re.compile(
+    r"(?i)(?:token|secret|password|passwd|credential|private[_-]?key|"
+    r"api[_-]?key|access[_-]?key|auth)"
+)
+
+
+def failure_diagnostic_secrets(record: "JobRecord | None") -> tuple[str, ...]:
+    """Known secret values that must never appear in failure diagnostics."""
+    if record is None:
+        return ()
+    secrets: list[str] = []
+    for attr in ("correlation_token", "scheduler_binding"):
+        value = getattr(record, attr, None)
+        if isinstance(value, str) and len(value) >= 4:
+            secrets.append(value)
+    settings = getattr(record, "settings", None)
+    if isinstance(settings, Mapping):
+        for key, value in settings.items():
+            if (
+                isinstance(key, str)
+                and isinstance(value, str)
+                and len(value) >= 4
+                and _FAILURE_SECRET_KEY_RE.search(key)
+            ):
+                secrets.append(value)
+    return tuple(dict.fromkeys(secrets))
+
+
+def _sanitize_failure_diagnostic_line(
+    line: str, secrets: Sequence[str]
+) -> str:
+    text = _ANSI_ESCAPE_RE.sub("", line)
+    text = "".join(
+        ch if ch.isprintable() else " " for ch in text
+    )
+    for secret in secrets:
+        if secret:
+            text = text.replace(secret, "[redacted]")
+    text = _BEARER_HEADER_RE.sub("Bearer [redacted]", text)
+    text = _CORRELATION_TOKEN_RE.sub("[redacted-token]", text)
+    text = _SESSION_TOKEN_RE.sub("[redacted-token]", text)
+    text = _UPPER_ENV_ASSIGNMENT_RE.sub("[redacted]", text)
+    text = _SENSITIVE_ASSIGNMENT_RE.sub("[redacted]", text)
+    text = " ".join(text.split())
+    if not text:
+        return ""
+    if len(text) > FAILURE_DIAGNOSTICS_MAX_CHARS:
+        text = text[:FAILURE_DIAGNOSTICS_MAX_CHARS]
+    return text
+
+
+def sanitize_failure_diagnostics(
+    values: object,
+    *,
+    secrets: Sequence[str] = (),
+) -> list[str]:
+    """Bound and sanitize operator/owner failure diagnostics.
+
+    Keeps at most :data:`FAILURE_DIAGNOSTICS_MAX_LINES` printable lines of at
+    most :data:`FAILURE_DIAGNOSTICS_MAX_CHARS` characters, removing ANSI and
+    control characters and redacting bearer/session/correlation tokens and
+    environment-style secret assignments.
+    """
+    if isinstance(values, str):
+        items: Sequence[object] = (values,)
+    elif isinstance(values, (list, tuple)):
+        items = values
+    else:
+        return []
+    clean_secrets = tuple(
+        dict.fromkeys(
+            secret
+            for secret in secrets
+            if isinstance(secret, str) and len(secret) >= 4
+        )
+    )
+    result: list[str] = []
+    for value in items:
+        if not isinstance(value, str):
+            continue
+        line = _sanitize_failure_diagnostic_line(value, clean_secrets)
+        if not line:
+            continue
+        result.append(line)
+        if len(result) >= FAILURE_DIAGNOSTICS_MAX_LINES:
+            break
+    return result
+
 
 class SchedulerUncertain(Exception):
     """Raised by a :class:`Scheduler` when an accepted outcome is ambiguous.
@@ -4832,6 +4948,31 @@ class JobStore:
     def load_terminal(self, job_id: str) -> dict[str, Any] | None:
         return self._read_json(job_id, "terminal.json")
 
+    def load_failure_diagnostics(
+        self, job_id: str, *, record: "JobRecord | None" = None
+    ) -> list[str]:
+        """Return bounded sanitized pre-dispatch failure diagnostics if stored."""
+        if record is None:
+            try:
+                record = self.try_load_record(job_id)
+            except Exception:
+                record = None
+        secrets = failure_diagnostic_secrets(record)
+        for loader in (self.load_terminal, self.load_submission):
+            try:
+                payload = loader(job_id)
+            except Exception:
+                continue
+            if not isinstance(payload, Mapping):
+                continue
+            raw = payload.get("failure_diagnostics")
+            if not isinstance(raw, (list, tuple)):
+                continue
+            cleaned = sanitize_failure_diagnostics(raw, secrets=secrets)
+            if cleaned:
+                return cleaned
+        return []
+
     # -- locking ------------------------------------------------------------
 
     def lock_path(self, job_id: str) -> Path:
@@ -6992,6 +7133,7 @@ class JobStore:
         reason: str = "scheduler_rejected",
         *,
         now: float | None = None,
+        failure_diagnostics: Sequence[object] | None = None,
     ) -> JobRecord:
         """Definitive rejection proving no job exists; release once."""
         when = _now() if now is None else float(now)
@@ -6999,7 +7141,30 @@ class JobStore:
         outer = self.load_record(job_id)
         with self._record_guard(outer):
             record = self.load_record(job_id)
+            clean_diagnostics = sanitize_failure_diagnostics(
+                failure_diagnostics,
+                secrets=failure_diagnostic_secrets(record),
+            )
             if record.state == TERMINAL:
+                if clean_diagnostics:
+                    existing_terminal = self.load_terminal(job_id)
+                    if isinstance(existing_terminal, Mapping) and not (
+                        existing_terminal.get("failure_diagnostics")
+                    ):
+                        terminal_payload = dict(existing_terminal)
+                        terminal_payload["failure_diagnostics"] = (
+                            clean_diagnostics
+                        )
+                        self.save_terminal(job_id, terminal_payload)
+                        existing_submission = self.load_submission(job_id)
+                        if isinstance(existing_submission, Mapping) and not (
+                            existing_submission.get("failure_diagnostics")
+                        ):
+                            submission_payload = dict(existing_submission)
+                            submission_payload["failure_diagnostics"] = (
+                                clean_diagnostics
+                            )
+                            self.save_submission(job_id, submission_payload)
                 if (
                     record.charged
                     and not terminal_activation_cancel_pending(record)
@@ -7027,24 +7192,28 @@ class JobStore:
             transition(record, TERMINAL, reason=reason, now=when)
             record.charged = False
             record.uncertainty_code = None
-            self.save_terminal(
-                record.job_id,
-                {
-                    "state": record.state,
-                    "reason": record.terminal_reason,
-                    "scheduler_state": record.scheduler_state,
-                    "slurm_job_id": record.slurm_job_id,
-                    "at": record.terminal_at,
-                    "authoritative": True,
-                    "rejected": True,
-                },
-            )
+            terminal_payload: dict[str, Any] = {
+                "state": record.state,
+                "reason": record.terminal_reason,
+                "scheduler_state": record.scheduler_state,
+                "slurm_job_id": record.slurm_job_id,
+                "at": record.terminal_at,
+                "authoritative": True,
+                "rejected": True,
+            }
+            submission_updates: dict[str, Any] = {
+                "status": "rejected",
+                "dispatch_state": "rejected",
+                "dispatch_lease": None,
+            }
+            if clean_diagnostics:
+                terminal_payload["failure_diagnostics"] = clean_diagnostics
+                submission_updates["failure_diagnostics"] = clean_diagnostics
+            self.save_terminal(record.job_id, terminal_payload)
             self._update_submission(
                 record,
                 now=when,
-                status="rejected",
-                dispatch_state="rejected",
-                dispatch_lease=None,
+                **submission_updates,
             )
             record.revision += 1
             self.save_record(record)
@@ -9168,7 +9337,13 @@ class JobManager:
             )
         return payload
 
-    def _persist_terminal(self, record: JobRecord, reason: str) -> JobRecord:
+    def _persist_terminal(
+        self,
+        record: JobRecord,
+        reason: str,
+        *,
+        failure_diagnostics: Sequence[object] | None = None,
+    ) -> JobRecord:
         """Persist a definitive terminal outcome under CAS (legacy path)."""
         when = self._now()
 
@@ -9183,24 +9358,39 @@ class JobManager:
                 transition(current, TERMINAL, reason=reason, now=when)
                 current.charged = False
                 current.uncertainty_code = None
+                clean_diagnostics = sanitize_failure_diagnostics(
+                    failure_diagnostics,
+                    secrets=failure_diagnostic_secrets(current),
+                )
+                terminal_payload: dict[str, Any] = {
+                    "state": current.state,
+                    "reason": current.terminal_reason,
+                    "scheduler_state": current.scheduler_state,
+                    "slurm_job_id": current.slurm_job_id,
+                    "at": current.terminal_at,
+                    "authoritative": True,
+                }
+                submission_updates: dict[str, Any] = {
+                    "status": "rejected",
+                    "dispatch_state": "rejected",
+                    "terminal_reason": current.terminal_reason,
+                    "dispatch_lease": None,
+                }
+                if clean_diagnostics:
+                    terminal_payload["failure_diagnostics"] = (
+                        clean_diagnostics
+                    )
+                    submission_updates["failure_diagnostics"] = (
+                        clean_diagnostics
+                    )
                 self.store.save_terminal(
                     current.job_id,
-                    {
-                        "state": current.state,
-                        "reason": current.terminal_reason,
-                        "scheduler_state": current.scheduler_state,
-                        "slurm_job_id": current.slurm_job_id,
-                        "at": current.terminal_at,
-                        "authoritative": True,
-                    },
+                    terminal_payload,
                 )
                 self.store._update_submission(
                     current,
                     now=when,
-                    status="rejected",
-                    dispatch_state="rejected",
-                    terminal_reason=current.terminal_reason,
-                    dispatch_lease=None,
+                    **submission_updates,
                 )
                 return current
             if current.charged:
@@ -9300,7 +9490,11 @@ class JobManager:
             result = await self._call(self.scheduler.submit, record)
         except SchedulerRejected as exc:
             rejected = self._persist_terminal(
-                record, f"scheduler_rejected: {exc}"
+                record,
+                f"scheduler_rejected: {exc}",
+                failure_diagnostics=getattr(
+                    exc, "failure_diagnostics", ()
+                ),
             )
             if rejected.state == TERMINAL:
                 await self.quota.release(record.job_id, definitive=True)
@@ -9510,6 +9704,9 @@ class JobManager:
                     record.job_id,
                     f"scheduler_rejected: {exc}",
                     now=self._now(),
+                    failure_diagnostics=getattr(
+                        exc, "failure_diagnostics", ()
+                    ),
                 )
                 raise SubmissionRejected(record, exc) from exc
             except SchedulerUncertain as exc:

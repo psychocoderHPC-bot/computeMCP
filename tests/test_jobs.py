@@ -1558,6 +1558,104 @@ def test_record_rejection_releases_once_and_retains_terminal_evidence(tmp_path):
     assert store.load_record(job_id).state == jobs.TERMINAL
 
 
+def test_record_rejection_persists_bounded_sanitized_failure_diagnostics(
+    tmp_path,
+):
+    from compute_mcp.schemas.records import (
+        load_submission_model,
+        load_terminal_model,
+    )
+
+    store = JobStore(tmp_path / "state")
+    job_id = jobs.new_job_id()
+    record = JobRecord(
+        job_id=job_id,
+        request_id="reject-diag",
+        owner_client_id="agent",
+        target="rosi",
+        kind="private",
+        schema_version=3,
+        charged=True,
+        correlation_token="cmcp-correlation-secret",
+        scheduler_binding="cmcp-correlation-secret",
+    )
+    store.save_record(record)
+    lines = [
+        "Prepared clean image lacks /computemcp/workspace/input",
+        "Reused derived clean base /scratch/base; digest sha256:"
+        + "a" * 64
+        + " recorded.",
+        "Bearer tok-a Authorization=topsecret",
+        "error cmcp-leaky-token tok-leaky-token",
+        "COMPUTEMCP_AUTH_TOKEN=env-secret API_KEY=api-secret",
+        "secret=inline-secret password=inline-password",
+        "sbatch: error: Invalid partition \x1b[31mred\x07",
+        "x" * 400,
+    ] + [f"line-{index}" for index in range(12)]
+    rejected = store.record_rejection(
+        job_id,
+        "scheduler_rejected: prepare_failed",
+        now=20.0,
+        failure_diagnostics=lines,
+    )
+    assert rejected.state == jobs.TERMINAL
+    assert rejected.terminal_reason == "scheduler_rejected: prepare_failed"
+    terminal = store.load_terminal(job_id)
+    submission = store.load_submission(job_id)
+    diagnostics = terminal["failure_diagnostics"]
+    assert diagnostics == submission["failure_diagnostics"]
+    assert 1 <= len(diagnostics) <= 10
+    assert all(len(line) <= 240 for line in diagnostics)
+    joined = "\n".join(diagnostics)
+    for marker in (
+        "tok-a",
+        "topsecret",
+        "cmcp-leaky-token",
+        "tok-leaky-token",
+        "env-secret",
+        "api-secret",
+        "inline-secret",
+        "inline-password",
+        "\x1b",
+        "\x07",
+    ):
+        assert marker not in joined
+    assert "Prepared clean image lacks /computemcp/workspace/input" in joined
+    assert "Reused derived clean base /scratch/base; digest sha256:" in joined
+    assert "sbatch: error: Invalid partition red" in joined
+    assert len(diagnostics[7]) == 240
+    # Schema sidecars round-trip the new optional field.
+    terminal_model = load_terminal_model(terminal)
+    submission_model = load_submission_model(submission)
+    assert terminal_model.failure_diagnostics == diagnostics
+    assert submission_model.failure_diagnostics == diagnostics
+    assert store.load_failure_diagnostics(job_id, record=record) == diagnostics
+
+    # A repeated rejection is non-destructive and preserves diagnostics.
+    again = store.record_rejection(
+        job_id,
+        "scheduler_rejected: different",
+        now=21.0,
+        failure_diagnostics=["replacement"],
+    )
+    assert again.terminal_reason == "scheduler_rejected: prepare_failed"
+    assert store.load_terminal(job_id)["failure_diagnostics"] == diagnostics
+    assert (
+        store.load_submission(job_id)["failure_diagnostics"] == diagnostics
+    )
+
+
+def test_scheduler_rejected_carries_optional_failure_diagnostics():
+    plain = jobs.SchedulerRejected("prepare_failed")
+    assert str(plain) == "prepare_failed"
+    assert plain.failure_diagnostics == ()
+    with_diag = jobs.SchedulerRejected(
+        "prepare_failed", failure_diagnostics=("line one", 42)
+    )
+    assert str(with_diag) == "prepare_failed"
+    assert with_diag.failure_diagnostics == ("line one", 42)
+
+
 def test_cr2_managed_binding_and_settings_are_persisted_before_dispatch(tmp_path):
     from compute_mcp.slurm_policy import PlanInput, ResourceVector
     from test_quota_concurrency import plan_for, snapshot_for

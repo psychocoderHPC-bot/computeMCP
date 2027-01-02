@@ -1678,6 +1678,7 @@ class SubmissionSidecar(ForwardResponse):
     accepted_at: JsonValue = None
     uncertainty_code: JsonValue = None
     terminal_reason: JsonValue = None
+    failure_diagnostics: JsonValue = None
     abort_code: JsonValue = None
     late_ack: JsonValue = None
     conflict_ack: JsonValue = None
@@ -1739,6 +1740,7 @@ class TerminalSidecar(ForwardResponse):
     at: JsonValue = None
     authoritative: JsonValue = None
     rejected: JsonValue = None
+    failure_diagnostics: JsonValue = None
     aborted_before_dispatch: JsonValue = None
     code: JsonValue = None
     conflicting_slurm_job_id: JsonValue = None

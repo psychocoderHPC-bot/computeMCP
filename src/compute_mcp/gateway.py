@@ -2492,6 +2492,7 @@ def _public_job(
     *,
     include_owner: bool = False,
     detached: bool = False,
+    failure_diagnostics: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """The caller-facing view of a job; relay ports stay gateway-internal."""
     readiness = jobcore.job_readiness(record)
@@ -2593,6 +2594,8 @@ def _public_job(
                 "mode": "rw",
                 "mount_path": "/computemcp/workspace",
             }
+    if failure_diagnostics:
+        data["failure_diagnostics"] = list(failure_diagnostics)
     if include_owner:
         data["owner"] = record.owner_client_id
     return data
@@ -5689,6 +5692,7 @@ class Gateway:
             ) from exc
         status = str(getattr(outcome, "status", "") or "")
         code = str(getattr(outcome, "code", "") or "")
+        failure_diagnostics = self._outcome_failure_diagnostics(outcome)
         if status == "ok":
             sid, returned_cluster = self._submit_allocation_from_outcome(
                 outcome
@@ -5713,7 +5717,10 @@ class Gateway:
                         returned_cluster,
                     )
                     if cancel_ok:
-                        raise jobcore.SchedulerRejected("cluster_mismatch")
+                        raise jobcore.SchedulerRejected(
+                            "cluster_mismatch",
+                            failure_diagnostics=failure_diagnostics,
+                        )
                     return f"{sid};{returned_cluster}"
                 if returned_cluster is not None:
                     return f"{sid};{returned_cluster}"
@@ -5738,17 +5745,42 @@ class Gateway:
                         returned_cluster,
                     )
                 if cancel_proven:
-                    raise jobcore.SchedulerRejected("cluster_mismatch")
+                    raise jobcore.SchedulerRejected(
+                        "cluster_mismatch",
+                        failure_diagnostics=failure_diagnostics,
+                    )
                 return f"{sid};{returned_cluster}"
             raise jobcore.SchedulerUncertain(
                 "cluster_mismatch",
                 "helper reported cluster_mismatch without a usable allocation binding",
             )
         if status in ("rejected", "unsupported"):
-            raise jobcore.SchedulerRejected(code or status)
+            raise jobcore.SchedulerRejected(
+                code or status,
+                failure_diagnostics=failure_diagnostics,
+            )
         raise RuntimeError(
             f"managed submit {status}: {code}".strip()
         )
+
+    @staticmethod
+    def _outcome_failure_diagnostics(outcome: object) -> tuple[str, ...]:
+        """Bounded raw helper diagnostics carried by a rejected submit outcome."""
+        records = getattr(outcome, "records", ()) or ()
+        lines: list[str] = []
+        for item in records:
+            if not isinstance(item, Mapping):
+                continue
+            diagnostics = item.get("diagnostics")
+            if not isinstance(diagnostics, (list, tuple)):
+                continue
+            for line in diagnostics:
+                if not isinstance(line, str):
+                    continue
+                lines.append(line)
+                if len(lines) >= jobcore.FAILURE_DIAGNOSTICS_MAX_LINES:
+                    return tuple(lines)
+        return tuple(lines)
 
     @staticmethod
     def _submit_allocation_from_outcome(
@@ -6723,6 +6755,19 @@ class Gateway:
             return False
         return True
 
+    def _record_failure_diagnostics(
+        self, record: "jobcore.JobRecord"
+    ) -> list[str]:
+        store = self.job_store
+        if store is None:
+            return []
+        try:
+            return store.load_failure_diagnostics(
+                record.job_id, record=record
+            )
+        except Exception:
+            return []
+
     def _job_public(
         self,
         record: "jobcore.JobRecord",
@@ -6735,6 +6780,7 @@ class Gateway:
             record,
             include_owner=include_owner,
             detached=self._job_is_detached(record),
+            failure_diagnostics=self._record_failure_diagnostics(record),
         )
         data_fields = gd.job_data_fields(
             self,
@@ -12940,6 +12986,9 @@ class Gateway:
             result.pop("stdout_truncated")
         if not isinstance(record.slurm_job_id, str) or not record.slurm_job_id:
             result["code"] = "job_not_started"
+            diagnostics = self._record_failure_diagnostics(record)
+            if diagnostics:
+                result["failure_diagnostics"] = diagnostics
             return result
         if not self._record_is_managed(record) or not self._managed_record_complete(record):
             result["code"] = "incomplete_binding"
@@ -13146,6 +13195,9 @@ class Gateway:
         )
         if not isinstance(record.slurm_job_id, str) or not record.slurm_job_id:
             base["code"] = "job_not_started"
+            diagnostics = self._record_failure_diagnostics(record)
+            if diagnostics:
+                base["failure_diagnostics"] = diagnostics
             return base
         if not self._record_is_managed(record) or not self._managed_record_complete(
             record
