@@ -14,6 +14,8 @@ from __future__ import annotations
 import base64
 import dataclasses
 import json
+import subprocess
+import sys
 import textwrap
 from pathlib import Path
 
@@ -74,6 +76,8 @@ def _config_text(
     dev_image: str | None = None,
     accept_new_env_pin: bool = False,
     q1_provision_env: bool = True,
+    bench_derived: bool = False,
+    bench_pin: bool = True,
 ) -> str:
     tmp = tmp_path
     clean_sif = tmp / "prepared" / "benchmark.sif"
@@ -96,21 +100,27 @@ def _config_text(
     dev_image_line = (
         f'image = "{dev_image}"\n' if dev_image is not None else ""
     )
-    bench_block = (
-        textwrap.dedent(
-            f"""\
-            [targets.site.queues.q1.environments.bench]
-            architecture = "x86_64"
-            container_user = "runner"
-            root_mode = "clean"
-            clean-image = "{clean_sif}"
-            image-digest = "{digest}"
-            host_key_sha256 = "{PIN_B}"
-            nodes = 1
-            gpus-per-node = 4
-            walltime = "06:00:00"
-            """
+    bench_artifacts = (
+        ""
+        if bench_derived
+        else (
+            f'clean-image = "{clean_sif}"\n'
+            f'image-digest = "{digest}"\n'
         )
+    )
+    bench_pin_line = (
+        f'host_key_sha256 = "{PIN_B}"\n' if bench_pin else ""
+    )
+    bench_block = (
+        '[targets.site.queues.q1.environments.bench]\n'
+        'architecture = "x86_64"\n'
+        'container_user = "runner"\n'
+        'root_mode = "clean"\n'
+        + bench_artifacts
+        + bench_pin_line
+        + 'nodes = 1\n'
+        'gpus-per-node = 4\n'
+        'walltime = "06:00:00"\n'
         if clean
         else ""
     )
@@ -382,6 +392,29 @@ def test_manifest_environment_support_required(monkeypatch):
     old_caps = CapabilitySet(target="site")
     assert old_caps.environment_support is False
     assert old_caps.to_dict()["environment_support"] is False
+
+
+def test_derived_clean_capability_in_manifest_and_helper_capabilities():
+    manifest = load_bundle_manifest("computemcp-container")
+    assert manifest.derived_clean_v1 is True
+    bundle_dir = (
+        Path(bundle_module.__file__).resolve().parent
+        / "bundles"
+        / "computemcp-slurm"
+    )
+    raw = json.loads(
+        (bundle_dir / "bundle-manifest.json").read_text(encoding="utf-8")
+    )
+    assert raw["derived_clean_v1"] is True
+    caps = subprocess.run(
+        [sys.executable, str(bundle_dir / "computemcp-slurm-ops.py"), "--capabilities"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert caps.returncode == 0, caps.stderr
+    payload = json.loads(caps.stdout)
+    assert payload["derived_clean_v1"] is True
 
 
 @pytest.mark.parametrize("caps_mode", ["missing", "none"])
@@ -1605,3 +1638,299 @@ def test_session_mapping_response_enforces_max_response_bytes():
     assert valid.status == "ok"
     assert valid.code == "ok"
     assert valid.records == ({"blob": ""},)
+
+
+# -- derived clean root mode ------------------------------------------------
+
+
+def _manifest_for(settings, plan, layout, *, sif_digest=None, derived_source=None):
+    extra = {}
+    if settings.get("COMPUTEMCP_CLEAN_SOURCE") == "derived":
+        extra = {
+            "clean_source": "derived",
+            "derived_source_revision": settings[
+                "COMPUTEMCP_DERIVED_SOURCE_REVISION"
+            ],
+            "derived_source": derived_source
+            or {
+                "kind": "shared-sandbox",
+                "generation": settings[
+                    "COMPUTEMCP_DERIVED_SOURCE_REVISION"
+                ].split(":", 1)[1],
+                "stamp": "a" * 32,
+            },
+            "sif_digest": sif_digest or ("sha256:" + "b" * 64),
+        }
+    return deployment_manifest_payload(
+        layout,
+        recipe_build_revision=settings["COMPUTEMCP_RECIPE_BUILD_REVISION"],
+        root_mode=settings["COMPUTEMCP_ROOT_MODE"],
+        container_user=settings["COMPUTEMCP_SSH_USER"],
+        runtime=settings["COMPUTEMCP_CONTAINER_RUNTIME"],
+        image=settings["COMPUTEMCP_IMAGE"],
+        gpus=settings["COMPUTEMCP_GPU_VENDORS"],
+        build_location=settings["COMPUTEMCP_BUILD_LOCATION"],
+        architecture=settings["COMPUTEMCP_ARCHITECTURE"],
+        clean_image=settings["COMPUTEMCP_CLEAN_IMAGE"],
+        image_digest=settings["COMPUTEMCP_IMAGE_DIGEST"],
+        build_manifest_version=2,
+        build_setup_digest=settings["COMPUTEMCP_BUILD_SETUP_DIGEST"],
+        build_helper_revision=settings["COMPUTEMCP_BUILD_HELPER_REVISION"],
+        build_revision=settings["COMPUTEMCP_BUILD_REVISION"],
+        **extra,
+    )
+
+
+def test_derived_clean_settings_layout_identity_and_manifest(tmp_path):
+    op_path, op_config, op_target = _load(tmp_path / "operator")
+    op_plan = _plan(op_config, queue="q1", environment="bench")
+    op_settings = environment_settings_for_plan(op_target, op_plan)
+    assert op_settings["COMPUTEMCP_CLEAN_SOURCE"] == "operator"
+    assert op_settings["COMPUTEMCP_DERIVED_SOURCE_REVISION"] == ""
+    assert op_settings["COMPUTEMCP_CLEAN_IMAGE"] != ""
+    assert op_settings["COMPUTEMCP_IMAGE_DIGEST"].startswith("sha256:")
+    op_layout = environment_deployment_layout(
+        op_target, "q1", "bench", principal="alpaka"
+    )
+    assert op_layout.source_image_dir is None
+    assert op_layout.source_shared_sandbox is None
+    assert op_layout.source_stamp is None
+    op_identity = environment_deployment_identity(op_target, "q1", "bench")
+    for key in (
+        "clean_source",
+        "derived_source_revision",
+        "source_image_dir",
+        "source_shared_sandbox",
+        "source_stamp",
+    ):
+        assert key not in op_identity, key
+    op_manifest = _manifest_for(op_settings, op_plan, op_layout)
+    for key in (
+        "clean_source",
+        "derived_source_revision",
+        "derived_source",
+        "sif_digest",
+    ):
+        assert key not in op_manifest, key
+    assert op_manifest["source_identity"]["kind"] == "clean-sif"
+
+    der_path, der_config, der_target = _load(
+        tmp_path / "derived", bench_derived=True, bench_pin=False
+    )
+    der_plan = _plan(der_config, queue="q1", environment="bench")
+    der_settings = environment_settings_for_plan(der_target, der_plan)
+    assert der_settings["COMPUTEMCP_CLEAN_SOURCE"] == "derived"
+    revision = der_settings["COMPUTEMCP_DERIVED_SOURCE_REVISION"]
+    assert revision == der_plan.derived_source_revision
+    assert revision.startswith("sha256:")
+    assert der_settings["COMPUTEMCP_CLEAN_IMAGE"] == ""
+    assert der_settings["COMPUTEMCP_IMAGE_DIGEST"] == ""
+    der_layout = environment_deployment_layout(
+        der_target, "q1", "bench", principal="alpaka"
+    )
+    source_gen = revision.split(":", 1)[1]
+    assert der_layout.source_image_dir == (
+        f"{der_layout.environment_dir}/images/{source_gen}"
+    )
+    assert der_layout.source_shared_sandbox == (
+        f"{der_layout.environment_dir}/writable/{source_gen}/shared/sandbox"
+    )
+    assert der_layout.source_stamp == (
+        der_layout.source_shared_sandbox + ".stamp"
+    )
+    der_identity = environment_deployment_identity(der_target, "q1", "bench")
+    assert der_identity["clean_source"] == "derived"
+    assert der_identity["derived_source_revision"] == revision
+    assert der_identity["source_image_dir"] == der_layout.source_image_dir
+    assert der_identity["source_shared_sandbox"] == (
+        der_layout.source_shared_sandbox
+    )
+    assert der_identity["source_stamp"] == der_layout.source_stamp
+    payload = _manifest_for(der_settings, der_plan, der_layout)
+    assert payload["clean_source"] == "derived"
+    assert payload["derived_source_revision"] == revision
+    assert payload["derived_source"] == {
+        "kind": "shared-sandbox",
+        "generation": source_gen,
+        "stamp": "a" * 32,
+    }
+    assert payload["sif_digest"] == "sha256:" + "b" * 64
+    assert payload["source_identity"] == {
+        "kind": "derived-sandbox",
+        "ref": revision,
+        "digest": None,
+        "verified": False,
+    }
+    assert payload["source_identity_verified"] is False
+
+    # Template fallback records kind=template and stamp=template.
+    template_payload = _manifest_for(
+        der_settings,
+        der_plan,
+        der_layout,
+        derived_source={
+            "kind": "template",
+            "generation": source_gen,
+            "stamp": "template",
+        },
+    )
+    assert template_payload["derived_source"]["kind"] == "template"
+    assert template_payload["derived_source"]["stamp"] == "template"
+
+    # Invalid derived manifest payloads fail closed.
+    for bad in (
+        {"sif_digest": "sha256:short"},
+        {
+            "derived_source": {
+                "kind": "shared-sandbox",
+                "generation": source_gen,
+                "stamp": "bad",
+            }
+        },
+        {
+            "derived_source": {
+                "kind": "template",
+                "generation": source_gen,
+                "stamp": "a" * 32,
+            }
+        },
+        {
+            "derived_source": {
+                "kind": "other",
+                "generation": source_gen,
+                "stamp": "template",
+            }
+        },
+    ):
+        with pytest.raises((BundleError, ValueError)):
+            _manifest_for(der_settings, der_plan, der_layout, **bad)
+
+
+def test_clean_settings_validation_sanitize_and_legacy_inference(tmp_path):
+    op_path, op_config, op_target = _load(tmp_path / "operator")
+    op_plan = _plan(op_config, queue="q1", environment="bench")
+    op_settings = environment_settings_for_plan(op_target, op_plan)
+    der_path, der_config, der_target = _load(
+        tmp_path / "derived", bench_derived=True, bench_pin=False
+    )
+    der_plan = _plan(der_config, queue="q1", environment="bench")
+    der_settings = environment_settings_for_plan(der_target, der_plan)
+
+    # Derived settings validate; legacy operator settings without
+    # CLEAN_SOURCE/DERIVED_SOURCE_REVISION still infer operator.
+    _, _ = _validated_settings(der_settings, job_id="derived")
+    legacy = dict(_validated_settings(op_settings, job_id="legacy")[0])
+    legacy.pop("COMPUTEMCP_CLEAN_SOURCE", None)
+    legacy.pop("COMPUTEMCP_DERIVED_SOURCE_REVISION", None)
+    parsed = bundle_module._validate_managed_binding_fields(
+        settings=legacy,
+        settings_path=f"{legacy['COMPUTEMCP_STATE_DIR']}/srun-site.settings",
+        managed_job_id="legacy",
+    )
+    assert parsed is not None
+
+    # Mixed/wrong clean source settings and malformed derived fields fail.
+    base_derived = dict(_validated_settings(der_settings, job_id="derived")[0])
+    for key, value in (
+        ("COMPUTEMCP_CLEAN_IMAGE", "/scratch/clean.sif"),
+        ("COMPUTEMCP_IMAGE_DIGEST", "sha256:" + "f" * 64),
+        ("COMPUTEMCP_DERIVED_SOURCE_REVISION", "sha256:bad"),
+        ("COMPUTEMCP_CLEAN_SOURCE", "other"),
+        ("COMPUTEMCP_CLEAN_SOURCE", "operator"),
+    ):
+        bad = dict(base_derived)
+        bad[key] = value
+        if key == "COMPUTEMCP_CLEAN_SOURCE" and value == "operator":
+            bad["COMPUTEMCP_CLEAN_IMAGE"] = "/scratch/clean.sif"
+            bad["COMPUTEMCP_IMAGE_DIGEST"] = "sha256:" + "f" * 64
+        with pytest.raises(bundle_module._RequestRejected):
+            bundle_module._validate_managed_binding_fields(
+                settings=bad,
+                settings_path=f"{bad['COMPUTEMCP_STATE_DIR']}/srun-site.settings",
+                managed_job_id="derived",
+            )
+    base_fakeroot = dict(
+        _validated_settings(
+            environment_settings_for_plan(op_target, _plan(op_config, queue="q1")),
+            job_id="dev",
+        )[0]
+    )
+    base_fakeroot["COMPUTEMCP_CLEAN_SOURCE"] = "derived"
+    with pytest.raises(bundle_module._RequestRejected):
+        bundle_module._validate_managed_binding_fields(
+            settings=base_fakeroot,
+            settings_path=f"{base_fakeroot['COMPUTEMCP_STATE_DIR']}/srun-site.settings",
+            managed_job_id="dev",
+        )
+
+    # Sanitize blanks protected paths and CLEAN_IMAGE only; operator digest
+    # stays visible (preview contract), while CLEAN_SOURCE is preserved.
+    op_sanitized = sanitize_environment_settings(op_settings)
+    assert op_sanitized["COMPUTEMCP_CLEAN_IMAGE"] == ""
+    assert op_sanitized["COMPUTEMCP_IMAGE_DIGEST"] == op_settings[
+        "COMPUTEMCP_IMAGE_DIGEST"
+    ]
+    assert op_sanitized["COMPUTEMCP_CLEAN_SOURCE"] == "operator"
+    assert op_sanitized["COMPUTEMCP_DERIVED_SOURCE_REVISION"] == ""
+    der_sanitized = sanitize_environment_settings(der_settings)
+    assert der_sanitized["COMPUTEMCP_CLEAN_IMAGE"] == ""
+    assert der_sanitized["COMPUTEMCP_IMAGE_DIGEST"] == ""
+    assert der_sanitized["COMPUTEMCP_CLEAN_SOURCE"] == "derived"
+    assert der_sanitized["COMPUTEMCP_DERIVED_SOURCE_REVISION"] == (
+        der_settings["COMPUTEMCP_DERIVED_SOURCE_REVISION"]
+    )
+
+
+def test_plan_and_settings_determinism_preview_start_derived_and_operator(tmp_path):
+    for name, kwargs in (
+        ("derived", {"bench_derived": True, "bench_pin": False}),
+        ("operator", {}),
+    ):
+        path, config, target = _load(tmp_path / name, **kwargs)
+        settings_by_mode = {}
+        plans = {}
+        for mode in ("preview", "submit"):
+            plan = resolve_effective_plan(
+                config.policy_snapshot,
+                PlanInput(
+                    principal="alpaka",
+                    target="site",
+                    kind="private",
+                    queue="q1",
+                    environment="bench",
+                ),
+                mode=mode,
+            )
+            plans[mode] = plan
+            settings_by_mode[mode] = environment_settings_for_plan(
+                target, plan, principal="alpaka", kind="private"
+            )
+        assert plans["preview"].plan_digest == plans["submit"].plan_digest
+        assert plans["preview"].recipe_build_revision == (
+            plans["submit"].recipe_build_revision
+        )
+        assert settings_by_mode["preview"] == settings_by_mode["submit"]
+        assert all(
+            isinstance(value, str)
+            for value in settings_by_mode["preview"].values()
+        )
+        if name == "derived":
+            assert plans["preview"].clean_source == "derived"
+            assert plans["preview"].derived_source_revision is not None
+        else:
+            assert plans["preview"].clean_source == "operator"
+            assert plans["preview"].derived_source_revision is None
+        # Settings depend only on config/policy, never on filesystem state.
+        layout = environment_deployment_layout(
+            target, "q1", "bench", principal="alpaka"
+        )
+        Path(layout.environment_dir).mkdir(parents=True, exist_ok=True)
+        Path(layout.image_dir).mkdir(parents=True, exist_ok=True)
+        (Path(layout.image_dir) / "manifest.json").write_text(
+            "{}", encoding="utf-8"
+        )
+        after_settings = environment_settings_for_plan(
+            target, plans["preview"], principal="alpaka", kind="private"
+        )
+        assert after_settings == settings_by_mode["preview"]
+        assert not (tmp_path / name / "homes").exists()

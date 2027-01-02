@@ -2900,13 +2900,32 @@ def test_v2_wizard_renderers_fail_closed_on_invalid_and_mixed_values(tmp_path):
         QueueEnvironmentAnswers(name="dev", image="bad image"),
         QueueEnvironmentAnswers(name="dev", architecture="../x"),
         QueueEnvironmentAnswers(name="dev", container_user="root"),
-        QueueEnvironmentAnswers(name="dev", root_mode="clean"),
         QueueEnvironmentAnswers(
             name="dev",
             root_mode="clean",
             clean_image="/ok.sif",
             image_digest="sha256:" + "0" * 64,
             image="docker://ubuntu:24.04",
+        ),
+        QueueEnvironmentAnswers(
+            name="dev",
+            root_mode="clean",
+            clean_image="/ok.sif",
+            image_digest="sha256:" + "0" * 64,
+            build_location="login",
+        ),
+        QueueEnvironmentAnswers(
+            name="dev", root_mode="clean", clean_image="/ok.sif"
+        ),
+        QueueEnvironmentAnswers(
+            name="dev",
+            root_mode="clean",
+            image_digest="sha256:" + "0" * 64,
+        ),
+        QueueEnvironmentAnswers(
+            name="dev",
+            root_mode="clean",
+            host_key_sha256="SHA256:" + "a" * 43,
         ),
         QueueEnvironmentAnswers(name="dev", root_mode="fakeroot", clean_image="/ok.sif"),
         QueueEnvironmentAnswers(name="dev", clean_image="/a/../b"),
@@ -2918,6 +2937,48 @@ def test_v2_wizard_renderers_fail_closed_on_invalid_and_mixed_values(tmp_path):
     ):
         with pytest.raises(ConfigError):
             render_v2_queue_environment_block("rosi", "gpu-v100", bad_env)
+
+    # Derived clean mode omits both clean artifact keys and inherits the
+    # fakeroot image/build-location provenance.
+    derived = render_v2_queue_environment_block(
+        "rosi",
+        "gpu-v100",
+        QueueEnvironmentAnswers(
+            name="bench",
+            root_mode="clean",
+            container_user="runner",
+            nodes=1,
+            gpus_per_node=1,
+        ),
+    )
+    derived_active = "\n".join(
+        line
+        for line in derived.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    )
+    assert 'root_mode = "clean"' in derived_active
+    assert "clean-image" not in derived_active
+    assert "image-digest" not in derived_active
+    assert "host_key_sha256" not in derived_active
+    # Explicit operator clean image and digest still render (and may name a
+    # different image than fakeroot).
+    operator = render_v2_queue_environment_block(
+        "rosi",
+        "gpu-v100",
+        QueueEnvironmentAnswers(
+            name="bench",
+            root_mode="clean",
+            clean_image="/ok.sif",
+            image_digest="sha256:" + "0" * 64,
+        ),
+    )
+    operator_active = "\n".join(
+        line
+        for line in operator.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    )
+    assert 'clean-image = "/ok.sif"' in operator_active
+    assert 'image-digest = "sha256:' in operator_active
 
     # Queue validation: stubs, default environment, tests, node/allocation.
     stub = QueueProfileAnswers(name="stub", partition="stub", stub=True)

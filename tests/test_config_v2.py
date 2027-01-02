@@ -3976,3 +3976,104 @@ def test_inspect_operations_validation_errors_preserved(operations, message):
     raw["targets"]["site"]["slurm"]["inspect"]["operations"] = operations
     with pytest.raises(ConfigError, match=message):
         parse_config_v2(raw)
+
+
+# -- derived clean root mode ------------------------------------------------
+
+
+def _derived_clean_raw():
+    raw = _v2_raw()
+    raw["targets"]["site"]["queues"]["q1"]["environments"]["bench"] = {
+        "architecture": "x86_64",
+        "container_user": "runner",
+        "root_mode": "clean",
+        "gpus-per-node": 4,
+        "walltime": "04:00:00",
+    }
+    return raw
+
+
+def test_v2_derived_clean_config_accepts_inherited_provenance_and_rejects_conflicts():
+    raw = _derived_clean_raw()
+    config = parse_config(raw)
+    env = config.policy_snapshot.targets["site"].queues["q1"].environments[
+        "bench"
+    ]
+    assert env.root_mode == "clean"
+    assert env.clean_image is None and env.image_digest is None
+    assert env.defaults_origin["image"] == "container"
+    assert env.defaults_origin["build_location"] == "container"
+    preview = resolve_effective_plan(
+        config.policy_snapshot,
+        PlanInput(
+            principal="ci", target="site", queue="q1", environment="bench"
+        ),
+        mode="preview",
+    )
+    submit = resolve_effective_plan(
+        config.policy_snapshot,
+        PlanInput(
+            principal="ci", target="site", queue="q1", environment="bench"
+        ),
+        mode="submit",
+    )
+    assert preview.root_mode == "clean"
+    assert preview.clean_source == "derived"
+    assert preview.derived_source_revision is not None
+    assert preview.derived_source_revision.startswith("sha256:")
+    assert submit.clean_source == "derived"
+    assert preview.plan_digest == submit.plan_digest
+    assert preview.recipe_build_revision == submit.recipe_build_revision
+
+    refusals = [
+        {"clean-image": CLEAN_IMAGE},
+        {"image-digest": IMAGE_DIGEST},
+        {"image": "docker://ubuntu:24.04"},
+        {"build-location": "compute"},
+        {"host_key_sha256": PIN_B},
+    ]
+    for extra in refusals:
+        raw = _derived_clean_raw()
+        raw["targets"]["site"]["queues"]["q1"]["environments"]["bench"].update(
+            extra
+        )
+        with pytest.raises(ConfigError):
+            parse_config(raw)
+    raw = _derived_clean_raw()
+    raw["targets"]["site"]["container"]["runtime"] = "docker"
+    with pytest.raises((ConfigError, PlanInvalid)):
+        config = parse_config(raw)
+        resolve_effective_plan(
+            config.policy_snapshot,
+            PlanInput(
+                principal="ci", target="site", queue="q1", environment="bench"
+            ),
+            mode="preview",
+        )
+
+    # Operator clean with a different image than fakeroot stays valid and
+    # unchanged.
+    raw = _v2_raw()
+    raw["targets"]["site"]["queues"]["q1"]["environments"]["bench"] = {
+        "architecture": "x86_64",
+        "container_user": "runner",
+        "root_mode": "clean",
+        "clean-image": CLEAN_IMAGE,
+        "image-digest": IMAGE_DIGEST,
+        "host_key_sha256": PIN_B,
+        "gpus-per-node": 4,
+        "walltime": "04:00:00",
+    }
+    config = parse_config(raw)
+    operator = resolve_effective_plan(
+        config.policy_snapshot,
+        PlanInput(
+            principal="ci", target="site", queue="q1", environment="bench"
+        ),
+        mode="preview",
+    )
+    assert operator.clean_image == CLEAN_IMAGE != (
+        config.targets["site"].container.image
+    )
+    assert operator.clean_source == "operator"
+    assert operator.derived_source_revision is None

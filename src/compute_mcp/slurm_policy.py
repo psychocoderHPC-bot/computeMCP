@@ -270,6 +270,7 @@ _RECIPE_FORBIDDEN_HINTS = frozenset(
     }
 )
 _IMAGE_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_DERIVED_SOURCE_REVISION_RE = re.compile(r"^sha256:[0-9a-f]{8,128}$")
 _ARCHITECTURE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _BUILD_REVISION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _IMAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@+=-]{0,511}$")
@@ -530,11 +531,17 @@ class QueueEnvironment:
             self, "defaults_origin", MappingProxyType(origins)
         )
         if self.root_mode == "clean":
-            if not self.clean_image or not self.image_digest:
-                raise ConfigError(
-                    f"environment {self.name!r}: clean root_mode requires "
-                    "clean-image and image-digest"
+            # Explicit clean-image + image-digest is operator mode and may
+            # name any image, independent of the fakeroot image; derived mode
+            # applies only when both keys are absent.
+            try:
+                clean_source = clean_source_for(
+                    self.root_mode, self.clean_image, self.image_digest
                 )
+            except ValueError as exc:
+                raise ConfigError(
+                    f"environment {self.name!r}: {exc}"
+                ) from exc
             if origins.get("image") in ("local", "recipe") and self.image is not None:
                 raise ConfigError(
                     f"environment {self.name!r}: clean root_mode conflicts with an "
@@ -545,6 +552,30 @@ class QueueEnvironment:
                     f"environment {self.name!r}: clean root_mode conflicts with an "
                     "explicit build-location setting"
                 )
+            if clean_source == "derived":
+                # Derived clean mode snapshots the fakeroot sandbox, so it must
+                # inherit image/build-location provenance and cannot carry a
+                # host-key pin (a pin is never exported to the helper).
+                if not self.image:
+                    raise ConfigError(
+                        f"environment {self.name!r}: derived clean root_mode "
+                        "requires an inherited image"
+                    )
+                if origins.get("image") not in ("container", "target"):
+                    raise ConfigError(
+                        f"environment {self.name!r}: derived clean root_mode "
+                        "requires inherited image provenance"
+                    )
+                if origins.get("build_location") not in ("container", "target"):
+                    raise ConfigError(
+                        f"environment {self.name!r}: derived clean root_mode "
+                        "requires inherited build-location provenance"
+                    )
+                if self.host_key_sha256 is not None:
+                    raise ConfigError(
+                        f"environment {self.name!r}: derived clean root_mode "
+                        "conflicts with an explicit host_key_sha256 pin"
+                    )
         elif self.root_mode == "fakeroot" and (
             self.clean_image is not None or self.image_digest is not None
         ):
@@ -2068,6 +2099,8 @@ class EffectivePlan:
     root_mode: str | None = None
     clean_image: str | None = None
     image_digest: str | None = None
+    clean_source: str | None = None
+    derived_source_revision: str | None = None
     home_base: str | None = None
     defaults_origin: Mapping[str, str] = field(default_factory=_empty_map)
     requested_selectors: Mapping[str, object] = field(default_factory=_empty_map)
@@ -3567,6 +3600,8 @@ def _plan_digest_for(
     root_mode: str | None = None,
     clean_image: str | None = None,
     image_digest: str | None = None,
+    clean_source: str | None = None,
+    derived_source_revision: str | None = None,
     selector: str | None = None,
     preset_alias: str | None = None,
     preset_binding_digest: str | None = None,
@@ -3616,7 +3651,7 @@ def _plan_digest_for(
         "shared": shared,
     }
     if deployment_id is not None or environment is not None:
-        payload["environment_identity"] = {
+        environment_identity: dict[str, object] = {
             "environment": environment,
             "deployment_id": deployment_id,
             "deployment_digest": deployment_digest,
@@ -3626,6 +3661,15 @@ def _plan_digest_for(
             "clean_image": clean_image,
             "image_digest": image_digest,
         }
+        # Additive only for derived clean plans: an explicit operator clean
+        # image keeps its previous environment identity and plan digest
+        # byte-for-byte, while derived clean plans cannot collide with it.
+        if clean_source == "derived":
+            environment_identity["clean_source"] = "derived"
+            environment_identity["derived_source_revision"] = (
+                derived_source_revision
+            )
+        payload["environment_identity"] = environment_identity
     if preset_alias is not None:
         payload["selector"] = selector
         payload["preset_alias"] = preset_alias
@@ -4115,11 +4159,12 @@ def _validate_environment_effective(
     if effective_root not in ROOT_MODES:
         raise error_cls("root_mode is not valid")
     if effective_root == "clean":
-        if environment.clean_image is None or environment.image_digest is None:
-            raise error_cls(
-                "clean root_mode requires clean-image and image-digest for "
-                "this environment"
+        try:
+            clean_source = clean_source_for(
+                "clean", environment.clean_image, environment.image_digest
             )
+        except ValueError as exc:
+            raise error_cls(str(exc)) from exc
         image_origin = origins.get("image")
         if environment.image is not None:
             if image_origin in ("local", "recipe"):
@@ -4139,13 +4184,47 @@ def _validate_environment_effective(
             raise error_cls(
                 "clean root_mode requires inherited build-location provenance"
             )
-        _validate_safe_absolute_path(
-            environment.clean_image,
-            what="clean-image",
-            error_cls=error_cls,
-        )
-        if not _IMAGE_DIGEST_RE.fullmatch(environment.image_digest):
-            raise error_cls("image-digest is not a valid sha256 digest")
+        if clean_source == "operator":
+            _validate_safe_absolute_path(
+                environment.clean_image,
+                what="clean-image",
+                error_cls=error_cls,
+            )
+            if not _IMAGE_DIGEST_RE.fullmatch(environment.image_digest):
+                raise error_cls("image-digest is not a valid sha256 digest")
+        else:
+            # Derived clean mode is operator-configured on the environment and
+            # must never be selected by a request-level root_mode override on
+            # an inherited fakeroot environment.
+            if fixed != "clean":
+                if requested_root_mode is not None:
+                    raise error_cls(
+                        "root_mode override conflicts with the configured "
+                        "environment"
+                    )
+                raise error_cls(
+                    "derived clean root_mode requires the environment to "
+                    "configure root_mode 'clean'"
+                )
+            container = target.container
+            if container is None or container.runtime != "apptainer":
+                raise error_cls(
+                    "derived clean root_mode requires container runtime "
+                    "'apptainer'"
+                )
+            if environment.image is None:
+                raise error_cls(
+                    "derived clean root_mode requires an inherited image"
+                )
+            if image_origin not in ("container", "target"):
+                raise error_cls(
+                    "derived clean root_mode requires inherited image provenance"
+                )
+            if environment.host_key_sha256 is not None:
+                raise error_cls(
+                    "derived clean root_mode conflicts with an explicit "
+                    "host_key_sha256 pin"
+                )
     else:
         if (
             environment.clean_image is not None
@@ -4665,21 +4744,106 @@ def build_setup_digest_for(
     return build_setup_digest_from_hooks(stage, hooks)
 
 
+def clean_source_for(
+    root_mode: object,
+    clean_image: object = None,
+    image_digest: object = None,
+) -> str | None:
+    """Decide the clean image source from configuration fields only.
+
+    An explicit operator clean image (``clean-image`` and ``image-digest``
+    both set) always takes precedence and may point at a completely different
+    image than the fakeroot image; it is never required to match the fakeroot
+    image.  ``derived`` applies only when BOTH keys are absent and snapshots
+    the fakeroot image instead.  Mixed one-key settings raise ``ValueError``.
+    Non-clean root modes return ``None`` and reject stray clean artifact
+    fields.
+    """
+    has_image = bool(clean_image)
+    has_digest = bool(image_digest)
+    if root_mode != "clean":
+        if has_image or has_digest:
+            raise ValueError(
+                "clean-image/image-digest require root_mode 'clean'"
+            )
+        return None
+    if has_image and has_digest:
+        return "operator"
+    if has_image or has_digest:
+        raise ValueError(
+            "clean root_mode requires both clean-image and image-digest, "
+            "or neither"
+        )
+    return "derived"
+
+
+def derived_source_revision_for(
+    target_config: TargetConfig,
+    profile: QueueProfile | StubQueue,
+    environment: str | QueueEnvironment,
+    *,
+    container_user: str | None = None,
+) -> str:
+    """Fakeroot recipe revision that owns the derived clean source sandbox.
+
+    Pure configuration computation (no filesystem access): the derived clean
+    image snapshots the shared sandbox or template of the same environment's
+    fakeroot generation.
+    """
+    if not isinstance(profile, QueueProfile):
+        raise PlanInvalid("stub queues do not provide environment builds")
+    env = _coerce_environment(profile, environment)
+    if env.root_mode != "clean":
+        raise PlanInvalid(
+            "derived clean root_mode requires the environment to configure "
+            "root_mode 'clean'"
+        )
+    if container_user is None:
+        container_user = _effective_container_user_for(target_config, env)
+    return recipe_build_revision_for(
+        target_config,
+        profile,
+        env,
+        root_mode="fakeroot",
+        container_user=container_user,
+    )
+
+
 def source_identity_for(
     root_mode: str,
     *,
     image: object = None,
     clean_image: object = None,
     image_digest: object = None,
+    clean_source: str | None = None,
+    derived_source_revision: object = None,
 ) -> dict[str, object]:
     """Canonical immutable-source identity for one build manifest.
 
     A clean SIF or an OCI reference pinned with ``@sha256:`` is verified by
     digest.  A mutable tag is explicitly marked ``verified: false``; the
     manifest never claims content verification for it and the operator's
-    ``build-revision`` token provides the rebuild/rotation control.
+    ``build-revision`` token provides the rebuild/rotation control.  A derived
+    clean image carries no source digest; its content is verified against the
+    manifest ``sif_digest`` instead.
     """
     if root_mode == "clean":
+        if clean_source is None:
+            if not clean_image and not image_digest:
+                clean_source = "derived"
+            else:
+                clean_source = "operator"
+        if clean_source == "derived":
+            return {
+                "kind": "derived-sandbox",
+                "ref": (
+                    derived_source_revision
+                    if isinstance(derived_source_revision, str)
+                    else ""
+                ),
+                "digest": None,
+                "verified": False,
+            }
         ref = clean_image if isinstance(clean_image, str) else ""
         digest = image_digest if isinstance(image_digest, str) else None
         verified = bool(digest and _IMAGE_DIGEST_RE.fullmatch(digest))
@@ -4704,6 +4868,7 @@ def source_identity_for(
         "digest": None,
         "verified": False,
     }
+
 
 
 @functools.lru_cache(maxsize=1)
@@ -4789,6 +4954,22 @@ def build_manifest_inputs_for(
         )
     if eff_root not in ROOT_MODES:
         raise PlanInvalid("root_mode is not valid")
+    clean_source: str | None = None
+    derived_source_revision: str | None = None
+    if eff_root == "clean":
+        try:
+            clean_source = clean_source_for(
+                "clean", env.clean_image, env.image_digest
+            )
+        except ValueError as exc:
+            raise PlanInvalid(str(exc)) from exc
+        if clean_source == "derived":
+            derived_source_revision = derived_source_revision_for(
+                target_config,
+                profile,
+                env,
+                container_user=eff_user,
+            )
     runtime = (
         target_config.container.runtime
         if target_config.container is not None
@@ -4811,6 +4992,8 @@ def build_manifest_inputs_for(
         image=env.image,
         clean_image=env.clean_image,
         image_digest=env.image_digest,
+        clean_source=clean_source,
+        derived_source_revision=derived_source_revision,
     )
     payload: dict[str, object] = {
         "build_manifest_version": BUILD_MANIFEST_VERSION,
@@ -4833,6 +5016,9 @@ def build_manifest_inputs_for(
         "build_helper_revision": build_helper_revision(),
         "build_revision": env.build_revision,
     }
+    if clean_source == "derived":
+        payload["clean_source"] = "derived"
+        payload["derived_source_revision"] = derived_source_revision
     return MappingProxyType(payload)
 
 
@@ -4900,6 +5086,22 @@ def deployment_identity_for(
         root_mode=eff_root,
         container_user=eff_user,
     )
+    clean_source: str | None = None
+    derived_source_revision: str | None = None
+    if eff_root == "clean":
+        try:
+            clean_source = clean_source_for(
+                "clean", env.clean_image, env.image_digest
+            )
+        except ValueError as exc:
+            raise PlanInvalid(str(exc)) from exc
+        if clean_source == "derived":
+            derived_source_revision = derived_source_revision_for(
+                target_config,
+                profile,
+                env,
+                container_user=eff_user,
+            )
     container = target_config.container
     runtime = container.runtime if container is not None else None
     storage_root = container.storage_root if container is not None else None
@@ -4932,6 +5134,9 @@ def deployment_identity_for(
         "home_base": resolved_home,
         "recipe_build_revision": revision,
     }
+    if derived_source_revision is not None:
+        identity["clean_source"] = "derived"
+        identity["derived_source_revision"] = derived_source_revision
     # Freeze a target-level host-key verification opt-out so an admitted
     # pinless job stays dialable without falling back to a later target policy
     # change.  Explicit "on"/"accept-new" identities keep their existing shape
@@ -6511,6 +6716,8 @@ def _stub_test_probe_fields(
         "root_mode": None,
         "clean_image": None,
         "image_digest": None,
+        "clean_source": None,
+        "derived_source_revision": None,
         "home_base": None,
         "queue_limits": None,
     }
@@ -6650,6 +6857,22 @@ def _canonical_environment_fields(
         root_mode=effective_root,
         container_user=container_user,
     )
+    clean_source: str | None = None
+    derived_source_revision: str | None = None
+    if effective_root == "clean":
+        try:
+            clean_source = clean_source_for(
+                "clean", environment.clean_image, environment.image_digest
+            )
+        except ValueError as exc:
+            raise PlanInvalid(str(exc)) from exc
+        if clean_source == "derived":
+            derived_source_revision = derived_source_revision_for(
+                target_config,
+                profile,
+                environment,
+                container_user=container_user,
+            )
     deployment_digest = deployment_digest_for(
         target_config,
         profile,
@@ -6681,6 +6904,8 @@ def _canonical_environment_fields(
         "root_mode": effective_root,
         "clean_image": environment.clean_image,
         "image_digest": environment.image_digest,
+        "clean_source": clean_source,
+        "derived_source_revision": derived_source_revision,
         "home_base": home_base,
         "queue_limits": _queue_limits_summary(profile),
         "placement_overrides": dict(values.get("placement_overrides", {})),
@@ -7099,6 +7324,12 @@ def resolve_effective_plan(
     root_mode_value = fields["root_mode"]
     clean_image = fields["clean_image"]
     image_digest = fields["image_digest"]
+    clean_source = fields.get("clean_source")
+    if not isinstance(clean_source, str):
+        clean_source = None
+    derived_source_revision = fields.get("derived_source_revision")
+    if not isinstance(derived_source_revision, str):
+        derived_source_revision = None
     home_base = fields["home_base"]
     defaults_origin = fields["defaults_origin"]
     requested_selectors = _requested_selectors_for(effective_request)
@@ -7187,6 +7418,8 @@ def resolve_effective_plan(
         root_mode=root_mode_value,
         clean_image=clean_image,
         image_digest=image_digest,
+        clean_source=clean_source,
+        derived_source_revision=derived_source_revision,
         selector=selector_value,
         preset_alias=preset_alias_value,
         preset_binding_digest=preset_binding_digest_value,
@@ -7239,6 +7472,8 @@ def resolve_effective_plan(
         root_mode=root_mode_value,
         clean_image=clean_image,
         image_digest=image_digest,
+        clean_source=clean_source,
+        derived_source_revision=derived_source_revision,
         home_base=home_base,
         defaults_origin=defaults_origin,
         requested_selectors=requested_selectors,
@@ -7928,6 +8163,8 @@ def _validated_plan_render_inputs(
         root_mode=plan.root_mode,
         clean_image=plan.clean_image,
         image_digest=plan.image_digest,
+        clean_source=plan.clean_source,
+        derived_source_revision=plan.derived_source_revision,
         selector=plan.selector,
         preset_alias=plan.preset_alias,
         preset_binding_digest=plan.preset_binding_digest,
@@ -9348,6 +9585,10 @@ def plan_summary(plan: EffectivePlan) -> Mapping[str, object]:
                 ),
             }
         )
+        if plan.clean_source is not None:
+            summary["clean_source"] = plan.clean_source
+        if plan.derived_source_revision is not None:
+            summary["derived_source_revision"] = plan.derived_source_revision
     return summary
 
 

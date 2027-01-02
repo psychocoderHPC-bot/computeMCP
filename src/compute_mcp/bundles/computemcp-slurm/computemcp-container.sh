@@ -782,15 +782,13 @@ case "$ROOT_MODE" in
         ;;
 esac
 CLEAN_IMAGE="${COMPUTEMCP_CLEAN_IMAGE:-}"
+CLEAN_SOURCE="${COMPUTEMCP_CLEAN_SOURCE:-}"
+DERIVED_SOURCE_REVISION="${COMPUTEMCP_DERIVED_SOURCE_REVISION:-}"
 if [ "$ROOT_MODE" = clean ]; then
     if [ "$RUNTIME" = docker ] || [ "$RUNTIME" = podman ]; then
         echo 'clean root mode requires Apptainer (an immutable SIF), not Docker or Podman.' >&2
         exit 2
     fi
-    [ -n "$CLEAN_IMAGE" ] || {
-        echo 'COMPUTEMCP_CLEAN_IMAGE is required for clean root mode.' >&2
-        exit 2
-    }
 fi
 
 # Docker-only defaults.  The gateway never needs to know these.
@@ -833,6 +831,69 @@ JOB_KIND="${COMPUTEMCP_JOB_KIND:-shared}"
 CLIENT_ID="${COMPUTEMCP_CLIENT_ID:-}"
 WORKSPACE_DIR="${COMPUTEMCP_WORKSPACE_DIR:-}"
 WORKSPACE_MODE="${COMPUTEMCP_WORKSPACE_MODE:-rw}"
+case "$CLEAN_SOURCE" in
+    ""|operator|derived) ;;
+    *)
+        echo "Invalid COMPUTEMCP_CLEAN_SOURCE: $CLEAN_SOURCE (expected operator or derived)." >&2
+        exit 2
+        ;;
+esac
+if [ "$ROOT_MODE" = clean ]; then
+    if [ "$V2_ENV" = 0 ]; then
+        if [ "$CLEAN_SOURCE" = derived ] || [ -n "$DERIVED_SOURCE_REVISION" ]; then
+            echo 'derived clean root mode requires a queue environment.' >&2
+            exit 2
+        fi
+        if [ -z "$CLEAN_SOURCE" ]; then
+            CLEAN_SOURCE=operator
+        fi
+        [ -n "$CLEAN_IMAGE" ] || {
+            echo 'COMPUTEMCP_CLEAN_IMAGE is required for clean root mode.' >&2
+            exit 2
+        }
+        if ! [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo 'operator clean root mode requires COMPUTEMCP_IMAGE_DIGEST (sha256:<64 hex>).' >&2
+            exit 2
+        fi
+    else
+        if [ -z "$CLEAN_SOURCE" ]; then
+            if [ -n "$CLEAN_IMAGE" ] || [ -n "$IMAGE_DIGEST" ]; then
+                CLEAN_SOURCE=operator
+            elif [ -n "$DERIVED_SOURCE_REVISION" ]; then
+                CLEAN_SOURCE=derived
+            else
+                echo 'COMPUTEMCP_CLEAN_IMAGE is required for clean root mode.' >&2
+                exit 2
+            fi
+        fi
+        if [ "$CLEAN_SOURCE" = derived ]; then
+            if [ -n "$CLEAN_IMAGE" ] || [ -n "$IMAGE_DIGEST" ]; then
+                echo 'derived clean root mode must not set COMPUTEMCP_CLEAN_IMAGE or COMPUTEMCP_IMAGE_DIGEST.' >&2
+                exit 2
+            fi
+            if ! [[ "$DERIVED_SOURCE_REVISION" =~ ^sha256:[0-9a-f]{8,128}$ ]]; then
+                echo 'derived clean root mode requires a valid COMPUTEMCP_DERIVED_SOURCE_REVISION.' >&2
+                exit 2
+            fi
+        else
+            [ -n "$CLEAN_IMAGE" ] || {
+                echo 'COMPUTEMCP_CLEAN_IMAGE is required for clean root mode.' >&2
+                exit 2
+            }
+            if ! [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+                echo 'operator clean root mode requires COMPUTEMCP_IMAGE_DIGEST (sha256:<64 hex>).' >&2
+                exit 2
+            fi
+            if [ -n "$DERIVED_SOURCE_REVISION" ]; then
+                echo 'COMPUTEMCP_DERIVED_SOURCE_REVISION requires COMPUTEMCP_CLEAN_SOURCE=derived.' >&2
+                exit 2
+            fi
+        fi
+    fi
+elif [ -n "$CLEAN_SOURCE" ] || [ -n "$DERIVED_SOURCE_REVISION" ]; then
+    echo 'clean source settings require root mode clean.' >&2
+    exit 2
+fi
 DATA_START_BIND=()
 DATA_DOCKER_MOUNT=()
 DATA_MOUNT_PATHS=()
@@ -920,7 +981,8 @@ if [ "$V2_ENV" = 1 ]; then
         "$IMAGE_DIR" "$SANDBOX" "$WRITABLE_SANDBOX" "$ROOT_MODE" \
         "$SSH_USER" "$CLEAN_IMAGE" "$IMAGE_DIGEST" "$ARCHITECTURE" \
         "$JOB_KIND" "$CLIENT_ID" "$HOST_HOME" "$IMAGE" "$BUILD_LOCATION" \
-        "$RUNTIME" "$STATE" "$EFFECTIVE_HOME_BASE" <<'PYLAYOUT'
+        "$RUNTIME" "$STATE" "$EFFECTIVE_HOME_BASE" \
+        "$CLEAN_SOURCE" "$DERIVED_SOURCE_REVISION" <<'PYLAYOUT'
 import re
 import sys
 
@@ -954,7 +1016,9 @@ def fail(message):
     runtime,
     state_dir,
     home_base,
-) = sys.argv[1:24]
+    clean_source,
+    derived_source_revision,
+) = sys.argv[1:26]
 
 COMPONENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 PATH_RE = re.compile(r"^/[A-Za-z0-9._/@+=-]*\Z")
@@ -1039,13 +1103,32 @@ if container_user == "root" or not USER_RE.fullmatch(container_user):
 if architecture and not ARCH_RE.fullmatch(architecture):
     fail("invalid architecture")
 if root_mode == "clean":
-    if not clean_image:
-        fail("clean root mode requires clean-image")
-    safe_path(clean_image, "clean image")
-    if not DIGEST_RE.fullmatch(image_digest):
-        fail("clean root mode requires a valid image-digest")
+    if clean_source not in ("", "operator", "derived"):
+        fail("invalid clean source")
+    if not clean_source:
+        if clean_image or image_digest:
+            clean_source = "operator"
+        elif derived_source_revision:
+            clean_source = "derived"
+    if clean_source == "derived":
+        if clean_image or image_digest:
+            fail("derived clean root mode must not set clean-image/image-digest")
+        if not REV_RE.fullmatch(derived_source_revision):
+            fail("derived clean root mode requires a valid derived-source-revision")
+        if not COMPONENT.fullmatch(derived_source_revision.split(":", 1)[-1]):
+            fail("invalid derived source revision")
+    else:
+        if not clean_image:
+            fail("clean root mode requires clean-image")
+        safe_path(clean_image, "clean image")
+        if not DIGEST_RE.fullmatch(image_digest):
+            fail("clean root mode requires a valid image-digest")
+        if derived_source_revision:
+            fail("derived-source-revision requires clean_source derived")
 elif clean_image or image_digest:
     fail("clean-image/image-digest require root mode clean")
+elif clean_source or derived_source_revision:
+    fail("clean source settings require root mode clean")
 elif not image:
     fail("fakeroot root mode requires an image")
 safe_path(host_home, "home")
@@ -2362,7 +2445,7 @@ clean_configure() {
         return 0
     fi
     command -v apptainer >/dev/null
-    [ -r "$CLEAN_IMAGE" ] || { echo "Clean image missing/unreadable: $CLEAN_IMAGE" >&2; exit 1; }
+    v2_clean_base_digest "$CLEAN_IMAGE" "clean image" >/dev/null || exit 1
     record_clean_digest
     install_authorized_key
     echo "Configured clean base $CLEAN_IMAGE; digest recorded." >&2
@@ -6998,16 +7081,8 @@ apptainer_run() {
     if [ "$V2_ENV" = 1 ]; then
         if [ "$ROOT_MODE" = clean ]; then
             BASE="$IMAGE_DIR/base.sif"
-            [ -f "$BASE" ] && [ ! -L "$BASE" ] || { echo 'Missing clean image.' >&2; exit 1; }
-            v2_verify_manifest || exit 1
+            v2_clean_verify_snapshot "$BASE"
             check_requested_arch
-            local EXPECTED_CLEAN ACTUAL_CLEAN
-            EXPECTED_CLEAN="${IMAGE_DIGEST#sha256:}"
-            ACTUAL_CLEAN="$(file_sha256_hex "$BASE")"
-            if [ "$ACTUAL_CLEAN" != "$EXPECTED_CLEAN" ]; then
-                echo "Clean base digest mismatch for $BASE: expected $EXPECTED_CLEAN, got $ACTUAL_CLEAN." >&2
-                exit 1
-            fi
             v2_clean_verify_account "$BASE" || exit 1
             if declare -F load_data_mounts >/dev/null 2>&1; then
                 load_data_mounts
@@ -7429,7 +7504,7 @@ apptainer_start() {
 
 clean_start() {
     command -v apptainer >/dev/null
-    [ -r "$CLEAN_IMAGE" ] || { echo "Clean image missing/unreadable: $CLEAN_IMAGE" >&2; exit 1; }
+    v2_clean_base_digest "$CLEAN_IMAGE" "clean image" >/dev/null || exit 1
     test -s "$HOST_HOME/.ssh/authorized_keys" || {
         echo "Missing authorized_keys; run configure first." >&2
         exit 1
@@ -7590,6 +7665,24 @@ PYSTOPHOLD
         elif [ "${INSTANCE_STOPPED:-0}" = 1 ] &&
             [ "${ROOT_MODE:-fakeroot}" != clean ] &&
             [ "${WRITABLE_SANDBOX:-}" != "" ]; then
+            # Bump the clean-source stamp only after a proven stop and cleanup,
+            # before releasing the writer marker.
+            if [ "${V2_ENV:-0}" = 1 ] && [ "${JOB_KIND:-shared}" = shared ]; then
+                if ! v2_clean_stamp_write "$WRITABLE_SANDBOX"; then
+                    echo "Failed to record the clean source stamp after stopping $WRITABLE_SANDBOX; keeping the writer marker." >&2
+                    if ! write_writer_marker_hold; then
+                        echo "Failed to record the writer marker hold flag for $WRITABLE_SANDBOX." >&2
+                    fi
+                    return 1
+                fi
+            fi
+            # The sandbox is stopped and freshly stamped: a surviving hold flag
+            # must not outlive the stop path.  If it cannot be cleared safely,
+            # keep the writer marker held.
+            if ! clear_writer_marker_hold; then
+                echo "Failed to clear the writer marker hold flag for $WRITABLE_SANDBOX; keeping the writer marker." >&2
+                return 1
+            fi
             v2_sandbox_marker writer-release || true
         fi
     fi
@@ -8934,6 +9027,31 @@ if os.path.lexists(path):
 PYK
 }
 
+v2_verify_source_regular() {
+    python3 - "$1" "$2" <<'PYSRC'
+import os
+import stat
+import sys
+
+path, label = sys.argv[1], sys.argv[2]
+sentence = label[:1].upper() + label[1:]
+try:
+    st = os.lstat(path)
+except OSError:
+    raise SystemExit("%s missing/unreadable: %s" % (label, path))
+if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
+    raise SystemExit("%s must be a regular non-symlink file: %s" % (label, path))
+if st.st_mode & (stat.S_ISUID | stat.S_ISGID):
+    raise SystemExit("%s has unsafe setuid/setgid mode bits: %s" % (sentence, path))
+if st.st_mode & 0o022:
+    raise SystemExit(
+        "%s has unsafe group/other write mode bits: %s" % (sentence, path)
+    )
+if not os.access(path, os.R_OK):
+    raise SystemExit("%s is not readable: %s" % (label, path))
+PYSRC
+}
+
 file_sha256_hex() {
     local FILE="$1"
     if command -v sha256sum >/dev/null 2>&1; then
@@ -8955,30 +9073,20 @@ PYHASH
     fi
 }
 
-v2_verify_source_regular() {
-    python3 - "$1" "$2" <<'PYSRC'
-import os
-import stat
-import sys
-
-path, label = sys.argv[1], sys.argv[2]
-try:
-    st = os.lstat(path)
-except OSError:
-    raise SystemExit("%s missing/unreadable: %s" % (label, path))
-if os.path.islink(path) or not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
-    raise SystemExit("%s must be a regular non-symlink file: %s" % (label, path))
-if not os.access(path, os.R_OK):
-    raise SystemExit("%s is not readable: %s" % (label, path))
-PYSRC
+v2_write_derived_manifest() {
+    local DEST="$1" GEN="$2" SIF_DIGEST="$3" KIND="$4" STAMP="$5"
+    v2_write_manifest "$DEST" "$GEN" "$KIND" "$STAMP" "$SIF_DIGEST"
 }
 
 v2_write_manifest() {
     local DEST="$1" GEN="${2:-${IMAGE_DIR##*/}}"
+    local DERIVED_KIND="${3:-}" DERIVED_STAMP="${4:-}" DERIVED_DIGEST="${5:-}"
     python3 - "$DEST" "$GEN" "$SYSTEM" "$QUEUE" "$ENVIRONMENT" "$DEPLOYMENT_ID" \
         "$IMAGE_DIR" "$RECIPE_BUILD_REVISION" "$ROOT_MODE" "$SSH_USER" \
         "$RUNTIME" "$IMAGE" "$GPU_VENDORS" "$BUILD_LOCATION" "$ARCHITECTURE" \
-        "$CLEAN_IMAGE" "$IMAGE_DIGEST" <<'PYMANIFEST'
+        "$CLEAN_IMAGE" "$IMAGE_DIGEST" "$CLEAN_SOURCE" \
+        "$DERIVED_SOURCE_REVISION" "$DERIVED_KIND" "$DERIVED_STAMP" \
+        "$DERIVED_DIGEST" <<'PYMANIFEST'
 import json
 import os
 import re
@@ -9002,7 +9110,12 @@ import sys
     architecture,
     clean_image,
     image_digest,
-) = sys.argv[1:18]
+    clean_source,
+    derived_source_revision,
+    derived_kind,
+    derived_stamp,
+    derived_digest,
+) = sys.argv[1:23]
 build_revision = os.environ.get("COMPUTEMCP_BUILD_REVISION", "")
 build_setup_digest = os.environ.get("COMPUTEMCP_BUILD_SETUP_DIGEST", "")
 build_helper_revision = os.environ.get("COMPUTEMCP_BUILD_HELPER_REVISION", "")
@@ -9024,6 +9137,13 @@ for label, value in (
 
 def source_identity():
     if root_mode == "clean":
+        if clean_source == "derived":
+            return {
+                "kind": "derived-sandbox",
+                "ref": derived_source_revision,
+                "digest": None,
+                "verified": False,
+            }
         ref = clean_image or ""
         digest = image_digest or None
         verified = bool(digest and re.fullmatch(r"sha256:[0-9a-f]{64}", digest))
@@ -9070,6 +9190,33 @@ payload = {
     "clean_image": clean_image if root_mode == "clean" else "",
     "image_digest": image_digest if root_mode == "clean" else "",
 }
+if root_mode == "clean" and clean_source == "derived":
+    if not re.fullmatch(r"sha256:[0-9a-f]{8,128}", derived_source_revision):
+        raise SystemExit("invalid derived source revision")
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", derived_digest):
+        raise SystemExit("invalid derived clean SIF digest")
+    source_generation = derived_source_revision.split(":", 1)[1]
+    if derived_kind not in ("shared-sandbox", "template"):
+        raise SystemExit("invalid derived source kind")
+    if derived_kind == "shared-sandbox":
+        if not re.fullmatch(r"[0-9a-f]{32}", derived_stamp):
+            raise SystemExit("invalid derived source stamp")
+    elif derived_stamp != "template":
+        raise SystemExit("invalid derived source stamp")
+    payload.update(
+        {
+            "clean_source": "derived",
+            "derived_source_revision": derived_source_revision,
+            "derived_source": {
+                "kind": derived_kind,
+                "generation": source_generation,
+                "stamp": derived_stamp,
+            },
+            "sif_digest": derived_digest,
+        }
+    )
+elif root_mode == "clean" and clean_source not in ("", "operator"):
+    raise SystemExit("invalid clean source")
 identity = source_identity()
 payload.update(
     {
@@ -9112,10 +9259,18 @@ PYMANIFEST
 }
 
 v2_verify_manifest() {
-    python3 - "$IMAGE_DIR/manifest.json" "$SYSTEM" "$QUEUE" "$ENVIRONMENT" \
-        "$DEPLOYMENT_ID" "$IMAGE_DIR" "$RECIPE_BUILD_REVISION" "$ROOT_MODE" \
-        "$SSH_USER" "$RUNTIME" "$IMAGE" "$GPU_VENDORS" "$BUILD_LOCATION" \
-        "$ARCHITECTURE" "$CLEAN_IMAGE" "$IMAGE_DIGEST" <<'PYVERIFY'
+    local MANIFEST_PATH="${1:-$IMAGE_DIR/manifest.json}"
+    local VERIFY_IMAGE_DIR="${2:-$IMAGE_DIR}"
+    local VERIFY_ROOT_MODE="${3:-$ROOT_MODE}"
+    local VERIFY_REVISION="${4:-$RECIPE_BUILD_REVISION}"
+    local VERIFY_CLEAN_SOURCE="${5-$CLEAN_SOURCE}"
+    local VERIFY_DERIVED_REVISION="${6-$DERIVED_SOURCE_REVISION}"
+    python3 - "$MANIFEST_PATH" "$SYSTEM" "$QUEUE" "$ENVIRONMENT" \
+        "$DEPLOYMENT_ID" "$VERIFY_IMAGE_DIR" "$VERIFY_REVISION" \
+        "$VERIFY_ROOT_MODE" "$SSH_USER" "$RUNTIME" "$IMAGE" "$GPU_VENDORS" \
+        "$BUILD_LOCATION" "$ARCHITECTURE" "$CLEAN_IMAGE" "$IMAGE_DIGEST" \
+        "$VERIFY_CLEAN_SOURCE" "$VERIFY_DERIVED_REVISION" <<'PYVERIFY'
+import hashlib
 import json
 import os
 import re
@@ -9139,7 +9294,9 @@ import sys
     architecture,
     clean_image,
     image_digest,
-) = sys.argv[1:17]
+    clean_source,
+    derived_source_revision,
+) = sys.argv[1:19]
 build_revision = os.environ.get("COMPUTEMCP_BUILD_REVISION", "")
 build_setup_digest = os.environ.get("COMPUTEMCP_BUILD_SETUP_DIGEST", "")
 build_helper_revision = os.environ.get("COMPUTEMCP_BUILD_HELPER_REVISION", "")
@@ -9157,17 +9314,35 @@ for label, value in (
 ):
     if not re.fullmatch(r"sha256:[0-9a-f]{8,128}", value):
         raise SystemExit("invalid %s" % label)
+if root_mode == "clean":
+    if clean_source not in ("", "operator", "derived"):
+        raise SystemExit("invalid clean source")
+    if not clean_source:
+        if clean_image or image_digest:
+            clean_source = "operator"
+        elif derived_source_revision:
+            clean_source = "derived"
+    if clean_source == "operator" and derived_source_revision:
+        raise SystemExit("deployment manifest mismatch for derived_source_revision")
+    if clean_source == "derived":
+        if not re.fullmatch(r"sha256:[0-9a-f]{8,128}", derived_source_revision):
+            raise SystemExit("invalid derived source revision")
+        if clean_image or image_digest:
+            raise SystemExit("deployment manifest mismatch for clean_image")
+else:
+    clean_source = ""
+    derived_source_revision = ""
 if os.path.islink(path):
     raise SystemExit("deployment manifest is a symlink: %s" % path)
 try:
     st = os.lstat(path)
 except OSError:
     raise SystemExit("deployment manifest missing: %s" % path)
-if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > 65536:
+if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > 131072:
     raise SystemExit("deployment manifest invalid: %s" % path)
 try:
     with open(path, "rb") as handle:
-        raw = handle.read(65537)
+        raw = handle.read(131073)
     manifest = json.loads(raw.decode("utf-8"))
 except Exception:
     raise SystemExit("deployment manifest unreadable: %s" % path)
@@ -9196,8 +9371,17 @@ expected = {
     "clean_image": clean_image if root_mode == "clean" else "",
     "image_digest": image_digest if root_mode == "clean" else "",
 }
+
+
 def source_identity():
     if root_mode == "clean":
+        if clean_source == "derived":
+            return {
+                "kind": "derived-sandbox",
+                "ref": derived_source_revision,
+                "digest": None,
+                "verified": False,
+            }
         ref = clean_image or ""
         digest = image_digest or None
         verified = bool(
@@ -9225,6 +9409,7 @@ def source_identity():
         "verified": False,
     }
 
+
 identity = source_identity()
 expected.update(
     {
@@ -9236,9 +9421,95 @@ expected.update(
         "build_revision": build_revision,
     }
 )
+if root_mode == "clean" and clean_source == "derived":
+    source_generation = derived_source_revision.split(":", 1)[1]
+    expected["clean_source"] = "derived"
+    expected["derived_source_revision"] = derived_source_revision
+# Verify source-generation fakeroot templates without an image reference in
+# clean derivation settings: the recipe revision already binds the image,
+# build-location and build-setup stage.  Clean settings always carry the login
+# build-location/digest, so accept the source generation's compute stage when
+# its setup digest matches the emitted compute hooks.
+relaxed_fakeroot_image = root_mode == "fakeroot" and not image
+if relaxed_fakeroot_image:
+    for key in (
+        "image",
+        "source_identity",
+        "source_identity_verified",
+        "build_location",
+        "build_setup_digest",
+    ):
+        expected.pop(key, None)
 for key, value in expected.items():
     if manifest.get(key) != value:
         raise SystemExit("deployment manifest mismatch for %s" % key)
+if relaxed_fakeroot_image:
+    sid = manifest.get("source_identity")
+    if not isinstance(sid, dict) or sid.get("kind") not in (
+        "oci-digest",
+        "mutable-tag",
+    ):
+        raise SystemExit("deployment manifest mismatch for source_identity")
+    if manifest.get("source_identity_verified") != bool(sid.get("verified")):
+        raise SystemExit(
+            "deployment manifest mismatch for source_identity_verified"
+        )
+    manifest_location = manifest.get("build_location")
+    manifest_setup_digest = manifest.get("build_setup_digest")
+    if manifest_location not in ("login", "compute"):
+        raise SystemExit("deployment manifest mismatch for build_location")
+    if not isinstance(manifest_setup_digest, str) or not re.fullmatch(
+        r"sha256:[0-9a-f]{8,128}", manifest_setup_digest
+    ):
+        raise SystemExit("deployment manifest mismatch for build_setup_digest")
+    allowed_stages = {(build_location, build_setup_digest)}
+    compute_hooks = [
+        line
+        for line in os.environ.get(
+            "COMPUTEMCP_COMPUTE_PROVISION_ENV", ""
+        ).split("\n")
+        if line
+    ]
+    compute_canonical = json.dumps(
+        {"stage": "compute", "hooks": compute_hooks},
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        allow_nan=False,
+    ).encode("utf-8")
+    compute_digest = (
+        "sha256:" + hashlib.sha256(compute_canonical).hexdigest()
+    )
+    allowed_stages.add(("compute", compute_digest))
+    if (manifest_location, manifest_setup_digest) not in allowed_stages:
+        raise SystemExit("deployment manifest mismatch for build_location")
+if root_mode == "clean" and clean_source == "derived":
+    sif_digest = manifest.get("sif_digest")
+    if not isinstance(sif_digest, str) or not re.fullmatch(
+        r"sha256:[0-9a-f]{64}", sif_digest
+    ):
+        raise SystemExit("deployment manifest mismatch for sif_digest")
+    derived_source = manifest.get("derived_source")
+    if (
+        not isinstance(derived_source, dict)
+        or set(derived_source) != {"kind", "generation", "stamp"}
+    ):
+        raise SystemExit("deployment manifest mismatch for derived_source")
+    if derived_source.get("generation") != source_generation:
+        raise SystemExit("deployment manifest mismatch for derived_source")
+    kind = derived_source.get("kind")
+    if kind == "shared-sandbox":
+        stamp = derived_source.get("stamp")
+        if not isinstance(stamp, str) or not re.fullmatch(r"[0-9a-f]{32}", stamp):
+            raise SystemExit("deployment manifest mismatch for derived_source")
+    elif kind == "template":
+        if derived_source.get("stamp") != "template":
+            raise SystemExit("deployment manifest mismatch for derived_source")
+    else:
+        raise SystemExit("deployment manifest mismatch for derived_source")
+elif root_mode == "clean":
+    if "clean_source" in manifest and manifest.get("clean_source") != "operator":
+        raise SystemExit("deployment manifest mismatch for clean_source")
 PYVERIFY
 }
 
@@ -10392,6 +10663,108 @@ v2_ensure_manifest() {
     fi
 }
 
+write_writer_marker_hold() {
+    python3 - "$STATE" "$STATE/writer-marker-hold" <<'PYHOLD'
+import os
+import stat
+import sys
+
+state, path = sys.argv[1:3]
+try:
+    st = os.lstat(state)
+except OSError as exc:
+    raise SystemExit("cannot inspect job state directory for writer marker hold: %s" % exc)
+if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+    raise SystemExit("writer marker hold state path is not a real directory")
+if st.st_uid != os.getuid():
+    raise SystemExit("writer marker hold state directory is not owned by the container user")
+if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+    raise SystemExit("writer marker hold state directory is group or other writable")
+try:
+    current = os.lstat(path)
+except FileNotFoundError:
+    current = None
+except OSError as exc:
+    raise SystemExit("cannot inspect writer marker hold: %s" % exc)
+if current is not None:
+    if stat.S_ISLNK(current.st_mode) or not stat.S_ISREG(current.st_mode):
+        raise SystemExit("writer marker hold is not a regular non-symlink file")
+    if current.st_uid != os.getuid():
+        raise SystemExit("writer marker hold is not owned by the container user")
+try:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+except OSError as exc:
+    raise SystemExit("cannot write writer marker hold: %s" % exc)
+try:
+    os.fchmod(fd, 0o600)
+    os.fsync(fd)
+finally:
+    os.close(fd)
+try:
+    dfd = os.open(state, os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+except OSError:
+    pass
+PYHOLD
+}
+
+clear_writer_marker_hold() {
+    python3 - "$STATE" "$STATE/writer-marker-hold" <<'PYCLEARHOLD'
+import os
+import stat
+import sys
+
+state, path = sys.argv[1:3]
+try:
+    st = os.lstat(state)
+except FileNotFoundError:
+    raise SystemExit(0)
+except OSError as exc:
+    raise SystemExit("cannot inspect job state directory for writer marker hold: %s" % exc)
+if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+    raise SystemExit("writer marker hold state path is not a real directory")
+if st.st_uid != os.getuid():
+    raise SystemExit("writer marker hold state directory is not owned by the container user")
+try:
+    current = os.lstat(path)
+except FileNotFoundError:
+    raise SystemExit(0)
+except OSError as exc:
+    raise SystemExit("cannot inspect writer marker hold: %s" % exc)
+if stat.S_ISLNK(current.st_mode) or not stat.S_ISREG(current.st_mode):
+    raise SystemExit("writer marker hold is not a regular non-symlink file")
+if current.st_uid != os.getuid():
+    raise SystemExit("writer marker hold is not owned by the container user")
+try:
+    os.unlink(path)
+except OSError as exc:
+    raise SystemExit("cannot remove writer marker hold: %s" % exc)
+try:
+    dfd = os.open(state, os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+except OSError:
+    pass
+PYCLEARHOLD
+}
+
+# Keep the writer marker when this helper owns it and a failure makes the
+# shared sandbox untrustworthy.  Clearing the EXIT trap stops the automatic
+# release; exit 76 tells a managing job.sh that the marker must stay held even
+# when the hold flag could not be verified.
+v2_keep_owned_writer_marker() {
+    if [ "${V2_WRITER_MARKER_ACQUIRED:-0}" = 1 ]; then
+        trap - EXIT
+        unset V2_WRITER_MARKER_ACQUIRED
+        unset COMPUTEMCP_SANDBOX_MARKER_HELD
+    fi
+}
+
 write_writable_deferred_marker() {
     python3 - "$STATE" "$STATE/writable-deferred" <<'PYDEFER'
 import os
@@ -10483,6 +10856,27 @@ v2_fakeroot_prepare() {
     else
         v2_lock_writable
         v2_lock_generation
+        # Fail closed: holding the writer marker is the default while the shared
+        # writable sandbox is cleaned, created, configured and stamped.  Record
+        # the hold flag BEFORE any writable-sandbox mutation (including the
+        # tracked mountpoint cleanup below) so a failure, crash or kill from
+        # this point onward leaves the flag in place and job.sh cleanup keeps
+        # the marker instead of releasing it against a possibly modified
+        # sandbox.  A successful configure+stamp clears it.
+        if [ "${JOB_KIND:-shared}" = shared ]; then
+            if ! write_writer_marker_hold; then
+                echo "Failed to record the writer marker hold flag for $WRITABLE_SANDBOX; keeping the writer marker." >&2
+                v2_keep_owned_writer_marker
+                exit 76
+            fi
+            # The flag now makes holding the default for every failure below.  A
+            # helper that acquired the marker itself must not auto-release it from
+            # the EXIT trap when cleanup, configure or stamping fails; the success
+            # path clears the flag and releases explicitly.
+            if [ "${V2_WRITER_MARKER_ACQUIRED:-0}" = 1 ]; then
+                trap - EXIT
+            fi
+        fi
         ensure_safe_dir "$HOST_HOME" 700 || exit 2
         # Under the writable-sandbox lock, clean tracked mountpoint dirs left
         # by a failed/crashed prior job before configuring this job.
@@ -10601,6 +10995,27 @@ v2_fakeroot_prepare() {
     fi
     chmod 700 "$WRITABLE_SANDBOX"
     SANDBOX="$WRITABLE_SANDBOX" apptainer_configure
+    # A configured shared writer sandbox becomes a derivable clean source only
+    # after this stamp is durable.  Readers/prepared jobs never write it.  The
+    # hold flag was recorded before configure; on failure keep the writer
+    # marker held so a later derived prepare cannot reuse a stale stamp.
+    if [ "${JOB_KIND:-shared}" = shared ]; then
+        if ! v2_clean_stamp_write "$WRITABLE_SANDBOX"; then
+            echo "Failed to record the clean source stamp for $WRITABLE_SANDBOX; keeping the writer marker." >&2
+            local HOLD_RC=1
+            if ! write_writer_marker_hold; then
+                echo "Failed to record the writer marker hold flag for $WRITABLE_SANDBOX." >&2
+                HOLD_RC=76
+            fi
+            v2_keep_owned_writer_marker
+            exit "$HOLD_RC"
+        fi
+        if ! clear_writer_marker_hold; then
+            echo "Failed to clear the writer marker hold flag for $WRITABLE_SANDBOX; keeping the writer marker." >&2
+            v2_keep_owned_writer_marker
+            exit 76
+        fi
+    fi
     chmod 700 "$HOST_HOME"
     rm -f -- "$STATE/writable-deferred" 2>/dev/null || true
     if [ "${V2_WRITER_MARKER_ACQUIRED:-0}" = 1 ]; then
@@ -10642,21 +11057,811 @@ v2_clean_verify_account() {
     fi
 }
 
+v2_clean_stamp_read() {
+    python3 - "$1" "$2" <<'PYSTAMPREAD'
+import json
+import os
+import re
+import stat
+import sys
+
+path, generation = sys.argv[1:3]
+parent = os.path.dirname(os.path.normpath(path))
+for component in (
+    os.path.dirname(os.path.dirname(parent)),
+    os.path.dirname(parent),
+    parent,
+):
+    try:
+        pst = os.lstat(component)
+    except FileNotFoundError:
+        raise SystemExit(3)
+    except OSError as exc:
+        sys.stderr.write("cannot inspect clean source stamp parent %s: %s\n" % (component, exc))
+        raise SystemExit(1)
+    if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode):
+        sys.stderr.write("clean source stamp parent is not a real directory: %s\n" % component)
+        raise SystemExit(1)
+try:
+    st = os.lstat(path)
+except FileNotFoundError:
+    raise SystemExit(3)
+except OSError as exc:
+    sys.stderr.write("cannot inspect clean source stamp %s: %s\n" % (path, exc))
+    raise SystemExit(1)
+if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+    sys.stderr.write("clean source stamp is not a regular non-symlink file: %s\n" % path)
+    raise SystemExit(1)
+if st.st_uid != os.getuid():
+    sys.stderr.write("clean source stamp is not owned by the operator account: %s\n" % path)
+    raise SystemExit(1)
+if stat.S_IMODE(st.st_mode) != 0o600:
+    sys.stderr.write("clean source stamp must have mode 0600: %s\n" % path)
+    raise SystemExit(1)
+if st.st_size <= 0 or st.st_size > 4096:
+    sys.stderr.write("clean source stamp has an invalid size: %s\n" % path)
+    raise SystemExit(1)
+try:
+    with open(path, "r", encoding="utf-8") as handle:
+        data = json.loads(handle.read(4097))
+except Exception:
+    sys.stderr.write("clean source stamp is not valid JSON: %s\n" % path)
+    raise SystemExit(1)
+if not isinstance(data, dict) or set(data) != {"version", "generation", "token"}:
+    sys.stderr.write("clean source stamp has an invalid shape: %s\n" % path)
+    raise SystemExit(1)
+if data.get("version") != 1 or data.get("generation") != generation:
+    sys.stderr.write("clean source stamp does not match generation %s: %s\n" % (generation, path))
+    raise SystemExit(1)
+token = data.get("token")
+if not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{32}", token):
+    sys.stderr.write("clean source stamp token is invalid: %s\n" % path)
+    raise SystemExit(1)
+print(token)
+PYSTAMPREAD
+}
+
+v2_clean_stamp_write() {
+    local SANDBOX_PATH="$1"
+    [ -n "$SANDBOX_PATH" ] || { echo 'No sandbox path for clean stamp.' >&2; return 1; }
+    python3 - "$SANDBOX_PATH" <<'PYSTAMPWRITE'
+import json
+import os
+import re
+import secrets
+import stat
+import sys
+
+sandbox = sys.argv[1]
+if os.path.islink(sandbox) or not os.path.isdir(sandbox):
+    raise SystemExit("refusing to stamp non-directory sandbox: %s" % sandbox)
+parts = os.path.normpath(sandbox).split(os.sep)
+if len(parts) < 4 or parts[-1] != "sandbox" or parts[-2] != "shared":
+    raise SystemExit("refusing to stamp non-shared sandbox: %s" % sandbox)
+generation = parts[-3]
+if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", generation):
+    raise SystemExit("invalid sandbox generation for clean stamp: %s" % generation)
+stamp = sandbox + ".stamp"
+parent = os.path.dirname(stamp)
+try:
+    pst = os.lstat(parent)
+except OSError:
+    raise SystemExit("missing writable parent for clean stamp: %s" % parent)
+if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode):
+    raise SystemExit("refusing unsafe clean stamp parent: %s" % parent)
+if pst.st_uid != os.getuid():
+    raise SystemExit("clean stamp parent is not owned by the operator account: %s" % parent)
+payload = (
+    json.dumps(
+        {
+            "version": 1,
+            "generation": generation,
+            "token": secrets.token_hex(16),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    + "\n"
+).encode("utf-8")
+tmp = "%s.tmp.%d" % (stamp, os.getpid())
+try:
+    try:
+        fd = os.open(
+            tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600
+        )
+    except FileExistsError:
+        os.unlink(tmp)
+        fd = os.open(
+            tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600
+        )
+    try:
+        os.fchmod(fd, 0o600)
+        view = memoryview(payload)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise OSError("short write")
+            view = view[written:]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, stamp)
+finally:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+dfd = os.open(parent, os.O_RDONLY)
+try:
+    os.fsync(dfd)
+finally:
+    os.close(dfd)
+PYSTAMPWRITE
+}
+
+v2_clean_source_layout() {
+    if ! [[ "${DERIVED_SOURCE_REVISION:-}" =~ ^sha256:([0-9a-f]{8,128})$ ]]; then
+        echo "Invalid COMPUTEMCP_DERIVED_SOURCE_REVISION: ${DERIVED_SOURCE_REVISION:-}" >&2
+        exit 2
+    fi
+    SOURCE_GEN="${DERIVED_SOURCE_REVISION#sha256:}"
+    SOURCE_IMAGE_DIR="$ENVIRONMENT_DIR/images/$SOURCE_GEN"
+    SOURCE_SHARED="$ENVIRONMENT_DIR/writable/$SOURCE_GEN/shared/sandbox"
+    SOURCE_TEMPLATE="$SOURCE_IMAGE_DIR/sandbox"
+    SOURCE_STAMP="$SOURCE_SHARED.stamp"
+}
+
+v2_clean_source_paths() {
+    v2_clean_source_layout
+    SOURCE_KIND=""
+    SOURCE_SANDBOX=""
+    SOURCE_STAMP_TOKEN=""
+    SOURCE_STAMP_VALUE=""
+    if [ -L "$ENVIRONMENT_DIR" ] || [ -L "$ENVIRONMENT_DIR/images" ] || \
+        [ -L "$SOURCE_IMAGE_DIR" ] || [ -L "$SOURCE_TEMPLATE" ] || \
+        [ -L "$SOURCE_IMAGE_DIR/manifest.json" ] || \
+        [ -L "$ENVIRONMENT_DIR/writable" ] || \
+        [ -L "$ENVIRONMENT_DIR/writable/$SOURCE_GEN" ] || \
+        [ -L "$ENVIRONMENT_DIR/writable/$SOURCE_GEN/shared" ] || \
+        [ -L "$SOURCE_SHARED" ] || [ -L "$SOURCE_STAMP" ]; then
+        echo "Clean source path is a symlink: $SOURCE_IMAGE_DIR" >&2
+        exit 1
+    fi
+    if [ -e "$SOURCE_SHARED.writer" ] || [ -L "$SOURCE_SHARED.writer" ]; then
+        echo "Clean source sandbox has an active or stale writer marker: $SOURCE_SHARED.writer" >&2
+        exit 1
+    fi
+    if [ -e "$SOURCE_SHARED" ]; then
+        if [ ! -d "$SOURCE_SHARED" ]; then
+            echo "Clean source sandbox is not a directory: $SOURCE_SHARED" >&2
+            exit 1
+        fi
+        if [ -e "$SOURCE_STAMP" ]; then
+            local TOKEN=""
+            if TOKEN="$(v2_clean_stamp_read "$SOURCE_STAMP" "$SOURCE_GEN")"; then
+                SOURCE_KIND="shared-sandbox"
+                SOURCE_SANDBOX="$SOURCE_SHARED"
+                SOURCE_STAMP_TOKEN="$TOKEN"
+                SOURCE_STAMP_VALUE="$TOKEN"
+            else
+                echo "Invalid clean source stamp: $SOURCE_STAMP" >&2
+                exit 1
+            fi
+        fi
+    fi
+    if [ -z "$SOURCE_KIND" ]; then
+        if [ ! -d "$SOURCE_TEMPLATE" ] || [ ! -e "$SOURCE_IMAGE_DIR/manifest.json" ]; then
+            echo "clean source sandbox missing: $SOURCE_SHARED" >&2
+            exit 1
+        fi
+        if v2_verify_manifest "$SOURCE_IMAGE_DIR/manifest.json" "$SOURCE_IMAGE_DIR" fakeroot "$DERIVED_SOURCE_REVISION" "" ""; then
+            SOURCE_KIND="template"
+            SOURCE_SANDBOX="$SOURCE_TEMPLATE"
+            SOURCE_STAMP_VALUE="template"
+        else
+            echo "Clean source template manifest verification failed: $SOURCE_IMAGE_DIR" >&2
+            exit 1
+        fi
+    fi
+}
+
+v2_clean_source_recheck() {
+    if [ -e "$SOURCE_SHARED.writer" ] || [ -L "$SOURCE_SHARED.writer" ]; then
+        echo "Clean source writer marker appeared during snapshot: $SOURCE_SHARED.writer" >&2
+        return 1
+    fi
+    if [ "$SOURCE_KIND" = shared-sandbox ]; then
+        local TOKEN=""
+        if ! TOKEN="$(v2_clean_stamp_read "$SOURCE_STAMP" "$SOURCE_GEN")" ||
+            [ "$TOKEN" != "$SOURCE_STAMP_TOKEN" ]; then
+            echo "Clean source stamp changed during snapshot: $SOURCE_STAMP" >&2
+            return 1
+        fi
+    fi
+    return 0
+}
+
+v2_prepare_clean_stage() {
+    local SOURCE_SANDBOX="$1" STAGE="$2"
+    if [ ! -d "$SOURCE_SANDBOX" ] || [ -L "$SOURCE_SANDBOX" ]; then
+        echo "Clean source sandbox missing: $SOURCE_SANDBOX" >&2
+        return 1
+    fi
+    if [ ! -d "$STAGE" ] || [ -L "$STAGE" ]; then
+        echo "Invalid clean staging directory: $STAGE" >&2
+        return 1
+    fi
+    if ! cp -a -- "$SOURCE_SANDBOX" "$STAGE/sandbox"; then
+        echo "Copying clean source sandbox failed: $SOURCE_SANDBOX" >&2
+        return 1
+    fi
+    if ! python3 - "$STAGE/sandbox" "$SSH_USER" <<'PYPREPSTAGE'
+import os
+import shutil
+import stat
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+user = sys.argv[2]
+
+
+def fail(message):
+    sys.stderr.write("invalid derived clean stage: %s\n" % message)
+    raise SystemExit(1)
+
+
+if root.is_symlink() or not root.is_dir():
+    fail("sandbox is not a real directory: %s" % root)
+
+
+def reject_symlinks(relative):
+    current = root
+    for part in relative.split("/"):
+        current = current / part
+        if current.is_symlink():
+            fail("symlink in sandbox path: %s" % current)
+    return current
+
+
+def remove_path(path):
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    elif path.is_dir():
+        shutil.rmtree(path)
+
+
+def clear_dir(relative):
+    directory = reject_symlinks(relative)
+    if directory.exists():
+        if not directory.is_dir():
+            fail("runtime path is not a directory: %s" % directory)
+    else:
+        directory.mkdir(parents=True, exist_ok=True)
+    for child in directory.iterdir():
+        if child.is_dir() and not child.is_symlink():
+            shutil.rmtree(child)
+        else:
+            child.unlink()
+
+
+workspace = reject_symlinks("computemcp/workspace")
+workspace.mkdir(parents=True, exist_ok=True)
+
+startscript = reject_symlinks(".singularity.d/startscript")
+if not startscript.is_file():
+    fail("missing startscript: %s" % startscript)
+text = startscript.read_text(encoding="utf-8")
+old_key_path = "/computemcp-identity/dropbear_ed25519_host_key"
+new_key_path = "/etc/dropbear/dropbear_ed25519_host_key"
+if old_key_path in text:
+    text = text.replace(old_key_path, new_key_path)
+elif new_key_path not in text:
+    fail("clean startscript lacks a recognized host key path")
+startscript.write_text(text, encoding="utf-8")
+os.chmod(startscript, 0o755)
+
+key_dir = reject_symlinks("etc/dropbear")
+if key_dir.exists() and not key_dir.is_dir():
+    fail("dropbear path is not a directory: %s" % key_dir)
+key_dir.mkdir(parents=True, exist_ok=True)
+for child in key_dir.iterdir():
+    if child.is_dir() and not child.is_symlink():
+        shutil.rmtree(child)
+    else:
+        child.unlink()
+
+for relative in (
+    "computemcp-identity",
+    "root/.ssh",
+    "home/" + user + "/.ssh",
+):
+    path = reject_symlinks(relative)
+    if path.exists() or path.is_symlink():
+        remove_path(path)
+
+for relative in ("computemcp-runtime", "run", "tmp"):
+    clear_dir(relative)
+
+ssh_dir = reject_symlinks("etc/ssh")
+if ssh_dir.is_dir():
+    for child in ssh_dir.iterdir():
+        if child.name.startswith("ssh_host_"):
+            remove_path(child)
+
+contract = reject_symlinks("etc/computemcp/runtime-contract")
+if not contract.is_file():
+    fail("missing runtime contract: %s" % contract)
+if contract.read_text(encoding="utf-8").splitlines()[:1] != ["2"]:
+    fail("stale runtime contract: %s" % contract)
+
+sudo_shim = reject_symlinks("usr/local/bin/sudo")
+if not sudo_shim.is_file() or not os.access(sudo_shim, os.X_OK):
+    fail("missing sudo shim: %s" % sudo_shim)
+
+passwd = reject_symlinks("etc/passwd")
+rows = [
+    line.split(":")
+    for line in passwd.read_text(encoding="utf-8").splitlines()
+]
+accounts = [row for row in rows if row and row[0] == user]
+if len(accounts) != 1 or len(accounts[0]) != 7:
+    fail("expected exactly one '%s' account" % user)
+account = accounts[0]
+if not account[2].isdigit() or int(account[2]) == 0:
+    fail("account '%s' is not a non-root account" % user)
+if account[5] != "/home/" + user:
+    fail("account '%s' has an unexpected home" % user)
+shell_path = "/usr/local/bin/computemcp-%s-shell" % user
+if account[6] != shell_path:
+    fail("account '%s' has an unexpected shell" % user)
+shell_file = reject_symlinks(shell_path.lstrip("/"))
+if not shell_file.is_file() or not os.access(shell_file, os.X_OK):
+    fail("container login shell is missing or not executable: %s" % shell_path)
+home_dir = reject_symlinks("home/" + user)
+if home_dir.is_symlink() or not home_dir.is_dir():
+    fail("container home directory is missing: %s" % home_dir)
+PYPREPSTAGE
+    then
+        return 1
+    fi
+    if ! env APPTAINER_TMPDIR="$STAGE/tmp" TMPDIR="$STAGE/tmp" \
+        apptainer exec --fakeroot --writable --pwd / \
+        --no-mount "home,cwd,hostfs,bind-paths" \
+        "$STAGE/sandbox" /bin/sh -c \
+        'set -eu; rm -f /etc/dropbear/dropbear_ed25519_host_key; dropbearkey -t ed25519 -f /etc/dropbear/dropbear_ed25519_host_key >/dev/null; chmod 600 /etc/dropbear/dropbear_ed25519_host_key' >&2; then
+        echo "Generating a fresh Dropbear host key in the derived clean stage failed." >&2
+        return 1
+    fi
+    check_sandbox_runtime_contract "$STAGE/sandbox" || return 1
+    local FRESH_KEY="$STAGE/sandbox/etc/dropbear/dropbear_ed25519_host_key"
+    if [ -L "$FRESH_KEY" ] || [ ! -f "$FRESH_KEY" ] || [ ! -s "$FRESH_KEY" ]; then
+        echo "Fresh Dropbear host key missing from derived clean stage: $FRESH_KEY" >&2
+        return 1
+    fi
+    return 0
+}
+
+v2_build_clean_sif() {
+    local STAGE="$1"
+    if [ ! -d "$STAGE/sandbox" ] || [ -L "$STAGE/sandbox" ]; then
+        echo "Clean staging sandbox missing: $STAGE/sandbox" >&2
+        return 1
+    fi
+    if ! env APPTAINER_TMPDIR="$STAGE/tmp" TMPDIR="$STAGE/tmp" \
+        apptainer build --fakeroot "$STAGE/base.sif" "$STAGE/sandbox" >&2; then
+        echo "Derived clean SIF build failed for $STAGE/sandbox." >&2
+        return 1
+    fi
+    local HEX=""
+    if ! HEX="$(python3 - "$STAGE/base.sif" <<'PYBUILDSIF'
+import hashlib
+import os
+import stat
+import sys
+
+path = sys.argv[1]
+try:
+    st = os.lstat(path)
+except OSError:
+    sys.stderr.write("Derived clean SIF missing: %s\n" % path)
+    raise SystemExit(1)
+if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+    sys.stderr.write("Derived clean SIF is not a regular non-symlink file: %s\n" % path)
+    raise SystemExit(1)
+if st.st_size <= 0:
+    sys.stderr.write("Derived clean SIF is empty: %s\n" % path)
+    raise SystemExit(1)
+if st.st_mode & (stat.S_ISUID | stat.S_ISGID):
+    sys.stderr.write("Derived clean SIF has unsafe setuid/setgid mode bits: %s\n" % path)
+    raise SystemExit(1)
+if st.st_mode & 0o022:
+    sys.stderr.write(
+        "Derived clean SIF has unsafe group/other write mode bits: %s\n" % path
+    )
+    raise SystemExit(1)
+if st.st_uid == os.getuid():
+    os.chmod(path, 0o444)
+elif st.st_uid != 0:
+    sys.stderr.write(
+        "Derived clean SIF is not owned by the operator account or root "
+        "(a setuid Apptainer --fakeroot build may produce root-owned images): %s\n"
+        % path
+    )
+    raise SystemExit(1)
+try:
+    fd = os.open(path, os.O_RDONLY)
+except OSError:
+    sys.stderr.write(
+        "Derived clean SIF is not readable by the operator account: %s\n" % path
+    )
+    raise SystemExit(1)
+try:
+    os.fsync(fd)
+finally:
+    os.close(fd)
+digest = hashlib.sha256()
+with open(path, "rb") as handle:
+    while True:
+        chunk = handle.read(65536)
+        if not chunk:
+            break
+        digest.update(chunk)
+print(digest.hexdigest())
+PYBUILDSIF
+    )"; then
+        return 1
+    fi
+    printf 'sha256:%s\n' "$HEX"
+}
+
+v2_clean_manifest_derived_info() {
+    python3 - "$1" <<'PYDERIVEDINFO'
+import json
+import re
+import sys
+
+path = sys.argv[1]
+try:
+    with open(path, "r", encoding="utf-8") as handle:
+        manifest = json.loads(handle.read(131073))
+except Exception as exc:
+    sys.stderr.write("invalid derived manifest %s: %s\n" % (path, exc))
+    raise SystemExit(1)
+if not isinstance(manifest, dict):
+    raise SystemExit("invalid derived manifest")
+sif_digest = manifest.get("sif_digest")
+if not isinstance(sif_digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", sif_digest):
+    raise SystemExit("invalid derived manifest sif_digest")
+derived_source = manifest.get("derived_source")
+if not isinstance(derived_source, dict) or set(derived_source) != {"kind", "generation", "stamp"}:
+    raise SystemExit("invalid derived manifest derived_source")
+kind = derived_source.get("kind")
+generation = derived_source.get("generation")
+stamp = derived_source.get("stamp")
+if not isinstance(generation, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", generation):
+    raise SystemExit("invalid derived manifest generation")
+if kind == "shared-sandbox":
+    if not isinstance(stamp, str) or not re.fullmatch(r"[0-9a-f]{32}", stamp):
+        raise SystemExit("invalid derived manifest stamp")
+elif kind == "template":
+    if stamp != "template":
+        raise SystemExit("invalid derived manifest stamp")
+else:
+    raise SystemExit("invalid derived manifest kind")
+print(sif_digest)
+print(kind)
+print(stamp)
+print(generation)
+PYDERIVEDINFO
+}
+
+v2_clean_base_digest() {
+    python3 - "$1" "${2:-materialized clean base}" <<'PYBASEDIGEST'
+import hashlib
+import os
+import stat
+import sys
+
+path, label = sys.argv[1], sys.argv[2]
+sentence = label[:1].upper() + label[1:]
+try:
+    st = os.lstat(path)
+except OSError:
+    sys.stderr.write("Missing %s: %s\n" % (label, path))
+    raise SystemExit(1)
+if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
+    sys.stderr.write("%s is not a regular non-symlink file: %s\n" % (sentence, path))
+    raise SystemExit(1)
+if st.st_mode & (stat.S_ISUID | stat.S_ISGID):
+    sys.stderr.write("%s has unsafe setuid/setgid mode bits: %s\n" % (sentence, path))
+    raise SystemExit(1)
+if st.st_mode & 0o022:
+    sys.stderr.write(
+        "%s has unsafe group/other write mode bits: %s\n" % (sentence, path)
+    )
+    raise SystemExit(1)
+if st.st_uid == 0:
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        sys.stderr.write(
+            "%s is not readable by the operator account: %s\n" % (sentence, path)
+        )
+        raise SystemExit(1)
+    os.close(fd)
+elif st.st_uid != os.getuid():
+    sys.stderr.write(
+        "%s is not owned by the operator account or root: %s\n" % (sentence, path)
+    )
+    raise SystemExit(1)
+digest = hashlib.sha256()
+with open(path, "rb") as handle:
+    while True:
+        chunk = handle.read(65536)
+        if not chunk:
+            break
+        digest.update(chunk)
+print(digest.hexdigest())
+PYBASEDIGEST
+}
+
+v2_publish_clean_generation() {
+    local STAGE="$1" DEST="$2"
+    if [ -e "$DEST" ] || [ -L "$DEST" ]; then
+        rm -rf -- "$STAGE"
+        echo "Deployment generation appeared concurrently: $DEST" >&2
+        exit 75
+    fi
+    if ! mv -- "$STAGE" "$DEST"; then
+        rm -rf -- "$STAGE"
+        exit 1
+    fi
+    v2_fsync_dir "$(dirname -- "$DEST")"
+}
+
+v2_clean_verify_snapshot() {
+    local BASE="$1"
+    [ -f "$BASE" ] && [ ! -L "$BASE" ] || {
+        echo "Missing materialized clean base: $BASE" >&2
+        exit 1
+    }
+    [ -e "$IMAGE_DIR/manifest.json" ] && [ ! -L "$IMAGE_DIR/manifest.json" ] || {
+        echo "Deployment manifest missing for $IMAGE_DIR." >&2
+        exit 1
+    }
+    v2_verify_manifest || {
+        echo "Deployment manifest mismatch for $IMAGE_DIR; refusing to continue." >&2
+        exit 1
+    }
+    # Operator clean verifies its own materialized base against the pinned
+    # digest configured for the environment (which may come from a different
+    # image than fakeroot); it never consults a fakeroot generation or stamp.
+    if [ "${CLEAN_SOURCE:-operator}" = derived ]; then
+        v2_clean_source_layout
+        local INFO SIF_DIGEST RECORDED_KIND RECORDED_STAMP RECORDED_GEN EXPECTED ACTUAL
+        if ! INFO="$(v2_clean_manifest_derived_info "$IMAGE_DIR/manifest.json")"; then
+            echo "Invalid derived deployment manifest for $IMAGE_DIR." >&2
+            exit 1
+        fi
+        {
+            read -r SIF_DIGEST
+            read -r RECORDED_KIND
+            read -r RECORDED_STAMP
+            read -r RECORDED_GEN
+        } <<< "$INFO"
+        ACTUAL="$(v2_clean_base_digest "$BASE")"
+        EXPECTED="${SIF_DIGEST#sha256:}"
+        if [ "$ACTUAL" != "$EXPECTED" ]; then
+            echo "Clean snapshot mismatch for $BASE: expected $EXPECTED, got $ACTUAL." >&2
+            exit 1
+        fi
+        if [ "$RECORDED_GEN" != "$SOURCE_GEN" ]; then
+            echo "Clean snapshot mismatch for $BASE: expected source generation $SOURCE_GEN, got $RECORDED_GEN." >&2
+            exit 1
+        fi
+        if [ "$RECORDED_KIND" = shared-sandbox ]; then
+            local TOKEN=""
+            if ! TOKEN="$(v2_clean_stamp_read "$SOURCE_STAMP" "$SOURCE_GEN" 2>/dev/null)" ||
+                [ "$TOKEN" != "$RECORDED_STAMP" ]; then
+                echo "Clean snapshot is stale: $SOURCE_STAMP" >&2
+                exit 1
+            fi
+        fi
+        V2_CLEAN_DIGEST_HEX="$ACTUAL"
+    else
+        local EXPECTED ACTUAL
+        EXPECTED="${IMAGE_DIGEST#sha256:}"
+        ACTUAL="$(v2_clean_base_digest "$BASE")"
+        if [ "$ACTUAL" != "$EXPECTED" ]; then
+            echo "Clean base digest mismatch for $BASE: expected $EXPECTED, got $ACTUAL." >&2
+            exit 1
+        fi
+        V2_CLEAN_DIGEST_HEX="$ACTUAL"
+    fi
+}
+
+v2_clean_configure_derived() {
+    if [ -n "$CLEAN_IMAGE" ] || [ -n "$IMAGE_DIGEST" ]; then
+        echo 'derived clean root mode must not set COMPUTEMCP_CLEAN_IMAGE or COMPUTEMCP_IMAGE_DIGEST.' >&2
+        exit 2
+    fi
+    v2_lock_generation
+    v2_clean_source_paths
+    ensure_safe_dir "$HOST_HOME" 700 || exit 2
+    local GENERATION="${IMAGE_DIR##*/}"
+    local BASE="$IMAGE_DIR/base.sif"
+    local MANIFEST="$IMAGE_DIR/manifest.json"
+    local HEX
+    if [ -e "$IMAGE_DIR" ] || [ -L "$IMAGE_DIR" ]; then
+        if [ ! -d "$IMAGE_DIR" ] || [ -L "$IMAGE_DIR" ]; then
+            echo "Refusing symlink/invalid clean generation directory: $IMAGE_DIR" >&2
+            exit 1
+        fi
+        if [ ! -e "$BASE" ] && [ ! -L "$BASE" ]; then
+            echo "Incomplete deployment generation $IMAGE_DIR: missing base.sif; refusing to reuse partial artifacts." >&2
+            exit 1
+        fi
+        if [ ! -f "$BASE" ] || [ -L "$BASE" ]; then
+            echo "Materialized clean base is not a regular file: $BASE" >&2
+            exit 1
+        fi
+        if [ ! -e "$MANIFEST" ] || [ -L "$MANIFEST" ]; then
+            echo "Deployment manifest missing for $IMAGE_DIR." >&2
+            exit 1
+        fi
+        v2_verify_manifest || {
+            echo "Deployment manifest mismatch for $IMAGE_DIR; refusing to continue." >&2
+            exit 1
+        }
+        local INFO SIF_DIGEST RECORDED_KIND RECORDED_STAMP RECORDED_GEN BASE_DIGEST EXPECTED
+        if ! INFO="$(v2_clean_manifest_derived_info "$MANIFEST")"; then
+            echo "Invalid derived deployment manifest for $IMAGE_DIR." >&2
+            exit 1
+        fi
+        {
+            read -r SIF_DIGEST
+            read -r RECORDED_KIND
+            read -r RECORDED_STAMP
+            read -r RECORDED_GEN
+        } <<< "$INFO"
+        BASE_DIGEST="$(v2_clean_base_digest "$BASE")"
+        EXPECTED="${SIF_DIGEST#sha256:}"
+        if [ "$BASE_DIGEST" != "$EXPECTED" ]; then
+            echo "Clean snapshot mismatch for $BASE: expected $EXPECTED, got $BASE_DIGEST." >&2
+            exit 1
+        fi
+        if [ "$RECORDED_GEN" != "$SOURCE_GEN" ]; then
+            echo "Clean snapshot mismatch for $BASE: expected source generation $SOURCE_GEN, got $RECORDED_GEN." >&2
+            exit 1
+        fi
+        if [ "$RECORDED_KIND" = "$SOURCE_KIND" ] && { [ "$SOURCE_KIND" = template ] || [ "$RECORDED_STAMP" = "$SOURCE_STAMP_TOKEN" ]; }; then
+            v2_clean_verify_account "$BASE" || exit 1
+            install_authorized_key
+            printf '%s\n' "$BASE_DIGEST" > "$STATE/image.digest.tmp.$$"
+            mv -f "$STATE/image.digest.tmp.$$" "$STATE/image.digest"
+            echo "Reused derived clean base $BASE; digest $BASE_DIGEST recorded." >&2
+            return 0
+        fi
+        local STAGE NEW_DIGEST
+        STAGE="$(mktemp -d "$ENVIRONMENT_DIR/images/.staging-$GENERATION.XXXXXX")"
+        chmod 700 "$STAGE"
+        install -d -m 0700 "$STAGE/tmp"
+        if ! v2_prepare_clean_stage "$SOURCE_SANDBOX" "$STAGE"; then
+            rm -rf -- "$STAGE"
+            exit 1
+        fi
+        if ! v2_clean_source_recheck; then
+            rm -rf -- "$STAGE"
+            exit 75
+        fi
+        if ! NEW_DIGEST="$(v2_build_clean_sif "$STAGE")"; then
+            rm -rf -- "$STAGE"
+            exit 1
+        fi
+        if ! v2_clean_verify_account "$STAGE/base.sif"; then
+            rm -rf -- "$STAGE"
+            exit 1
+        fi
+        rm -rf -- "$STAGE/sandbox" "$STAGE/tmp"
+        if ! v2_write_derived_manifest "$STAGE/manifest.json" "$GENERATION" "$NEW_DIGEST" "$SOURCE_KIND" "$SOURCE_STAMP_VALUE"; then
+            rm -rf -- "$STAGE"
+            exit 1
+        fi
+        v2_fsync_dir "$STAGE"
+        if ! v2_clean_source_recheck; then
+            rm -rf -- "$STAGE"
+            exit 75
+        fi
+        if [ ! -d "$IMAGE_DIR" ] || [ -L "$IMAGE_DIR" ]; then
+            rm -rf -- "$STAGE"
+            echo "Refusing symlink/invalid clean generation directory: $IMAGE_DIR" >&2
+            exit 1
+        fi
+        if ! mv -f -- "$STAGE/base.sif" "$IMAGE_DIR/base.sif"; then
+            rm -rf -- "$STAGE"
+            exit 1
+        fi
+        v2_fsync_dir "$IMAGE_DIR"
+        if ! mv -f -- "$STAGE/manifest.json" "$IMAGE_DIR/manifest.json"; then
+            rm -rf -- "$STAGE"
+            exit 1
+        fi
+        v2_fsync_dir "$IMAGE_DIR"
+        rm -rf -- "$STAGE"
+        install_authorized_key
+        HEX="${NEW_DIGEST#sha256:}"
+        printf '%s\n' "$HEX" > "$STATE/image.digest.tmp.$$"
+        mv -f "$STATE/image.digest.tmp.$$" "$STATE/image.digest"
+        echo "Rebuilt derived clean base $IMAGE_DIR/base.sif; digest $HEX recorded." >&2
+        return 0
+    fi
+    local STAGE SIF_DIGEST
+    STAGE="$(mktemp -d "$ENVIRONMENT_DIR/images/.staging-$GENERATION.XXXXXX")"
+    chmod 700 "$STAGE"
+    install -d -m 0700 "$STAGE/tmp"
+    if ! v2_prepare_clean_stage "$SOURCE_SANDBOX" "$STAGE"; then
+        rm -rf -- "$STAGE"
+        exit 1
+    fi
+    if ! v2_clean_source_recheck; then
+        rm -rf -- "$STAGE"
+        exit 75
+    fi
+    if ! SIF_DIGEST="$(v2_build_clean_sif "$STAGE")"; then
+        rm -rf -- "$STAGE"
+        exit 1
+    fi
+    if ! v2_clean_verify_account "$STAGE/base.sif"; then
+        rm -rf -- "$STAGE"
+        exit 1
+    fi
+    rm -rf -- "$STAGE/sandbox" "$STAGE/tmp"
+    if ! v2_write_derived_manifest "$STAGE/manifest.json" "$GENERATION" "$SIF_DIGEST" "$SOURCE_KIND" "$SOURCE_STAMP_VALUE"; then
+        rm -rf -- "$STAGE"
+        exit 1
+    fi
+    v2_fsync_dir "$STAGE"
+    if ! v2_clean_source_recheck; then
+        rm -rf -- "$STAGE"
+        exit 75
+    fi
+    v2_publish_clean_generation "$STAGE" "$IMAGE_DIR"
+    install_authorized_key
+    HEX="${SIF_DIGEST#sha256:}"
+    printf '%s\n' "$HEX" > "$STATE/image.digest.tmp.$$"
+    mv -f "$STATE/image.digest.tmp.$$" "$STATE/image.digest"
+    echo "Configured derived clean base $IMAGE_DIR/base.sif; digest $HEX recorded." >&2
+}
+
 v2_clean_configure() {
     command -v apptainer >/dev/null || { echo 'apptainer not found.' >&2; exit 1; }
+    # Operator clean uses COMPUTEMCP_CLEAN_IMAGE/COMPUTEMCP_IMAGE_DIGEST and may
+    # point at a completely different image than the fakeroot template.  Only
+    # an explicit derived clean source (both keys absent) derives from the
+    # fakeroot generation, and operator mode never consults it or its stamp.
+    if [ "${CLEAN_SOURCE:-operator}" = derived ]; then
+        v2_clean_configure_derived
+        return 0
+    fi
     [ -n "$CLEAN_IMAGE" ] || { echo 'COMPUTEMCP_CLEAN_IMAGE is required for clean root mode.' >&2; exit 2; }
     [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || {
         echo "A canonical clean deployment requires COMPUTEMCP_IMAGE_DIGEST (sha256:<64 hex>)." >&2
         exit 1
     }
+    # The operator-provided source SIF is only read and copied; it may be
+    # owned by root or an Apptainer userns-mapped uid.  Validate it as a
+    # source artifact and enforce the strict materialized-base owner/mode rule
+    # on the operator-owned 0444 copy below.
     v2_verify_source_regular "$CLEAN_IMAGE" "clean image" || exit 1
+    local SOURCE_DIGEST
+    SOURCE_DIGEST="$(file_sha256_hex "$CLEAN_IMAGE")" || exit 1
     # Take the shared generation lock before creating the host home so a
     # refused clean configure leaves a fresh home/clean_home tree untouched.
     v2_lock_generation
     ensure_safe_dir "$HOST_HOME" 700 || exit 2
-    local EXPECTED SOURCE_DIGEST BASE GENERATION
+    local EXPECTED BASE GENERATION
     EXPECTED="${IMAGE_DIGEST#sha256:}"
-    SOURCE_DIGEST="$(file_sha256_hex "$CLEAN_IMAGE")"
     if [ "$SOURCE_DIGEST" != "$EXPECTED" ]; then
         echo "Clean image digest mismatch for $CLEAN_IMAGE: expected $EXPECTED, got $SOURCE_DIGEST. Refusing to use a different base than the pinned digest." >&2
         exit 1
@@ -10677,7 +11882,7 @@ v2_clean_configure() {
             exit 1
         }
         local BASE_DIGEST
-        BASE_DIGEST="$(file_sha256_hex "$BASE")"
+        BASE_DIGEST="$(v2_clean_base_digest "$BASE")"
         if [ "$BASE_DIGEST" != "$EXPECTED" ]; then
             echo "Materialized clean base digest mismatch for $BASE: expected $EXPECTED, got $BASE_DIGEST." >&2
             exit 1
@@ -10697,6 +11902,16 @@ v2_clean_configure() {
         chmod 700 "$STAGE"
         cp -- "$CLEAN_IMAGE" "$STAGE/base.sif"
         chmod 444 "$STAGE/base.sif"
+        local STAGE_DIGEST
+        if ! STAGE_DIGEST="$(v2_clean_base_digest "$STAGE/base.sif")"; then
+            rm -rf -- "$STAGE"
+            exit 1
+        fi
+        if [ "$STAGE_DIGEST" != "$EXPECTED" ]; then
+            rm -rf -- "$STAGE"
+            echo "Clean image digest mismatch for $STAGE/base.sif: expected $EXPECTED, got $STAGE_DIGEST. Refusing to use a different base than the pinned digest." >&2
+            exit 1
+        fi
         if ! v2_write_manifest "$STAGE/manifest.json" "$GENERATION"; then
             rm -rf -- "$STAGE"
             exit 1
@@ -10727,26 +11942,8 @@ v2_clean_configure() {
 v2_clean_start() {
     command -v apptainer >/dev/null || { echo 'apptainer not found.' >&2; exit 1; }
     local BASE="$IMAGE_DIR/base.sif"
-    [ -f "$BASE" ] && [ ! -L "$BASE" ] || {
-        echo "Missing materialized clean base: $BASE" >&2
-        exit 1
-    }
-    [ -e "$IMAGE_DIR/manifest.json" ] || {
-        echo "Deployment manifest missing for $IMAGE_DIR." >&2
-        exit 1
-    }
-    v2_verify_manifest || {
-        echo "Deployment manifest mismatch for $IMAGE_DIR; refusing to start." >&2
-        exit 1
-    }
+    v2_clean_verify_snapshot "$BASE"
     check_requested_arch
-    local EXPECTED ACTUAL
-    EXPECTED="${IMAGE_DIGEST#sha256:}"
-    ACTUAL="$(file_sha256_hex "$BASE")"
-    if [ "$ACTUAL" != "$EXPECTED" ]; then
-        echo "Clean base digest mismatch for $BASE: expected $EXPECTED, got $ACTUAL." >&2
-        exit 1
-    fi
     v2_clean_verify_account "$BASE" || exit 1
     test -s "$HOST_HOME/.ssh/authorized_keys" || {
         echo "Missing authorized_keys; run configure first." >&2
@@ -10794,7 +11991,7 @@ v2_clean_start() {
         exit 1
     }
     printf '%s\n' "127.0.0.1:$CONTAINER_PORT" > "$STATE/container.endpoint"
-    printf '%s\n' "$ACTUAL" > "$STATE/image.digest.tmp.$$"
+    printf '%s\n' "$V2_CLEAN_DIGEST_HEX" > "$STATE/image.digest.tmp.$$"
     mv -f "$STATE/image.digest.tmp.$$" "$STATE/image.digest"
     echo "Clean container ready on $(hostname -s), port $CONTAINER_PORT." >&2
 }
@@ -11213,7 +12410,11 @@ case "$RUNTIME" in
             fingerprint) apptainer_fingerprint ;;
             endpoint)
                 if [ "$ROOT_MODE" = clean ]; then
-                    [ -r "$CLEAN_IMAGE" ] || { echo 'Missing clean image.' >&2; exit 1; }
+                    if [ "$V2_ENV" = 1 ]; then
+                        [ -f "$IMAGE_DIR/base.sif" ] && [ ! -L "$IMAGE_DIR/base.sif" ] || { echo 'Missing clean image.' >&2; exit 1; }
+                    else
+                        [ -r "$CLEAN_IMAGE" ] || { echo 'Missing clean image.' >&2; exit 1; }
+                    fi
                 else
                     [ -d "$SANDBOX" ] || { echo 'Missing sandbox.' >&2; exit 1; }
                 fi

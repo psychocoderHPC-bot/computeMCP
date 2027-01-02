@@ -1984,6 +1984,74 @@ async def test_draft_uses_selected_source_environment_recipe_and_overrides(tmp_p
     assert resolved_benchmark.architecture == "x86_64"
 
 
+async def test_draft_derived_clean_environment_omits_clean_keys(tmp_path):
+    from compute_mcp.slurm_policy import (
+        clean_source_for,
+        deployment_identity_for,
+    )
+
+    raw = raw_without_hooks()
+    bench = raw["targets"]["rosi"]["queues"]["q-v100"]["environments"][
+        "benchmark"
+    ]
+    bench.pop("clean-image", None)
+    bench.pop("image-digest", None)
+    bench.pop("host_key_sha256", None)
+    env = make_v2_env(tmp_path, raw=raw)
+    association = {"account": "project123", "qos": "normal"}
+    draft = await env.service.create(
+        env.snapshot,
+        "alpaka",
+        "rosi",
+        "q-v100",
+        "rosi-derived",
+        environment="benchmark",
+        association=association,
+        association_confirmed=True,
+        now=env.clock.now(),
+    )
+    full = env.service.render_installer_artifacts(
+        draft,
+        redact=False,
+        principal="alpaka",
+        snapshot=env.snapshot,
+        now=env.clock.now(),
+    )
+    parsed = tomllib.loads(full.toml_fragment)
+    recipe = parsed["targets"]["rosi-derived"]["environments"]["default"]
+    assert recipe["root_mode"] == "clean"
+    assert "clean-image" not in recipe
+    assert "image-digest" not in recipe
+    assert "image" not in recipe
+    assert "build-location" not in recipe
+    public = tomllib.loads(draft.artifacts.toml_fragment)
+    public_recipe = public["targets"]["rosi-derived"]["environments"]["default"]
+    assert "clean-image" not in public_recipe
+    assert "image-digest" not in public_recipe
+    config = validate_merged_artifact(
+        tmp_path,
+        raw,
+        full.toml_fragment,
+        draft.artifacts.acl_patch,
+        "rosi-derived",
+    )
+    target = config.targets["rosi-derived"]
+    profile = target.slurm_policy.queues["q-v100"]
+    resolved = profile.environments["default"]
+    assert resolved.root_mode == "clean"
+    assert resolved.clean_image is None
+    assert resolved.image_digest is None
+    assert (
+        clean_source_for(
+            resolved.root_mode, resolved.clean_image, resolved.image_digest
+        )
+        == "derived"
+    )
+    identity = deployment_identity_for(target, profile, resolved)
+    assert identity["clean_source"] == "derived"
+    assert identity["derived_source_revision"].startswith("sha256:")
+
+
 def _load_real_ops_helper():
     helper_path = (
         Path(__file__).resolve().parent.parent

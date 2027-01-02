@@ -4644,6 +4644,62 @@ def _writable_job_settings(
     return settings
 
 
+def _hold_gate_stub_bundle(tmp_path, log, configure_exit=1):
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    _write_stub(
+        bundle / "computemcp-container.sh",
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f"printf '%s\\n' \"$*\" >> {shlex.quote(str(log))}\n"
+        "case \"$1\" in\n"
+        "  sandbox-marker)\n"
+        "    case \"$2\" in\n"
+        "      writer-acquire)\n"
+        "        printf 'held\\n' > \"${COMPUTEMCP_WRITABLE_SANDBOX_DIR}.writer\" ; exit 0 ;;\n"
+        "      writer-release)\n"
+        "        rm -f \"${COMPUTEMCP_WRITABLE_SANDBOX_DIR}.writer\" ; exit 0 ;;\n"
+        "      *) exit 9 ;;\n"
+        "    esac ;;\n"
+        "  configure)\n"
+        "    [ ! -e \"$COMPUTEMCP_STATE_DIR/writer-marker-hold\" ] || exit 9\n"
+        f"    exit {configure_exit} ;;\n"
+        "  *) exit 2 ;;\n"
+        "esac\n",
+    )
+    return bundle
+
+
+def _write_lstat_uid_shim(case_root, target_path, *, name, delta=12345):
+    shim_dir = case_root / name
+    shim_dir.mkdir()
+    (shim_dir / "sitecustomize.py").write_text(
+        "import os\n"
+        f"_TARGET = {str(target_path)!r}\n"
+        f"_DELTA = {delta!r}\n"
+        "_real_lstat = os.lstat\n"
+        "def _lstat(path, *args, **kwargs):\n"
+        "    st = _real_lstat(path, *args, **kwargs)\n"
+        "    try:\n"
+        "        if os.fspath(path) == _TARGET:\n"
+        "            return os.stat_result(\n"
+        "                (st.st_mode, st.st_ino, st.st_dev, st.st_nlink,\n"
+        "                 st.st_uid + _DELTA, st.st_gid, st.st_size,\n"
+        "                 st.st_atime, st.st_mtime, st.st_ctime)\n"
+        "            )\n"
+        "    except Exception:\n"
+        "        pass\n"
+        "    return st\n"
+        "os.lstat = _lstat\n",
+        encoding="utf-8",
+    )
+    pythonpath = str(shim_dir)
+    inherited = os.environ.get("PYTHONPATH")
+    if inherited:
+        pythonpath += os.pathsep + inherited
+    return pythonpath
+
+
 def _lock_is_free(path: Path) -> bool:
     with path.open("a+") as lock:
         try:
@@ -5067,6 +5123,493 @@ def test_job_sh_interrupt_during_deferred_configure_cleans_without_start(tmp_pat
     assert "configure" in lines and "start" not in lines
     assert not (state / "ready").exists()
     assert _lock_is_free(Path(str(writable) + ".lock"))
+
+
+def test_job_sh_keeps_writer_marker_when_stamp_write_fails_during_configure(
+    tmp_path,
+):
+    port = _free_port()
+    log = tmp_path / "container.log"
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    _write_stub(
+        bundle / "computemcp-container.sh",
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f"printf '%s\\n' \"$*\" >> '{log}'\n"
+        "case \"$1\" in\n"
+        "  sandbox-marker)\n"
+        "    case \"$2\" in\n"
+        "      writer-acquire)\n"
+        "        printf 'held\\n' > \"${COMPUTEMCP_WRITABLE_SANDBOX_DIR}.writer\" ; exit 0 ;;\n"
+        "      writer-release)\n"
+        "        rm -f \"${COMPUTEMCP_WRITABLE_SANDBOX_DIR}.writer\" ; exit 0 ;;\n"
+        "      *) exit 9 ;;\n"
+        "    esac ;;\n"
+        "  configure)\n"
+        # New container.sh records the hold flag BEFORE configure/stamp; the
+        # simulated stamp failure must not be the step that creates it.
+        "    python3 - \"$COMPUTEMCP_STATE_DIR/writer-marker-hold\" <<'PYH'\n"
+        "import os, sys\n"
+        "fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)\n"
+        "os.close(fd)\n"
+        "PYH\n"
+        "    [ -f \"$COMPUTEMCP_STATE_DIR/writer-marker-hold\" ] || exit 9\n"
+        "    exit 1 ;;\n"
+        "  *) exit 2 ;;\n"
+        "esac\n",
+    )
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "writable-deferred").write_text("", encoding="utf-8")
+    writable = tmp_path / "writable" / "sandbox"
+    writable.mkdir(parents=True)
+    marker = Path(str(writable) + ".writer")
+    settings = _writable_job_settings(
+        tmp_path,
+        state=state,
+        bundle=bundle,
+        writable=writable,
+        port=port,
+    )
+    result = subprocess.run(
+        ["/bin/bash", str(JOB), str(settings)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env={"SLURM_JOB_ID": "1011", "PATH": "/usr/bin:/bin"},
+        cwd=tmp_path,
+    )
+    assert result.returncode == 1, (result.returncode, result.stdout, result.stderr)
+    actions = [
+        line.split()[1] if line.startswith("sandbox-marker ") else line.split()[0]
+        for line in log.read_text(encoding="utf-8").splitlines()
+    ]
+    assert "writer-acquire" in actions, actions
+    assert "configure" in actions, actions
+    assert "writer-release" not in actions, actions
+    assert marker.is_file(), "writer marker must stay held after stamp failure"
+    assert (state / "writer-marker-hold").is_file()
+    assert _lock_is_free(Path(str(writable) + ".lock"))
+
+
+def test_job_sh_releases_writer_marker_after_normal_configure_and_stop(tmp_path):
+    port = _free_port()
+    log = tmp_path / "container.log"
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    _write_stub(
+        bundle / "computemcp-container.sh",
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f"printf '%s\\n' \"$*\" >> '{log}'\n"
+        "case \"$1\" in\n"
+        "  sandbox-marker)\n"
+        "    case \"$2\" in\n"
+        "      writer-acquire)\n"
+        "        printf 'held\\n' > \"${COMPUTEMCP_WRITABLE_SANDBOX_DIR}.writer\" ; exit 0 ;;\n"
+        "      writer-release)\n"
+        "        rm -f \"${COMPUTEMCP_WRITABLE_SANDBOX_DIR}.writer\" ; exit 0 ;;\n"
+        "      *) exit 9 ;;\n"
+        "    esac ;;\n"
+        f"  start) printf '%s\\n' '{port}' > \"$COMPUTEMCP_STATE_DIR/container.port\" ; exit 0 ;;\n"
+        "  configure)\n"
+        "    python3 - \"$COMPUTEMCP_STATE_DIR/writer-marker-hold\" <<'PYH'\n"
+        "import os, sys\n"
+        "fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)\n"
+        "os.close(fd)\n"
+        "PYH\n"
+        "    [ -f \"$COMPUTEMCP_STATE_DIR/writer-marker-hold\" ] || exit 9\n"
+        "    python3 - \"$COMPUTEMCP_STATE_DIR/writer-marker-hold\" <<'PYC'\n"
+        "import os, sys\n"
+        "os.unlink(sys.argv[1])\n"
+        "PYC\n"
+        "    exit 0 ;;\n"
+        "  stop) exit 0 ;;\n"
+        "  *) exit 2 ;;\n"
+        "esac\n",
+    )
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "writable-deferred").write_text("", encoding="utf-8")
+    writable = tmp_path / "writable" / "sandbox"
+    writable.mkdir(parents=True)
+    marker = Path(str(writable) + ".writer")
+    settings = _writable_job_settings(
+        tmp_path,
+        state=state,
+        bundle=bundle,
+        writable=writable,
+        port=port,
+    )
+    with _simple_ssh_banner(port):
+        assert _wait_port(port, timeout=10)
+        proc = subprocess.Popen(
+            ["/bin/bash", str(JOB), str(settings)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env={"SLURM_JOB_ID": "1012", "PATH": "/usr/bin:/bin"},
+            cwd=tmp_path,
+            start_new_session=True,
+        )
+        try:
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                if (state / "ready").is_file() and marker.is_file():
+                    break
+                if proc.poll() is not None:
+                    break
+                time.sleep(0.05)
+            assert (state / "ready").is_file(), (
+                proc.poll(),
+                proc.stderr.read(2000) if proc.poll() is not None else "",
+            )
+            assert not (state / "writer-marker-hold").exists(), (
+                "hold flag must be cleared after successful configure"
+            )
+            os.kill(proc.pid, signal.SIGTERM)
+            proc.wait(timeout=10)
+        finally:
+            with contextlib.suppress(OSError):
+                os.killpg(proc.pid, signal.SIGTERM)
+            with contextlib.suppress(Exception):
+                proc.wait(timeout=5)
+    assert proc.returncode == 0, proc.stderr.read() if proc.stderr else ""
+    lines = log.read_text(encoding="utf-8").splitlines()
+    actions = [
+        line.split()[1] if line.startswith("sandbox-marker ") else line.split()[0]
+        for line in lines
+    ]
+    assert actions.index("configure") < actions.index("start") < actions.index("stop")
+    assert "writer-release" in actions, actions
+    assert not marker.exists(), marker
+    assert not (state / "writer-marker-hold").exists()
+    assert _lock_is_free(Path(str(writable) + ".lock"))
+
+
+def test_job_sh_keeps_writer_marker_when_configure_helper_is_killed(tmp_path):
+    # Simulate the helper crashing (SIGKILL) after it already recorded the hold
+    # flag before configure and before its stamp-write failure.  The old design
+    # had no flag at this point; the new design must keep the marker.
+    port = _free_port()
+    log = tmp_path / "container.log"
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    _write_stub(
+        bundle / "computemcp-container.sh",
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f"printf '%s\\n' \"$*\" >> '{log}'\n"
+        "case \"$1\" in\n"
+        "  sandbox-marker)\n"
+        "    case \"$2\" in\n"
+        "      writer-acquire)\n"
+        "        printf 'held\\n' > \"${COMPUTEMCP_WRITABLE_SANDBOX_DIR}.writer\" ; exit 0 ;;\n"
+        "      writer-release)\n"
+        "        rm -f \"${COMPUTEMCP_WRITABLE_SANDBOX_DIR}.writer\" ; exit 0 ;;\n"
+        "      *) exit 9 ;;\n"
+        "    esac ;;\n"
+        "  configure)\n"
+        "    python3 - \"$COMPUTEMCP_STATE_DIR/writer-marker-hold\" <<'PYH'\n"
+        "import os, sys\n"
+        "fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)\n"
+        "os.close(fd)\n"
+        "PYH\n"
+        "    [ -f \"$COMPUTEMCP_STATE_DIR/writer-marker-hold\" ] || exit 9\n"
+        "    kill -KILL $$ ;;\n"
+        "  *) exit 2 ;;\n"
+        "esac\n",
+    )
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "writable-deferred").write_text("", encoding="utf-8")
+    writable = tmp_path / "writable" / "sandbox"
+    writable.mkdir(parents=True)
+    marker = Path(str(writable) + ".writer")
+    settings = _writable_job_settings(
+        tmp_path,
+        state=state,
+        bundle=bundle,
+        writable=writable,
+        port=port,
+    )
+    result = subprocess.run(
+        ["/bin/bash", str(JOB), str(settings)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env={"SLURM_JOB_ID": "1013", "PATH": "/usr/bin:/bin"},
+        cwd=tmp_path,
+    )
+    assert result.returncode == 137, (result.returncode, result.stdout, result.stderr)
+    actions = [
+        line.split()[1] if line.startswith("sandbox-marker ") else line.split()[0]
+        for line in log.read_text(encoding="utf-8").splitlines()
+    ]
+    assert "configure" in actions, actions
+    assert "writer-release" not in actions, actions
+    assert marker.is_file(), "writer marker must stay held after helper crash"
+    assert (state / "writer-marker-hold").is_file()
+    assert _lock_is_free(Path(str(writable) + ".lock"))
+
+
+def test_job_sh_keeps_writer_marker_when_hold_flag_write_fails(tmp_path):
+    # A helper that cannot record the hold flag exits with the dedicated
+    # fail-closed status (76); job.sh must keep the marker even though no flag
+    # file exists.
+    port = _free_port()
+    log = tmp_path / "container.log"
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    _write_stub(
+        bundle / "computemcp-container.sh",
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f"printf '%s\\n' \"$*\" >> '{log}'\n"
+        "case \"$1\" in\n"
+        "  sandbox-marker)\n"
+        "    case \"$2\" in\n"
+        "      writer-acquire)\n"
+        "        printf 'held\\n' > \"${COMPUTEMCP_WRITABLE_SANDBOX_DIR}.writer\" ; exit 0 ;;\n"
+        "      writer-release)\n"
+        "        rm -f \"${COMPUTEMCP_WRITABLE_SANDBOX_DIR}.writer\" ; exit 0 ;;\n"
+        "      *) exit 9 ;;\n"
+        "    esac ;;\n"
+        "  configure) exit 76 ;;\n"
+        "  *) exit 2 ;;\n"
+        "esac\n",
+    )
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "writable-deferred").write_text("", encoding="utf-8")
+    writable = tmp_path / "writable" / "sandbox"
+    writable.mkdir(parents=True)
+    marker = Path(str(writable) + ".writer")
+    settings = _writable_job_settings(
+        tmp_path,
+        state=state,
+        bundle=bundle,
+        writable=writable,
+        port=port,
+    )
+    result = subprocess.run(
+        ["/bin/bash", str(JOB), str(settings)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env={"SLURM_JOB_ID": "1014", "PATH": "/usr/bin:/bin"},
+        cwd=tmp_path,
+    )
+    assert result.returncode == 76, (result.returncode, result.stdout, result.stderr)
+    actions = [
+        line.split()[1] if line.startswith("sandbox-marker ") else line.split()[0]
+        for line in log.read_text(encoding="utf-8").splitlines()
+    ]
+    assert "writer-release" not in actions, actions
+    assert marker.is_file(), "failed flag write must not release the writer marker"
+    assert not (state / "writer-marker-hold").exists()
+    assert _lock_is_free(Path(str(writable) + ".lock"))
+
+
+@pytest.mark.parametrize("kind", ("directory", "symlink"))
+def test_job_sh_keeps_writer_marker_for_non_regular_hold_flag(tmp_path, kind):
+    port = _free_port()
+    log = tmp_path / "container.log"
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    if kind == "directory":
+        make_flag = "mkdir \"$COMPUTEMCP_STATE_DIR/writer-marker-hold\"\n"
+    else:
+        make_flag = "ln -s /nonexistent \"$COMPUTEMCP_STATE_DIR/writer-marker-hold\"\n"
+    _write_stub(
+        bundle / "computemcp-container.sh",
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f"printf '%s\\n' \"$*\" >> '{log}'\n"
+        "case \"$1\" in\n"
+        "  sandbox-marker)\n"
+        "    case \"$2\" in\n"
+        "      writer-acquire)\n"
+        "        printf 'held\\n' > \"${COMPUTEMCP_WRITABLE_SANDBOX_DIR}.writer\" ; exit 0 ;;\n"
+        "      writer-release)\n"
+        "        rm -f \"${COMPUTEMCP_WRITABLE_SANDBOX_DIR}.writer\" ; exit 0 ;;\n"
+        "      *) exit 9 ;;\n"
+        "    esac ;;\n"
+        "  configure)\n"
+        f"    {make_flag}"
+        "    exit 1 ;;\n"
+        "  *) exit 2 ;;\n"
+        "esac\n",
+    )
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "writable-deferred").write_text("", encoding="utf-8")
+    writable = tmp_path / "writable" / "sandbox"
+    writable.mkdir(parents=True)
+    marker = Path(str(writable) + ".writer")
+    settings = _writable_job_settings(
+        tmp_path,
+        state=state,
+        bundle=bundle,
+        writable=writable,
+        port=port,
+    )
+    result = subprocess.run(
+        ["/bin/bash", str(JOB), str(settings)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env={"SLURM_JOB_ID": f"1015-{kind}", "PATH": "/usr/bin:/bin"},
+        cwd=tmp_path,
+    )
+    assert result.returncode == 1, (result.returncode, result.stdout, result.stderr)
+    actions = [
+        line.split()[1] if line.startswith("sandbox-marker ") else line.split()[0]
+        for line in log.read_text(encoding="utf-8").splitlines()
+    ]
+    assert "writer-release" not in actions, actions
+    assert marker.is_file(), f"{kind} hold flag must keep the marker"
+    flag = state / "writer-marker-hold"
+    if kind == "symlink":
+        assert flag.is_symlink()
+    else:
+        assert flag.is_dir()
+    assert _lock_is_free(Path(str(writable) + ".lock"))
+
+
+def test_job_sh_clears_owned_stale_hold_flag_before_configure(tmp_path):
+    port = _free_port()
+    log = tmp_path / "container.log"
+    bundle = _hold_gate_stub_bundle(tmp_path, log)
+    state = tmp_path / "state"
+    state.mkdir()
+    flag = state / "writer-marker-hold"
+    flag.write_text("", encoding="utf-8")
+    os.chmod(flag, 0o600)
+    (state / "writable-deferred").write_text("", encoding="utf-8")
+    writable = tmp_path / "writable" / "sandbox"
+    writable.mkdir(parents=True)
+    marker = Path(str(writable) + ".writer")
+    settings = _writable_job_settings(
+        tmp_path,
+        state=state,
+        bundle=bundle,
+        writable=writable,
+        port=port,
+    )
+    result = subprocess.run(
+        ["/bin/bash", str(JOB), str(settings)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env={"SLURM_JOB_ID": "1016", "PATH": "/usr/bin:/bin"},
+        cwd=tmp_path,
+    )
+    assert result.returncode == 1, (result.returncode, result.stdout, result.stderr)
+    assert not flag.exists(), result.stderr
+    assert not marker.exists()
+    actions = [
+        line.split()[1] if line.startswith("sandbox-marker ") else line.split()[0]
+        for line in log.read_text(encoding="utf-8").splitlines()
+    ]
+    assert "writer-acquire" in actions, actions
+    assert "configure" in actions, actions
+    assert "writer-release" in actions, actions
+
+
+@pytest.mark.parametrize(
+    "case",
+    (
+        "foreign-flag",
+        "foreign-state",
+        "symlink-state",
+        "non-directory-state",
+        "directory-flag",
+        "symlink-flag",
+    ),
+)
+def test_job_sh_refuses_unsafe_stale_hold_flag_or_state(tmp_path, case):
+    port = _free_port()
+    log = tmp_path / "container.log"
+    bundle = _hold_gate_stub_bundle(tmp_path, log)
+    state = tmp_path / "state"
+    state.mkdir()
+    flag = state / "writer-marker-hold"
+    extra = ()
+    expected_flag = None
+    if case == "foreign-flag":
+        flag.write_text("", encoding="utf-8")
+        os.chmod(flag, 0o600)
+        extra = (
+            "export PYTHONPATH="
+            + shlex.quote(
+                _write_lstat_uid_shim(tmp_path, flag, name="flag-shim")
+            ),
+        )
+        expected_flag = "file"
+    elif case == "foreign-state":
+        extra = (
+            "export PYTHONPATH="
+            + shlex.quote(
+                _write_lstat_uid_shim(tmp_path, state, name="state-shim")
+            ),
+        )
+    elif case == "symlink-state":
+        real_state = tmp_path / "state-real"
+        real_state.mkdir()
+        flag_real = real_state / "writer-marker-hold"
+        flag_real.write_text("", encoding="utf-8")
+        os.chmod(flag_real, 0o600)
+        state.rmdir()
+        state.symlink_to(real_state, target_is_directory=True)
+        expected_flag = "real-file"
+    elif case == "non-directory-state":
+        state.rmdir()
+        state.write_text("not a directory\n", encoding="utf-8")
+    elif case == "directory-flag":
+        flag.mkdir()
+        expected_flag = "directory"
+    else:
+        flag.symlink_to("/nonexistent")
+        expected_flag = "symlink"
+    writable = tmp_path / "writable" / "sandbox"
+    writable.mkdir(parents=True)
+    marker = Path(str(writable) + ".writer")
+    settings = _writable_job_settings(
+        tmp_path,
+        state=state,
+        bundle=bundle,
+        writable=writable,
+        port=port,
+        extra=extra,
+    )
+    result = subprocess.run(
+        ["/bin/bash", str(JOB), str(settings)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env={"SLURM_JOB_ID": f"1017-{case}", "PATH": "/usr/bin:/bin"},
+        cwd=tmp_path,
+    )
+    assert result.returncode == 1, (result.returncode, result.stdout, result.stderr)
+    assert not log.exists(), result.stderr
+    assert not marker.exists()
+    if case == "non-directory-state":
+        assert state.read_text(encoding="utf-8") == "not a directory\n"
+        return
+    assert "Refusing to clear unsafe writer marker hold flag" in result.stderr, (
+        result.stderr
+    )
+    if expected_flag == "file":
+        assert flag.is_file()
+    elif expected_flag == "real-file":
+        assert (tmp_path / "state-real" / "writer-marker-hold").is_file()
+    elif expected_flag == "directory":
+        assert flag.is_dir()
+    elif expected_flag == "symlink":
+        assert flag.is_symlink()
 
 
 def test_job_sh_wait_cancel_releases_without_start(tmp_path):
@@ -6594,11 +7137,13 @@ def test_fakeroot_and_clean_root_modes_differ_and_record_digest(tmp_path, stubs)
 
         image = tmp_path / "clean-base.sif"
         image.write_bytes(b"immutable clean base\n")
+        clean_digest = hashlib.sha256(image.read_bytes()).hexdigest()
         clean_state = start(
             "clean",
             {
                 "COMPUTEMCP_ROOT_MODE": "clean",
                 "COMPUTEMCP_CLEAN_IMAGE": str(image),
+                "COMPUTEMCP_IMAGE_DIGEST": "sha256:" + clean_digest,
             },
         )
         clean_line = [
@@ -7087,7 +7632,7 @@ def test_clean_image_digest_pin_mismatch_fails(tmp_path, stubs):
     )
 
     wrong = dict(job_env)
-    wrong["COMPUTEMCP_IMAGE_DIGEST"] = "0" * 64
+    wrong["COMPUTEMCP_IMAGE_DIGEST"] = "sha256:" + "0" * 64
     rejected = subprocess.run(
         ["bash", str(CONTAINER), "configure"],
         capture_output=True,
@@ -10524,3 +11069,340 @@ def test_interactive_data_prepare_without_template_defers_home_mutation(
     )
     assert authorized_keys.is_file()
     assert "ssh-ed25519" in authorized_keys.read_text(encoding="utf-8")
+
+# --- derived clean settings, exports and shell validation gates -------------
+
+
+def _clean_v2_provision_env(
+    tmp_path,
+    stubs,
+    system,
+    *,
+    root_mode="clean",
+    clean_source="",
+    derived_rev="",
+    clean_image="",
+    digest="",
+):
+    workdir = tmp_path / system
+    workdir.mkdir()
+    storage = workdir / "storage"
+    env = _base_env(system, storage, _free_port())
+    app_bin = tmp_path / f"{system}-appbin"
+    app_bin.mkdir()
+    apptainer_stub = app_bin / "apptainer"
+    apptainer_stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    apptainer_stub.chmod(0o755)
+    env["PATH"] = str(app_bin) + os.pathsep + stubs.direct.shell_path
+    generation = "a" * 16
+    deployment_id = f"{system}/queues/q1/environments/dev"
+    environment_dir = storage / deployment_id
+    image_dir = environment_dir / "images" / generation
+    env.update(
+        {
+            "COMPUTEMCP_QUEUE": "q1",
+            "COMPUTEMCP_ENVIRONMENT": "dev",
+            "COMPUTEMCP_DEPLOYMENT_ID": deployment_id,
+            "COMPUTEMCP_RECIPE_BUILD_REVISION": "sha256:" + generation,
+            "COMPUTEMCP_ENVIRONMENT_DIR": str(environment_dir),
+            "COMPUTEMCP_IMAGE_DIR": str(image_dir),
+            "COMPUTEMCP_SANDBOX_DIR": str(image_dir / "sandbox"),
+            "COMPUTEMCP_WRITABLE_SANDBOX_DIR": str(
+                environment_dir / "writable" / generation / "shared" / "sandbox"
+            ),
+            "COMPUTEMCP_CONTAINER_RUNTIME": "apptainer",
+            "COMPUTEMCP_ROOT_MODE": root_mode,
+            "COMPUTEMCP_IMAGE": "docker://ubuntu:24.04",
+            "COMPUTEMCP_BUILD_LOCATION": "login",
+            "COMPUTEMCP_BUILD_REVISION": "0",
+            "COMPUTEMCP_BUILD_SETUP_DIGEST": "sha256:" + "c" * 64,
+            "COMPUTEMCP_BUILD_HELPER_REVISION": "sha256:" + "d" * 64,
+            "COMPUTEMCP_JOB_KIND": "shared",
+            "COMPUTEMCP_CLIENT_ID": "",
+            "COMPUTEMCP_HOME_BASE": str(tmp_path / f"{system}-homes"),
+            "COMPUTEMCP_CLEAN_SOURCE": clean_source,
+            "COMPUTEMCP_DERIVED_SOURCE_REVISION": derived_rev,
+            "COMPUTEMCP_CLEAN_IMAGE": clean_image,
+            "COMPUTEMCP_IMAGE_DIGEST": digest,
+        }
+    )
+    return workdir, storage, env
+
+
+def test_provision_clean_source_exports_and_settings_only_for_clean(tmp_path, stubs):
+    bundle = tmp_path / "clean-settings-bundle"
+    shutil.copytree(
+        BUNDLE_DIR,
+        bundle,
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+    )
+    log = tmp_path / "clean-settings-container.log"
+    stub = bundle / "computemcp-container.sh"
+    stub.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        "printf '%s|%s|%s\\n' \"${1:-}\" "
+        "\"${COMPUTEMCP_CLEAN_SOURCE-}\" "
+        "\"${COMPUTEMCP_DERIVED_SOURCE_REVISION-}\" "
+        f">> {shlex.quote(str(log))}\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+
+    revision = "sha256:" + "b" * 32
+    clean_workdir, clean_storage, clean_env = _clean_v2_provision_env(
+        tmp_path,
+        stubs,
+        "cleansrc",
+        root_mode="clean",
+        clean_source="derived",
+        derived_rev=revision,
+    )
+    clean_result = subprocess.run(
+        [
+            "bash",
+            str(bundle / "computemcp-provision.sh"),
+            "prepare",
+            "cleanjob",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env=clean_env,
+        cwd=clean_workdir,
+    )
+    assert clean_result.returncode == 0, clean_result.stderr
+    clean_log = log.read_text(encoding="utf-8").splitlines()
+    assert clean_log == [f"configure|derived|{revision}"], clean_log
+    clean_settings = Path(
+        next(
+            line.split(" ", 1)[1]
+            for line in clean_result.stdout.splitlines()
+            if line.startswith("SETTINGS_PATH ")
+        ).strip()
+    )
+    clean_text = clean_settings.read_text(encoding="utf-8")
+    assert "export COMPUTEMCP_CLEAN_SOURCE=" in clean_text
+    assert "export COMPUTEMCP_DERIVED_SOURCE_REVISION=" in clean_text
+    roundtrip = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f"source {shlex.quote(str(clean_settings))}; "
+            "printf '%s|%s|%s' \"$COMPUTEMCP_ROOT_MODE\" "
+            "\"$COMPUTEMCP_CLEAN_SOURCE\" "
+            "\"$COMPUTEMCP_DERIVED_SOURCE_REVISION\"",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert roundtrip.returncode == 0, roundtrip.stderr
+    assert roundtrip.stdout == f"clean|derived|{revision}"
+
+    fake_workdir, fake_storage, fake_env = _clean_v2_provision_env(
+        tmp_path,
+        stubs,
+        "fakesrc",
+        root_mode="fakeroot",
+        clean_source="",
+        derived_rev="",
+    )
+    fake_result = subprocess.run(
+        [
+            "bash",
+            str(bundle / "computemcp-provision.sh"),
+            "prepare",
+            "fakejob",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env=fake_env,
+        cwd=fake_workdir,
+    )
+    assert fake_result.returncode == 0, fake_result.stderr
+    fake_log = log.read_text(encoding="utf-8").splitlines()
+    fake_action, fake_clean, fake_rev = fake_log[-1].split("|")
+    assert fake_action in ("build", "configure"), fake_log
+    assert fake_clean == "" and fake_rev == "", fake_log
+    fake_settings = Path(
+        next(
+            line.split(" ", 1)[1]
+            for line in fake_result.stdout.splitlines()
+            if line.startswith("SETTINGS_PATH ")
+        ).strip()
+    )
+    fake_text = fake_settings.read_text(encoding="utf-8")
+    assert "COMPUTEMCP_CLEAN_SOURCE" not in fake_text
+    assert "COMPUTEMCP_DERIVED_SOURCE_REVISION" not in fake_text
+
+
+@pytest.mark.parametrize(
+    ("label", "root_mode", "clean_source", "derived_rev", "keyword"),
+    [
+        ("invalid-source", "clean", "bogus", "", "CLEAN_SOURCE"),
+        (
+            "invalid-revision",
+            "clean",
+            "derived",
+            "sha256:not-hex",
+            "derived-source-revision",
+        ),
+        (
+            "derived-fakeroot",
+            "fakeroot",
+            "derived",
+            "sha256:" + "b" * 32,
+            "root mode clean",
+        ),
+    ],
+)
+def test_provision_rejects_invalid_clean_source_settings(
+    tmp_path, stubs, label, root_mode, clean_source, derived_rev, keyword
+):
+    workdir, storage, env = _clean_v2_provision_env(
+        tmp_path,
+        stubs,
+        f"bad{label}",
+        root_mode=root_mode,
+        clean_source=clean_source,
+        derived_rev=derived_rev,
+        clean_image=(
+            "/tmp/clean.sif"
+            if root_mode == "clean" and clean_source != "derived"
+            else ""
+        ),
+        digest=(
+            "sha256:" + "e" * 64
+            if root_mode == "clean" and clean_source != "derived"
+            else ""
+        ),
+    )
+    result = _raw_run_provision(env, workdir, "prepare", "badclean")
+    assert result.returncode == 2, (label, result.returncode, result.stderr)
+    assert keyword in result.stderr, (label, result.stderr)
+
+
+def _clean_container_gate_env(tmp_path):
+    storage = tmp_path / "storage"
+    generation = "a" * 16
+    deployment_id = "site/queues/q1/environments/dev"
+    environment_dir = storage / deployment_id
+    image_dir = environment_dir / "images" / generation
+    writable = environment_dir / "writable" / generation / "shared" / "sandbox"
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "COMPUTEMCP_SYSTEM": "site",
+        "COMPUTEMCP_STORAGE_ROOT": str(storage),
+        "COMPUTEMCP_QUEUE": "q1",
+        "COMPUTEMCP_ENVIRONMENT": "dev",
+        "COMPUTEMCP_DEPLOYMENT_ID": deployment_id,
+        "COMPUTEMCP_RECIPE_BUILD_REVISION": "sha256:" + generation,
+        "COMPUTEMCP_ENVIRONMENT_DIR": str(environment_dir),
+        "COMPUTEMCP_IMAGE_DIR": str(image_dir),
+        "COMPUTEMCP_SANDBOX_DIR": str(image_dir / "sandbox"),
+        "COMPUTEMCP_WRITABLE_SANDBOX_DIR": str(writable),
+        "COMPUTEMCP_ROOT_MODE": "fakeroot",
+        "COMPUTEMCP_CONTAINER_RUNTIME": "apptainer",
+        "COMPUTEMCP_SSH_USER": "agent",
+        "COMPUTEMCP_CLEAN_IMAGE": "",
+        "COMPUTEMCP_IMAGE_DIGEST": "",
+        "COMPUTEMCP_ARCHITECTURE": "",
+        "COMPUTEMCP_JOB_KIND": "shared",
+        "COMPUTEMCP_CLIENT_ID": "",
+        "COMPUTEMCP_IMAGE": "docker://ubuntu:24.04",
+        "COMPUTEMCP_BUILD_LOCATION": "login",
+        "COMPUTEMCP_BUILD_REVISION": "0",
+        "COMPUTEMCP_BUILD_SETUP_DIGEST": "sha256:" + "c" * 64,
+        "COMPUTEMCP_BUILD_HELPER_REVISION": "sha256:" + "d" * 64,
+        "COMPUTEMCP_STATE_DIR": str(storage / "site" / "state" / "jobs" / "job-1"),
+        "COMPUTEMCP_JOB_ID": "job-1",
+        "COMPUTEMCP_CONTAINER_PORT": "0",
+        "COMPUTEMCP_SSH_PUBLIC_KEY": "ssh-ed25519 AAAA test",
+        "COMPUTEMCP_HOST_HOME": str(tmp_path / "host-home"),
+        "COMPUTEMCP_HOME_BASE": str(tmp_path / "home-base"),
+    }
+    return env
+
+
+@pytest.mark.parametrize(
+    ("label", "updates", "keyword"),
+    [
+        (
+            "derived-with-clean-image",
+            {
+                "COMPUTEMCP_ROOT_MODE": "clean",
+                "COMPUTEMCP_CLEAN_SOURCE": "derived",
+                "COMPUTEMCP_DERIVED_SOURCE_REVISION": "sha256:" + "b" * 32,
+                "COMPUTEMCP_CLEAN_IMAGE": "/tmp/base.sif",
+            },
+            "COMPUTEMCP_CLEAN_IMAGE",
+        ),
+        (
+            "derived-without-revision",
+            {
+                "COMPUTEMCP_ROOT_MODE": "clean",
+                "COMPUTEMCP_CLEAN_SOURCE": "derived",
+                "COMPUTEMCP_DERIVED_SOURCE_REVISION": "",
+            },
+            "COMPUTEMCP_DERIVED_SOURCE_REVISION",
+        ),
+        (
+            "derived-on-fakeroot",
+            {
+                "COMPUTEMCP_ROOT_MODE": "fakeroot",
+                "COMPUTEMCP_CLEAN_SOURCE": "derived",
+                "COMPUTEMCP_DERIVED_SOURCE_REVISION": "sha256:" + "b" * 32,
+            },
+            "root mode clean",
+        ),
+        (
+            "operator-empty-digest-legacy",
+            {
+                "COMPUTEMCP_ROOT_MODE": "clean",
+                "COMPUTEMCP_CLEAN_SOURCE": "operator",
+                "COMPUTEMCP_CLEAN_IMAGE": "/tmp/base.sif",
+                "COMPUTEMCP_IMAGE_DIGEST": "",
+            },
+            "COMPUTEMCP_IMAGE_DIGEST",
+        ),
+        (
+            "operator-inferred-empty-digest-legacy",
+            {
+                "COMPUTEMCP_ROOT_MODE": "clean",
+                "COMPUTEMCP_CLEAN_IMAGE": "/tmp/base.sif",
+                "COMPUTEMCP_IMAGE_DIGEST": "",
+            },
+            "COMPUTEMCP_IMAGE_DIGEST",
+        ),
+    ],
+)
+def test_container_rejects_clean_source_gate_errors(tmp_path, label, updates, keyword):
+    env = _clean_container_gate_env(tmp_path)
+    if label in (
+        "operator-empty-digest-legacy",
+        "operator-inferred-empty-digest-legacy",
+    ):
+        for key in (
+            "COMPUTEMCP_QUEUE",
+            "COMPUTEMCP_ENVIRONMENT",
+            "COMPUTEMCP_DEPLOYMENT_ID",
+            "COMPUTEMCP_RECIPE_BUILD_REVISION",
+            "COMPUTEMCP_ENVIRONMENT_DIR",
+            "COMPUTEMCP_IMAGE_DIR",
+        ):
+            env.pop(key, None)
+    env.update(updates)
+    result = subprocess.run(
+        ["bash", str(CONTAINER), "endpoint"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env=env,
+        cwd=tmp_path,
+    )
+    assert result.returncode == 2, (label, result.returncode, result.stderr)
+    assert keyword in result.stderr, (label, result.stderr)
+

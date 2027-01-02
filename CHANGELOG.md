@@ -8,6 +8,35 @@ semantic versioning.
 
 ### Added
 
+- Derived clean root mode: `root_mode = "clean"` is now valid with both
+  `clean-image` and `image-digest` absent (derived) as well as with both
+  present (operator, unchanged, and the clean SIF may name an image different
+  from fakeroot). Derived clean snapshots the same environment's fakeroot
+  generation's shared writable sandbox (preferred when its `<sandbox>.stamp`
+  is valid and no `.writer` marker exists) or verified template manifest into
+  an immutable `0444` `base.sif`, stripping host identity, home keys, runtime
+  state and stale Dropbear files, creating `/computemcp/workspace`, injecting
+  a fresh Dropbear host key and startscript path, building with `apptainer
+  build --fakeroot`, accepting either an operator-owned SIF (`chmod 0444`) or a
+  root-owned SIF from a setuid Apptainer build (regular, non-setuid/setgid, not
+  group/other writable and readable, never chmodded; any other owner or unsafe
+  mode fails closed), and publishing atomically under the generation lock. The manifest records
+  `clean_source="derived"`, `derived_source_revision`,
+  `source_identity.kind="derived-sandbox"` (`verified=false`),
+  `derived_source={kind,generation,stamp}` and `sif_digest`. Settings emit
+  `COMPUTEMCP_CLEAN_SOURCE` and `COMPUTEMCP_DERIVED_SOURCE_REVISION` only for
+  clean mode (legacy clean settings without `CLEAN_SOURCE` infer operator when
+  both clean keys are present); bundle manifest capability `derived_clean_v1`
+  keeps `bundle_revision` 8. One-key clean configs, explicit local/recipe
+  image or build-location, non-Apptainer runtimes and a queue-local host pin
+  are rejected for derived clean. Existing derived snapshots are reused when
+  kind and stamp match and rebuilt in place under the lock when the stamp
+  changes; start and headless run verify manifest, `sif_digest` and stamp
+  without building or taking the generation/writer lock and fail closed on
+  missing/tampered/stale artifacts (`Missing materialized clean base`,
+  `Deployment manifest missing`, `Clean snapshot mismatch`, `Clean snapshot is
+  stale`). Derived clean jobs stay lock-free and parallel; operator clean and
+  its preview/plan/deployment digests and manifest fields are unchanged.
 - `prepared_sandbox: true` read-only reuse of a prepared Apptainer fakeroot
   sandbox. After a writer job installs into the persistent writable sandbox (by
   hand or with `sudo apt-get`/`sudo dpkg`), follow-up private Apptainer

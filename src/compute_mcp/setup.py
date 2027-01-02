@@ -2237,10 +2237,17 @@ def _v2_environment_lines(
         lines.append(f"build-revision = {_toml_str(env.build_revision)}")
         active.add("build-revision")
     if env.root_mode == "clean":
-        if not env.clean_image or not env.image_digest:
-            raise ConfigError(
-                f"{where}: clean root_mode requires clean_image and image_digest"
+        # Explicit clean_image + image_digest is operator mode and may name an
+        # image other than the fakeroot image; derived mode applies only when
+        # both keys are absent.
+        from .slurm_policy import clean_source_for
+
+        try:
+            clean_source = clean_source_for(
+                "clean", env.clean_image, env.image_digest
             )
+        except ValueError as exc:
+            raise ConfigError(f"{where}: {exc}") from exc
         if env.image is not None:
             raise ConfigError(
                 f"{where}: clean root_mode conflicts with explicit image"
@@ -2248,6 +2255,11 @@ def _v2_environment_lines(
         if env.build_location is not None:
             raise ConfigError(
                 f"{where}: clean root_mode conflicts with explicit build-location"
+            )
+        if clean_source == "derived" and env.host_key_sha256 is not None:
+            raise ConfigError(
+                f"{where}: derived clean root_mode conflicts with explicit "
+                "host_key_sha256"
             )
     elif (env.clean_image is not None or env.image_digest is not None) and (
         env.root_mode != "clean"

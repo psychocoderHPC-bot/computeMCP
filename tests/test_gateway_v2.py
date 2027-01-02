@@ -1827,6 +1827,126 @@ async def test_preview_reports_fakeroot_writable_serialization_without_admission
         await env.gw.stop()
 
 
+def test_frozen_identity_mismatch_accepts_clean_sources_and_rejects_drift():
+    """Operator/legacy/derived clean settings match frozen identities."""
+    from compute_mcp.bundle import environment_settings_for_plan
+
+    def identity_and_settings(raw):
+        cfg = parse_config(raw)
+        target = cfg.targets["rosi"]
+        profile = cfg.policy_snapshot.targets["rosi"].queues["q-v100"]
+        plan = resolve_effective_plan(
+            cfg.policy_snapshot,
+            PlanInput(
+                principal="alpaka",
+                target="rosi",
+                kind="private",
+                queue="q-v100",
+                environment="benchmark",
+            ),
+            mode="preview",
+        )
+        settings = dict(environment_settings_for_plan(target, plan))
+        identity = dict(deployment_identity_for(target, profile, "benchmark"))
+        return identity, settings
+
+    def record_for(identity, settings, job_id="job-" + "1" * 32):
+        settings = dict(settings)
+        settings["COMPUTEMCP_JOB_ID"] = job_id
+        return SimpleNamespace(
+            settings=settings,
+            target=identity["target"],
+            queue=identity["queue"],
+            environment=identity["environment"],
+            partition=identity["partition"],
+            deployment_id=identity["deployment_id"],
+            recipe_build_revision=identity["recipe_build_revision"],
+            job_id=job_id,
+            root_mode=identity["root_mode"],
+        )
+
+    operator_identity, operator_settings = identity_and_settings(gateway_raw())
+    assert "clean_source" not in operator_identity
+    assert operator_settings["COMPUTEMCP_CLEAN_SOURCE"] == "operator"
+    assert (
+        Gateway._frozen_identity_mismatch(
+            record_for(operator_identity, operator_settings),
+            operator_identity,
+        )
+        is False
+    )
+
+    legacy_settings = dict(operator_settings)
+    legacy_settings.pop("COMPUTEMCP_CLEAN_SOURCE")
+    legacy_settings.pop("COMPUTEMCP_DERIVED_SOURCE_REVISION", None)
+    assert (
+        Gateway._frozen_identity_mismatch(
+            record_for(operator_identity, legacy_settings),
+            operator_identity,
+        )
+        is False
+    )
+
+    bad_source_settings = dict(operator_settings)
+    bad_source_settings["COMPUTEMCP_CLEAN_SOURCE"] = "derived"
+    assert (
+        Gateway._frozen_identity_mismatch(
+            record_for(operator_identity, bad_source_settings),
+            operator_identity,
+        )
+        is True
+    )
+    bad_revision_settings = dict(operator_settings)
+    bad_revision_settings["COMPUTEMCP_DERIVED_SOURCE_REVISION"] = (
+        "sha256:" + "a" * 64
+    )
+    assert (
+        Gateway._frozen_identity_mismatch(
+            record_for(operator_identity, bad_revision_settings),
+            operator_identity,
+        )
+        is True
+    )
+
+    derived_raw = gateway_raw()
+    bench_raw = derived_raw["targets"]["rosi"]["queues"]["q-v100"][
+        "environments"
+    ]["benchmark"]
+    bench_raw.pop("clean-image", None)
+    bench_raw.pop("image-digest", None)
+    bench_raw.pop("host_key_sha256", None)
+    derived_identity, derived_settings = identity_and_settings(derived_raw)
+    assert derived_identity["clean_source"] == "derived"
+    assert derived_settings["COMPUTEMCP_CLEAN_SOURCE"] == "derived"
+    assert (
+        Gateway._frozen_identity_mismatch(
+            record_for(derived_identity, derived_settings),
+            derived_identity,
+        )
+        is False
+    )
+    derived_bad_source = dict(derived_settings)
+    derived_bad_source["COMPUTEMCP_CLEAN_SOURCE"] = "operator"
+    assert (
+        Gateway._frozen_identity_mismatch(
+            record_for(derived_identity, derived_bad_source),
+            derived_identity,
+        )
+        is True
+    )
+    derived_bad_revision = dict(derived_settings)
+    derived_bad_revision["COMPUTEMCP_DERIVED_SOURCE_REVISION"] = (
+        "sha256:" + "f" * 64
+    )
+    assert (
+        Gateway._frozen_identity_mismatch(
+            record_for(derived_identity, derived_bad_revision),
+            derived_identity,
+        )
+        is True
+    )
+
+
 async def test_legacy_gateway_preview_unknown_fields_and_environment_selector(
     tmp_path,
 ):

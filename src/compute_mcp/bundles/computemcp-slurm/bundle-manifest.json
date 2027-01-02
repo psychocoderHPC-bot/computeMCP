@@ -86,5 +86,6 @@
   "placement_overrides_v1": true,
   "data_source_create_v1": true,
   "test_only_placement_verify_v1": true,
-  "prepared_sandbox_v1": true
+  "prepared_sandbox_v1": true,
+  "derived_clean_v1": true
 }

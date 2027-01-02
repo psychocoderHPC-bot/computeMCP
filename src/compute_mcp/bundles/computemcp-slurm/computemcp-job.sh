@@ -9,9 +9,7 @@
 set -euo pipefail
 umask 077
 
-# Keep a usable non-interactive search path even if the submission exported a
-# minimal environment: trusted site/tools directories stay first and the
-# fixed system directories are appended only when missing.
+# Append the fixed system directories when a minimal export stripped PATH.
 for _SYSTEM_DIR in /usr/local/bin /usr/bin /bin; do
     case ":${PATH:-}:" in
         *":$_SYSTEM_DIR:"*) ;;
@@ -22,21 +20,15 @@ export PATH
 
 : "${SLURM_JOB_ID:?Must run inside a Slurm allocation}"
 
-# The provisioning helper passes the per-job settings file path as the first
-# positional argument, which Slurm delivers verbatim even with --export=NONE.
-# Source it FIRST: it exports the whole container configuration (STATE, port,
-# banner timeout, runtime, ...) in THIS batch shell, so a restrictive export
-# policy that strips the gateway's COMPUTEMCP_* variables cannot leave the
-# direct container start below with defaults.
+# Source the per-job settings file (first positional arg) before anything
+# else: it exports the container configuration even with --export=NONE.
 SETTINGS="${1:-${COMPUTEMCP_SRUN_SETTINGS_FILE:-}}"
 if [ -n "$SETTINGS" ] && [ -r "$SETTINGS" ]; then
     # shellcheck disable=SC1090
     source "$SETTINGS"
 fi
 
-# Podman asks the systemd user session for a scope of its own whenever it runs,
-# which would move the container out of the job: past its limits, and alive
-# after its end.  Without a session bus Podman stays in the job's cgroup.
+# Keep Podman in the job cgroup: no session bus, so it cannot create a scope.
 if [ "${COMPUTEMCP_CONTAINER_RUNTIME:-apptainer}" = podman ]; then
     export DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent
 fi
@@ -44,6 +36,46 @@ fi
 STATE="${COMPUTEMCP_STATE_DIR:?COMPUTEMCP_STATE_DIR is required}"
 CONTAINER_PORT="${COMPUTEMCP_CONTAINER_PORT:-0}"
 SSH_WAIT_SECONDS="${COMPUTEMCP_SSH_WAIT_SECONDS:-120}"
+
+# Fail closed in cleanup when the helper could not verify its hold flag.
+WRITER_MARKER_FORCE_HOLD=0
+
+# Hold-flag check/clear; exit 1 only when absence/removal is provable.
+writer_marker_hold_flag() {
+    python3 - "$STATE" "$STATE/writer-marker-hold" "$1" <<'PYHOLD'
+import os
+import stat
+import sys
+
+state, path, action = sys.argv[1:4]
+checking = action == "check"
+try:
+    st = os.lstat(state)
+except FileNotFoundError:
+    raise SystemExit(0)
+except OSError:
+    raise SystemExit(0 if checking else 1)
+if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+    raise SystemExit(0 if checking else 1)
+try:
+    cur = os.lstat(path)
+except FileNotFoundError:
+    raise SystemExit(1 if checking else 0)
+except OSError:
+    raise SystemExit(0 if checking else 1)
+if stat.S_ISLNK(cur.st_mode) or not stat.S_ISREG(cur.st_mode) or cur.st_uid != os.getuid():
+    raise SystemExit(0 if checking else 1)
+if checking:
+    raise SystemExit(0)
+try:
+    os.unlink(path)
+except OSError:
+    raise SystemExit(1)
+raise SystemExit(0)
+PYHOLD
+}
+writer_marker_hold_active() { writer_marker_hold_flag check; }
+clear_stale_writer_marker_hold() { writer_marker_hold_flag clear; }
 
 if [ "${COMPUTEMCP_RUN_MODE:-}" = headless ]; then
     mkdir -p "$STATE"
@@ -118,11 +150,7 @@ PYRESULT
     trap 'headless_signal 2' INT
 fi
 
-# Resolve the bundle directory.  Slurm may copy this batch script into its spool
-# directory (e.g. JURECA /var/spool/parastation/jobs), so ``BASH_SOURCE`` points
-# at the spool copy where the sibling helpers do not exist.  The provisioning
-# helper exports COMPUTEMCP_BUNDLE_DIR (inherited from the environment or, more
-# reliably, carried by the sourced settings file) and that is authoritative.
+# Resolve helpers via COMPUTEMCP_BUNDLE_DIR (Slurm may spool-copy this script).
 if [ -n "${COMPUTEMCP_BUNDLE_DIR:-}" ]; then
     SCRIPT_DIR="$COMPUTEMCP_BUNDLE_DIR"
 else
@@ -134,10 +162,17 @@ CONTAINER_SCRIPT="$SCRIPT_DIR/computemcp-container.sh"
     exit 1
 }
 
-# A restrictive export policy can strip HOME/USER/LOGNAME.  Recover the
-# account identity BEFORE the compute hook: module/Lmod initialization and
-# hook lines commonly read $HOME/$USER under ``set -u``, and the container
-# helpers must not run without a home either.
+# Container helper call; exit 76 forces the writer marker to stay held.
+run_marker_guarded_container() {
+    local RC=0
+    bash "$CONTAINER_SCRIPT" "$@" || RC=$?
+    if [ "$RC" -eq 76 ]; then
+        WRITER_MARKER_FORCE_HOLD=1
+    fi
+    return "$RC"
+}
+
+# Recover HOME/USER/LOGNAME before hooks when an export policy stripped them.
 if [ -z "${HOME:-}" ] || [ -z "${USER:-}" ] || [ -z "${LOGNAME:-}" ]; then
     _PASSWD_ENTRY="$(getent passwd "$(id -u)" 2>/dev/null || true)"
     if [ -z "${HOME:-}" ]; then
@@ -168,9 +203,12 @@ mkdir -p "$STATE"
 exec 8>"$STATE/job-run.lock"
 flock -n 8 || { echo 'Another job is already using this state directory.' >&2; exit 1; }
 
-# Fence runtime publication to this attempt (Slurm requeue/preemption reuses
-# the per-job state directory); run before the compute provision hook.
+# Fence stale runtime publication from a previous attempt.
 rm -f "$STATE/ready" "$STATE/container.port" "$STATE/container.endpoint"
+if ! clear_stale_writer_marker_hold; then
+    echo "Refusing to clear unsafe writer marker hold flag at $STATE/writer-marker-hold." >&2
+    exit 1
+fi
 for _STALE_FILE in "$STATE"/ready.* "$STATE"/container.port.tmp.* \
     "$STATE"/container.endpoint.tmp.* "$STATE"/.terminal.json.tmp-*; do
     [ -e "$_STALE_FILE" ] || continue
@@ -178,8 +216,7 @@ for _STALE_FILE in "$STATE"/ready.* "$STATE"/container.port.tmp.* \
 done
 unset _STALE_FILE
 
-# Re-apply the compute provision hook; a login-node module load does not
-# propagate into the allocation.  Empty is a strict no-op.
+# Re-apply the compute provision hook (empty is a no-op).
 if [ -n "${COMPUTEMCP_DEPLOYMENT_ID:-}" ]; then
     COMPUTE_HOOK="${COMPUTEMCP_COMPUTE_PROVISION_ENV:-}"
 else
@@ -198,12 +235,11 @@ if [ -n "$COMPUTE_HOOK" ]; then
     done <<< "$COMPUTE_HOOK"
 fi
 
-# Per-job readiness marker.  The batch job owns one state directory, so the
-# name need not carry the Slurm id (and must not collide across co-located jobs).
+# Per-job readiness marker (state is already per-job).
 READY="$STATE/ready"
 STARTED=0
 HEADLESS_STARTED=0
-# Write $COMPUTEMCP_STATE_DIR/terminal.json atomically (0600, no symlink).
+# Write terminal.json atomically (0600, no symlink).
 write_terminal_evidence() {
     [ "${COMPUTEMCP_JOB_ID:-default}" != default ] || return 0
     [ "${COMPUTEMCP_CONTAINER_RUNTIME:-apptainer}" = apptainer ] || return 0
@@ -288,6 +324,9 @@ cleanup() {
         if [ "${COMPUTEMCP_SANDBOX_MARKER_HELD:-0}" = 1 ]; then
             if [ "${COMPUTEMCP_PREPARED_SANDBOX:-0}" = 1 ]; then
                 bash "$CONTAINER_SCRIPT" sandbox-marker reader-release >/dev/null 2>&1 || true
+            elif [ "${WRITER_MARKER_FORCE_HOLD:-0}" = 1 ] || writer_marker_hold_active; then
+                # Failed/unverified hold: keep the marker fail closed.
+                :
             else
                 bash "$CONTAINER_SCRIPT" sandbox-marker writer-release >/dev/null 2>&1 || true
             fi
@@ -440,7 +479,7 @@ if [ -n "${COMPUTEMCP_DEPLOYMENT_ID:-}" ] && [ "${COMPUTEMCP_ROOT_MODE:-fakeroot
     export COMPUTEMCP_SANDBOX_MARKER_HELD=1
 fi
 
-# True when the runtime artifact a compute-node build would create exists.
+# True when the compute-node build artifact already exists.
 docker_container_exists() {
     local NAME JOB_ID SYSTEM SUFFIX REMOTE_UID
     JOB_ID="${COMPUTEMCP_JOB_ID:-default}"
@@ -466,13 +505,12 @@ print("-" + hashlib.sha256(sys.argv[1].encode("utf-8")).hexdigest()[:12])' "$COM
 }
 
 COMPUTE_RUNTIME_CONFIGURED=0
-# build-location = compute builds/configures the sandbox on this first
-# allocated node; login (default) is a no-op here.
+# build-location = compute builds on this first allocated node.
 if [ "${COMPUTEMCP_RUN_MODE:-}" != headless ] && [ "${COMPUTEMCP_BUILD_LOCATION:-login}" = compute ] && [ "${COMPUTEMCP_ROOT_MODE:-fakeroot}" != clean ] && [ "${COMPUTEMCP_PREPARED_SANDBOX:-0}" != 1 ]; then
     if [ "${COMPUTEMCP_CONTAINER_RUNTIME:-apptainer}" != apptainer ]; then
         if ! docker_container_exists; then
             echo "Container missing; building and creating it on the compute node (build-location = compute)." >&2
-            bash "$CONTAINER_SCRIPT" build
+            run_marker_guarded_container build
             COMPUTE_RUNTIME_CONFIGURED=1
         fi
     else
@@ -482,21 +520,18 @@ if [ "${COMPUTEMCP_RUN_MODE:-}" != headless ] && [ "${COMPUTEMCP_BUILD_LOCATION:
         fi
         if [ ! -d "$BUILD_SANDBOX" ]; then
             echo "Sandbox missing; building and configuring it on the compute node (build-location = compute)." >&2
-            # ``build`` runs the runtime build and the immediate configure (the
-            # container script's build action ends in configure for both runtimes),
-            # so the SSH key from the settings file is installed here too.
-            bash "$CONTAINER_SCRIPT" build
+            # build also configures, installing the SSH key from settings.
+            run_marker_guarded_container build
             COMPUTE_RUNTIME_CONFIGURED=1
         elif [ -n "${COMPUTEMCP_DEPLOYMENT_ID:-}" ] && [ -n "${COMPUTEMCP_WRITABLE_SANDBOX_DIR:-}" ] && [ ! -d "${COMPUTEMCP_WRITABLE_SANDBOX_DIR}" ]; then
             echo "Writable sandbox missing; creating it from the protected template on the compute node." >&2
-            bash "$CONTAINER_SCRIPT" configure
+            run_marker_guarded_container configure
             COMPUTE_RUNTIME_CONFIGURED=1
         fi
     fi
 fi
 
-# Interactive Apptainer fakeroot jobs defer writable/home preparation to the
-# compute node; configure under the inherited lock before start when deferred.
+# Deferred fakeroot configure runs under the inherited lock before start.
 if [ "${COMPUTEMCP_RUN_MODE:-}" != headless ] \
     && [ "${COMPUTE_RUNTIME_CONFIGURED:-0}" != 1 ] \
     && [ "${COMPUTEMCP_CONTAINER_RUNTIME:-apptainer}" = apptainer ] \
@@ -506,14 +541,10 @@ if [ "${COMPUTEMCP_RUN_MODE:-}" != headless ] \
     && [ -n "${COMPUTEMCP_WRITABLE_SANDBOX_DIR:-}" ] \
     && { [ -f "$STATE/writable-deferred" ] || [ -n "${COMPUTEMCP_DATA_PLAN_FILE:-}" ] || [ ! -d "$COMPUTEMCP_WRITABLE_SANDBOX_DIR" ]; }; then
     echo "Preparing Apptainer writable sandbox and home on the compute node under the writable-sandbox lock." >&2
-    bash "$CONTAINER_SCRIPT" configure
+    run_marker_guarded_container configure
 fi
 
-# Headless one-shot execution: no sshd, no relay, no ready marker.  The
-# protected run payload was validated by the trusted helper; decode it into
-# NUL-delimited files in the per-job state directory and execute the command
-# through the runtime's one-shot path.  The container process inherits only
-# the explicit runtime environment built by computemcp-container.sh.
+# Headless one-shot run: decode the protected payload and execute directly.
 if [ "${COMPUTEMCP_RUN_MODE:-}" = headless ]; then
     if [ "${COMPUTEMCP_JOB_KIND:-}" != private ]; then
         echo "Headless jobs must be private." >&2
@@ -593,6 +624,9 @@ PYRUN
     wait "$HEADLESS_CHILD_PID"
     HEADLESS_RC=$?
     HEADLESS_CHILD_PID=""
+    if [ "$HEADLESS_RC" -eq 76 ]; then
+        WRITER_MARKER_FORCE_HOLD=1
+    fi
     if [ -z "$HEADLESS_SIGNAL_RC" ] && [ "$HEADLESS_RC" -eq 0 ]; then
         if [ "${COMPUTEMCP_CONTAINER_RUNTIME:-apptainer}" != apptainer ]; then
             if ! printf '%010d\n' "$(date +%s)" > "$STATE/headless-heartbeat"; then
@@ -646,14 +680,11 @@ PYHEARTBEAT
     exit "$HEADLESS_RC"
 fi
 
-# Start the container directly on this batch node (not inside an srun step:
-# the instance lifetime is tied to the step).  Mark the attempt before
-# invoking container.sh so cleanup stops a runtime left by a post-start failure.
+# Start on the batch node; mark the attempt so cleanup stops leftovers.
 STARTED=1
 bash "$CONTAINER_SCRIPT" start
 
-# Wait for the banner on the published port, never on the raw request value
-# (Slurm default 0 means "pick an ephemeral port").
+# Wait on the published port, not the raw request value (0 = ephemeral).
 ACTUAL_CONTAINER_PORT=""
 if [ -s "$STATE/container.port" ]; then
     ACTUAL_CONTAINER_PORT="$(head -n 1 "$STATE/container.port" || true)"
@@ -662,8 +693,7 @@ if ! { [[ "$ACTUAL_CONTAINER_PORT" =~ ^[0-9]+$ ]] &&
        (( ACTUAL_CONTAINER_PORT >= 1 && ACTUAL_CONTAINER_PORT <= 65535 )); }; then
     ACTUAL_CONTAINER_PORT=""
 fi
-# Fall back to the published endpoint host port when container.port is missing
-# (older container script, or a Docker run that only wrote container.endpoint).
+# Fall back to container.endpoint when container.port is missing.
 if [ -z "$ACTUAL_CONTAINER_PORT" ] && [ -s "$STATE/container.endpoint" ]; then
     ENDPOINT_VALUE="$(head -n 1 "$STATE/container.endpoint" || true)"
     ENDPOINT_PORT="${ENDPOINT_VALUE##*:}"
@@ -682,10 +712,7 @@ if [ -z "$ACTUAL_CONTAINER_PORT" ]; then
     exit 1
 fi
 
-# Publish the node only after the container serves an SSH banner.  One
-# wall-clock deadline bounds the whole wait, including reads: a server that
-# dribbles bytes without completing a valid banner cannot keep the read alive
-# past SSH_WAIT_SECONDS.
+# Wait for the SSH banner under one bounded wall-clock deadline.
 python3 - "$ACTUAL_CONTAINER_PORT" "$SSH_WAIT_SECONDS" <<'PY'
 import socket
 import time
@@ -745,7 +772,7 @@ printf '%s\n' "$NODE" > "$TEMP_READY"
 mv -- "$TEMP_READY" "$READY"
 echo "Container ready on $NODE, port $ACTUAL_CONTAINER_PORT." >&2
 
-# Keep the allocation alive; the EXIT trap stops the container on termination.
+# Keep the allocation alive; the EXIT trap stops the container.
 while :; do
     sleep 10 7>&- 8>&- &
     wait "$!"

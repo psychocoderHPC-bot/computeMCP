@@ -119,6 +119,8 @@ TEST_ONLY_PLACEMENT_VERIFY_CAPABILITY = "test_only_placement_verify_v1"
 #: Additive manifest/helper capability flag for read-only reuse of the
 #: prepared Apptainer fakeroot writable sandbox with a per-job tmpfs overlay.
 PREPARED_SANDBOX_CAPABILITY = "prepared_sandbox_v1"
+#: Additive manifest/helper capability flag for derived clean images.
+DERIVED_CLEAN_CAPABILITY = "derived_clean_v1"
 #: Per-job settings key selecting the read-only prepared-sandbox reader path.
 PREPARED_SANDBOX_SETTINGS_KEY = "COMPUTEMCP_PREPARED_SANDBOX"
 ARTIFACT_MOUNT_RE = re.compile(r"^(workspace|data_[A-Za-z0-9_-]{16,64})$")
@@ -184,6 +186,8 @@ ENVIRONMENT_SETTINGS_KEYS = frozenset(
         "COMPUTEMCP_IMAGE_DIR",
         "COMPUTEMCP_WRITABLE_SANDBOX_DIR",
         "COMPUTEMCP_IMAGE_DIGEST",
+        "COMPUTEMCP_CLEAN_SOURCE",
+        "COMPUTEMCP_DERIVED_SOURCE_REVISION",
         "COMPUTEMCP_ARCHITECTURE",
         "COMPUTEMCP_COMPUTE_PROVISION_ENV",
         "COMPUTEMCP_BUILD_REVISION",
@@ -260,6 +264,8 @@ _V2_IDENTITY_KEYS = (
 _V2_OPTIONAL_KEYS = (
     "COMPUTEMCP_WRITABLE_SANDBOX_DIR",
     "COMPUTEMCP_IMAGE_DIGEST",
+    "COMPUTEMCP_CLEAN_SOURCE",
+    "COMPUTEMCP_DERIVED_SOURCE_REVISION",
     "COMPUTEMCP_ARCHITECTURE",
     "COMPUTEMCP_COMPUTE_PROVISION_ENV",
     "COMPUTEMCP_BUILD_REVISION",
@@ -295,6 +301,9 @@ class DeploymentLayout:
     home_base: str
     private_home: str | None
     shared_home: str
+    source_image_dir: str | None = None
+    source_shared_sandbox: str | None = None
+    source_stamp: str | None = None
 
 
 def validate_path_component(value: str, what: str) -> str:
@@ -421,7 +430,8 @@ def _effective_recipe_values(
             f"invalid environment build_location {build_location!r}"
         )
     values["build_location"] = build_location
-    root_mode = values["root_mode"]
+    configured_root_mode = values["root_mode"]
+    root_mode = configured_root_mode
     if root_mode is None:
         root_mode = target.root_mode
     if root_mode not in _ROOT_MODES:
@@ -465,14 +475,32 @@ def _effective_recipe_values(
             "build-revision must be a safe non-empty token matching "
             "[A-Za-z0-9][A-Za-z0-9._:-]{0,127}"
         )
+    from .slurm_policy import clean_source_for
+
     if root_mode == "clean":
-        if values["clean_image"] is None or values["image_digest"] is None:
-            raise DeploymentLayoutError(
-                "clean root_mode requires clean-image and image-digest"
+        # An explicit operator clean image (clean-image + image-digest) may
+        # name any image, independent of the fakeroot image; derived applies
+        # only when both keys are absent.
+        try:
+            clean_source = clean_source_for(
+                root_mode, values["clean_image"], values["image_digest"]
             )
+        except ValueError as exc:
+            raise DeploymentLayoutError(str(exc)) from exc
     elif values["clean_image"] is not None or values["image_digest"] is not None:
         raise DeploymentLayoutError(
             "clean-image/image-digest require root_mode 'clean'"
+        )
+    else:
+        clean_source = None
+    values["clean_source"] = clean_source
+    values["derived_source_revision"] = None
+    if clean_source == "derived" and configured_root_mode != "clean":
+        # Derived clean mode is operator-configured on the environment; a
+        # request-level root_mode override or inherited clean default must not
+        # select it.
+        raise DeploymentLayoutError(
+            "resolved root_mode conflicts with the configured environment"
         )
     if values["host_key_sha256"] is None and profile is not None and profile_env is not None:
         values["host_key_sha256"] = getattr(profile_env, "host_key_sha256", None)
@@ -483,7 +511,180 @@ def _effective_recipe_values(
         or len(host_pin) < 12
     ):
         raise DeploymentLayoutError("host_key_sha256 is not a valid fingerprint")
+    if clean_source is not None:
+        values["derived_source_revision"] = _validate_clean_source_values(
+            target, queue, environment, recipe, source, values, clean_source
+        )
     return values
+
+
+def _validate_clean_source_values(
+    target: TargetConfig,
+    queue: str,
+    environment: str,
+    recipe: object | None,
+    source: object | None,
+    values: dict[str, object],
+    clean_source: str,
+) -> str | None:
+    """Validate clean provenance and return the derived source revision (if any)."""
+    container = target.container
+    runtime = container.runtime if container is not None else None
+    origins = getattr(source, "defaults_origin", None)
+    origins = origins if isinstance(origins, Mapping) else None
+    image_origin: str | None
+    build_origin: str | None
+    if origins is not None:
+        image_origin = origins.get("image")
+        build_origin = origins.get("build_location")
+    else:
+        image_origin = None
+        build_origin = None
+        if isinstance(source, Mapping):
+            if "image" in source:
+                image_origin = "recipe"
+            if "build_location" in source or "build-location" in source:
+                build_origin = "recipe"
+        elif source is not None:
+            if getattr(source, "image", None) is not None:
+                image_origin = "recipe"
+            if getattr(source, "build_location", None) is not None:
+                build_origin = "recipe"
+    if image_origin is None:
+        image_origin = (
+            "container"
+            if container is not None and container.image is not None
+            else "target"
+        )
+    if build_origin is None:
+        build_origin = "container" if container is not None else "target"
+    if image_origin in ("local", "recipe"):
+        raise DeploymentLayoutError(
+            "clean root_mode conflicts with an explicit image setting"
+        )
+    if build_origin in ("local", "recipe"):
+        raise DeploymentLayoutError(
+            "clean root_mode conflicts with an explicit build-location setting"
+        )
+    if clean_source == "operator":
+        return None
+    if runtime != "apptainer":
+        raise DeploymentLayoutError(
+            "derived clean root_mode requires container runtime 'apptainer'"
+        )
+    if not values["image"] or image_origin not in ("container", "target"):
+        raise DeploymentLayoutError(
+            "derived clean root_mode requires an inherited image"
+        )
+    if build_origin not in ("container", "target"):
+        raise DeploymentLayoutError(
+            "derived clean root_mode requires inherited build-location provenance"
+        )
+    if values["host_key_sha256"] is not None:
+        raise DeploymentLayoutError(
+            "derived clean root_mode conflicts with an explicit host_key_sha256 pin"
+        )
+    return _derived_source_revision_for(
+        target, queue, environment, recipe, values
+    )
+
+
+def _derived_source_revision_for(
+    target: TargetConfig,
+    queue: str,
+    environment: str,
+    recipe: object | None,
+    values: Mapping[str, object],
+) -> str:
+    """Fakeroot recipe revision that owns the derived clean source sandbox."""
+    profile, _ = _profile_for(target, queue)
+    profile_env = None
+    if profile is not None:
+        profile_env = getattr(profile, "environments", {}).get(environment)
+    if (
+        profile is not None
+        and profile_env is not None
+        and (recipe is None or recipe is profile_env)
+    ):
+        try:
+            from .slurm_policy import QueueProfile, derived_source_revision_for
+
+            if isinstance(profile, QueueProfile):
+                return derived_source_revision_for(
+                    target,
+                    profile,
+                    environment,
+                    container_user=str(values["container_user"]),
+                )
+        except Exception:  # noqa: BLE001 - fall back to local digest
+            pass
+    runtime = target.container.runtime if target.container is not None else None
+    try:
+        from .slurm_policy import (
+            BUILD_MANIFEST_VERSION,
+            build_helper_revision,
+            build_setup_digest_for,
+            source_identity_for,
+        )
+
+        source_identity = source_identity_for(
+            "fakeroot",
+            image=values["image"],
+            clean_image=None,
+            image_digest=None,
+        )
+        bundle_cfg = getattr(target, "bundle", None)
+        bundle_hooks = (
+            tuple(getattr(bundle_cfg, "provision_env", ()) or ())
+            if bundle_cfg is not None
+            else ()
+        )
+        setup_digest = build_setup_digest_for(
+            profile,
+            build_location=str(values["build_location"]),
+            bundle_provision_env=bundle_hooks,
+        )
+        helper_revision = build_helper_revision()
+        manifest_version = BUILD_MANIFEST_VERSION
+    except Exception:  # noqa: BLE001 - deterministic fallback
+        source_identity = {
+            "kind": "mutable-tag",
+            "ref": str(values["image"] or ""),
+            "digest": None,
+            "verified": False,
+        }
+        setup_digest = "sha256:" + ("0" * 64)
+        helper_revision = "sha256:" + ("0" * 64)
+        manifest_version = 2
+    payload = {
+        "build_manifest_version": manifest_version,
+        "target": target.name,
+        "queue": queue,
+        "environment": environment,
+        "image": values["image"],
+        "gpus": list(values["gpus"]),
+        "sandbox": values["sandbox"],
+        "build_location": values["build_location"],
+        "architecture": values["architecture"],
+        "clean_image": None,
+        "image_digest": None,
+        "root_mode": "fakeroot",
+        "container_user": values["container_user"],
+        "runtime": runtime,
+        "source_identity": dict(source_identity),
+        "source_identity_verified": bool(source_identity.get("verified")),
+        "build_setup_digest": setup_digest,
+        "build_helper_revision": helper_revision,
+        "build_revision": values["build_revision"],
+    }
+    canonical = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        allow_nan=False,
+    ).encode("utf-8")
+    return "sha256:" + hashlib.sha256(canonical).hexdigest()
 
 
 def _recipe_revision(
@@ -523,11 +724,23 @@ def _recipe_revision(
             source_identity_for,
         )
 
+        clean_source_value = values.get("clean_source")
+        derived_revision_value = values.get("derived_source_revision")
         source_identity = source_identity_for(
             str(values["root_mode"]),
             image=values["image"],
             clean_image=values["clean_image"],
             image_digest=values["image_digest"],
+            clean_source=(
+                clean_source_value
+                if isinstance(clean_source_value, str)
+                else None
+            ),
+            derived_source_revision=(
+                derived_revision_value
+                if isinstance(derived_revision_value, str)
+                else None
+            ),
         )
         bundle_cfg = getattr(target, "bundle", None)
         bundle_hooks = (
@@ -573,6 +786,11 @@ def _recipe_revision(
         "build_helper_revision": helper_revision,
         "build_revision": values["build_revision"],
     }
+    if values.get("clean_source") == "derived":
+        payload["clean_source"] = "derived"
+        payload["derived_source_revision"] = values.get(
+            "derived_source_revision"
+        )
     canonical = json.dumps(
         payload,
         sort_keys=True,
@@ -712,6 +930,29 @@ def environment_deployment_layout(
         if kind == "private" and principal is not None
         else None
     )
+    source_image_dir: str | None = None
+    source_shared_sandbox: str | None = None
+    source_stamp: str | None = None
+    if values.get("clean_source") == "derived":
+        source_revision = values.get("derived_source_revision")
+        if not isinstance(source_revision, str):
+            source_revision = _derived_source_revision_for(
+                target, queue, environment, recipe, values
+            )
+        source_generation = _generation_from_revision(source_revision)
+        # Derived source paths are layout-derived from the fakeroot generation
+        # only; never scan the filesystem for an available source sandbox.
+        source_image_dir = _join_safe(
+            environment_dir, "images", source_generation
+        )
+        source_shared_sandbox = _join_safe(
+            environment_dir,
+            "writable",
+            source_generation,
+            "shared",
+            "sandbox",
+        )
+        source_stamp = source_shared_sandbox + ".stamp"
     home_base = resolved_home_base(target, queue, environment)
     configured_home_base = target.home_base
     from .config import (
@@ -828,6 +1069,9 @@ def environment_deployment_layout(
         home_base=home_base,
         private_home=private_home,
         shared_home=shared_home,
+        source_image_dir=source_image_dir,
+        source_shared_sandbox=source_shared_sandbox,
+        source_stamp=source_stamp,
     )
 
 
@@ -908,6 +1152,16 @@ def environment_deployment_identity(
         "shared_home": layout.shared_home,
         "container_key": environment_container_key(deployment_id),
     }
+    # Derived clean identity is additive only: an explicit operator clean image
+    # keeps its previous deployment identity/digest byte-for-byte.
+    if values.get("clean_source") == "derived":
+        identity["clean_source"] = "derived"
+        identity["derived_source_revision"] = values.get(
+            "derived_source_revision"
+        )
+        identity["source_image_dir"] = layout.source_image_dir
+        identity["source_shared_sandbox"] = layout.source_shared_sandbox
+        identity["source_stamp"] = layout.source_stamp
     if target.host_key_check == "off":
         identity["host_key_check"] = "off"
     return types.MappingProxyType(identity)
@@ -950,6 +1204,10 @@ def deployment_manifest_payload(
     build_helper_revision: str | None = None,
     build_revision: str = "0",
     source_identity: Mapping[str, object] | None = None,
+    clean_source: str | None = None,
+    derived_source_revision: str | None = None,
+    derived_source: Mapping[str, object] | None = None,
+    sif_digest: str | None = None,
 ) -> dict[str, object]:
     """Deterministic provenance payload written to ``<image-dir>/manifest.json``."""
     validate_path_component(layout.target, "target")
@@ -973,8 +1231,65 @@ def deployment_manifest_payload(
     from .slurm_policy import (
         build_helper_revision as _current_build_helper_revision,
         build_setup_digest_from_hooks,
+        clean_source_for,
         source_identity_for,
     )
+
+    resolved_clean_source: str | None = None
+    if root_mode == "clean":
+        try:
+            resolved_clean_source = clean_source_for(
+                root_mode, clean_image, image_digest
+            )
+        except ValueError as exc:
+            raise DeploymentLayoutError(str(exc)) from exc
+        if clean_source not in (None, "", resolved_clean_source):
+            raise DeploymentLayoutError(
+                "clean_source does not match clean-image/image-digest"
+            )
+    elif clean_source not in (None, ""):
+        raise DeploymentLayoutError("clean_source requires root_mode 'clean'")
+    is_derived = resolved_clean_source == "derived"
+    normalized_derived_source: dict[str, object] | None = None
+    if is_derived:
+        if not isinstance(
+            derived_source_revision, str
+        ) or not _RECIPE_REVISION_RE.match(derived_source_revision):
+            raise DeploymentLayoutError("invalid derived_source_revision")
+        if not isinstance(derived_source, Mapping):
+            raise DeploymentLayoutError("invalid derived_source")
+        ds_kind = derived_source.get("kind")
+        ds_generation = derived_source.get("generation")
+        ds_stamp = derived_source.get("stamp")
+        if ds_kind not in ("shared-sandbox", "template"):
+            raise DeploymentLayoutError("invalid derived_source kind")
+        if not isinstance(ds_generation, str) or not ds_generation:
+            raise DeploymentLayoutError("invalid derived_source generation")
+        validate_path_component(ds_generation, "generation")
+        if ds_kind == "shared-sandbox":
+            if not isinstance(ds_stamp, str) or not re.fullmatch(
+                r"[0-9a-f]{32}", ds_stamp
+            ):
+                raise DeploymentLayoutError("invalid derived_source stamp")
+        elif ds_stamp != "template":
+            raise DeploymentLayoutError("invalid derived_source stamp")
+        if not isinstance(sif_digest, str) or not _IMAGE_DIGEST_RE.match(
+            sif_digest
+        ):
+            raise DeploymentLayoutError("invalid sif_digest")
+        normalized_derived_source = {
+            "kind": ds_kind,
+            "generation": ds_generation,
+            "stamp": ds_stamp,
+        }
+    elif (
+        derived_source_revision not in (None, "")
+        or derived_source is not None
+        or sif_digest not in (None, "")
+    ):
+        raise DeploymentLayoutError(
+            "derived fields require a derived clean source"
+        )
 
     effective_location = (
         (build_location or "login") if root_mode == "fakeroot" else "login"
@@ -1000,6 +1315,8 @@ def deployment_manifest_payload(
             image=image,
             clean_image=clean_image,
             image_digest=image_digest,
+            clean_source=resolved_clean_source,
+            derived_source_revision=derived_source_revision,
         )
     if not isinstance(source_identity, Mapping):
         raise DeploymentLayoutError("invalid source_identity")
@@ -1013,11 +1330,31 @@ def deployment_manifest_payload(
         "clean-sif",
         "oci-digest",
         "mutable-tag",
+        "derived-sandbox",
     ):
         raise DeploymentLayoutError("invalid source_identity kind")
     if normalized_source["kind"] == "mutable-tag" and normalized_source["verified"]:
         raise DeploymentLayoutError(
             "a mutable OCI tag cannot claim verified source identity"
+        )
+    if normalized_source["kind"] == "derived-sandbox":
+        if normalized_source["verified"]:
+            raise DeploymentLayoutError(
+                "a derived sandbox source cannot claim verified source identity"
+            )
+        if normalized_source["digest"] not in (None, ""):
+            raise DeploymentLayoutError(
+                "a derived sandbox source has no source digest"
+            )
+        if is_derived and (
+            normalized_source["ref"] != derived_source_revision
+        ):
+            raise DeploymentLayoutError(
+                "derived source_identity ref must match derived_source_revision"
+            )
+    if is_derived and normalized_source["kind"] != "derived-sandbox":
+        raise DeploymentLayoutError(
+            "derived clean manifest requires a derived-sandbox source identity"
         )
     if isinstance(gpus, str):
         gpus_list = [g for g in gpus.split(",") if g]
@@ -1026,7 +1363,7 @@ def deployment_manifest_payload(
     deployment_id = deployment_id_text(
         layout.target, layout.queue, layout.environment
     )
-    return {
+    payload: dict[str, object] = {
         "format_version": 2,
         "build_manifest_version": build_manifest_version,
         "target": layout.target,
@@ -1050,6 +1387,14 @@ def deployment_manifest_payload(
         "build_helper_revision": build_helper_revision,
         "build_revision": build_revision,
     }
+    if is_derived:
+        # Operator clean manifests stay byte-identical; only a derived clean
+        # image records its fakeroot source, stamp/template and SIF digest.
+        payload["clean_source"] = "derived"
+        payload["derived_source_revision"] = derived_source_revision
+        payload["derived_source"] = normalized_derived_source
+        payload["sif_digest"] = sif_digest
+    return payload
 
 
 def environment_host_key_pin(
@@ -1176,23 +1521,96 @@ def environment_settings_for_plan(
         raise DeploymentLayoutError(
             "resolved image_digest conflicts with the configured environment"
         )
+    plan_clean_source = getattr(plan, "clean_source", None)
+    plan_derived_revision = getattr(plan, "derived_source_revision", None)
+    clean_source = ""
+    derived_source_revision = ""
     if eff_root == "clean":
-        clean_image = plan_clean or values["clean_image"]
-        image_digest = plan_digest or values["image_digest"]
-        if not clean_image or not image_digest:
+        configured_source = values.get("clean_source")
+        clean_source = (
+            configured_source if isinstance(configured_source, str) else ""
+        )
+        if clean_source not in ("operator", "derived"):
+            from .slurm_policy import clean_source_for
+
+            try:
+                clean_source = (
+                    clean_source_for(
+                        "clean",
+                        values["clean_image"],
+                        values["image_digest"],
+                    )
+                    or ""
+                )
+            except ValueError as exc:
+                raise DeploymentLayoutError(str(exc)) from exc
+        if plan_clean_source is not None and plan_clean_source != clean_source:
             raise DeploymentLayoutError(
-                "clean root_mode requires clean-image and image-digest"
+                "resolved clean_source conflicts with the configured environment"
             )
-        _validate_safe_absolute_path(clean_image, "clean-image")
-        if not _IMAGE_DIGEST_RE.match(image_digest):
-            raise DeploymentLayoutError("invalid image-digest")
+        if clean_source == "operator":
+            clean_image = plan_clean or values["clean_image"]
+            image_digest = plan_digest or values["image_digest"]
+            if not clean_image or not image_digest:
+                raise DeploymentLayoutError(
+                    "clean root_mode requires clean-image and image-digest"
+                )
+            _validate_safe_absolute_path(clean_image, "clean-image")
+            if not _IMAGE_DIGEST_RE.match(image_digest):
+                raise DeploymentLayoutError("invalid image-digest")
+            if plan_derived_revision not in (None, ""):
+                raise DeploymentLayoutError(
+                    "resolved derived_source_revision conflicts with the "
+                    "configured environment"
+                )
+            derived_source_revision = ""
+        else:
+            if (
+                plan_clean
+                or plan_digest
+                or values["clean_image"]
+                or values["image_digest"]
+            ):
+                raise DeploymentLayoutError(
+                    "derived clean root_mode requires empty clean-image and "
+                    "image-digest"
+                )
+            if values["host_key_sha256"] is not None:
+                raise DeploymentLayoutError(
+                    "derived clean root_mode conflicts with an explicit "
+                    "host_key_sha256 pin"
+                )
+            clean_image = ""
+            image_digest = ""
+            expected_derived = values.get("derived_source_revision")
+            if not isinstance(expected_derived, str):
+                expected_derived = _derived_source_revision_for(
+                    target, queue, environment, recipe, values
+                )
+            if (
+                plan_derived_revision is not None
+                and plan_derived_revision != expected_derived
+            ):
+                raise DeploymentLayoutError(
+                    "resolved derived_source_revision conflicts with the "
+                    "configured environment"
+                )
+            derived_source_revision = expected_derived
     else:
-        if plan_clean or plan_digest or values["clean_image"] or values["image_digest"]:
+        if (
+            plan_clean
+            or plan_digest
+            or plan_clean_source is not None
+            or plan_derived_revision is not None
+            or values["clean_image"]
+            or values["image_digest"]
+        ):
             raise DeploymentLayoutError(
                 "clean-image/image-digest require root_mode 'clean'"
             )
         clean_image = ""
         image_digest = ""
+        derived_source_revision = ""
     revision = getattr(plan, "recipe_build_revision", None)
     expected_revision = _recipe_revision(
         target, queue, environment, recipe, values
@@ -1278,6 +1696,9 @@ def environment_settings_for_plan(
         "COMPUTEMCP_BUILD_SETUP_DIGEST": build_setup_digest,
         "COMPUTEMCP_BUILD_HELPER_REVISION": build_helper_revision(),
     }
+    if eff_root == "clean":
+        settings["COMPUTEMCP_CLEAN_SOURCE"] = clean_source
+        settings["COMPUTEMCP_DERIVED_SOURCE_REVISION"] = derived_source_revision
     return settings
 
 
@@ -1365,17 +1786,39 @@ def _validate_v2_settings_dict(settings: Mapping[str, str]) -> None:
         raise _RequestRejected("invalid_settings")
     clean_image = settings.get("COMPUTEMCP_CLEAN_IMAGE", "")
     image_digest = settings.get("COMPUTEMCP_IMAGE_DIGEST", "")
+    clean_source = settings.get("COMPUTEMCP_CLEAN_SOURCE")
+    derived_revision = settings.get("COMPUTEMCP_DERIVED_SOURCE_REVISION")
     if root_mode == "clean":
-        if not clean_image or not image_digest:
-            raise _RequestRejected("invalid_settings")
-        try:
-            _validate_managed_path_bundle(clean_image, "invalid_settings")
-        except _RequestRejected:
-            raise _RequestRejected("invalid_settings") from None
-        if not _IMAGE_DIGEST_RE.match(image_digest):
+        if clean_source is None:
+            # Legacy clean settings without CLEAN_SOURCE infer operator mode
+            # when the explicit clean-image + image-digest pair is present.
+            clean_source = "operator" if clean_image and image_digest else None
+        if clean_source == "operator":
+            if not clean_image or not image_digest:
+                raise _RequestRejected("invalid_settings")
+            try:
+                _validate_managed_path_bundle(clean_image, "invalid_settings")
+            except _RequestRejected:
+                raise _RequestRejected("invalid_settings") from None
+            if not _IMAGE_DIGEST_RE.match(image_digest):
+                raise _RequestRejected("invalid_settings")
+            if derived_revision not in (None, ""):
+                raise _RequestRejected("invalid_settings")
+        elif clean_source == "derived":
+            if clean_image or image_digest:
+                raise _RequestRejected("invalid_settings")
+            if not isinstance(
+                derived_revision, str
+            ) or not _RECIPE_REVISION_RE.match(derived_revision):
+                raise _RequestRejected("invalid_settings")
+        else:
             raise _RequestRejected("invalid_settings")
     else:
         if clean_image or image_digest:
+            raise _RequestRejected("invalid_settings")
+        if clean_source not in (None, ""):
+            raise _RequestRejected("invalid_settings")
+        if derived_revision not in (None, ""):
             raise _RequestRejected("invalid_settings")
         if not settings.get("COMPUTEMCP_IMAGE"):
             raise _RequestRejected("invalid_settings")
@@ -1520,6 +1963,7 @@ class BundleManifest:
     placement_overrides_v1: bool = False
     test_only_placement_verify_v1: bool = False
     prepared_sandbox_v1: bool = False
+    derived_clean_v1: bool = False
     parser_versions: Mapping[str, str] = field(default_factory=dict)
 
 
@@ -1765,6 +2209,9 @@ def _parse_manifest_mapping(
     prepared_sandbox_v1 = _optional_deployed_bool(
         PREPARED_SANDBOX_CAPABILITY
     )
+    derived_clean_v1 = _optional_deployed_bool(
+        DERIVED_CLEAN_CAPABILITY
+    )
     if "parser_versions" not in raw:
         raise BundleError(
             f"bundle {source!r} manifest is missing 'parser_versions'"
@@ -1812,6 +2259,7 @@ def _parse_manifest_mapping(
         PLACEMENT_OVERRIDES_CAPABILITY,
         TEST_ONLY_PLACEMENT_VERIFY_CAPABILITY,
         PREPARED_SANDBOX_CAPABILITY,
+        DERIVED_CLEAN_CAPABILITY,
         "parser_versions",
     }
     unknown_manifest_keys = sorted(set(raw) - known_manifest_keys)
@@ -1846,6 +2294,7 @@ def _parse_manifest_mapping(
         placement_overrides_v1=placement_overrides_v1,
         test_only_placement_verify_v1=test_only_placement_verify_v1,
         prepared_sandbox_v1=prepared_sandbox_v1,
+        derived_clean_v1=derived_clean_v1,
         parser_versions=parser_versions,
     )
 

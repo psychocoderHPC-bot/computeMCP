@@ -199,12 +199,56 @@ def test_prepared_sandbox_rejected_for_clean_root_mode() -> None:
         snapshot, queue="gpu-v100", environment="benchmark"
     )
     assert baseline.root_mode == "clean"
+    assert writable_concurrency_for_plan(snapshot, baseline) is None
     with pytest.raises(PlanInvalid, match=_FAKEROOT_ERROR):
         policy_fixture._plan(
             snapshot,
             queue="gpu-v100",
             environment="benchmark",
             prepared_sandbox=True,
+        )
+
+
+def test_derived_clean_plan_is_configured_lock_free_and_not_client_selected(
+    tmp_path: Path,
+) -> None:
+    _path, config, _target = bundle_fixture._load(
+        tmp_path, bench_derived=True, bench_pin=False
+    )
+    snapshot = config.policy_snapshot
+    derived = bundle_fixture._plan(config, queue="q1", environment="bench")
+    assert derived.root_mode == "clean"
+    assert derived.clean_source == "derived"
+    assert derived.derived_source_revision is not None
+    assert derived.prepared_sandbox is False
+    assert writable_concurrency_for_plan(snapshot, derived) is None
+    with pytest.raises(PolicyError, match=_FAKEROOT_ERROR):
+        policy_module.resolve_effective_plan(
+            snapshot,
+            PlanInput(
+                principal="alpaka",
+                target="site",
+                kind="private",
+                queue="q1",
+                environment="bench",
+                prepared_sandbox=True,
+            ),
+            mode="preview",
+        )
+    # A fakeroot environment cannot opt into derived clean through a request
+    # root_mode override; derived mode must be configured on the environment.
+    with pytest.raises(PolicyError):
+        policy_module.resolve_effective_plan(
+            snapshot,
+            PlanInput(
+                principal="alpaka",
+                target="site",
+                kind="private",
+                queue="q1",
+                environment="dev",
+                root_mode="clean",
+            ),
+            mode="preview",
         )
 
 

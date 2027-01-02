@@ -3171,15 +3171,30 @@ def _v2_candidate_render_context(
             if source_env is not None:
                 clean_image_value = clean_image_value or source_env.clean_image
                 digest_value = source_env.image_digest or digest_value
-        if not clean_image_value or not isinstance(digest_value, str):
+        has_clean_image = isinstance(clean_image_value, str) and bool(
+            clean_image_value
+        )
+        has_digest = isinstance(digest_value, str) and bool(digest_value)
+        if has_clean_image and has_digest:
+            # Explicit operator clean image (may differ from the fakeroot
+            # image) takes precedence over derived clean mode.
+            recipe_real["clean-image"] = clean_image_value
+            recipe_real["image-digest"] = digest_value
+        elif has_clean_image or has_digest:
             blocking.append("clean_artifact_required")
             questions.append(
-                "clean root_mode requires an operator-approved clean-image and digest"
+                "clean root_mode requires an operator-approved clean-image and "
+                "digest, or neither for a derived clean image"
             )
             clean_image_value = clean_image_value or "/REDACTED/clean-image.sif"
             digest_value = digest_value or ("sha256:" + "0" * 64)
-        recipe_real["clean-image"] = clean_image_value
-        recipe_real["image-digest"] = digest_value
+            recipe_real["clean-image"] = clean_image_value
+            recipe_real["image-digest"] = digest_value
+        else:
+            # Both clean artifact keys are absent: derived clean mode snapshots
+            # the fakeroot generation's shared sandbox/template.
+            recipe_real.pop("clean-image", None)
+            recipe_real.pop("image-digest", None)
     else:
         recipe_real.pop("clean-image", None)
         recipe_real.pop("image-digest", None)

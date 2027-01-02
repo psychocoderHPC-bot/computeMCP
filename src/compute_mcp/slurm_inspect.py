@@ -1095,7 +1095,13 @@ def _sanitized_environment_identity(
         identity = deployment_identity_for(target_config, profile, env)
     except Exception:
         return result
-    for key in ("recipe_build_revision", "root_mode", "image_digest"):
+    for key in (
+        "recipe_build_revision",
+        "root_mode",
+        "clean_source",
+        "derived_source_revision",
+        "image_digest",
+    ):
         value = identity.get(key)
         if value is not None:
             result[key] = value

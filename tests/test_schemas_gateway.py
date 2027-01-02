@@ -457,6 +457,24 @@ def test_aliased_gateway_models_reject_python_field_names_on_the_wire() -> None:
     )
 
 
+def test_client_supplied_clean_source_and_derived_revision_rejected() -> None:
+    values = (
+        ("clean_source", "derived"),
+        ("derived_source_revision", "sha256:" + "a" * 64),
+    )
+    for key, value in values:
+        _invalid(ManagedOverrides, {key: value})
+        _invalid(PreviewRequest, {key: value})
+        _invalid(PreviewRequest, {"overrides": {key: value}})
+        _invalid(TargetSharedRequest, {key: value})
+        _invalid(TargetSbatchRequest, {key: value})
+        _invalid(TargetOpenRequest, {"overrides": {key: value}})
+        _invalid(
+            DraftCreateRequest,
+            {"partition": "gpu", "name": "derived-draft", key: value},
+        )
+
+
 def test_aliased_gateway_model_schema_has_only_wire_names() -> None:
     schema = _schema(ManagedOverrides)
     properties = schema.get("properties")

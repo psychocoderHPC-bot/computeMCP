@@ -1811,6 +1811,8 @@ def test_build_manifest_v2_example_and_helper_capabilities(tmp_path):
         "data_source_create_v1",
         "placement_overrides_v1",
         "test_only_placement_verify_v1",
+        "prepared_sandbox_v1",
+        "derived_clean_v1",
     ):
         assert manifest[capability] is True, capability
     assert manifest["parser_versions"] == {
@@ -2123,6 +2125,124 @@ def test_docs_cover_binding_readiness_and_release_checks():
         lower = path.read_text().lower()
         for phrase in phrases:
             assert phrase in lower, f"{path.name} omits {phrase}"
+
+
+def test_derived_clean_docs_and_skill_contract():
+    skill = _normalized_lower(REPO / "skills" / "computeMCP" / "SKILL.md")
+    for phrase in (
+        "derived_clean_v1",
+        "operator clean has `clean-image` and `image-digest` configured",
+        "derived clean has both keys absent",
+        "never adds `root_mode`, `clean-image` or `image-digest`",
+        "clean start never builds",
+    ):
+        assert phrase in skill, f"SKILL.md omits derived clean contract: {phrase!r}"
+    for stale in (
+        "requires operator `clean-image` and `image-digest`",
+        "is the lock-free concurrent mode where an operator configured",
+        "pair is still required for `root_mode=\"clean\"`",
+        "clean mode uses the operator-prepared immutable sif identity",
+        "`root_mode=\"clean\"` needs an operator `clean-image`",
+    ):
+        assert stale not in skill, f"SKILL.md keeps stale clean wording: {stale!r}"
+
+    docs = {
+        V2_DOC: {
+            "required": (
+                "derived_clean_v1",
+                "computemcp_clean_source",
+                "computemcp_derived_source_revision",
+                "derived-sandbox",
+                "verify only their own derived manifest",
+                "configure verifies the source stamp",
+                "start and headless run never build",
+                "migrate operator clean to derived",
+                "writer changes to the shared sandbox",
+                "fresh dropbear host key per derived rebuild",
+            ),
+            "stale": (
+                "the identity path is always `<image-dir>/identity/"
+                "dropbear_ed25519_host_key`",
+                "clean mode uses the prepared sif's own identity",
+                "a local `root_mode = \"clean\"` requires `clean-image` "
+                "and `image-digest`",
+            ),
+        },
+        REPO / "README.md": {
+            "required": (
+                "derived_clean_v1",
+                "computemcp_clean_source",
+                "computemcp_derived_source_revision",
+                "derived-sandbox",
+                "only its own derived manifest",
+                "never builds",
+                "fresh dropbear host key",
+            ),
+            "stale": (
+                "`root_mode = \"clean\"` needs an operator `clean-image` and "
+                "`image-digest` pair",
+                "derived start verifies manifest, `sif_digest` and stamp",
+            ),
+        },
+        REPO / "docs" / "provisioning.md": {
+            "required": (
+                "derived_clean_v1",
+                "computemcp_clean_source",
+                "computemcp_derived_source_revision",
+                "derived-sandbox",
+                "only its own derived manifest",
+                "never builds",
+                "configure verifies the source stamp",
+                "fresh dropbear key",
+            ),
+            "stale": (
+                "clean start never builds and takes no generation or writer "
+                "lock: it verifies the manifest",
+            ),
+        },
+        REPO / "docs" / "troubleshooting.md": {
+            "required": (
+                "derived_clean_v1",
+                "computemcp_clean_source",
+                "computemcp_derived_source_revision",
+                "derived-sandbox",
+                "only its own derived manifest",
+                "never build",
+                "configure verifies the source stamp",
+            ),
+            "stale": (
+                "`root_mode=\"clean\"` needs an operator `clean-image`/"
+                "`image-digest` pair",
+                "the verified fakeroot template manifest is checked instead",
+            ),
+        },
+        REPO / "docs" / "slurm-managed-queues.md": {
+            "required": (
+                "derived_clean_v1",
+                "computemcp_clean_source",
+                "computemcp_derived_source_revision",
+                "derived-sandbox",
+                "only its own derived manifest",
+                "never builds",
+                "configure verifies the source stamp",
+            ),
+            "stale": (
+                "clean mode uses the operator-prepared immutable sif identity",
+            ),
+        },
+    }
+    for path, checks in docs.items():
+        text = _normalized_lower(path)
+        for phrase in checks["required"]:
+            assert phrase in text, (
+                f"{path.relative_to(REPO)} omits derived clean contract: "
+                f"{phrase!r}"
+            )
+        for stale in checks["stale"]:
+            assert stale not in text, (
+                f"{path.relative_to(REPO)} keeps stale clean wording: "
+                f"{stale!r}"
+            )
 
 
 def test_configuration_docs_reject_hyphenated_target_key_aliases():
