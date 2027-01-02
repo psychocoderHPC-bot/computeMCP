@@ -367,6 +367,19 @@ class DataActivationCoordinator:
             return None
         return scheduler_id
 
+    async def _observed_terminal_state(self, record: Any) -> str | None:
+        observe = getattr(self.gateway, "_managed_observe_dispatch", None)
+        if not callable(observe):
+            return None
+        try:
+            observation = await observe(record)
+        except Exception:  # noqa: BLE001 - inconclusive observation
+            return None
+        state = jobcore.scheduler_observation_state(observation)
+        if state is not None and jobcore.scheduler_state_is_terminal(state):
+            return str(state)
+        return None
+
     async def _retry_pending_activation_cancels(
         self, records: list[Any]
     ) -> None:
@@ -376,25 +389,40 @@ class DataActivationCoordinator:
             scheduler_id = self._pending_cancel_scheduler_id(record)
             if scheduler_id is None:
                 continue
-            try:
-                await gw._managed_cancel_dispatch(record)
-            except Exception as exc:  # noqa: BLE001 - keep retrying next pass
-                gd.audit_data_event(
-                    operation="data-activation",
-                    actor="gateway",
-                    target=record.target,
-                    outcome="unavailable",
-                    code="activation_cancel_retry_failed",
-                    job_id=record.job_id,
-                    slurm_job_id=scheduler_id,
-                    error=type(exc).__name__,
-                )
-                continue
+            cancel_outcome = "scheduler_cancelled"
+            scheduler_absent = False
+            terminal_state = await self._observed_terminal_state(record)
+            if terminal_state is not None:
+                cancel_outcome = f"scheduler_{terminal_state.lower()}"
+                scheduler_absent = True
+            else:
+                try:
+                    await gw._managed_cancel_dispatch(record)
+                except Exception as exc:  # noqa: BLE001 - maybe already gone
+                    terminal_state = await self._observed_terminal_state(
+                        record
+                    )
+                    if terminal_state is None:
+                        gd.audit_data_event(
+                            operation="data-activation",
+                            actor="gateway",
+                            target=record.target,
+                            outcome="unavailable",
+                            code="activation_cancel_retry_failed",
+                            job_id=record.job_id,
+                            slurm_job_id=scheduler_id,
+                            error=type(exc).__name__,
+                        )
+                        continue
+                    cancel_outcome = f"scheduler_{terminal_state.lower()}"
+                    scheduler_absent = True
             if manager is None:
                 manager = gw._ensure_jobs()
             try:
                 updated = manager.store.confirm_terminal_cancellation(
-                    record.job_id
+                    record.job_id,
+                    cancel_outcome=cancel_outcome,
+                    scheduler_absent=scheduler_absent,
                 )
             except Exception as exc:  # noqa: BLE001 - retry persistence
                 gd.audit_data_event(
@@ -461,6 +489,8 @@ class DataActivationCoordinator:
                 slurm_job_id=scheduler_id,
                 terminal_reason=updated.terminal_reason,
                 charged=updated.charged,
+                cancel_outcome=cancel_outcome,
+                scheduler_absent=scheduler_absent,
             )
 
     async def _fail_job_activation(
@@ -483,15 +513,38 @@ class DataActivationCoordinator:
         )
         cancelled = False
         cancel_error: str | None = None
+        observed_terminal_state: str | None = None
         if scheduler_id is not None:
             try:
                 await gw._managed_cancel_dispatch(record)
                 cancelled = True
             except Exception as exc:  # noqa: BLE001 - terminal still recorded
                 cancel_error = type(exc).__name__
-        # No scheduler id ever assigned means no live Slurm allocation exists;
-        # only a present-but-uncancelled id requires retained quota and retry.
-        cancel_pending = scheduler_id is not None and not cancelled
+                # Helper CANCEL requires an active squeue row; the compute-node
+                # helper can exit immediately after consuming a denial.  A
+                # terminal accounting observation proves the allocation is gone.
+                observed_terminal_state = await self._observed_terminal_state(
+                    record
+                )
+                if (
+                    observed_terminal_state is None
+                    and "binding_not_found" in str(exc)
+                ):
+                    # The helper CANCEL path saw no active squeue row because
+                    # the job just exited; wait briefly for accounting proof.
+                    for _attempt in range(4):
+                        await asyncio.sleep(0.5)
+                        observed_terminal_state = (
+                            await self._observed_terminal_state(record)
+                        )
+                        if observed_terminal_state is not None:
+                            break
+        settled = (
+            cancelled
+            or scheduler_id is None
+            or observed_terminal_state is not None
+        )
+        cancel_pending = not settled
         base_reason = f"data_activation_failed:{reason_code}"
         reason = (
             base_reason
@@ -564,6 +617,7 @@ class DataActivationCoordinator:
             job_id=record.job_id,
             terminal_reason=reason,
             scheduler_cancelled=cancelled,
+            scheduler_absent=observed_terminal_state is not None,
             slurm_job_id=scheduler_id,
             cancel_error=cancel_error,
             cancellation_pending=cancel_pending,

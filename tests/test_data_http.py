@@ -7245,3 +7245,194 @@ async def test_post_confirm_reopen_blocks_atomic_quota_release(tmp_path):
         assert release_results and release_results[-1] is False
     finally:
         await close_gateway(gw, client)
+
+
+async def test_activation_cancel_failure_observed_terminal_releases_charge(
+    tmp_path,
+):
+    gw, transport, client = await make_gateway(tmp_path)
+    try:
+        grant = await admin_grant(
+            transport, client, path="/project/observed-gone", access="ro"
+        )
+        start = await client.post(
+            "/v1/targets/site/sbatch",
+            headers=auth("tok-alice"),
+            json={
+                "queue": "q1",
+                "environment": "dev",
+                "request_id": "observed-gone",
+                "data_handles": [grant["handle"]],
+            },
+        )
+        assert start.status == 200, await start.text()
+        job_id = (await start.json())["job_id"]
+        record = gw.job_store.load_record(job_id)
+        transport.probe_responses["/project/observed-gone"] = _missing_probe(
+            transport, "/project/observed-gone"
+        )
+        transport.pending_activation = {
+            "job_id": job_id,
+            "deployment_generation": record.generation,
+            "nonce": "observed-gone-nonce",
+            "plan_digest": record.data_plan_digest,
+            "target": "site",
+            "shared": False,
+            "handles": list(record.data_handles),
+            "requested_at": time.time(),
+        }
+        transport.cancel_fail = "error"
+
+        async def failed_observation(rec):
+            return jobs.SchedulerObservation(state="FAILED", status="ok")
+
+        original_observe = gw._managed_observe_dispatch
+        gw._managed_observe_dispatch = failed_observation
+        try:
+            denied = await gw.process_data_activations_once()
+        finally:
+            gw._managed_observe_dispatch = original_observe
+        assert denied and denied[0]["outcome"] == "denied"
+        final = gw.job_store.load_record(job_id)
+        assert final.state == jobs.TERMINAL
+        assert final.charged is False
+        assert not jobs.terminal_activation_cancel_pending(final)
+        assert "uncancelled_scheduler" not in (final.terminal_reason or "")
+        assert transport.create_calls == []
+    finally:
+        await close_gateway(gw, client)
+
+
+async def test_activation_retry_confirms_terminal_by_observation(tmp_path):
+    gw, transport, client = await make_gateway(tmp_path)
+    try:
+        grant = await admin_grant(
+            transport, client, path="/project/retry-observe", access="ro"
+        )
+        start = await client.post(
+            "/v1/targets/site/sbatch",
+            headers=auth("tok-alice"),
+            json={
+                "queue": "q1",
+                "environment": "dev",
+                "request_id": "retry-observe",
+                "data_handles": [grant["handle"]],
+            },
+        )
+        assert start.status == 200, await start.text()
+        job_id = (await start.json())["job_id"]
+        record = gw.job_store.load_record(job_id)
+        transport.probe_responses["/project/retry-observe"] = _missing_probe(
+            transport, "/project/retry-observe"
+        )
+        transport.pending_activation = {
+            "job_id": job_id,
+            "deployment_generation": record.generation,
+            "nonce": "retry-observe-nonce",
+            "plan_digest": record.data_plan_digest,
+            "target": "site",
+            "shared": False,
+            "handles": list(record.data_handles),
+            "requested_at": time.time(),
+        }
+        transport.cancel_fail = "error"
+
+        async def unavailable_observation(rec):
+            return jobs.SchedulerObservation(
+                state=None, status="unavailable", code="accounting_unavailable"
+            )
+
+        original_observe = gw._managed_observe_dispatch
+        gw._managed_observe_dispatch = unavailable_observation
+        try:
+            denied = await gw.process_data_activations_once()
+        finally:
+            gw._managed_observe_dispatch = original_observe
+        assert denied and denied[0]["outcome"] == "denied"
+        pending = gw.job_store.load_record(job_id)
+        assert pending.charged is True
+        assert jobs.terminal_activation_cancel_pending(pending)
+
+        async def terminal_observation(rec):
+            return jobs.SchedulerObservation(state="CANCELLED", status="ok")
+
+        gw._managed_observe_dispatch = terminal_observation
+        try:
+            from compute_mcp.data_activation import DataActivationCoordinator
+
+            gw._data_activation = DataActivationCoordinator(gw)
+            await gw.process_data_activations_once()
+        finally:
+            gw._managed_observe_dispatch = original_observe
+        confirmed = gw.job_store.load_record(job_id)
+        assert confirmed.state == jobs.TERMINAL
+        assert confirmed.charged is False
+        assert not jobs.terminal_activation_cancel_pending(confirmed)
+        assert ":scheduler_cancelled" in (confirmed.terminal_reason or "")
+    finally:
+        await close_gateway(gw, client)
+
+
+async def test_repeated_activation_denials_do_not_leak_quota(tmp_path):
+    raw = make_raw(tmp_path)
+    raw["clients"]["alice"]["access"]["site"]["max-jobs"] = 1
+    raw["clients"]["alice"]["access"]["site"]["queues"]["q1"]["max-jobs"] = 1
+    gw, transport, client = await make_gateway(tmp_path, raw=raw)
+    try:
+        grant = await admin_grant(
+            transport, client, path="/project/repeat-denied", access="ro"
+        )
+        transport.probe_responses["/project/repeat-denied"] = _missing_probe(
+            transport, "/project/repeat-denied"
+        )
+
+        async def terminal_observation(rec):
+            return jobs.SchedulerObservation(state="FAILED", status="ok")
+
+        original_observe = gw._managed_observe_dispatch
+        for index in range(3):
+            start = await client.post(
+                "/v1/targets/site/sbatch",
+                headers=auth("tok-alice"),
+                json={
+                    "queue": "q1",
+                    "environment": "dev",
+                    "request_id": f"repeat-denied-{index}",
+                    "data_handles": [grant["handle"]],
+                },
+            )
+            assert start.status == 200, await start.text()
+            job_id = (await start.json())["job_id"]
+            record = gw.job_store.load_record(job_id)
+            transport.pending_activation = {
+                "job_id": job_id,
+                "deployment_generation": record.generation,
+                "nonce": f"repeat-denied-{index}",
+                "plan_digest": record.data_plan_digest,
+                "target": "site",
+                "shared": False,
+                "handles": list(record.data_handles),
+                "requested_at": time.time(),
+            }
+            transport.cancel_fail = "error"
+            gw._managed_observe_dispatch = terminal_observation
+            try:
+                denied = await gw.process_data_activations_once()
+            finally:
+                gw._managed_observe_dispatch = original_observe
+            assert any(
+                item["job_id"] == job_id and item["outcome"] == "denied"
+                for item in denied
+            ), denied
+            final = gw.job_store.load_record(job_id)
+            assert final.state == jobs.TERMINAL
+            assert final.charged is False
+            report = jobs.usage_report(
+                gw._policy_snapshot(),
+                gw.job_store.scan(),
+                "alice",
+                "site",
+            )
+            assert report["target"]["used"] == 0
+    finally:
+        await close_gateway(gw, client)
