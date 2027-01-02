@@ -1725,9 +1725,10 @@ Managed submission uses one frozen per-job binding for the whole lifecycle:
   characters stripped; bearer, `cmcp-*`/`tok-*`, URL userinfo, exact sensitive
   header/colon and quoted-key values such as `Authorization:`,
   `Authentication:`, `*api-key:`, `password:` and `credential:`, prefixed
-  quoted keys such as `access_token`/`client_secret`, spaced
-  `sensitive_key = value`, shell `export`/`declare -x` and `COMPUTEMCP_*`
-  assignments including quoted values, complete PEM/SSH key blocks, and configured
+  quoted keys such as `access_token`/`client_secret`, sensitive assignments
+  such as `sensitive_key = value`/`password=value` with the full value/tail
+  redacted, shell `export`/`declare -x` and `COMPUTEMCP_*` assignments
+  including quoted values, complete PEM/SSH key blocks, and configured
   record correlation/binding tokens plus sensitive-key settings values of at
   least 4 characters redacted; shorter configured values are ignored to avoid
   mangling text, and ordinary paths/digests remain readable) in `terminal.json`

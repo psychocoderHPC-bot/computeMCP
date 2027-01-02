@@ -452,12 +452,8 @@ _SENSITIVE_ASSIGNMENT_NAMES = (
     r"api[-_]?key|access[-_]?key|private[-_]?key|auth(?:orization)?|"
     r"authentication|bearer|cookie|session|[_-]key)"
 )
-_SENSITIVE_SPACED_ASSIGNMENT_RE = re.compile(
-    r"(?i)\b" + _SENSITIVE_ASSIGNMENT_NAMES + r"(?:\s+=\s*|\s*=\s+).*$"
-)
 _SENSITIVE_ASSIGNMENT_RE = re.compile(
-    r"(?i)\b" + _SENSITIVE_ASSIGNMENT_NAMES + r"\s*=\s*"
-    r"(?:\"[^\"]*\"|'[^']*'|[^\s,;}]+)"
+    r"(?i)\b" + _SENSITIVE_ASSIGNMENT_NAMES + r"\s*=\s*.*$"
 )
 _QUOTED_SENSITIVE_KEY_RE = re.compile(
     r"(?i)([\"'])(?:[A-Za-z0-9_-]*(?:token|secret|password|passwd|"
@@ -533,7 +529,6 @@ def _sanitize_failure_diagnostic_line(
     text = _SESSION_TOKEN_RE.sub("[redacted-token]", text)
     text = _SHELL_ASSIGNMENT_RE.sub("[redacted]", text)
     text = _COMPUTEMCP_ENV_ASSIGNMENT_RE.sub("[redacted]", text)
-    text = _SENSITIVE_SPACED_ASSIGNMENT_RE.sub("[redacted]", text)
     text = _SENSITIVE_ASSIGNMENT_RE.sub("[redacted]", text)
     text = " ".join(text.split())
     if not text:

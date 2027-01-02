@@ -1788,6 +1788,25 @@ def test_failure_diagnostics_prefixed_quoted_keys_and_assignment_forms():
             "sensitive_key = another secret",
         ]
     ) == ["monkey=banana", "key = value", "[redacted]"]
+    assert sanitize_failure_diagnostics(
+        [
+            "password=my secret",
+            "token=abc def",
+            'password="quoted secret"',
+            "api_key='single quoted'",
+            "prefix token=abc def",
+            "key=value",
+            "monkey=banana",
+        ]
+    ) == [
+        "[redacted]",
+        "[redacted]",
+        "[redacted]",
+        "[redacted]",
+        "prefix [redacted]",
+        "key=value",
+        "monkey=banana",
+    ]
 
 
 def test_failure_diagnostic_secrets_settings_names_and_minimum_length():
