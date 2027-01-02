@@ -546,14 +546,17 @@ class DataActivationCoordinator:
         )
         cancel_pending = not settled
         base_reason = f"data_activation_failed:{reason_code}"
-        reason = (
-            base_reason
-            if not cancel_pending
-            else (
+        if cancel_pending:
+            reason = (
                 f"{base_reason}{jobcore.ACTIVATION_CANCEL_MARKER}"
                 f"{scheduler_id}"
             )
-        )
+        elif observed_terminal_state is not None:
+            reason = (
+                f"{base_reason}:scheduler_{observed_terminal_state.lower()}"
+            )
+        else:
+            reason = base_reason
         if cancel_pending:
             gd.audit_data_event(
                 operation="data-activation",
@@ -572,6 +575,10 @@ class DataActivationCoordinator:
             manager.store.record_terminal(
                 record.job_id,
                 reason=reason,
+                scheduler_state=observed_terminal_state,
+                scheduler_absent=(
+                    True if observed_terminal_state is not None else None
+                ),
                 retain_charge=cancel_pending,
             )
             if cancel_pending:

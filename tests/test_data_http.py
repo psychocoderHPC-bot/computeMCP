@@ -7296,8 +7296,16 @@ async def test_activation_cancel_failure_observed_terminal_releases_charge(
         final = gw.job_store.load_record(job_id)
         assert final.state == jobs.TERMINAL
         assert final.charged is False
+        assert final.scheduler_state == "FAILED"
         assert not jobs.terminal_activation_cancel_pending(final)
         assert "uncancelled_scheduler" not in (final.terminal_reason or "")
+        assert "data_source_missing" in (final.terminal_reason or "")
+        assert ":scheduler_failed" in (final.terminal_reason or "")
+        terminal_payload = gw.job_store.load_terminal(job_id)
+        assert terminal_payload is not None
+        assert terminal_payload["reason"] == final.terminal_reason
+        assert terminal_payload["scheduler_state"] == "FAILED"
+        assert terminal_payload["scheduler_absent"] is True
         assert transport.create_calls == []
     finally:
         await close_gateway(gw, client)

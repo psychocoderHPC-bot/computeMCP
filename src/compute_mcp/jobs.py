@@ -7056,6 +7056,7 @@ class JobStore:
         reason: str = "terminal",
         *,
         scheduler_state: str | None = None,
+        scheduler_absent: bool | None = None,
         slurm_job_id: str | None = None,
         retain_charge: bool = False,
         now: float | None = None,
@@ -7172,6 +7173,8 @@ class JobStore:
                 "at": record.terminal_at,
                 "authoritative": True,
             }
+            if scheduler_absent is not None:
+                terminal_payload["scheduler_absent"] = bool(scheduler_absent)
             if record.conflicting_slurm_job_ids or record.resolved_slurm_job_ids:
                 terminal_payload["conflicting_slurm_job_ids"] = list(
                     record.conflicting_slurm_job_ids

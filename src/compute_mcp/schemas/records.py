@@ -1755,6 +1755,8 @@ class TerminalSidecar(ForwardResponse):
     scheduler_evidence: JsonValue = None
     confirmed_absent: JsonValue = None
     unsent_before_dispatch: JsonValue = None
+    scheduler_absent: JsonValue = None
+    cancel_confirmed: JsonValue = None
 
 
 def load_submission_model(data: object) -> SubmissionSidecar:
