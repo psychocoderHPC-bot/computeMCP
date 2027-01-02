@@ -2135,6 +2135,7 @@ def test_derived_clean_docs_and_skill_contract():
         "derived clean has both keys absent",
         "never adds `root_mode`, `clean-image` or `image-digest`",
         "clean start never builds",
+        "available_root_modes",
     ):
         assert phrase in skill, f"SKILL.md omits derived clean contract: {phrase!r}"
     for stale in (
@@ -2159,6 +2160,9 @@ def test_derived_clean_docs_and_skill_contract():
                 "migrate operator clean to derived",
                 "writer changes to the shared sandbox",
                 "fresh dropbear host key per derived rebuild",
+                "a request override of `root_mode = \"clean\"` resolves to "
+                "derived clean",
+                "available_root_modes",
             ),
             "stale": (
                 "the identity path is always `<image-dir>/identity/"
@@ -2166,6 +2170,8 @@ def test_derived_clean_docs_and_skill_contract():
                 "clean mode uses the prepared sif's own identity",
                 "a local `root_mode = \"clean\"` requires `clean-image` "
                 "and `image-digest`",
+                "a request override of `root_mode = \"clean\"` on a fakeroot "
+                "environment is refused",
             ),
         },
         REPO / "README.md": {
@@ -2177,11 +2183,15 @@ def test_derived_clean_docs_and_skill_contract():
                 "only its own derived manifest",
                 "never builds",
                 "fresh dropbear host key",
+                "a client override of `root_mode = \"clean\"` selects derived "
+                "clean",
             ),
             "stale": (
                 "`root_mode = \"clean\"` needs an operator `clean-image` and "
                 "`image-digest` pair",
                 "derived start verifies manifest, `sif_digest` and stamp",
+                "a client override of `root_mode = \"clean\"` on a fakeroot "
+                "environment",
             ),
         },
         REPO / "docs" / "provisioning.md": {
@@ -2194,10 +2204,14 @@ def test_derived_clean_docs_and_skill_contract():
                 "never builds",
                 "configure verifies the source stamp",
                 "fresh dropbear key",
+                "a client override of `root_mode=\"clean\"` selects derived "
+                "clean",
             ),
             "stale": (
                 "clean start never builds and takes no generation or writer "
                 "lock: it verifies the manifest",
+                "a client override of `root_mode=\"clean\"` on a fakeroot "
+                "environment",
             ),
         },
         REPO / "docs" / "troubleshooting.md": {

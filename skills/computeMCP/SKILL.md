@@ -374,7 +374,13 @@ than preventing external writers.
   adds `root_mode`, `clean-image` or `image-digest`.
   `writable_concurrency` and `queue_behavior` are in preview and `budgets`;
   `active_writers` and `queued_writers` only in `usage` (nested in preview);
-  none are in `slurm_capabilities`.
+  none are in `slurm_capabilities`. Preview/plan summaries expose the selected
+  `root_mode` plus `available_root_modes` (ordered map from selectable mode to
+  origin/source: `fakeroot` -> `local`/`recipe`/`target`, `clean` ->
+  `operator`/`derived`); an inherited fakeroot Apptainer environment lists
+  both `fakeroot` and `clean` even when the current preview selects one, while
+  non-Apptainer, pinned host keys or explicit provenance list only `fakeroot`
+  and operator clean lists only `clean: operator`.
 - **Private interactive** (default): no `command`, `env` or `cwd` in the
   submission. Use endpoint tools once ready.
 - **Private headless**: set `run_mode="headless"` with `command` as a shell
@@ -450,8 +456,9 @@ Concurrent plain fakeroot writers use the node-local shared-sandbox flock,
 not a cross-node guard; never present them as parallel work. Clean is
 lock-free concurrent: operator keys configured, or derived with both keys
 absent and `derived_clean_v1`. An older deployment without that capability
-refuses derived clean with the old `plan_invalid` message and remains final;
-never retry, request keys or work around it; run sequentially or escalate.
+fails closed at gateway preflight with `unsupported_capability` and remains
+final; never retry, request keys or work around it; run sequentially or
+escalate.
 
 Never pack independent simulations into one multi-GPU job or raise
 `cpus-per-node`/`gpus-per-node` above real need to shorten queueing; both are
@@ -467,7 +474,7 @@ change is involved.
 | --- | --- | --- |
 | Install or edit inside the persistent sandbox | one private Apptainer fakeroot job, `root_mode="fakeroot"` (interactive or `run_mode="headless"`) as the prepare job | preview `writable_concurrency: 1`, `queue_behavior: serialized`; wait for terminal state |
 | N parallel jobs from one prepared sandbox | N private Apptainer fakeroot jobs with `prepared_sandbox: true` | prepare job terminal; `active_writers` and `queued_writers` 0; reader preview `writable_concurrency: null`, `queue_behavior: parallel` |
-| Environment allows `root_mode="clean"` | `root_mode="clean"` only when the operator configured operator keys or derived mode; an agent never adds `root_mode`, `clean-image` or `image-digest` | operator clean has `clean-image` and `image-digest`; derived clean has both absent and helper capability `derived_clean_v1`; lock-free concurrent mode |
+| Environment allows `root_mode="clean"` | `root_mode="clean"` for operator clean, configured derived clean, or a request on an environment whose configured `root_mode` is unset or explicitly `fakeroot` when the derived-clean rules hold; adding `root_mode` to config remains operator-only and an agent never adds `root_mode`, `clean-image` or `image-digest` | operator clean has `clean-image` and `image-digest`; derived clean has both absent and helper capability `derived_clean_v1`; request clean on inherited/fakeroot requires both keys absent, Apptainer, inherited image/build-location and no `host_key_sha256` pin; lock-free concurrent mode |
 | One job legitimately needs several GPUs or one allocation | one private job with `overrides={"gpus-per-node": N}` | multi-node results carry `multi_node_scope` |
 
 Steps:
@@ -565,11 +572,15 @@ Refusals and recovery:
 `root_mode="clean"` is the lock-free concurrent mode when the environment
 allows it: operator clean has `clean-image` and `image-digest` configured,
 derived clean has both keys absent and needs helper capability
-`derived_clean_v1`, and an agent never adds `root_mode`, `clean-image` or
-`image-digest`. Clean start never builds or takes a generation lock; a
-missing or stale snapshot fails closed until the operator runs configure or
-prepare. Use `prepared_sandbox: true` readers instead only after proving them
-concurrent, otherwise run sequentially or escalate.
+`derived_clean_v1`. A request `root_mode="clean"` on an environment whose
+configured `root_mode` is unset or explicitly `fakeroot` is also valid when
+both clean keys are absent, the runtime is Apptainer, image/build-location are
+inherited and no `host_key_sha256` pin is set; adding `root_mode` to
+configuration remains operator-only and an agent never adds `root_mode`,
+`clean-image` or `image-digest`. Clean start never builds or takes a
+generation lock; a missing or stale snapshot fails closed until the operator
+runs configure or prepare. Use `prepared_sandbox: true` readers instead only
+after proving them concurrent, otherwise run sequentially or escalate.
 
 ### Preview, submit once, then wait
 
@@ -830,7 +841,7 @@ instead of acting.
 
 | Tool | When to use it and what to check |
 | --- | --- |
-| `computeMCP_job_preview(target, kind?, queue?, environment?, walltime?, overrides?, root_mode?, clean_home?, run_mode?, prepared_sandbox?, command?, env?, cwd?, workspace?, data_handles?)` | Offline private (default) or shared plan; reports `quota_available` (`state_corrupt` means unavailable, not zero usage), reserves nothing. `run_mode` is `interactive` or `headless`. Check resources, quota and mounts; reuse settings and explicit `data_handles` at start. A `prepared_sandbox: true` private fakeroot plan reports `writable_concurrency: null` and `queue_behavior: parallel`; plain fakeroot reports `1` and `serialized`. |
+| `computeMCP_job_preview(target, kind?, queue?, environment?, walltime?, overrides?, root_mode?, clean_home?, run_mode?, prepared_sandbox?, command?, env?, cwd?, workspace?, data_handles?)` | Offline private (default) or shared plan; reports `quota_available` (`state_corrupt` means unavailable, not zero usage), reserves nothing, and reports selected `root_mode` plus `available_root_modes` selectability/origin map. `run_mode` is `interactive` or `headless`. Check resources, quota and mounts; reuse settings and explicit `data_handles` at start. A `prepared_sandbox: true` private fakeroot plan reports `writable_concurrency: null` and `queue_behavior: parallel`; plain fakeroot reports `1` and `serialized`. |
 | `computeMCP_job_start(target, kind?, overrides?, root_mode?, clean_home?, request_id?, queue?, environment?, walltime?, run_mode?, prepared_sandbox?, command?, env?, cwd?, workspace?, data_handles?)` | On an open route, submit private work (default) with a stable `request_id`, or get/create the pinned `kind="shared"` job. Private `run_mode="headless"` requires `command`; interactive jobs reject it. Save `job_id` even if pending. `prepared_sandbox: true` starts a read-only reader off a prepared writable sandbox; see Prepare once, then run parallel readers. |
 | `computeMCP_job_list(target?)` | Find your private jobs and visible shared jobs, optionally by target. Check here after a lost submission response before retrying. |
 | `computeMCP_job_status(job_id)` | Inspect `state`, `scheduler_state`, `terminal_reason`, `slurm_job_id` and readiness; scheduler-observed terminal states use `terminal_reason` `scheduler_<state>` (e.g. `scheduler_failed`, `scheduler_completed`, `scheduler_cancelled`). Scheduler execution alone does not mean an interactive endpoint is ready. |

@@ -3237,6 +3237,7 @@ def _emit_preview(args, body: dict) -> None:
         ("environment", ("environment",)),
         ("deployment_id", ("deployment_id",)),
         ("defaults_origin", ("defaults_origin",)),
+        ("available_root_modes", ("available_root_modes",)),
         ("requested_selectors", ("requested_selectors",)),
     ):
         value = _preview_lookup(body, *keys)

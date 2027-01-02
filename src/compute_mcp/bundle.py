@@ -386,6 +386,8 @@ def _effective_recipe_values(
     queue: str,
     environment: str,
     recipe: object | None,
+    *,
+    requested_root_mode: str | None = None,
 ) -> dict[str, object]:
     container = target.container
     profile, _ = _profile_for(target, queue)
@@ -434,6 +436,31 @@ def _effective_recipe_values(
     root_mode = configured_root_mode
     if root_mode is None:
         root_mode = target.root_mode
+    if requested_root_mode is not None:
+        if requested_root_mode not in _ROOT_MODES:
+            raise DeploymentLayoutError(
+                f"invalid root_mode {requested_root_mode!r}"
+            )
+        if (
+            configured_root_mode is not None
+            and requested_root_mode != configured_root_mode
+            and not (
+                requested_root_mode == "clean"
+                and configured_root_mode == "fakeroot"
+            )
+        ):
+            raise DeploymentLayoutError(
+                "root_mode override conflicts with the configured environment"
+            )
+        if (
+            configured_root_mode is None
+            and target.root_mode == "clean"
+            and requested_root_mode == "fakeroot"
+        ):
+            raise DeploymentLayoutError(
+                "root_mode override may not relax the target policy"
+            )
+        root_mode = requested_root_mode
     if root_mode not in _ROOT_MODES:
         raise DeploymentLayoutError(f"invalid root_mode {root_mode!r}")
     values["root_mode"] = root_mode
@@ -495,12 +522,13 @@ def _effective_recipe_values(
         clean_source = None
     values["clean_source"] = clean_source
     values["derived_source_revision"] = None
-    if clean_source == "derived" and configured_root_mode != "clean":
-        # Derived clean mode is operator-configured on the environment; a
-        # request-level root_mode override or inherited clean default must not
-        # select it.
+    if (
+        clean_source == "operator"
+        and requested_root_mode == "clean"
+        and configured_root_mode == "fakeroot"
+    ):
         raise DeploymentLayoutError(
-            "resolved root_mode conflicts with the configured environment"
+            "root_mode override conflicts with the configured environment"
         )
     if values["host_key_sha256"] is None and profile is not None and profile_env is not None:
         values["host_key_sha256"] = getattr(profile_env, "host_key_sha256", None)
@@ -881,6 +909,7 @@ def environment_deployment_layout(
     principal: str | None = None,
     kind: str = "private",
     generation: str | None = None,
+    requested_root_mode: str | None = None,
 ) -> DeploymentLayout:
     """Compute the validated deployment layout for one queue environment."""
     validate_path_component(target.name, "target")
@@ -903,7 +932,13 @@ def environment_deployment_layout(
     storage_root = _validate_safe_absolute_path(
         storage_root, "container storage-root"
     )
-    values = _effective_recipe_values(target, queue, environment, recipe)
+    values = _effective_recipe_values(
+        target,
+        queue,
+        environment,
+        recipe,
+        requested_root_mode=requested_root_mode,
+    )
     revision = _recipe_revision(target, queue, environment, recipe, values)
     if generation is None:
         generation = _generation_from_revision(revision)
@@ -1098,6 +1133,7 @@ def environment_deployment_identity(
     principal: str | None = None,
     kind: str = "private",
     generation: str | None = None,
+    requested_root_mode: str | None = None,
 ) -> Mapping[str, object]:
     """Frozen deployment identity including paths, generation and local pin."""
     layout = environment_deployment_layout(
@@ -1108,8 +1144,15 @@ def environment_deployment_identity(
         principal=principal,
         kind=kind,
         generation=generation,
+        requested_root_mode=requested_root_mode,
     )
-    values = _effective_recipe_values(target, queue, environment, recipe)
+    values = _effective_recipe_values(
+        target,
+        queue,
+        environment,
+        recipe,
+        requested_root_mode=requested_root_mode,
+    )
     profile, _ = _profile_for(target, queue)
     revision = _recipe_revision(target, queue, environment, recipe, values)
     deployment_id = deployment_id_text(target.name, queue, environment)
@@ -1131,7 +1174,11 @@ def environment_deployment_identity(
         "image": values["image"],
         "gpus": list(values["gpus"]),
         "sandbox": values["sandbox"],
-        "build_location": values["build_location"],
+        "build_location": (
+            str(values["build_location"])
+            if values["root_mode"] == "fakeroot"
+            else "login"
+        ),
         "container_user": values["container_user"],
         "root_mode": values["root_mode"],
         "clean_image": values["clean_image"],
@@ -1152,8 +1199,11 @@ def environment_deployment_identity(
         "shared_home": layout.shared_home,
         "container_key": environment_container_key(deployment_id),
     }
-    # Derived clean identity is additive only: an explicit operator clean image
-    # keeps its previous deployment identity/digest byte-for-byte.
+    # Clean modes normalize build_location to login in settings, deployment
+    # identity and manifests (slurm_policy._effective_build_location); bundle
+    # and policy identities therefore agree for operator and derived clean even
+    # when container.build_location is compute.  Derived clean additionally
+    # adds the source identity fields below.
     if values.get("clean_source") == "derived":
         identity["clean_source"] = "derived"
         identity["derived_source_revision"] = values.get(
@@ -1492,19 +1542,24 @@ def environment_settings_for_plan(
     if profile is not None:
         profile_env = getattr(profile, "environments", {}).get(environment)
     recipe = profile_env
-    values = _effective_recipe_values(target, queue, environment, recipe)
+    plan_root = getattr(plan, "root_mode", None)
+    values = _effective_recipe_values(
+        target,
+        queue,
+        environment,
+        recipe,
+        requested_root_mode=plan_root,
+    )
     deployment_id = deployment_id_text(target.name, queue, environment)
     plan_deployment = getattr(plan, "deployment_id", None)
     if plan_deployment is not None and plan_deployment != deployment_id:
         raise DeploymentLayoutError(
             "resolved plan deployment_id does not match the environment"
         )
-    plan_root = getattr(plan, "root_mode", None)
-    if plan_root is not None and plan_root != values["root_mode"]:
-        raise DeploymentLayoutError(
-            "resolved root_mode conflicts with the configured environment"
-        )
-    eff_root = plan_root or values["root_mode"]
+    # _effective_recipe_values already applied the plan root override or
+    # rejected an incompatible mode, so values["root_mode"] is the effective
+    # root mode.
+    eff_root = values["root_mode"]
     plan_user = getattr(plan, "container_user", None)
     if plan_user is not None and plan_user != values["container_user"]:
         raise DeploymentLayoutError(
@@ -1631,6 +1686,7 @@ def environment_settings_for_plan(
         principal=principal,
         kind=kind,
         generation=generation,
+        requested_root_mode=plan_root,
     )
     plan_home = getattr(plan, "home_base", None)
     if plan_home is not None and plan_home != layout.home_base:
@@ -3397,6 +3453,7 @@ class CapabilitySet:
     data_source_create_v1: bool = False
     placement_overrides_v1: bool = False
     test_only_placement_verify_v1: bool = False
+    derived_clean_v1: bool = False
     parser_versions: Mapping[str, str] = field(default_factory=dict)
 
     @property
@@ -3439,6 +3496,7 @@ class CapabilitySet:
             "data_source_create_v1": self.data_source_create_v1,
             "placement_overrides_v1": self.placement_overrides_v1,
             "test_only_placement_verify_v1": self.test_only_placement_verify_v1,
+            "derived_clean_v1": self.derived_clean_v1,
             "parser_versions": {
                 str(key): str(value)
                 for key, value in sorted(self.parser_versions.items())
@@ -5341,6 +5399,7 @@ class TransportClient:
             test_only_placement_verify_v1=(
                 manifest.test_only_placement_verify_v1
             ),
+            derived_clean_v1=manifest.derived_clean_v1,
             parser_versions=dict(manifest.parser_versions),
         )
         session = self._resolve_session(target)
@@ -5742,6 +5801,7 @@ class TransportClient:
                 test_only_placement_verify_v1=(
                     view.test_only_placement_verify_v1
                 ),
+                derived_clean_v1=view.derived_clean_v1,
                 parser_versions=dict(view.parser_versions),
             )
         return view

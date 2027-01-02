@@ -24,7 +24,7 @@ import re
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Literal, Mapping, NewType
+from typing import Any, Literal, Mapping, NewType, cast
 
 from . import allocation as allocation_module
 from . import presets as presets_module
@@ -373,7 +373,9 @@ class QueueEnvironment:
     ``defaults_origin`` records which source supplied each field.  Target-level
     ``container_user``/``root_mode`` defaults are intentionally not folded in
     here so a request override remains possible when neither recipe nor local
-    setting fixes the mode.
+    setting fixes the mode.  A request override that changes the effective
+    ``root_mode`` (including request clean over explicit fakeroot) reports
+    ``defaults_origin["root_mode"] = "request"``.
     """
 
     name: str
@@ -2101,6 +2103,7 @@ class EffectivePlan:
     image_digest: str | None = None
     clean_source: str | None = None
     derived_source_revision: str | None = None
+    available_root_modes: Mapping[str, str] = field(default_factory=_empty_map)
     home_base: str | None = None
     defaults_origin: Mapping[str, str] = field(default_factory=_empty_map)
     requested_selectors: Mapping[str, object] = field(default_factory=_empty_map)
@@ -4140,9 +4143,16 @@ def _validate_environment_effective(
     fixed = environment.root_mode
     if requested_root_mode is not None:
         if fixed is not None and requested_root_mode != fixed:
-            raise error_cls(
-                "root_mode override conflicts with the configured environment"
-            )
+            # A request may select clean on an explicit fakeroot environment
+            # only when it resolves to a valid derived clean snapshot; the
+            # derived checks below reject pinned host keys, explicit image or
+            # build-location provenance and non-Apptainer runtimes.
+            if not (
+                requested_root_mode == "clean" and fixed == "fakeroot"
+            ):
+                raise error_cls(
+                    "root_mode override conflicts with the configured environment"
+                )
         if (
             fixed is None
             and target.root_mode == "clean"
@@ -4193,19 +4203,6 @@ def _validate_environment_effective(
             if not _IMAGE_DIGEST_RE.fullmatch(environment.image_digest):
                 raise error_cls("image-digest is not a valid sha256 digest")
         else:
-            # Derived clean mode is operator-configured on the environment and
-            # must never be selected by a request-level root_mode override on
-            # an inherited fakeroot environment.
-            if fixed != "clean":
-                if requested_root_mode is not None:
-                    raise error_cls(
-                        "root_mode override conflicts with the configured "
-                        "environment"
-                    )
-                raise error_cls(
-                    "derived clean root_mode requires the environment to "
-                    "configure root_mode 'clean'"
-                )
             container = target.container
             if container is None or container.runtime != "apptainer":
                 raise error_cls(
@@ -4239,6 +4236,55 @@ def _validate_environment_effective(
         target, environment, error_cls=error_cls
     )
     return effective_root, container_user
+
+
+def available_root_modes_for(
+    target_config: TargetConfig,
+    environment: QueueEnvironment,
+) -> Mapping[str, str]:
+    """Selectable root modes and their origin/source for one environment.
+
+    Returns an ordered mapping of ``root_mode`` -> origin/source.  Configured
+    ``fakeroot`` reports its provenance (``local``/``recipe``) or ``target``
+    when inherited; ``clean`` reports ``operator`` (explicit clean SIF/digest)
+    or ``derived`` (snapshot of the same environment's fakeroot generation).
+    Candidate modes are accepted only when the effective-environment
+    validation for that request mode succeeds, so non-Apptainer runtimes,
+    pinned host keys and explicit image/build-location provenance naturally
+    exclude derived clean while operator clean stays available where
+    configured.  The result is descriptive only and never enters plan or
+    deployment digests.
+    """
+    available: dict[str, str] = {}
+    for mode in ROOT_MODES:
+        try:
+            _validate_environment_effective(
+                target_config,
+                environment,
+                requested_root_mode=mode,
+                error_cls=PlanInvalid,
+            )
+        except PlanInvalid:
+            continue
+        if mode == "fakeroot":
+            if environment.root_mode == "fakeroot":
+                source = environment.defaults_origin.get("root_mode", "local")
+            else:
+                source = "target"
+        else:
+            try:
+                clean_source = clean_source_for(
+                    "clean",
+                    environment.clean_image,
+                    environment.image_digest,
+                )
+            except ValueError:
+                continue
+            if clean_source not in ("operator", "derived"):
+                continue
+            source = clean_source
+        available[mode] = source
+    return MappingProxyType(available)
 
 
 def deployment_id_for(target: str, queue: str, environment: str) -> str:
@@ -4793,11 +4839,6 @@ def derived_source_revision_for(
     if not isinstance(profile, QueueProfile):
         raise PlanInvalid("stub queues do not provide environment builds")
     env = _coerce_environment(profile, environment)
-    if env.root_mode != "clean":
-        raise PlanInvalid(
-            "derived clean root_mode requires the environment to configure "
-            "root_mode 'clean'"
-        )
     if container_user is None:
         container_user = _effective_container_user_for(target_config, env)
     return recipe_build_revision_for(
@@ -6718,6 +6759,7 @@ def _stub_test_probe_fields(
         "image_digest": None,
         "clean_source": None,
         "derived_source_revision": None,
+        "available_root_modes": MappingProxyType({}),
         "home_base": None,
         "queue_limits": None,
     }
@@ -6830,7 +6872,10 @@ def _canonical_environment_fields(
             else "queue"
         )
     )
-    if request_root_mode is not None and environment.root_mode is None:
+    if (
+        request_root_mode is not None
+        and environment.root_mode != request_root_mode
+    ):
         origins["root_mode"] = "request"
     elif environment.root_mode is not None:
         origins["root_mode"] = environment.defaults_origin.get(
@@ -6873,6 +6918,9 @@ def _canonical_environment_fields(
                 environment,
                 container_user=container_user,
             )
+    available_root_modes = available_root_modes_for(
+        target_config, environment
+    )
     deployment_digest = deployment_digest_for(
         target_config,
         profile,
@@ -6906,6 +6954,7 @@ def _canonical_environment_fields(
         "image_digest": environment.image_digest,
         "clean_source": clean_source,
         "derived_source_revision": derived_source_revision,
+        "available_root_modes": available_root_modes,
         "home_base": home_base,
         "queue_limits": _queue_limits_summary(profile),
         "placement_overrides": dict(values.get("placement_overrides", {})),
@@ -7330,6 +7379,14 @@ def resolve_effective_plan(
     derived_source_revision = fields.get("derived_source_revision")
     if not isinstance(derived_source_revision, str):
         derived_source_revision = None
+    available_root_modes_raw = fields.get("available_root_modes")
+    available_root_modes: Mapping[str, str]
+    if isinstance(available_root_modes_raw, Mapping):
+        available_root_modes = MappingProxyType(
+            dict(cast(Mapping[str, str], available_root_modes_raw))
+        )
+    else:
+        available_root_modes = MappingProxyType({})
     home_base = fields["home_base"]
     defaults_origin = fields["defaults_origin"]
     requested_selectors = _requested_selectors_for(effective_request)
@@ -7474,6 +7531,7 @@ def resolve_effective_plan(
         image_digest=image_digest,
         clean_source=clean_source,
         derived_source_revision=derived_source_revision,
+        available_root_modes=available_root_modes,
         home_base=home_base,
         defaults_origin=defaults_origin,
         requested_selectors=requested_selectors,
@@ -9578,6 +9636,7 @@ def plan_summary(plan: EffectivePlan) -> Mapping[str, object]:
                 "recipe_build_revision": plan.recipe_build_revision,
                 "container_user": plan.container_user,
                 "root_mode": plan.root_mode,
+                "available_root_modes": dict(plan.available_root_modes),
                 "image_digest": plan.image_digest,
                 "defaults_origin": dict(plan.defaults_origin),
                 "requested_selectors": _jsonable(

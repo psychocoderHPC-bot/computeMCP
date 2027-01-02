@@ -78,6 +78,10 @@ def _config_text(
     q1_provision_env: bool = True,
     bench_derived: bool = False,
     bench_pin: bool = True,
+    bench_root_mode: str | None = "clean",
+    bench_extra_lines: str = "",
+    bench_recipe_provenance: bool = False,
+    container_build_location: str = "login",
 ) -> str:
     tmp = tmp_path
     clean_sif = tmp / "prepared" / "benchmark.sif"
@@ -111,13 +115,26 @@ def _config_text(
     bench_pin_line = (
         f'host_key_sha256 = "{PIN_B}"\n' if bench_pin else ""
     )
+    bench_root_line = (
+        f'root_mode = "{bench_root_mode}"\n'
+        if bench_root_mode is not None
+        else ""
+    )
+    bench_recipe_block = (
+        '[targets.site.environments.bench]\n'
+        'image = "docker://ubuntu:24.04"\n'
+        'build-location = "login"\n\n'
+        if bench_recipe_provenance
+        else ""
+    )
     bench_block = (
         '[targets.site.queues.q1.environments.bench]\n'
         'architecture = "x86_64"\n'
         'container_user = "runner"\n'
-        'root_mode = "clean"\n'
+        + bench_root_line
         + bench_artifacts
         + bench_pin_line
+        + bench_extra_lines
         + 'nodes = 1\n'
         'gpus-per-node = 4\n'
         'walltime = "06:00:00"\n'
@@ -169,7 +186,7 @@ runtime = "apptainer"
 storage-root = "{tmp / "storage"}"
 image = "docker://ubuntu:24.04"
 gpus = ["nvidia"]
-build-location = "login"
+build-location = "{container_build_location}"
 
 [targets.site.allocation]
 single-node = "gpu-proportional"
@@ -208,7 +225,7 @@ gpus = ["nvidia"]
 container_user = "{dev_user}"
 build-location = "login"
 
-[targets.site.queues.q1]
+{bench_recipe_block}[targets.site.queues.q1]
 partition = "gpu-q1"
 account = "project123"
 qos = "normal"
@@ -397,6 +414,8 @@ def test_manifest_environment_support_required(monkeypatch):
 def test_derived_clean_capability_in_manifest_and_helper_capabilities():
     manifest = load_bundle_manifest("computemcp-container")
     assert manifest.derived_clean_v1 is True
+    assert CapabilitySet(derived_clean_v1=True).to_dict()["derived_clean_v1"] is True
+    assert CapabilitySet().to_dict()["derived_clean_v1"] is False
     bundle_dir = (
         Path(bundle_module.__file__).resolve().parent
         / "bundles"
@@ -1881,6 +1900,94 @@ def test_clean_settings_validation_sanitize_and_legacy_inference(tmp_path):
     )
 
 
+@pytest.mark.parametrize("bench_root_mode", [None, "fakeroot"])
+def test_request_clean_derived_settings_layout_and_identity(
+    tmp_path, bench_root_mode
+):
+    _path, config, target = _load(
+        tmp_path,
+        bench_derived=True,
+        bench_pin=False,
+        bench_root_mode=bench_root_mode,
+    )
+    env = config.policy_snapshot.targets["site"].queues["q1"].environments[
+        "bench"
+    ]
+    assert env.root_mode == bench_root_mode
+    assert env.clean_image is None and env.image_digest is None
+    assert env.host_key_sha256 is None
+    plans = {}
+    settings_by_mode = {}
+    for mode in ("preview", "submit"):
+        plan = resolve_effective_plan(
+            config.policy_snapshot,
+            PlanInput(
+                principal="alpaka",
+                target="site",
+                kind="private",
+                queue="q1",
+                environment="bench",
+                root_mode="clean",
+            ),
+            mode=mode,
+        )
+        plans[mode] = plan
+        settings_by_mode[mode] = environment_settings_for_plan(
+            target, plan, principal="alpaka", kind="private"
+        )
+    preview, submit = plans["preview"], plans["submit"]
+    assert preview.plan_digest == submit.plan_digest
+    assert preview.recipe_build_revision == submit.recipe_build_revision
+    assert preview.deployment_digest == submit.deployment_digest
+    assert preview.root_mode == "clean"
+    assert preview.clean_source == "derived"
+    assert preview.clean_image is None and preview.image_digest is None
+    assert preview.derived_source_revision is not None
+    assert settings_by_mode["preview"] == settings_by_mode["submit"]
+    settings = settings_by_mode["preview"]
+    assert settings["COMPUTEMCP_ROOT_MODE"] == "clean"
+    assert settings["COMPUTEMCP_CLEAN_SOURCE"] == "derived"
+    assert settings["COMPUTEMCP_DERIVED_SOURCE_REVISION"] == (
+        preview.derived_source_revision
+    )
+    assert settings["COMPUTEMCP_CLEAN_IMAGE"] == ""
+    assert settings["COMPUTEMCP_IMAGE_DIGEST"] == ""
+    assert settings["COMPUTEMCP_IMAGE"] == ""
+    assert settings["COMPUTEMCP_BUILD_LOCATION"] == "login"
+    assert (
+        settings["COMPUTEMCP_RECIPE_BUILD_REVISION"]
+        == preview.recipe_build_revision
+    )
+
+    layout = environment_deployment_layout(
+        target,
+        "q1",
+        "bench",
+        principal="alpaka",
+        requested_root_mode="clean",
+    )
+    source_gen = preview.derived_source_revision.split(":", 1)[1]
+    assert layout.generation == preview.recipe_build_revision.split(":", 1)[1]
+    assert layout.source_image_dir == (
+        f"{layout.environment_dir}/images/{source_gen}"
+    )
+    assert layout.source_shared_sandbox == (
+        f"{layout.environment_dir}/writable/{source_gen}/shared/sandbox"
+    )
+    assert layout.source_stamp == layout.source_shared_sandbox + ".stamp"
+    identity = environment_deployment_identity(
+        target, "q1", "bench", requested_root_mode="clean"
+    )
+    assert identity["root_mode"] == "clean"
+    assert identity["clean_source"] == "derived"
+    assert identity["derived_source_revision"] == preview.derived_source_revision
+    assert identity["source_image_dir"] == layout.source_image_dir
+    payload = _manifest_for(settings, preview, layout)
+    assert payload["clean_source"] == "derived"
+    assert payload["derived_source_revision"] == preview.derived_source_revision
+    assert payload["source_identity"]["kind"] == "derived-sandbox"
+
+
 def test_plan_and_settings_determinism_preview_start_derived_and_operator(tmp_path):
     for name, kwargs in (
         ("derived", {"bench_derived": True, "bench_pin": False}),
@@ -1934,3 +2041,114 @@ def test_plan_and_settings_determinism_preview_start_derived_and_operator(tmp_pa
         )
         assert after_settings == settings_by_mode["preview"]
         assert not (tmp_path / name / "homes").exists()
+
+
+@pytest.mark.parametrize(
+    ("bench_derived", "bench_pin", "bench_root_mode", "expected_source"),
+    [
+        (True, False, None, "derived"),
+        (False, True, "clean", None),
+    ],
+)
+def test_request_clean_bundle_identity_matches_policy_with_compute_container(
+    tmp_path, bench_derived, bench_pin, bench_root_mode, expected_source
+):
+    from compute_mcp.slurm_policy import deployment_identity_for
+
+    _path, config, target = _load(
+        tmp_path / (expected_source or "operator"),
+        bench_derived=bench_derived,
+        bench_pin=bench_pin,
+        bench_root_mode=bench_root_mode,
+        container_build_location="compute",
+    )
+    profile = config.policy_snapshot.targets["site"].queues["q1"]
+    env = profile.environments["bench"]
+    assert env.build_location == "compute"
+    assert env.defaults_origin["build_location"] == "container"
+    bundle_identity = environment_deployment_identity(
+        target, "q1", "bench", requested_root_mode="clean"
+    )
+    policy_identity = deployment_identity_for(
+        target, profile, env, root_mode="clean"
+    )
+    assert bundle_identity["root_mode"] == "clean"
+    assert policy_identity["root_mode"] == "clean"
+    if expected_source == "derived":
+        assert bundle_identity["clean_source"] == "derived"
+        assert policy_identity["clean_source"] == "derived"
+    else:
+        assert "clean_source" not in bundle_identity
+        assert "clean_source" not in policy_identity
+    assert bundle_identity["build_location"] == "login"
+    assert policy_identity["build_location"] == "login"
+    common_keys = sorted(set(bundle_identity) & set(policy_identity))
+    for key in common_keys:
+        assert bundle_identity[key] == policy_identity[key], key
+
+
+@pytest.mark.parametrize("bench_root_mode", [None, "fakeroot"])
+def test_request_clean_bundle_refuses_conflicting_provenance_pin_and_runtime(
+    tmp_path, bench_root_mode
+):
+    label = bench_root_mode or "unset"
+    for name, kwargs, message in (
+        (
+            "explicit-image",
+            {"bench_extra_lines": 'image = "docker://example.invalid/clean:1"\n'},
+            "conflicts with an explicit image setting",
+        ),
+        (
+            "explicit-build-location",
+            {"bench_extra_lines": 'build-location = "compute"\n'},
+            "clean root_mode conflicts with an explicit build-location setting",
+        ),
+        (
+            "recipe-provenance",
+            {"bench_recipe_provenance": True},
+            "conflicts with an explicit image setting",
+        ),
+    ):
+        _path, _config, target = _load(
+            tmp_path / label / name,
+            bench_derived=True,
+            bench_pin=False,
+            bench_root_mode=bench_root_mode,
+            **kwargs,
+        )
+        with pytest.raises(
+            bundle_module.DeploymentLayoutError, match=message
+        ):
+            environment_deployment_identity(
+                target, "q1", "bench", requested_root_mode="clean"
+            )
+
+    _path, _config, pinned_target = _load(
+        tmp_path / label / "host-pin",
+        bench_derived=True,
+        bench_pin=True,
+        bench_root_mode=bench_root_mode,
+    )
+    with pytest.raises(
+        bundle_module.DeploymentLayoutError, match="host_key_sha256 pin"
+    ):
+        environment_deployment_identity(
+            pinned_target, "q1", "bench", requested_root_mode="clean"
+        )
+
+    _path, _config, docker_target = _load(
+        tmp_path / label / "non-apptainer",
+        bench_derived=True,
+        bench_pin=False,
+        bench_root_mode=bench_root_mode,
+    )
+    docker_container = dataclasses.replace(
+        docker_target.container, runtime="docker"
+    )
+    docker_target = dataclasses.replace(
+        docker_target, container=docker_container
+    )
+    with pytest.raises(bundle_module.DeploymentLayoutError, match="apptainer"):
+        environment_deployment_identity(
+            docker_target, "q1", "bench", requested_root_mode="clean"
+        )

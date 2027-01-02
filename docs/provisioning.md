@@ -1137,8 +1137,10 @@ D/writable/<generation>/shared/sandbox.stamp           derived clean source stam
   snapshot is stale`). Derived limits: it snapshots only the same environment's
   shared sandbox or template under the same environment directory; an explicit
   host pin, one-key clean config, explicit local/recipe image or build-location,
-  non-Apptainer runtime, a client override of `root_mode="clean"` on a
-  fakeroot environment or an active/stale `.writer` marker is refused.
+  non-Apptainer runtime or an active/stale `.writer` marker is refused; a
+  client override of `root_mode="clean"` selects derived clean when the
+  environment leaves `root_mode` unset or `fakeroot` and both clean artifact
+  keys are absent.
   Migrating from operator clean removes both clean artifact keys and any
   queue-local `host_key_sha256` pin, then runs configure or prepare; the
   fakeroot recipe revision (`COMPUTEMCP_DERIVED_SOURCE_REVISION`) and

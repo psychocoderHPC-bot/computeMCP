@@ -27,9 +27,15 @@ semantic versioning.
   `COMPUTEMCP_CLEAN_SOURCE` and `COMPUTEMCP_DERIVED_SOURCE_REVISION` only for
   clean mode (legacy clean settings without `CLEAN_SOURCE` infer operator when
   both clean keys are present); bundle manifest capability `derived_clean_v1`
-  keeps `bundle_revision` 8. One-key clean configs, explicit local/recipe
+  keeps `bundle_revision` 8 and is enforced as a fail-closed gateway preflight
+  (`unsupported_capability`) before derived clean dispatch. One-key clean configs, explicit local/recipe
   image or build-location, non-Apptainer runtimes and a queue-local host pin
-  are rejected for derived clean. Existing derived snapshots are reused when
+  are rejected for derived clean. A request `root_mode="clean"` on an
+  environment whose `root_mode` is unset or explicitly `fakeroot` also
+  resolves to derived clean when both clean keys are absent, the runtime is
+  Apptainer, image/build-location are inherited and no `host_key_sha256` pin
+  is set; operator clean keeps operator clean and a request `fakeroot` over a
+  clean environment stays refused. Existing derived snapshots are reused when
   kind and stamp match and rebuilt in place under the lock when the stamp
   changes; start and headless run verify manifest, `sif_digest` and stamp
   without building or taking the generation/writer lock and fail closed on

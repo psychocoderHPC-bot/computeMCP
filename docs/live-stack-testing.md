@@ -177,12 +177,14 @@ Apptainer an `ubuntu-clean` queue-local environment backed by a prepared clean
 SIF built during provisioning (Docker and Podman have no clean-root environment).
 On the Apptainer host-key `off` cells, provisioning also renders an
 `ubuntu-derived` queue-local environment with `root_mode = "clean"`, no
-`clean-image`/`image-digest` and no `host_key_sha256` pin, and deliberately
-does not prebuild a clean SIF for it: derived clean start never builds, so the
-first derived build happens through the gateway prepare path during the live
-test. Secured cells omit `ubuntu-derived` because derived clean refuses a
-queue-local host-key pin; operator `ubuntu-clean` stays unchanged in both
-Apptainer cells.
+`clean-image`/`image-digest` and no `host_key_sha256` pin, plus an
+`ubuntu-inherited` environment that omits `root_mode` (inheriting the target
+`fakeroot` default) and carries no `clean-image`, `image-digest` or
+`host_key_sha256` pin. Provisioning deliberately does not prebuild a clean SIF
+for either environment: derived clean start never builds, so the first derived
+build happens through the gateway prepare path during the live test. Secured
+cells omit both because derived clean refuses a queue-local host-key pin;
+operator `ubuntu-clean` stays unchanged in both Apptainer cells.
 
 The non-Slurm direct target `[targets.direct]` shares the same localhost
 `cmcp-live-route` alias with its own route pin, storage root, shared home base
@@ -319,7 +321,21 @@ drives the public HTTP API and asserts:
   (`prepare_failed`) with the tampered digest and manifest unchanged and no
   staging directory created, then restores the original `base.sif`, removes
   test markers/workspace files, cancels test jobs and restores the original
-  config.
+  config. The same live test file also covers the inherited-mode operator
+  scenario: `ubuntu-inherited` omits `root_mode` and clean artifact keys, a
+  plain preview inherits `fakeroot` (`writable_concurrency = 1`,
+  `queue_behavior = serialized`), while a preview and headless job requesting
+  `root_mode = "clean"` are accepted as derived clean (`writable_concurrency =
+  null`, `queue_behavior = parallel`, `COMPUTEMCP_CLEAN_SOURCE = "derived"`,
+  `COMPUTEMCP_ROOT_MODE = "clean"`, `COMPUTEMCP_BUILD_LOCATION = "login"`). A
+  shared fakeroot writer seeds its shared sandbox/stamp, the first requested
+  clean job builds `base.sif` from that fakeroot generation, and two concurrent
+  requested-clean jobs overlap through a workspace barrier after
+  materialization. The same live test also asserts that the explicitly
+  configured `ubuntu` fakeroot environment accepts request `root_mode="clean"`
+  as lock-free derived clean in the Apptainer off cell. A concurrent first-time derived build is intentionally not
+  asserted as parallel because the generation lock serializes the initial
+  build; the parallel assertion covers lock-free start of the immutable SIF.
 - Apptainer fakeroot writable-sandbox lock serialization on one node: one
   lock-holding headless job plus two concurrently submitted same-client
   headless jobs all return exit code 0 without exiting 75, log wait/acquire

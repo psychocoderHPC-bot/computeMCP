@@ -1459,6 +1459,10 @@ async def test_control_preview_renders_design_fields(monkeypatch, capsys):
         "target": "hal",
         "connected": False,
         "root_mode": "clean",
+        "available_root_modes": {
+            "fakeroot": "target",
+            "clean": "derived",
+        },
         "home": "agents/alpaka/benchmarks/run-42",
         "shared_reuse": {"reuse": True, "job_id": "S1"},
         "settings_conflict": False,
@@ -1470,6 +1474,10 @@ async def test_control_preview_renders_design_fields(monkeypatch, capsys):
     )
     out = capsys.readouterr().out
     assert "root_mode: clean" in out
+    assert (
+        'available_root_modes: {"clean": "derived", "fakeroot": "target"}'
+        in out
+    )
     assert "home: agents/alpaka/benchmarks/run-42" in out
     assert 'shared_reuse: {"job_id": "S1", "reuse": true}' in out
     assert "settings_conflict: false" in out
@@ -1511,6 +1519,7 @@ async def test_control_preview_missing_design_fields_is_not_invented(
     )
     out = capsys.readouterr().out
     assert "root_mode: -" in out
+    assert "available_root_modes" not in out
     assert "home: -" in out
     assert "shared_reuse: -" in out
     assert "settings_conflict: -" in out

@@ -278,9 +278,12 @@ snapshots the same environment's fakeroot image). One-key mixed settings fail.
 Derived mode requires an inherited `image` and `build-location` from the
 container or target, the `apptainer` runtime and no `host_key_sha256` pin;
 explicit local/recipe `image` or `build-location` overrides are rejected for
-both clean modes, and a request override of `root_mode = "clean"` on a
-fakeroot environment is refused. Derived clean also requires helper capability
-`derived_clean_v1`.
+both clean modes. A request override of `root_mode = "clean"` resolves to
+derived clean when the environment leaves `root_mode` unset or sets
+`root_mode = "fakeroot"` and both clean artifact keys are absent; an
+operator-configured clean environment keeps operator clean and a request
+`fakeroot` against it is refused. Derived clean also requires helper
+capability `derived_clean_v1`.
 
 ### 2.3 Environment selection and default
 
@@ -1332,7 +1335,17 @@ identity, so old jobs keep their original account/pin/policy and newly
 submitted jobs use the new configuration.
 
 Root mode resolves local environment, then recipe, then target default. An
-explicit local/recipe mode rejects conflicting request overrides.
+explicit local/recipe mode rejects conflicting request overrides. Preview and
+plan summaries expose both the selected `root_mode` and
+`available_root_modes`, an ordered mapping from each selectable mode to its
+origin/source: `fakeroot` maps to `local`, `recipe` or `target`, while `clean`
+maps to `operator` (configured `clean-image` + `image-digest`) or `derived`
+(both keys absent and derived-clean rules hold). Non-Apptainer runtimes,
+pinned `host_key_sha256` and explicit image/build-location provenance list only
+`fakeroot`; operator clean environments list only `clean: operator`; configured
+derived clean environments list only `clean: derived`. The selected mode
+remains `root_mode` with its request/config provenance in
+`defaults_origin.root_mode`.
 
 - **`fakeroot`** uses a persistent writable sandbox. The protected generation
   template is built once under a generation lock and never modified. Each
@@ -1534,7 +1547,9 @@ Each deployment identity stores the actual frozen fields: target, queue,
 environment, selected physical partition, generation, runtime, image/GPU/build
 and architecture inputs, resolved container account/root mode, clean
 image/digest, storage/home roots and resolved paths, recipe build revision,
-container key and the queue-local host pin. It does not include the requested
+container key and the queue-local host pin. Clean modes normalize the effective
+build location to `login` in settings, deployment identities and manifests
+even when `container.build_location = "compute"`. It does not include the requested
 effective resource vector. `container.host_home` and target `clean_home` are
 normalized policy inputs included in the queue-local deployment fingerprint and
 prior identities lacking them fail closed. The

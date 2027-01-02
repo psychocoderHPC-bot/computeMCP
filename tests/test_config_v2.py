@@ -4077,3 +4077,64 @@ def test_v2_derived_clean_config_accepts_inherited_provenance_and_rejects_confli
     )
     assert operator.clean_source == "operator"
     assert operator.derived_source_revision is None
+
+
+@pytest.mark.parametrize("configured_root_mode", [None, "fakeroot"])
+def test_v2_request_clean_on_inherited_or_fakeroot_environment(
+    configured_root_mode,
+):
+    raw = _v2_raw()
+    bench = {
+        "architecture": "x86_64",
+        "gpus-per-node": 4,
+        "walltime": "04:00:00",
+    }
+    if configured_root_mode is not None:
+        bench["root_mode"] = configured_root_mode
+    raw["targets"]["site"]["queues"]["q1"]["environments"]["bench"] = bench
+    config = parse_config(raw)
+    env = config.policy_snapshot.targets["site"].queues["q1"].environments[
+        "bench"
+    ]
+    assert env.root_mode == configured_root_mode
+    assert env.clean_image is None and env.image_digest is None
+    assert env.host_key_sha256 is None
+    assert env.defaults_origin["image"] == "container"
+    assert env.defaults_origin["build_location"] == "container"
+    if configured_root_mode is None:
+        assert "root_mode" not in env.defaults_origin
+    else:
+        assert env.defaults_origin["root_mode"] == "local"
+    preview = resolve_effective_plan(
+        config.policy_snapshot,
+        PlanInput(
+            principal="ci",
+            target="site",
+            queue="q1",
+            environment="bench",
+            root_mode="clean",
+        ),
+        mode="preview",
+    )
+    submit = resolve_effective_plan(
+        config.policy_snapshot,
+        PlanInput(
+            principal="ci",
+            target="site",
+            queue="q1",
+            environment="bench",
+            root_mode="clean",
+        ),
+        mode="submit",
+    )
+    for plan in (preview, submit):
+        assert plan.root_mode == "clean"
+        assert plan.clean_source == "derived"
+        assert plan.clean_image is None
+        assert plan.image_digest is None
+        assert plan.derived_source_revision is not None
+        assert plan.derived_source_revision.startswith("sha256:")
+        assert plan.defaults_origin["root_mode"] == "request"
+    assert preview.plan_digest == submit.plan_digest
+    assert preview.recipe_build_revision == submit.recipe_build_revision
+    assert preview.deployment_digest == submit.deployment_digest

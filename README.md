@@ -532,9 +532,10 @@ template manifest; derived start verifies only its own derived manifest,
 `sif_digest` and the shared-sandbox stamp and never builds. The helper
 advertises `derived_clean_v1`, and settings emit `COMPUTEMCP_CLEAN_SOURCE` and
 `COMPUTEMCP_DERIVED_SOURCE_REVISION` for clean mode. One-key clean configs,
-explicit local/recipe image or build-location, non-Apptainer runtimes, a
-client override of `root_mode = "clean"` on a fakeroot environment and an
-explicit host pin are rejected for derived clean. To migrate from operator
+explicit local/recipe image or build-location, non-Apptainer runtimes and an
+explicit host pin are rejected for derived clean; a client override of
+`root_mode = "clean"` selects derived clean when the environment leaves
+`root_mode` unset or `fakeroot` and both clean artifact keys are absent. To migrate from operator
 clean, remove both keys and run configure or prepare; a shared-sandbox stamp
 bump rebuilds on the next clean configure or prepare while existing clean jobs
 keep their SIF, and every derived rebuild generates a fresh Dropbear host key
